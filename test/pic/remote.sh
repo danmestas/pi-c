@@ -1110,7 +1110,7 @@ printf 'PASS: a phone prompt naming a skill or a template reaches the model expa
 # and never made; a folder that becomes a workspace is listed as one.
 W5_DB=$DB W5_WS=$WS W5_LOG=$LOG W5_MODELS=$PIC_MODELS_FILE W5_SPID=$spid
 spid=
-serve "sse:$S/text.sse" "sse:$S/text.sse"
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
 cp "$T/models1.json" "$T/models1.keep" # the file pic remote's runs read: this server, for now
 cp "$PIC_MODELS_FILE" "$T/models1.json"
 RT=$(cd "$T" && pwd -P)
@@ -1224,6 +1224,21 @@ done
 [ "$(bq "SELECT count(*) FROM pic_generation g JOIN pic_submission u ON u.id = g.submission_id WHERE u.request_key LIKE 'rc:%:k-choice-new-00001' AND g.credential LIKE '%second%'")" = 1 ] ||
     fail "choices: the request's key: $(bq "SELECT submission_id, credential FROM pic_generation")"
 [ "$(bq "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%:k-choice-bad-%'")" = 0 ] || fail "choices: a refused prompt was admitted"
+# the conversation goes on with its model, level and key, as after any request
+NEWC=$(bq "SELECT session_id FROM pic_submission WHERE request_key LIKE 'rc:%:k-choice-new-00001'")
+script "$T/ph1" <<EOS
+cmd k-choice-next-0001 {"type":"command","session":"$BJ/$NEWC","key":"k-choice-next-0001","payload":{"type":"prompt","message":"and then"}}
+expect "key":"k-choice-next-0001","session":"$BJ/$NEWC","payload":{"type":"response","command":"prompt","success":true
+EOS
+done_ok $PR "a choice carries on"
+i=0
+until [ "$(bq "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-choice-next-0001'" 2> /dev/null)" = answered ]; do
+    i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "choices: the next request: $(bq 'SELECT request_key, status, error FROM pic_submission' 2>&1)"; sleep 0.05
+done
+[ "$(bq "SELECT model || ' ' || thinking FROM pic_submission WHERE request_key LIKE 'rc:%:k-choice-next-0001'")" = 'fake/m off' ] ||
+    fail "choices: the next request's model: $(bq "SELECT model, thinking FROM pic_submission")"
+[ "$(bq "SELECT count(*) FROM pic_generation g JOIN pic_submission u ON u.id = g.submission_id WHERE u.request_key LIKE 'rc:%:k-choice-next-0001' AND g.credential LIKE '%second%'")" = 1 ] ||
+    fail "choices: the next request's key: $(bq "SELECT submission_id, credential FROM pic_generation")"
 "$PIC" auth logout fake:second > /dev/null 2>&1 || fail "choices: removing the second key"
 printf 'PASS: a phone chooses the model, level and key of a new conversation; models and keys answer for a workspace or folder; a bad choice makes nothing\n'
 "$PIC" settings remote.folders "$T/other" > /dev/null || fail "folders: the setting"

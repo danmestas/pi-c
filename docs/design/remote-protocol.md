@@ -1376,8 +1376,8 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
   `max`) and `credential` (the label of a key of that model's provider, one `get_credentials`
   lists). Each is optional; one left out is what a new conversation there starts on without it.
   The request records them as any request does (the submission's model and level, each
-  generation's key). Later requests of that conversation go on with its model and level, as after
-  any request; the key is the first request's alone, unless `set_credential` holds one.
+  generation's key). Later requests of that conversation go on with its model, level and key, as
+  after any request: a conversation keeps the key its replies went with.
   - Questions before the conversation exists: `get_available_models`,
     `get_available_thinking_levels`, `get_credentials`, `check_credentials` and `get_profiles` to
     `+W` or `+F` are answered as for a conversation there, and make nothing (no journal in a
