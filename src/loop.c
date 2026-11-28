@@ -3683,6 +3683,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         return -1;
     }
     /* Hook context journaled since the last request goes with this one. */
+    pic_toolset_model(provider->model); /* a tool may be on by default for some models only */
     if (pic_begin(s) != 0 || sync_session(s, workspace, provider->context_window, submission) != 0 || pic_hooks_deliver(s, submission) != 0 ||
         run_stmt(s, "INSERT INTO pic_generation(submission_id,turn,attempt,state) VALUES(?,?,?,'started')", "iii",
                  submission, turn, attempts + 1) != 0 ||

@@ -8,6 +8,7 @@
 #include "anthropic.h"
 #include "openai_chat.h"
 #include "provider_http.h"
+#include "websearch_native.h"
 #include "models.h"
 
 
@@ -172,7 +173,7 @@ static char *mark_text(sqlite3 *db, const char *messages, int which, const char 
 
 /* The thinking fields by Pi's thinkingFormat, for a request at LEVEL. */
 static char *pch_build_body(pic_store *s, const pch_state *st, const char *level, const char *messages, const char *tools,
-                        const char *session) {
+                        const char *session, const char *native) {
     const pic_compat *c = &st->model.compat;
     pic_cache retention = pic_cache_retention();
     const char *cc = c->cache_control && retention != PIC_CACHE_NONE
@@ -200,10 +201,12 @@ static char *pch_build_body(pic_store *s, const pch_state *st, const char *level
     }
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT CASE WHEN json_array_length(?3) = 0 THEN json_remove(b,'$.tools') ELSE b END FROM (SELECT json_patch(json_object('model',?1,'messages',json(?2),'stream',json('true'),"
-            "  'tools',json((SELECT json_group_array(json_object('type','function','function',json_object("
+            "SELECT CASE WHEN json_array_length(?3) = 0 AND ?16 IS NULL THEN json_remove(b,'$.tools') ELSE b END FROM (SELECT json_patch(json_object('model',?1,'messages',json(?2),'stream',json('true'),"
+            "  'tools',json((SELECT CASE WHEN ?16 IS NULL THEN a WHEN ?17 THEN '[' || json(?16) || CASE WHEN json_array_length(a) = 0 THEN '' ELSE ',' END || substr(a,2)"
+            "      ELSE json_insert(a,'$[#]',json(?16)) END FROM"
+            "    (SELECT json_group_array(json_object('type','function','function',json_object("
             "    'name',json_extract(value,'$.name'),'description',json_extract(value,'$.description'),"
-            "    'parameters',json(json_extract(value,'$.input_schema'))))) FROM json_each(?3)))),"
+            "    'parameters',json(json_extract(value,'$.input_schema'))))) AS a FROM json_each(?3))))),"
             " json_object('prompt_cache_key',CASE WHEN ?13 THEN substr(?14,1,64) END,"
             "  'prompt_cache_retention',CASE WHEN ?15 THEN '24h' END,"
             "  'stream_options',CASE WHEN ?4 THEN json_object('include_usage',json('true')) END,"
@@ -227,6 +230,10 @@ static char *pch_build_body(pic_store *s, const pch_state *st, const char *level
     sqlite3_bind_int(q, 13, key);
     sqlite3_bind_text(q, 14, session ? session : "", -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 15, ttl24);
+    if (native) {
+        sqlite3_bind_text(q, 16, native, -1, SQLITE_STATIC);
+    }
+    sqlite3_bind_int(q, 17, cc != NULL); /* the cache mark goes on the last tool: keep that a function */
     sqlite3_bind_text(q, 3, tools, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 4, c->supports_usage_in_streaming);
     sqlite3_bind_int(q, 5, c->supports_store);
@@ -308,7 +315,12 @@ static int chat_reply(pic_provider *p, pic_store *s, int64_t submission, int64_t
     if (system_prompt) {
         messages = pch_build_messages(s, st, submission, system_prompt, err, errcap);
     }
-    body = messages && tools ? pch_build_body(s, st, p->thinking, messages, tools, session) : NULL;
+    {
+        char *native = NULL, *fn = tools ? pic_websearch_native(s, submission, &st->model, tools, &native) : NULL;
+        body = messages && tools ? pch_build_body(s, st, p->thinking, messages, fn ? fn : tools, session, native) : NULL;
+        free(fn);
+        free(native);
+    }
     sqlite3_free(messages);
     free(session);
     free(system_prompt);

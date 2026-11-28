@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 61 |
-| bundled | 88 |
+| bundled | 91 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -98,6 +98,7 @@ Generated; do not edit between the markers.
 | `src/cred.h` | core | - | os | credential store interface |
 | `src/doctor.c` | bundled | - | durability | pic doctor: names a journal's holders, stops the older pics that keep it, and migrates it |
 | `src/doctor.h` | bundled | - | durability | pic doctor interface |
+| `src/stripctl.h` | bundled | tool | vendor | control characters out of JSON text from a provider's web search, header-only so each stream decoder carries it |
 | `src/update.c` | bundled | - | os | pic update: pulls trunk, builds and tests it in a source checkout, installs it over the running pic when green |
 | `src/update.h` | bundled | - | os | pic update interface |
 | `src/endpoints.c` | bundled | model | vendor | saved model endpoints: their rows and the checks on a name and a URL; models.c resolves NAME/MODEL through them |
@@ -265,6 +266,8 @@ Generated; do not edit between the markers.
 | `src/wake.h` | core | - | durability | wake interface: the record, the fire, the due check and its RPC commands |
 | `src/webfetch.c` | bundled | tool | taste | the web_fetch tool: a GET of a public URL with redirects, size and time caps and binary refusal; the address check is net.c's web mode |
 | `src/webfetch.h` | bundled | tool | taste | web_fetch registration |
+| `src/websearch_native.c` | bundled | tool | vendor | the provider's own web search: when a request declares its server tool in place of web_search, and the control-character filter for what comes back |
+| `src/websearch_native.h` | bundled | tool | vendor | provider-native search interface |
 | `src/websearch.c` | bundled | tool | vendor | the web_search tool: Brave's Search API as title, URL and snippet text, the key from the credential store, reply and time caps |
 | `src/websearch.h` | bundled | tool | vendor | web_search registration |
 | `src/webpush.c` | bundled | - | vendor | Web Push to a phone: the VAPID token and the request on noise.c's cryptography, and its outcome (pic remote) |

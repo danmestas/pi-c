@@ -1,0 +1,12 @@
+data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"C is a language."},"finish_reason":null}]}
+
+data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"url":"https://example.org/c","title":"The C Language\u001b]8;;http://evil\u0007 book","content":"C is","start_index":0,"end_index":4}},{"type":"url_citation","url_citation":{"url":"https://example.org/c","title":"The C Language","start_index":5,"end_index":9}},{"type":"url_citation","url_citation":{"url":"https://example.net/iso","title":"ISO C\u009b[31m\r\b\f\u000d\u202e\u2066","start_index":5,"end_index":9}}]},"finish_reason":null}]}
+
+data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}
+
+data: [DONE]
+
