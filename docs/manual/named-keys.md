@@ -96,6 +96,7 @@ The key "default" is out of credit. Nothing was lost.
   s  retry with "second"  (re-sends 84k tokens uncached, about $0.31)
   m  another model
   esc  stop
+  or /login to add another key; Enter then tries again
 ```
 
 - `s` makes the other key active and asks again; another key may not share the prompt cache, so

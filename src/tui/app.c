@@ -1905,7 +1905,7 @@ static int run_bang(app *a, const char *msg) {
         n--;
     }
     if (n == 0) {
-        return 0; /* a lone "!" is an ordinary message */
+        return 1; /* a lone "!" is nothing: not a message to the model */
     }
     if (a->working || a->bash.running) { /* held with the other follow-ups; run_queued runs it when the journal is free */
         if (a->nqueue < MAX_QUEUED) {
@@ -3005,7 +3005,7 @@ static void on_event(app *a, const char *ev) {
         }
         if (status && strcmp(status, "failed") == 0) {
             if (err && strcmp(err, "cancelled") == 0) {
-                notice(a, RED, "Operation aborted"); /* Pi's words for an abort */
+                notice(a, RED, "Operation aborted. Your prompt is one Up away."); /* Pi's words, and where the prompt went */
             } else if (a->retried > 0) {
                 notice(a, RED, "Retry failed after %d attempts: %s", a->retried, err ? err : "Unknown error");
             } else {
@@ -4269,6 +4269,7 @@ static void use_model(app *a, int i, int explicit_save) {
     (void)snprintf(was, sizeof was, "%s", a->model);
     (void)snprintf(a->model, sizeof a->model, "%s", a->mp_models[i]);
     a->window = a->mp_window[i];
+    a->key_seg_at = 0; /* the footer's key is the new model's */
     if (remember || explicit_save) {
         const char *args[] = {"models", remember ? "--last" : "--default", a->model, NULL};
         char *out = NULL;
@@ -10048,6 +10049,7 @@ static void kp_show(app *a) {
             }
         }
         notice(a, YELLOW, "  esc  stop");
+        notice(a, DIM, "  or /login to add another key; Enter then tries again");
     } else {
         size_t n = 0;
         line[0] = '\0';
@@ -10873,13 +10875,14 @@ static void app_command(app *a, char *line) {
         free(t.buf);
         free(keys);
     } else if (strcmp(line, "/new") == 0) {
+        int had = a->conversation[0] != '\0';
         if (a->conversation[0] && !a->working) {
             hook_end(a, "clear");
         }
         a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
         a->in = a->out = a->context = 0;
         a->cost = 0;
-        notice(a, DIM, "\xe2\x94\x80 new conversation \xe2\x94\x80");
+        notice(a, DIM, had ? "\xe2\x94\x80 new conversation (the last one is in /resume) \xe2\x94\x80" : "\xe2\x94\x80 new conversation \xe2\x94\x80");
     } else if (strcmp(line, "/resume") == 0) {
         if (*arg) {
             resume_word(a, arg);

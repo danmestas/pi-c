@@ -8,7 +8,8 @@ DRIVE=${DRIVE:?set DRIVE to the pty_drive binary}
 S=$(cd "$(dirname "$0")/../pic/streams" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-ergo.XXXXXX")
 spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; rm -rf -- "$T"; }
+spid2=
+cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; [ -n "$spid2" ] && kill "$spid2" 2>/dev/null || :; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/home"
@@ -20,8 +21,13 @@ unset PIC_TEST_PASSPHRASE OPENAI_API_KEY GROQ_API_KEY
 spid=$!
 i=0
 while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
-printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
-    "$(cat "$T/port")" > "$T/models.json"
+mkdir "$T/log2"
+"$SERVER" "$T/port2" "$T/log2" 120 "hang:$S/text.sse:200" &
+spid2=$!
+i=0
+while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 2"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]},"slow":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]},"nokey":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$NOKEY_API_KEY_UNSET","models":[{"id":"n","contextWindow":200000}]}}}' \
+    "$(cat "$T/port")" "$(cat "$T/port2")" "$(cat "$T/port")" > "$T/models.json"
 drive() { # NAME: run pic with the script on stdin
     name=$1
     shift
@@ -195,3 +201,32 @@ expect Application:
 send \x04\x04
 EOT
 printf 'PASS: /help is a card, /help keys has the table, and long output is shown from its first line\n'
+
+# Small messages: a lone ! is nothing, Stop says where the prompt went, /new says where the last
+# conversation is, the key badge follows the model, the credit prompt names /login.
+drive lonebang --model slow/m <<'EOT'
+expect pic slow/m
+send !\r
+wait 800
+send \x04\x04
+EOT
+[ ! -e "$T/log2/1.req" ] || fail "a lone ! was sent to the model"
+drive small --model slow/m <<'EOT'
+expect pic slow/m
+send stop me\r
+waitfile $T/log2/1.req
+send \e
+expect Operation aborted. Your prompt is one Up away.
+wait 300
+send \e[A
+expect > stop me
+send \x15
+send /new\r
+expect new conversation (the last one is in /resume)
+send /model nokey/n\r
+expect nokey/n
+wait 300
+send \x04\x04
+EOT
+! plain "$T/small.tx" | grep -q 'nokey/n · key env' || fail "small: the footer kept the old model's key badge"
+printf 'PASS: a lone ! is nothing; Stop, /new and the key badge say what they should\n'
