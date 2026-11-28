@@ -172,6 +172,31 @@ pic nolimit auth status --check openrouter || fail "nolimit: $(cat "$T/out/nolim
 row nolimit openrouter default 'API key  *valid, checked just now'
 printf 'PASS: a key at its spending limit is out of credit; one with no limit is valid\n'
 
+# ---- a key with no limit shows the account's balance ----
+printf '{"data":{"total_credits":385,"total_usage":380.66}}' > "$T/orcredits.json"
+printf '{"data":{"total_credits":50,"total_usage":50.5}}' > "$T/orcredits0.json"
+"$SQLITE3" "$DB" "DELETE FROM picu_credential_health WHERE name = 'openrouter'"
+serve "at:/api/v1/key=status:200:$T/ornull.json" "at:/api/v1/credits=status:200:$T/orcredits.json"
+pic acct auth status --check openrouter || fail "acct: $(cat "$T/out/acct.err")"
+row acct openrouter default 'API key  *\$4.34 left'
+[ "$(requests)" = 2 ] || fail "acct: $(requests) requests, wanted the key and its credits"
+request_for /api/v1/credits > /dev/null || fail "acct: no GET /api/v1/credits"
+grep -q "^Authorization: Bearer $KO" "$(request_for /api/v1/credits)" || fail "acct: the credits request did not carry the key"
+serve "at:/api/v1/key=status:200:$T/or.json"
+"$SQLITE3" "$DB" "DELETE FROM picu_credential_health WHERE name = 'openrouter'"
+pic limited auth status --check openrouter || fail "limited: $(cat "$T/out/limited.err")"
+row limited openrouter default 'API key  *\$4.12 left'
+[ "$(requests)" = 1 ] || fail "limited: $(requests) requests, a key with its own limit needs no second"
+serve "at:/api/v1/key=status:200:$T/ornull.json" "at:/api/v1/credits=status:200:$T/orcredits0.json"
+"$SQLITE3" "$DB" "DELETE FROM picu_credential_health WHERE name = 'openrouter'"
+pic spent auth status --check openrouter || fail "spent: $(cat "$T/out/spent.err")"
+row spent openrouter default 'API key  *out of credit since'
+serve "at:/api/v1/key=status:200:$T/ornull.json" "at:/api/v1/credits=status:403:$T/auth.json"
+"$SQLITE3" "$DB" "DELETE FROM picu_credential_health WHERE name = 'openrouter'"
+pic nocred auth status --check openrouter || fail "nocred: $(cat "$T/out/nocred.err")"
+row nocred openrouter default 'API key  *valid, checked just now'
+printf 'PASS: a key with no limit shows the account balance from /credits; a refused /credits leaves it valid\n'
+
 # ---- no answer: no block, no state ----
 "$SQLITE3" "$DB" "DELETE FROM picu_credential_health"
 serve "at:/user/balance=hang:$T/ds.json:10" "at:/api/v1/key=status:200:$T/or.json" "at:/v1/models=status:404:$T/notfound.json" \

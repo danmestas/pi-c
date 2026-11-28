@@ -706,21 +706,29 @@ static int cl_trust_set(const char *path, int trusted) {
 }
 
 /* Calls FN for each string of the array at PATH in the answer of TYPE (no fields), until it returns nonzero. */
-static int cl_each(const char *type, const char *path, int (*fn)(void *ctx, const char *s), void *ctx) {
+/* TYPE's reply, then SQL over it (?1 is the reply, ?2 PATH when given): fn gets each text in
+ * the first column, until it returns nonzero. */
+static int cl_each_sql(const char *type, const char *sql, const char *path, int (*fn)(void *ctx, const char *s), void *ctx) {
     char *data = cl_ask(type, "", NULL, 0);
     sqlite3_stmt *q = NULL;
     if (!data) {
         return -1;
     }
-    if (cl_db && sqlite3_prepare_v2(cl_db, "SELECT value FROM json_each(?1, ?2) WHERE type = 'text'", -1, &q, NULL) == SQLITE_OK) {
+    if (cl_db && sqlite3_prepare_v2(cl_db, sql, -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
-        while (sqlite3_step(q) == SQLITE_ROW && !fn(ctx, (const char *)sqlite3_column_text(q, 0))) {
+        if (path) {
+            sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+        }
+        while (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0) && !fn(ctx, (const char *)sqlite3_column_text(q, 0))) {
         }
     }
     sqlite3_finalize(q);
     free(data);
     return 0;
+}
+
+static int cl_each(const char *type, const char *path, int (*fn)(void *ctx, const char *s), void *ctx) {
+    return cl_each_sql(type, "SELECT value FROM json_each(?1, ?2) WHERE type = 'text'", path, fn, ctx);
 }
 
 /* Ctrl+P's scope, in cycling order. */
@@ -8902,6 +8910,10 @@ static void au_build(app *a) {
         }
     }
     (void)cl_each("get_providers", "$.providers", au_provider, &r);
+    /* a saved endpoint's key is the store's row under its name, and listed with the rest */
+    (void)cl_each_sql("get_endpoints", "SELECT json_extract(value, '$.name') FROM json_each(?1, '$.endpoints')"
+                                       " WHERE json_extract(value, '$.hasKey')",
+                      NULL, au_provider, &r);
     if ((row = au_row(&r)) != NULL) {
         row->id = strdup("+");
         row->group = strdup("");
