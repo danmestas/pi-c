@@ -393,6 +393,7 @@ int pic_peer_sessions_all(FILE *out, int json, char *err, size_t cap) {
         }
         return -1;
     }
+    int total = 0; /* the JSON listing is a picker's: the newest 500 */
     while (sqlite3_step(q) == SQLITE_ROW) {
         const char *ws = (const char *)sqlite3_column_text(q, 0), *db = (const char *)sqlite3_column_text(q, 1);
         pic_store s;
@@ -409,11 +410,15 @@ int pic_peer_sessions_all(FILE *out, int json, char *err, size_t cap) {
                                " 'requests', (SELECT count(*) FROM pic_submission u WHERE u.session_id = s.id),"
                                " 'first', replace(substr((SELECT u.content FROM pic_submission u WHERE u.session_id = s.id ORDER BY"
                                " u.id LIMIT 1), 1, 80), char(10), ' '))"
-                               " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " ORDER BY s.updated_ms DESC, s.rowid DESC",
+                               " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " AND NOT (" PIC_ARCHIVED_SQL("s") ") ORDER BY s.updated_ms DESC, s.rowid DESC LIMIT 500",
                                -1, &c, NULL) == SQLITE_OK) {
             sqlite3_bind_text(c, 1, ws, -1, SQLITE_STATIC);
-            while (sqlite3_step(c) == SQLITE_ROW) {
+            while (total < 500 && sqlite3_step(c) == SQLITE_ROW) {
                 const char *row = (const char *)sqlite3_column_text(c, 1);
+                if (!row) {
+                    continue;
+                }
+                total++;
                 long pid = pic_lease_holder(&s, (const char *)sqlite3_column_text(c, 0));
                 fprintf(out, "%.*s,\"running\":%s}\n", (int)strlen(row) - 1, row, pid != 0 ? "true" : "false");
             }

@@ -228,6 +228,7 @@ typedef struct {
     char pick_filter[64]; /* what / typed in the picker: only the rows with it are listed */
     int pick_filtering;   /* keys type into pick_filter */
     int pick_all;         /* Tab: the conversations of every folder */
+    char *pick_all_cache; /* pic sessions --all --json, fetched when Tab turned the view on */
     char **pick_ws;       /* with pick_all: each row's folder, NULL for this one */
     char pick_msg[320];     /* what the last d or u did, under the picker's title */
     char **pick_undo;       /* what the last d deleted, for u */
@@ -1773,9 +1774,12 @@ static void mc_tick(app *a);
 static void au_build(app *a);
 static void key_chosen(app *a, const char *id);
 
+static void fw_stop(app *a);
+
 static int bash_start(app *a, const char *cmd, int no_context) {
     const char *args[10];
     int n = 0;
+    fw_stop(a); /* the follower would draw this interface's own command as another pic's */
     bash_settle(a);
     if (a->unfinished[0] && drop_unfinished(a) != 0) {
         return -1;
@@ -3398,6 +3402,8 @@ static void pick_close(app *a) {
     a->pick_msg[0] = '\0';
     a->pick_filter[0] = '\0';
     a->pick_filtering = a->pick_all = 0;
+    free(a->pick_all_cache);
+    a->pick_all_cache = NULL;
 }
 
 /* Pi's session selector shows forks under the conversation they came from
@@ -3534,7 +3540,12 @@ static void open_list(app *a, int mode) {
     if (all && !realpath(a->o->workspace, here)) {
         (void)snprintf(here, sizeof here, "%s", a->o->workspace);
     }
-    if (run_sync(a, args, &out) == 0) {
+    if (all && a->pick_all_cache) {
+        out = strdup(a->pick_all_cache); /* every keystroke of a search reads the same list */
+    } else if (run_sync(a, args, &out) == 0 && all) {
+        a->pick_all_cache = out ? strdup(out) : NULL;
+    }
+    if (out) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
             char *id, *title, *forked, *ws = NULL, row[512], **ids, **rows, **pp, **wss, when[32] = "";
             nl = strchr(line, '\n');
@@ -3925,7 +3936,7 @@ static void resume(app *a, const char *id) {
 
 /* The conversation WORD names (an id, a name or the start of an id), in the listed ones and the
  * archived: its id in ID, 1; or 0. */
-static int resume_find(app *a, const char *word, char *id, size_t cap) {
+static int resume_find(app *a, const char *word, char *id, size_t cap, int *ambiguous) {
     static const char *const lists[][3] = {{"sessions", "--json", NULL}, {"sessions", "archived", "--json"}};
     int hits = 0;
     for (size_t l = 0; l < 2 && !hits; l++) {
@@ -3956,6 +3967,8 @@ static int resume_find(app *a, const char *word, char *id, size_t cap) {
         if (found[0] && (exact || prefix == 1)) {
             (void)snprintf(id, cap, "%s", found);
             hits = 1;
+        } else if (prefix > 1) {
+            *ambiguous = prefix;
         }
     }
     return hits;
@@ -3965,11 +3978,16 @@ static int resume_find(app *a, const char *word, char *id, size_t cap) {
  * wrong id never becomes a conversation that does not exist. */
 static void resume_word(app *a, const char *word) {
     char id[64];
-    if (resume_find(a, word, id, sizeof id)) {
+    int ambiguous = 0;
+    if (resume_find(a, word, id, sizeof id, &ambiguous)) {
         resume(a, id);
         return;
     }
-    notice(a, RED, "no conversation is called %s", word);
+    if (ambiguous) {
+        notice(a, RED, "ambiguous: %d conversations start with %s", ambiguous, word);
+    } else {
+        notice(a, RED, "no conversation is called %s", word);
+    }
     (void)snprintf(a->pick_filter, sizeof a->pick_filter, "%s", word);
     a->pick_filtering = 1;
     open_list(a, LIST_RESUME);
@@ -7946,6 +7964,10 @@ static void overlay_key(app *a, const tui_key *k) {
         if (a->ov == OV_REMOTE) {
             if (a->rc_pairing) {
                 rc_pair_key(a, k->text[0]);
+            } else if (!tui_editor_empty(a->ed) && !a->rc_confirm) { /* a draft is being typed: the page's letters are text */
+                tui_key typed = *k;
+                ov_free(a);
+                on_key(a, &typed);
             } else if (rc_page_key(a, k->text[0])) { /* the page closed on a key it does not take: the editor gets it */
                 tui_key typed = *k;
                 on_key(a, &typed);
@@ -12026,6 +12048,8 @@ static void on_key(app *a, tui_key *k) {
             a->pick_filtering = 1;
         } else if (!a->pick_filtering && !a->pick_trash && !a->pick_archived && k->kind == TUI_KEY_TAB) {
             a->pick_all = !a->pick_all;
+            free(a->pick_all_cache);
+            a->pick_all_cache = NULL;
             open_list(a, LIST_RESUME);
         } else if (a->pick_all) {
             /* the other folders' list takes no delete, archive or mark */

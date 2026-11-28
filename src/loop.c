@@ -5046,7 +5046,7 @@ int pic_prompts_json(pic_store *s, FILE *out) {
                            "SELECT json_object('text', t) FROM (SELECT e.body AS t, e.seq AS q FROM pic_entry e"
                            " JOIN pic_submission u ON u.id = e.submission_id JOIN pic_session s ON s.id = u.session_id"
                            " LEFT JOIN pic_bash b ON b.entry_seq = e.seq"
-                           " WHERE e.kind = 'user' AND b.entry_seq IS NULL AND " PIC_LISTED_SQL("s") " AND (" PIC_ORIGIN_SQL ") IS NULL"
+                           " WHERE e.kind = 'user' AND b.entry_seq IS NULL AND " PIC_LISTED_SQL("s") " AND NOT (" PIC_ARCHIVED_SQL("s") ") AND (" PIC_ORIGIN_SQL ") IS NULL"
                            " AND trim(e.body, ' ' || char(9, 10, 13)) != '' ORDER BY e.seq DESC LIMIT 200) ORDER BY q",
                            -1, &q, NULL) != SQLITE_OK) {
         return sql_fail(s);

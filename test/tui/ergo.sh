@@ -22,7 +22,7 @@ spid=$!
 i=0
 while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
 mkdir "$T/log2"
-"$SERVER" "$T/port2" "$T/log2" 120 "hang:$S/text.sse:200" &
+"$SERVER" "$T/port2" "$T/log2" 120 "hang:$S/text.sse:200" "hang:$S/text.sse:200" &
 spid2=$!
 i=0
 while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server 2"; sleep 0.05; done
@@ -230,3 +230,32 @@ send \x04\x04
 EOT
 ! plain "$T/small.tx" | grep -q 'nokey/n · key env' || fail "small: the footer kept the old model's key badge"
 printf 'PASS: a lone ! is nothing; Stop, /new and the key badge say what they should\n'
+
+# One Ctrl-C during a reply stops that reply and keeps what it wrote; pic stays.
+drive onecc --model slow/m <<'EOT'
+expect pic slow/m
+send go on\r
+waitfile $T/log2/2.req
+send \x03
+expect Operation aborted
+wait 1500
+send still here
+expect > still here
+send \x15
+send \x04\x04
+EOT
+printf 'PASS: one Ctrl-C during a reply stops it and pic stays\n'
+# an id prefix that several conversations share is said so
+for n in 1 2; do "$PIC" --db "$T/j" --workspace "$T/ws" --model fake/m ask --session-id zzamb$n 'ambiguous one' > /dev/null 2>&1 || fail "ask zzamb$n"; done
+PFX=zzamb
+drive ambig <<EOT
+expect pic fake/m
+send /resume $PFX\r
+expect ambiguous
+send \e
+wait 200
+send \e
+wait 200
+send \x04\x04
+EOT
+printf 'PASS: an ambiguous id prefix is said\n'

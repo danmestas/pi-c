@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- `/resume`'s every-folder view reads the folders once per Tab (the newest 500, archived ones left out), and an id start several conversations share says "ambiguous".
 - After a rewind the line says how many messages above it were undone, since they stay on screen.
 - Small words fixed: a stopped reply says "Your prompt is one Up away", `/new` says the last conversation is in `/resume`, a lone `!` does nothing instead of going to the model, the footer's key follows a model change at once, and the out-of-credit prompt names `/login`.
 - `/help` is now a short card of keys and commands grouped by what you want to do (stop, undo, new, resume, model, copy, newline, settings, quit), with `/help keys` for every key and `/help slash` for every command; `/hotkeys` and `/help keys` start at their first line in fullscreen, and the list of keys no longer says Esc Esc opens `/tree`.
