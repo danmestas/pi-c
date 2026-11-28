@@ -432,8 +432,9 @@ receiver does not know are ignored; a `type` it does not know is answered with
 A conversation in `sessions` carries what tells it apart, the same as the terminal's `/resume` and
 `pic sessions` show:
 
-- `title`: its name, else the first line of its first prompt (of the conversation it was forked
-  from, when it has none of its own), at most 60 characters; absent when there is neither.
+- `title`: its name, else the first line of its first prompt (the first prompt on its path, of
+  the furthest conversation it was forked from through forks of forks, when it has none of its
+  own), at most 60 characters; absent when there is neither.
 - `preview`: the first line of its last message along its path, a reply's text else a prompt, at
   most 120 characters; absent when it has none. Lines are cut as a notification's `B` is.
 - `state`: `running` while a request is admitted; `attention` when its last request failed (not

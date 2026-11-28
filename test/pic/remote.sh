@@ -803,6 +803,24 @@ expect {"type":"sync","session":"$DB/$f","seq":$F2HEAD,
 EOS
     done_ok $PR "fork: $f followed whole"
 done
+# A fork of a fork is titled by the first prompt on its path until it has a name or a prompt of its
+# own: the source's first, whether the fork between has requests of its own (F3, of F2) or none (F4, of F1).
+script "$T/ph1" <<EOS
+cmd k-fork-00000000009 {"type":"command","session":"$DB/$F1","key":"k-fork-00000000009","payload":{"type":"fork_session"}}
+expect "key":"k-fork-00000000009","payload":{"id":null,"type":"response","command":"fork_session","success":true
+EOS
+done_ok $PR "fork: a fork of a fork with nothing of its own"
+F4=$(sed -n 's/.*"key":"k-fork-00000000009".*"data":{"session":"[^"]*\/\([0-9a-f]*\)".*/\1/p' "$T/ph1.run" | head -1)
+script "$T/ph1" <<EOS
+send {"type":"sessions","payload":{"workspace":"$DB"}}
+expect "session":"$DB/$F4"
+EOS
+done_ok $PR "fork: titles"
+grep -F '{"type":"sessions","payload":{"workspace":"'"$DB"'"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/ftitles.json"
+ftitle() { "$SQLITE3" :memory: "SELECT coalesce(json_extract(value, '\$.title'), '') FROM json_each(json(readfile('$T/ftitles.json')), '\$.payload.sessions') WHERE json_extract(value, '\$.session') = '$DB/$1'"; }
+[ "$(ftitle "$F3")" = 'first question' ] || fail "fork: a fork of a fork with requests between: title [$(ftitle "$F3")]"
+[ "$(ftitle "$F4")" = 'first question' ] || fail "fork: a fork of a fork: title [$(ftitle "$F4")]"
+[ "$(ftitle "$F2")" = 'in the fork' ] || fail "fork: a fork with its own prompt: title [$(ftitle "$F2")]"
 hold
 HSUB=$(q "SELECT max(id) FROM pic_submission WHERE session_id = '$SID'")
 HUSER=$(q "SELECT min(seq) FROM pic_entry WHERE submission_id = $HSUB")
