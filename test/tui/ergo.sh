@@ -16,7 +16,7 @@ export HOME="$T/home" ANTHROPIC_API_KEY=pic-tui-test-key PIC_MODELS_FILE="$T/mod
 export T
 export PIC_NO_NATIVE_CLIPBOARD=1
 unset PIC_TEST_PASSPHRASE OPENAI_API_KEY GROQ_API_KEY
-"$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
+"$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
 spid=$!
 i=0
 while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
@@ -124,3 +124,51 @@ wait 200
 send \x04\x04
 EOT
 printf 'PASS: an unknown command suggests the nearest, and /login WORD opens the picker on it\n'
+
+# /resume: search, dates, other folders, and a wrong id is refused with the list.
+mkdir "$T/ws2"
+"$PIC" --db "$T/j2" --workspace "$T/ws2" --model fake/m ask 'elsewhere prompt' > /dev/null 2>&1 || fail "ask elsewhere"
+"$PIC" --db "$T/j" --workspace "$T/ws" --model fake/m sessions --all --json | grep -q '"workspace":"[^"]*ws2"' || fail "sessions --all --json: $("$PIC" --db "$T/j" --workspace "$T/ws" sessions --all --json)"
+drive resume <<'EOT'
+expect pic fake/m
+send /resume\r
+expect Resume a conversation
+expect newer folder prompt
+send /
+expect search:
+send older
+expect search: older_
+expect older folder prompt
+send \e
+expect newer folder prompt
+send \t
+expect Every folder
+expect elsewhere prompt
+expect in ws2
+send /
+send elsewhere
+expect search: elsewhere_
+send \r
+expect pic tui --session
+send /resume newer\r
+expect no conversation is called newer
+expect newer folder prompt
+send \e
+wait 200
+send \e
+wait 200
+send \x04\x04
+EOT
+plain() { perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$1"; }
+plain "$T/resume.tx" | grep -Eq '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}' || fail "resume: no date in the list"
+drive badid tui --session zzzz <<'EOT'
+expect no conversation is called zzzz
+expect Resume a conversation
+send \e
+wait 200
+send \e
+wait 200
+send \x04\x04
+EOT
+! plain "$T/badid.tx" | grep -q 'continuing zzzz' || fail "badid: a conversation that does not exist was opened"
+printf 'PASS: /resume searches, shows dates and other folders, and refuses an unknown id with the list\n'

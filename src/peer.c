@@ -384,7 +384,7 @@ out:
     return res ? res : peer_fmt(is_error, 1, "out of memory");
 }
 
-int pic_peer_sessions_all(FILE *out, char *err, size_t cap) {
+int pic_peer_sessions_all(FILE *out, int json, char *err, size_t cap) {
     sqlite3 *u = pic_userdb(err, cap);
     sqlite3_stmt *q = NULL;
     if (!u || sqlite3_prepare_v2(u, "SELECT path, journal FROM picu_workspace ORDER BY last_used_ms DESC", -1, &q, NULL) != SQLITE_OK) {
@@ -404,7 +404,20 @@ int pic_peer_sessions_all(FILE *out, char *err, size_t cap) {
             pic_close(&s);
             continue; /* of another version, or another user's: nothing to send to there */
         }
-        if (sqlite3_prepare_v2(s.db,
+        if (json && sqlite3_prepare_v2(s.db,
+                               "SELECT s.id, json_object('workspace', ?1, 'id', s.id, 'name', s.name, 'updatedMs', s.updated_ms,"
+                               " 'requests', (SELECT count(*) FROM pic_submission u WHERE u.session_id = s.id),"
+                               " 'first', replace(substr((SELECT u.content FROM pic_submission u WHERE u.session_id = s.id ORDER BY"
+                               " u.id LIMIT 1), 1, 80), char(10), ' '))"
+                               " FROM pic_session s WHERE " PIC_LISTED_SQL("s") " ORDER BY s.updated_ms DESC, s.rowid DESC",
+                               -1, &c, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(c, 1, ws, -1, SQLITE_STATIC);
+            while (sqlite3_step(c) == SQLITE_ROW) {
+                const char *row = (const char *)sqlite3_column_text(c, 1);
+                long pid = pic_lease_holder(&s, (const char *)sqlite3_column_text(c, 0));
+                fprintf(out, "%.*s,\"running\":%s}\n", (int)strlen(row) - 1, row, pid != 0 ? "true" : "false");
+            }
+        } else if (!json && sqlite3_prepare_v2(s.db,
                                "SELECT s.id, coalesce(s.name, '-'), (SELECT count(*) FROM pic_submission u WHERE u.session_id = s.id),"
                                " coalesce(replace(substr((SELECT u.content FROM pic_submission u WHERE u.session_id = s.id ORDER BY"
                                " u.id LIMIT 1), 1, 50), char(10), ' '), '')"

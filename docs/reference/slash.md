@@ -13,7 +13,7 @@ and Enter runs it; `/login opnrouter` opens the provider list filtered by the wo
 | `/thinking` | [level] | set the thinking level |
 | `/tree` | | navigate the conversation tree (switch branches) |
 | `/new` | | start a new conversation |
-| `/resume` | [ID] | resume another conversation; in its picker `d` deletes, Space marks, `u` undoes, `a` archives |
+| `/resume` | [ID] | resume another conversation (an id, the start of one, or a name; else the list searched for it); in its picker `/` searches, Tab shows every folder, `d` deletes, Space marks, `u` undoes, `a` archives |
 | `/delete` | [ID or NAME] | delete this conversation, or another ([deleting](../manual/sessions.md#deleting)) |
 | `/restore` | [ID or NAME] | bring back the conversation deleted last, or that one |
 | `/trash` | | list the deleted conversations; Enter restores one |

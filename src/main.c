@@ -5664,8 +5664,10 @@ int main(int argc, char **argv) {
         rc = pic_session_log_json(&s, argc - i == 3 ? argv[i + 2] : "latest", stdout);
     } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 1) {
         rc = pic_sessions(&s, 0, stdout);
-    } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 2 && strcmp(argv[i + 1], "--all") == 0) {
-        rc = pic_peer_sessions_all(stdout, s.err, sizeof s.err); /* every workspace's: what send_message can reach */
+    } else if (strcmp(argv[i], "sessions") == 0 && argc - i >= 2 && argc - i <= 3 && strcmp(argv[i + 1], "--all") == 0 &&
+               (argc - i == 2 || strcmp(argv[i + 2], "--json") == 0)) {
+        /* every workspace's: what send_message can reach */
+        rc = pic_peer_sessions_all(stdout, argc - i == 3, s.err, sizeof s.err);
     } else if (strcmp(argv[i], "log") == 0 && argc - i <= 2) {
         rc = pic_session_log(&s, argc - i == 2 ? argv[i + 1] : "latest", stdout);
     } else if (strcmp(argv[i], "name") == 0 && argc - i == 3) {

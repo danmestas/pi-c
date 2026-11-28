@@ -224,6 +224,10 @@ typedef struct {
     char **pick_ids, **pick_rows;
     char *pick_mark; /* rows marked with space, deleted together by d */
     int npick, pick_at, picking, pick_trash, pick_archived;
+    char pick_filter[64]; /* what / typed in the picker: only the rows with it are listed */
+    int pick_filtering;   /* keys type into pick_filter */
+    int pick_all;         /* Tab: the conversations of every folder */
+    char **pick_ws;       /* with pick_all: each row's folder, NULL for this one */
     char pick_msg[320];     /* what the last d or u did, under the picker's title */
     char **pick_undo;       /* what the last d deleted, for u */
     int npick_undo;
@@ -1271,8 +1275,16 @@ static void draw(app *a) {
         add_fit(&tail, BOLD,
                 a->pick_trash      ? "Deleted conversations (up/down, enter: restore, esc):"
                 : a->pick_archived ? "Archived conversations (up/down, enter: resume, a: unarchive, esc):"
-                                   : "Resume a conversation (up/down, enter, d: delete, a: archive, space: mark, esc):",
+                                   : a->pick_all ? "Every folder's conversations (up/down, enter, / search, tab: this folder, esc):"
+                                   : "Resume a conversation (up/down, enter, d: delete, a: archive, space: mark, / search, tab: all folders, esc):",
                 a->cols);
+        if (a->pick_filtering || a->pick_filter[0]) {
+            (void)snprintf(line, sizeof line, "search: %s%s", a->pick_filter, a->pick_filtering ? "_" : "");
+            add_fit(&tail, YELLOW, line, a->cols);
+        }
+        if (a->npick == 0 && a->pick_filter[0]) {
+            add_fit(&tail, DIM, "  nothing matches", a->cols);
+        }
         if (a->pick_msg[0]) {
             add_fit(&tail, YELLOW, a->pick_msg, a->cols);
         }
@@ -3358,6 +3370,11 @@ static void pick_free(app *a) {
     free(a->pick_ids);
     free(a->pick_rows);
     free(a->pick_mark);
+    for (int i = 0; a->pick_ws && i < a->npick; i++) {
+        free(a->pick_ws[i]);
+    }
+    free(a->pick_ws);
+    a->pick_ws = NULL;
     a->pick_ids = a->pick_rows = NULL;
     a->pick_mark = NULL;
     a->npick = a->pick_at = a->picking = a->pick_trash = a->pick_archived = 0;
@@ -3377,6 +3394,8 @@ static void pick_close(app *a) {
     pick_free(a);
     pick_undo_free(a);
     a->pick_msg[0] = '\0';
+    a->pick_filter[0] = '\0';
+    a->pick_filtering = a->pick_all = 0;
 }
 
 /* Pi's session selector shows forks under the conversation they came from
@@ -3494,69 +3513,117 @@ enum { LIST_RESUME, LIST_TRASH, LIST_ARCHIVED };
 
 /* The picker over the conversations (/resume), the deleted ones (/trash) or the archived ones
  * (/archived), by MODE; closed with a notice when there are none. */
+static int has_ci(const char *hay, const char *needle) {
+    size_t n = strlen(needle);
+    for (; *hay; hay++) {
+        if (strncasecmp(hay, needle, n) == 0) {
+            return 1;
+        }
+    }
+    return n == 0;
+}
+
 static void open_list(app *a, int mode) {
-    int trash = mode == LIST_TRASH;
-    const char *args[] = {"sessions", trash ? "trash" : mode == LIST_ARCHIVED ? "archived" : "--json", mode ? "--json" : NULL, NULL};
-    char *out = NULL, **parents = NULL;
+    int trash = mode == LIST_TRASH, all = mode == LIST_RESUME && a->pick_all;
+    const char *args[] = {"sessions", all ? "--all" : trash ? "trash" : mode == LIST_ARCHIVED ? "archived" : "--json",
+                          all || mode ? "--json" : NULL, NULL};
+    char *out = NULL, **parents = NULL, here[PATH_MAX];
     pick_free(a);
+    if (all && !realpath(a->o->workspace, here)) {
+        (void)snprintf(here, sizeof here, "%s", a->o->workspace);
+    }
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-            char *id, *title, *forked, row[512], **ids, **rows, **pp;
+            char *id, *title, *forked, *ws = NULL, row[512], **ids, **rows, **pp, **wss, when[32] = "";
             nl = strchr(line, '\n');
             if (nl) {
                 *nl = '\0';
             }
             id = jget(a, line, "$.id");
             title = jget(a, line, "$.title");
-            forked = trash ? NULL : jget(a, line, "$.forkedFrom");
-            ids = realloc(a->pick_ids, (size_t)(a->npick + 1) * sizeof *ids);
+            forked = trash || all ? NULL : jget(a, line, "$.forkedFrom");
+            if (!trash) {
+                time_t t = (time_t)(jnum(a, line, "$.updatedMs") / 1000);
+                struct tm tmv;
+                if (t > 0 && localtime_r(&t, &tmv)) {
+                    (void)strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
+                }
+            }
+            if (all) { /* a folder's conversation: its name, else what it opened with */
+                char *name = jget(a, line, "$.name"), *first = jget(a, line, "$.first"), real[PATH_MAX];
+                free(title);
+                title = name && *name ? name : first;
+                free(title == name ? first : name);
+                ws = jget(a, line, "$.workspace");
+                if (ws && realpath(ws, real) && strcmp(real, here) == 0) {
+                    free(ws);
+                    ws = NULL; /* this folder's */
+                } else if (!ws) {
+                    ws = strdup("");
+                }
+            }
+            if (trash) {
+                time_t t = (time_t)(jnum(a, line, "$.deletedMs") / 1000);
+                struct tm tmv;
+                if (localtime_r(&t, &tmv)) {
+                    (void)strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
+                }
+                (void)snprintf(row, sizeof row, "%s  deleted %s  %s", id ? id : "", when, title ? title : "-");
+            } else {
+                const char *dir = ws ? strrchr(ws, '/') : NULL;
+                (void)snprintf(row, sizeof row, "%s  %3lld  %s  %s%s%s%s", id ? id : "", jnum(a, line, "$.requests"), when, title ? title : "-",
+                               ws ? "  in " : "", ws ? (dir && dir[1] ? dir + 1 : ws) : "",
+                               jnum(a, line, all ? "$.running" : "$.live") == 1 ? "  \xe2\x97\x8f running in another pic" : "");
+            }
+            for (char *c = row; *c; c++) {
+                *c = *c == '\n' ? ' ' : *c;
+            }
+            if (id && a->pick_filter[0] && !has_ci(row, a->pick_filter) && !(ws && has_ci(ws, a->pick_filter))) {
+                free(id);
+                id = NULL; /* not what was typed */
+            }
+            ids = id ? realloc(a->pick_ids, (size_t)(a->npick + 1) * sizeof *ids) : NULL;
             if (ids) {
                 a->pick_ids = ids;
             }
-            rows = realloc(a->pick_rows, (size_t)(a->npick + 1) * sizeof *rows);
+            rows = id ? realloc(a->pick_rows, (size_t)(a->npick + 1) * sizeof *rows) : NULL;
             if (rows) {
                 a->pick_rows = rows;
             }
-            pp = realloc(parents, (size_t)(a->npick + 1) * sizeof *pp);
+            pp = id ? realloc(parents, (size_t)(a->npick + 1) * sizeof *pp) : NULL;
             if (pp) {
                 parents = pp;
             }
-            if (id && ids && rows && pp) {
-                if (trash) {
-                    time_t t = (time_t)(jnum(a, line, "$.deletedMs") / 1000);
-                    char when[32] = "";
-                    struct tm tmv;
-                    if (localtime_r(&t, &tmv)) {
-                        (void)strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
-                    }
-                    (void)snprintf(row, sizeof row, "%s  deleted %s  %s", id, when, title ? title : "-");
-                } else {
-                    (void)snprintf(row, sizeof row, "%s  %3lld  %s%s", id, jnum(a, line, "$.requests"), title ? title : "-",
-                                   jnum(a, line, "$.live") == 1 ? "  \xe2\x97\x8f running in another pic" : "");
-                }
-                for (char *c = row; *c; c++) {
-                    *c = *c == '\n' ? ' ' : *c;
-                }
+            wss = id && all ? realloc(a->pick_ws, (size_t)(a->npick + 1) * sizeof *wss) : NULL;
+            if (wss) {
+                a->pick_ws = wss;
+            }
+            if (id && ids && rows && pp && (!all || wss)) {
                 a->pick_ids[a->npick] = id;
                 a->pick_rows[a->npick] = strdup(row);
                 parents[a->npick] = forked;
+                if (all) {
+                    a->pick_ws[a->npick] = ws;
+                    ws = NULL;
+                }
                 a->npick++;
                 id = forked = NULL;
             }
             free(id);
             free(title);
             free(forked);
+            free(ws);
         }
     }
     free(out);
-    if (!trash) {
+    if (!trash && !all) {
         pick_tree(a, parents);
     }
     for (int i = 0; i < a->npick; i++) {
         free(parents[i]);
     }
     free(parents);
-    if (a->npick == 0) { /* the last one deleted closes the picker: u goes with it */
+    if (a->npick == 0 && !a->pick_filter[0]) { /* the last one deleted closes the picker: u goes with it */
         char *undo = strstr(a->pick_msg, "u to undo");
         if (undo) {
             (void)snprintf(undo, sizeof a->pick_msg - (size_t)(undo - a->pick_msg), "%s",
@@ -3851,6 +3918,63 @@ static void resume(app *a, const char *id) {
     app_show_history(a);
     if (a->unfinished[0]) { /* a crash cut it off: "a run that dies is picked up by the next pic" */
         notice(a, YELLOW, "the last request was interrupted: Enter to resume, Esc to drop it");
+    }
+}
+
+/* The conversation WORD names (an id, a name or the start of an id), in the listed ones and the
+ * archived: its id in ID, 1; or 0. */
+static int resume_find(app *a, const char *word, char *id, size_t cap) {
+    static const char *const lists[][3] = {{"sessions", "--json", NULL}, {"sessions", "archived", "--json"}};
+    int hits = 0;
+    for (size_t l = 0; l < 2 && !hits; l++) {
+        const char *args[] = {lists[l][0], lists[l][1], lists[l][2], NULL};
+        char *out = NULL, found[64] = "";
+        int prefix = 0, exact = 0;
+        if (run_sync(a, args, &out) == 0) {
+            for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
+                char *lid, *name;
+                nl = strchr(line, '\n');
+                if (nl) {
+                    *nl = '\0';
+                }
+                lid = jget(a, line, "$.id");
+                name = jget(a, line, "$.name");
+                if (lid && (strcmp(lid, word) == 0 || (name && strcmp(name, word) == 0))) {
+                    (void)snprintf(found, sizeof found, "%s", lid);
+                    exact = 1;
+                } else if (lid && !exact && strncmp(lid, word, strlen(word)) == 0) {
+                    prefix++;
+                    (void)snprintf(found, sizeof found, "%s", lid);
+                }
+                free(lid);
+                free(name);
+            }
+        }
+        free(out);
+        if (found[0] && (exact || prefix == 1)) {
+            (void)snprintf(id, cap, "%s", found);
+            hits = 1;
+        }
+    }
+    return hits;
+}
+
+/* /resume WORD and --session WORD: the conversation WORD names, else the list filtered by it, so a
+ * wrong id never becomes a conversation that does not exist. */
+static void resume_word(app *a, const char *word) {
+    char id[64];
+    if (resume_find(a, word, id, sizeof id)) {
+        resume(a, id);
+        return;
+    }
+    notice(a, RED, "no conversation is called %s", word);
+    (void)snprintf(a->pick_filter, sizeof a->pick_filter, "%s", word);
+    a->pick_filtering = 1;
+    open_list(a, LIST_RESUME);
+    if (!a->picking || a->npick == 0) { /* nothing like it: all of them */
+        a->pick_filter[0] = '\0';
+        a->pick_filtering = 0;
+        open_list(a, LIST_RESUME);
     }
 }
 
@@ -10539,7 +10663,8 @@ static void login(app *a, const char *arg) {
     }
     (void)snprintf(name, sizeof name, "%s/x", arg);
     if (!pic_model_keyname(arg, &m) && (pic_model_resolve(name, &m, err, sizeof err) != 0 || strcmp(m.provider, arg) != 0)) {
-        login_picker(a); /* a slip: the providers it could be, as /model does for a model name */
+        notice(a, RED, "unknown provider %s: the providers it could be are listed", arg);
+        login_picker(a); /* a slip: as /model does for a model name */
         (void)snprintf(a->ov_filter, sizeof a->ov_filter, "%s", arg);
         ov_refilter(a);
         if (a->ov_m == 0) { /* nothing like it: all of them */
@@ -10732,7 +10857,7 @@ static void app_command(app *a, char *line) {
         notice(a, DIM, "\xe2\x94\x80 new conversation \xe2\x94\x80");
     } else if (strcmp(line, "/resume") == 0) {
         if (*arg) {
-            resume(a, arg);
+            resume_word(a, arg);
         } else {
             open_picker(a);
         }
@@ -11828,22 +11953,51 @@ static void on_key(app *a, tui_key *k) {
         return;
     }
     if (a->picking) {
-        if (k->kind == TUI_KEY_UP && a->pick_at > 0) {
+        int mode = a->pick_archived ? LIST_ARCHIVED : a->pick_trash ? LIST_TRASH : LIST_RESUME;
+        if (a->pick_filtering && k->kind == TUI_KEY_CHAR && strlen(a->pick_filter) + strlen(k->text) < sizeof a->pick_filter) {
+            (void)strcat(a->pick_filter, k->text); /* everything typed goes to the search */
+            open_list(a, mode);
+        } else if (a->pick_filtering && (k->kind == TUI_KEY_BACKSPACE || k->kind == TUI_KEY_DELETE)) {
+            size_t len = strlen(a->pick_filter);
+            while (len > 0 && ((unsigned char)a->pick_filter[len - 1] & 0xC0) == 0x80) {
+                len--;
+            }
+            if (len > 0) {
+                a->pick_filter[len - 1] = '\0';
+            } else {
+                a->pick_filtering = 0;
+            }
+            open_list(a, mode);
+        } else if (k->kind == TUI_KEY_UP && a->pick_at > 0) {
             a->pick_at--;
         } else if (k->kind == TUI_KEY_DOWN && a->pick_at + 1 < a->npick) {
             a->pick_at++;
-        } else if (k->kind == TUI_KEY_ENTER) {
-            char *id = strdup(a->pick_ids[a->pick_at]);
+        } else if (k->kind == TUI_KEY_ENTER && a->npick > 0) {
+            char *id = strdup(a->pick_ids[a->pick_at]), *ws = a->pick_ws && a->pick_ws[a->pick_at] ? strdup(a->pick_ws[a->pick_at]) : NULL;
             int trash = a->pick_trash;
             pick_close(a);
-            if (id && trash) {
+            if (id && ws) { /* another folder's: this pic is bound to its own */
+                notice(a, DIM, "That conversation is in %s: cd there and run  pic tui --session %s", ws, id);
+            } else if (id && trash) {
                 trash_restore(a, id);
             } else if (id) {
                 resume(a, id);
             }
             free(id);
+            free(ws);
+        } else if (k->kind == TUI_KEY_ESC && (a->pick_filtering || a->pick_filter[0])) { /* the search first, then the picker */
+            a->pick_filter[0] = '\0';
+            a->pick_filtering = 0;
+            open_list(a, mode);
         } else if (k->kind == TUI_KEY_ESC || k->kind == TUI_KEY_CTRL_C) {
             pick_close(a);
+        } else if (!a->pick_filtering && k->kind == TUI_KEY_CHAR && strcmp(k->text, "/") == 0) {
+            a->pick_filtering = 1;
+        } else if (!a->pick_filtering && !a->pick_trash && !a->pick_archived && k->kind == TUI_KEY_TAB) {
+            a->pick_all = !a->pick_all;
+            open_list(a, LIST_RESUME);
+        } else if (a->pick_all) {
+            /* the other folders' list takes no delete, archive or mark */
         } else if (!a->pick_trash && k->kind == TUI_KEY_CHAR && strcmp(k->text, "a") == 0) {
             pick_archive(a);
         } else if (!a->pick_trash && !a->pick_archived && k->kind == TUI_KEY_CHAR && strcmp(k->text, " ") == 0 && a->pick_mark) {
@@ -12473,7 +12627,7 @@ int pic_tui_main(const pic_tui_options *o) {
             }
             free(out);
         } else {
-            resume(&a, o->resume);
+            resume_word(&a, o->resume);
         }
     } else {
         history_seed(&a);

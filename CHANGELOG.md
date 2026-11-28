@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- `/resume` now searches (`/`), shows each conversation's date, lists other folders with Tab, and `/resume WORD` or `pic tui --session WORD` with no such conversation shows the list searched for WORD instead of opening a conversation that does not exist; `pic sessions --all --json` is new.
 - A mistyped slash command (`/hlep`, `/clear`) now says "did you mean /help?" and puts the corrected line in the editor for Enter; `/login opnrouter` opens the provider list filtered by what you typed.
 - Ctrl-C and Esc Esc keep what they clear: Up brings the draft back; and a new conversation's Up and Ctrl+R start with the prompts typed in this folder before.
 - With `/rc` open, a key it does not take now closes it and is typed in the prompt, so the first letter is no longer lost; `s` asks before turning remote control off.

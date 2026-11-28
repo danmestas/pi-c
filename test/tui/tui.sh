@@ -80,8 +80,8 @@ expect continuing
 expect wait for me
 send /resume\r
 expect Resume a conversation
-expect   1  wait for me
-expect   2  main
+expect wait for me
+expect main
 send \e[B
 wait 200
 send \r
@@ -99,12 +99,12 @@ drive trash <<'EOF'
 expect pic fake/m
 send /resume\r
 expect d: delete
-expect   1  wait for me
+expect wait for me
 send d
 expect Deleted "wait for me". u to undo
 send u
 expect Restored "wait for me".
-expect   1  wait for me
+expect wait for me
 send \x7f
 expect Deleted "wait for me". u to undo
 send u
@@ -135,13 +135,13 @@ drive archive <<'EOF'
 expect pic fake/m
 send /resume\r
 expect a: archive
-expect   1  wait for me
+expect wait for me
 send a
 expect Archived "wait for me". /archived lists it.
 send \x1b
 send /archived\r
 expect Archived conversations (up/down, enter: resume, a: unarchive, esc):
-expect   1  wait for me
+expect wait for me
 send a
 expect Unarchived "wait for me".
 expect no archived conversations
@@ -369,6 +369,8 @@ send /changelog\r
 expect What's New
 send /login nosuch\r
 expect unknown provider nosuch
+send \e
+wait 200
 send /logout\r
 expect d removes the selected key or sign-in
 send \e
