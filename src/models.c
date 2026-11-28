@@ -579,8 +579,8 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
     } else {
         if (strchr(name, '/')) { /* a provider prefix no provider, models file entry or saved endpoint answers to */
             (void)snprintf(err, errcap,
-                           "unknown model %s: no provider is named %.*s (pic models lists the names, pic auth status the providers "
-                           "with a key)",
+                           "unknown model %s: no provider is named %.*s (a model is named provider/model; pic models lists the names, "
+                           "pic auth status the providers with a key)",
                            name, (int)(strchr(name, '/') - name), name);
         } else {
             (void)snprintf(err, errcap, "unknown model %s: name it as provider/model (e.g. openrouter/%s); pic models lists them", name,

@@ -91,7 +91,7 @@ printf 'PASS: a saved default and a last choice are named as the reason; --model
 
 # A model name nothing answers to says what to do next.
 pic --model nosuch/x -p 'x' < /dev/null > /dev/null 2> "$T/u1.err" && fail "an unknown provider ran"
-grep -qF 'unknown model nosuch/x: no provider is named nosuch (pic models lists the names' "$T/u1.err" || fail "unknown provider: $(cat "$T/u1.err")"
+grep -qF 'unknown model nosuch/x: no provider is named nosuch (a model is named provider/model; pic models lists the names' "$T/u1.err" || fail "unknown provider: $(cat "$T/u1.err")"
 pic --model nosuchmodel -p 'x' < /dev/null > /dev/null 2> "$T/u2.err" && fail "an unknown bare model ran"
 grep -qF 'name it as provider/model (e.g. openrouter/nosuchmodel); pic models lists them' "$T/u2.err" || fail "unknown model: $(cat "$T/u2.err")"
 printf 'PASS: an unknown model name says what to run next\n'
