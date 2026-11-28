@@ -5,6 +5,9 @@
  * from OpenRouter's delta.reasoning_details, whose items are kept verbatim;
  * tool calls are assembled by their index; usage is taken from whichever
  * chunk carries it; finish_reason ends the message. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1 /* strdup and the rest of POSIX under -std=c11 on glibc */
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
