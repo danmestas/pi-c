@@ -730,6 +730,11 @@ static int endpoints_command(int argc, char **argv) {
                count == 1 ? "" : "s", argv[1]);
         return 0;
     }
+    if (strcmp(argv[0], "add") == 0 && argc > 4 && (strcmp(argv[3], "--key") == 0 || strcmp(argv[3], "--basic") == 0)) {
+        fprintf(stderr, "pic: %s takes no value: pic asks for it with echo off (or reads it from stdin), so it stays out of your shell history\n",
+                argv[3]);
+        return 2;
+    }
     if (strcmp(argv[0], "remove") == 0 && argc == 2) {
         int r = pic_endpoint_remove(argv[1]);
         if (r < 0) {
@@ -1266,6 +1271,21 @@ static int record_expiry(const pic_model *m, const char *label, const char *when
 
 /* --expires WHEN on auth login and auth import, recorded once the key is stored. */
 static const char *login_expires;
+/* --force on login and auth login: a value that looks like a path or a web address is stored all the same. */
+static int login_force;
+
+/* A key just saved, asked of its provider at once: a refusal is said now, with the way to forget it,
+ * instead of at the first request. The key stays saved. */
+static void check_saved(const char *provider, const char *label) {
+    char words[400];
+    int v = pic_keyprobe_saved(provider, label, words, sizeof words);
+    if (v == 1) {
+        fprintf(stderr, "pic: %s It is saved all the same; pic auth logout %s%s%s forgets it.\n", words, provider,
+                label ? ":" : "", label ? label : "");
+    } else if (v == 2) {
+        fprintf(stderr, "pic: %s It is saved.\n", words);
+    }
+}
 
 static int key_login(const char *provider, const char *label, const pic_model *mp) {
     char key[2 * PIC_CRED_KEY_CAP], err[256], prompt[160];
@@ -1282,6 +1302,17 @@ static int key_login(const char *provider, const char *label, const pic_model *m
         pic_cred_wipe(key, sizeof key);
         fprintf(stderr, "pic: %s\n", err);
         return 1;
+    }
+    {
+        char pasted[PIC_CRED_KEY_CAP + 64];
+        (void)pic_cred_trim(key, pasted, sizeof pasted);
+        if (!login_force && pic_cred_shape("the key", pasted, err, sizeof err) != 0) {
+            pic_cred_wipe(key, sizeof key);
+            pic_cred_wipe(pasted, sizeof pasted);
+            fprintf(stderr, "pic: %s (--force saves it all the same)\n", err);
+            return 1;
+        }
+        pic_cred_wipe(pasted, sizeof pasted);
     }
     if (auth_json) { /* the same key again changes nothing, and says so */
         int changed, in_use;
@@ -1322,6 +1353,8 @@ static int key_login(const char *provider, const char *label, const pic_model *m
     if (m.key_env[0] && getenv(m.key_env) && *getenv(m.key_env)) {
         printf("%s is also set; the stored key is used (pic auth use %s env picks the variable).\n", m.key_env, provider);
     }
+    (void)fflush(stdout);
+    check_saved(provider, label);
     return 0;
 }
 
@@ -1377,6 +1410,10 @@ static const char *as_label(const char *label) {
 static int login_command(int argc, char **argv) {
     pic_model m;
     const char *label, *provider = argc >= 1 ? argv[0] : NULL, *as = NULL;
+    if (argc >= 2 && strcmp(argv[argc - 1], "--force") == 0) {
+        login_force = 1;
+        argc--;
+    }
     if (argc == 3 && strcmp(argv[1], "--as") == 0) {
         if ((as = as_label(argv[2])) && !*as) {
             return 2;
@@ -1423,6 +1460,8 @@ static int auth_login(int argc, char **argv) {
     for (int k = 0; k < argc; k++) {
         if (strcmp(argv[k], "--api-key") == 0) {
             api_key = 1;
+        } else if (strcmp(argv[k], "--force") == 0) {
+            login_force = 1;
         } else if (strcmp(argv[k], "--json") == 0) {
             auth_json = 1;
         } else if (strcmp(argv[k], "--expires") == 0 && k + 1 < argc) {
@@ -1783,6 +1822,8 @@ static int import_command(int argc, char **argv) {
     }
     printf("Sealed %s as the key \"%s\" for %s in ~/.pic/pic.sqlite; the variable can go.\n", var, as ? as : "default",
            provider);
+    (void)fflush(stdout);
+    check_saved(provider, as);
     return 0;
 }
 
@@ -1957,9 +1998,14 @@ static int auth_status(int argc, char **argv) {
         } else if (strcmp(argv[i], "--expiring") == 0 && i + 1 < argc) {
             c.expiring = (int)strtol(argv[++i], NULL, 10);
         } else if (argv[i][0] != '-' && !c.only) {
+            char *colon = strchr(argv[i], ':'); /* PROVIDER:LABEL checks that one key */
+            if (colon) {
+                *colon = '\0';
+                probe.label = colon + 1;
+            }
             c.only = probe.provider = argv[i];
         } else {
-            fprintf(stderr, "pic: auth status [--check | --refresh] [--active] [PROVIDER]: unknown argument %s\n", argv[i]);
+            fprintf(stderr, "pic: auth status [--check | --refresh] [--active] [PROVIDER[:LABEL]]: unknown argument %s\n", argv[i]);
             return 2;
         }
     }
@@ -2886,6 +2932,44 @@ static int run_with_commands(pic_store *s, const char *workspace, pic_provider *
     return rc;
 }
 
+typedef struct {
+    const char *skip;
+    char list[200];
+} other_keys;
+
+static int other_key_entry(void *ctx, const pic_cred_entry *e) {
+    other_keys *o = ctx;
+    size_t used = strlen(o->list);
+    if (strcmp(e->label, o->skip) != 0 && strcmp(e->kind, "env") != 0 && strcmp(e->kind, "file") != 0 &&
+        used + strlen(e->label) + 3 < sizeof o->list) {
+        (void)snprintf(o->list + used, sizeof o->list - used, "%s%s", used ? ", " : "", e->label);
+    }
+    return 0;
+}
+
+/* A request refused for its key has said so already, on stderr, as it failed: the final line then
+ * names the provider's other stored keys instead of saying it again. */
+static void key_failure_hint(pic_store *s) {
+    pic_model m;
+    char probe[128], err[256];
+    other_keys o = {s->credential_label, ""};
+    if (strncmp(s->err, "submission ", 11) != 0 || !(s->key_state == PIC_KEY_INVALID || s->key_state == PIC_KEY_CREDIT ||
+                                                      s->key_state == PIC_KEY_LIMITED) || !s->credential_provider[0]) {
+        return;
+    }
+    (void)snprintf(probe, sizeof probe, "%s/x", s->credential_provider);
+    if (pic_model_resolve(probe, &m, err, sizeof err) == 0) {
+        (void)pic_cred_entries(s->credential_provider, m.key_env, m.key_literal, other_key_entry, &o);
+    }
+    if (o.list[0]) {
+        (void)snprintf(s->err, sizeof s->err, "%s also has the stored keys %s: pic --key LABEL uses one for a run, pic auth use %s LABEL "
+                       "from now on", s->credential_provider, o.list, s->credential_provider);
+    } else {
+        (void)snprintf(s->err, sizeof s->err, "the request failed (above); %s has no other stored key (pic auth login %s --as LABEL adds one)",
+                       s->credential_provider, s->credential_provider);
+    }
+}
+
 /* submit under a fresh key, run with the model's provider, print the answer. */
 /* SessionStart and UserPromptSubmit for a prompt to SESSION (NULL: a new
  * conversation, whose id is chosen now, so hooks see it, and *fresh set).
@@ -3058,6 +3142,9 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     catch_interrupt();
     rc = run_with_commands(s, workspace, &provider, exec_seconds);
     provider.free(&provider);
+    if (rc != 0 && !json_events) {
+        key_failure_hint(s);
+    }
     /* A pic ask on its own ends the conversation it started; the line mode
      * and the terminal (which owns its children's) end theirs on exit. */
     end_own(s, sid);

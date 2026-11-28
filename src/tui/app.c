@@ -263,6 +263,12 @@ typedef struct {
     int refreshing;
     app_child keychk; /* the background free check of keys: pic auth status --refresh */
     int keychk_on, keychk_more; /* running; an all-keys check wanted when it ends */
+    char *key_held;             /* a message that looked like an API key, held once for a second Enter */
+    struct {
+        char provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP];
+    } sv[16];                   /* keys just saved, to be checked in turn */
+    int nsv, sv_run;            /* how many wait (the first runs now when sv_run) */
+    unsigned lg_shape_hash;     /* the pasted key a shape warning was given for (0: none) */
     long keychk_at, keychk_limit_ms; /* when it started; when to stop waiting for it */
     tui_commands skl; /* skills (names without "skill:"): /skill:name ARGS goes to the request as typed */
     tui_commands tpl; /* prompt templates: /name ARGS goes to the request as typed */
@@ -710,21 +716,29 @@ static int cl_trust_set(const char *path, int trusted) {
 }
 
 /* Calls FN for each string of the array at PATH in the answer of TYPE (no fields), until it returns nonzero. */
-static int cl_each(const char *type, const char *path, int (*fn)(void *ctx, const char *s), void *ctx) {
+/* TYPE's reply, then SQL over it (?1 is the reply, ?2 PATH when given): fn gets each text in
+ * the first column, until it returns nonzero. */
+static int cl_each_sql(const char *type, const char *sql, const char *path, int (*fn)(void *ctx, const char *s), void *ctx) {
     char *data = cl_ask(type, "", NULL, 0);
     sqlite3_stmt *q = NULL;
     if (!data) {
         return -1;
     }
-    if (cl_db && sqlite3_prepare_v2(cl_db, "SELECT value FROM json_each(?1, ?2) WHERE type = 'text'", -1, &q, NULL) == SQLITE_OK) {
+    if (cl_db && sqlite3_prepare_v2(cl_db, sql, -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
-        while (sqlite3_step(q) == SQLITE_ROW && !fn(ctx, (const char *)sqlite3_column_text(q, 0))) {
+        if (path) {
+            sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+        }
+        while (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0) && !fn(ctx, (const char *)sqlite3_column_text(q, 0))) {
         }
     }
     sqlite3_finalize(q);
     free(data);
     return 0;
+}
+
+static int cl_each(const char *type, const char *path, int (*fn)(void *ctx, const char *s), void *ctx) {
+    return cl_each_sql(type, "SELECT value FROM json_each(?1, ?2) WHERE type = 'text'", path, fn, ctx);
 }
 
 /* Ctrl+P's scope, in cycling order. */
@@ -2699,6 +2713,13 @@ static void load_title(app *a) {
     free(out);
 }
 
+/* Text onto the prompt history, unless it is an API key: Up must never bring one back. */
+static void history_keep(app *a, const char *text) {
+    if (!pic_cred_keyshaped(text)) {
+        tui_editor_history_add(a->ed, text);
+    }
+}
+
 /* A new conversation's Up and Ctrl+R start with what was typed in this folder before. */
 static void history_seed(app *a) {
     const char *args[] = {"sessions", "prompts", "--json", NULL};
@@ -2712,7 +2733,7 @@ static void history_seed(app *a) {
             }
             t = jget(a, line, "$.text");
             if (t && *t) {
-                tui_editor_history_add(a->ed, t);
+                history_keep(a, t);
             }
             free(t);
         }
@@ -2724,7 +2745,7 @@ static void history_seed(app *a) {
 static void clear_draft(app *a) {
     const char *t = tui_editor_text(a->ed);
     if (t[strspn(t, " \t\n")]) {
-        tui_editor_history_add(a->ed, t);
+        history_keep(a, t);
     }
     tui_editor_clear(a->ed);
 }
@@ -3321,7 +3342,7 @@ static void app_show_history(app *a) {
                 }
                 free(origin);
                 if (t && *t) { /* Up/Down recalls the conversation's messages, oldest first */
-                    tui_editor_history_add(a->ed, t);
+                    history_keep(a, t);
                 }
             } else if (kind && (strcmp(kind, "assistant") == 0 || strcmp(kind, "answer") == 0)) {
                 if (jget_has(a, line, "$.content")) {
@@ -4235,8 +4256,55 @@ static void load_recent(app *a) {
     free(data);
 }
 
+/* A model name's version: the numbers after its stem, read left to right ("5", "4-5", "3.7"). The
+ * stem is what comes before the first digit; a date (six digits or more) ends the version and is
+ * dropped from REST; a number followed by b is a size (llama-3.3-70b), so the name has no version.
+ * 1 when it has one. */
+static int model_version(const char *m, size_t *stem, long v[6], int *nv, char *rest, size_t cap) {
+    const char *p = m + strcspn(m, "0123456789");
+    *stem = (size_t)(p - m);
+    *nv = 0;
+    while (isdigit((unsigned char)*p) && *nv < 6) {
+        size_t n = strspn(p, "0123456789");
+        if (n >= 6) { /* a date */
+            break;
+        }
+        if (p[n] == 'b' || p[n] == 'B') { /* a size */
+            return 0;
+        }
+        v[(*nv)++] = atol(p);
+        p += n;
+        if ((*p == '.' || *p == '-') && isdigit((unsigned char)p[1]) && strspn(p + 1, "0123456789") < 6) {
+            p++;
+        }
+    }
+    (void)snprintf(rest, cap, "%s", *p == '-' && strspn(p + 1, "0123456789") >= 6 ? "" : p);
+    return *nv > 0;
+}
+
+/* Negative when model A is the newer version of B, positive when B is newer, 0 when they are not
+ * versions of one name (other stem, other suffix, a size) or are the same: claude-sonnet-5 is newer
+ * than claude-sonnet-4-5, tide-10 than tide-9. The order they came in stands for the rest. */
+static int newer_first(const char *a, const char *b) {
+    long va[6], vb[6];
+    int na, nb;
+    size_t sa, sb;
+    char ra[160], rb[160];
+    if (!model_version(a, &sa, va, &na, ra, sizeof ra) || !model_version(b, &sb, vb, &nb, rb, sizeof rb) || sa != sb ||
+        strncmp(a, b, sa) != 0 || strcmp(ra, rb) != 0) {
+        return 0;
+    }
+    for (int i = 0; i < na || i < nb; i++) {
+        long x = i < na ? va[i] : 0, y = i < nb ? vb[i] : 0;
+        if (x != y) {
+            return x > y ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
 /* The picker's rows: with something typed, Pi's fuzzy order over every model, then exact and prefix
- * matches first and models with no key last. With nothing typed, the suggested models
+ * matches first, models with no key last, and within a rank the newer version of a name first. With nothing typed, the suggested models
  * (tui_models_suggest), the current one selected, then the picker's own rows. */
 static void filter_models(app *a) {
     a->mp_sel = 0;
@@ -4257,15 +4325,22 @@ static void filter_models(app *a) {
         return;
     }
     a->mp_n = tui_fuzzy_filter(a->mp_filter, (const char *const *)a->mp_search, (size_t)a->nmodels, a->mp_order);
-    for (size_t i = 1; i < a->mp_n; i++) { /* stable: the fuzzy order within a rank */
-        size_t at = a->mp_order[i];
-        int r = filter_rank(a, at, a->mp_filter);
-        size_t j = i;
-        while (j > 0 && filter_rank(a, a->mp_order[j - 1], a->mp_filter) > r) {
-            a->mp_order[j] = a->mp_order[j - 1];
-            j--;
+    {
+        int *rk = calloc((size_t)a->nmodels + 1, sizeof *rk); /* each model's rank, worked out once */
+        for (size_t i = 0; rk && i < a->mp_n; i++) {
+            rk[a->mp_order[i]] = filter_rank(a, a->mp_order[i], a->mp_filter);
         }
-        a->mp_order[j] = at;
+        for (size_t i = 1; rk && i < a->mp_n; i++) { /* stable: the fuzzy order within a rank */
+            size_t at = a->mp_order[i], j = i;
+            while (j > 0 && (rk[a->mp_order[j - 1]] > rk[at] ||
+                             (rk[a->mp_order[j - 1]] == rk[at] &&
+                              newer_first(a->mp_models[at], a->mp_models[a->mp_order[j - 1]]) < 0))) {
+                a->mp_order[j] = a->mp_order[j - 1];
+                j--;
+            }
+            a->mp_order[j] = at;
+        }
+        free(rk);
     }
 }
 
@@ -4277,9 +4352,17 @@ static int remember_model(void) {
     return on;
 }
 
+static void key_label(const char *action, const tui_keymap *km, char *out, size_t cap);
+
 /* Switches the conversation to model I. With rememberModel on the pick is also saved, so the next
  * conversation starts on it (`pic models --last`); EXPLICIT is Ctrl+S, which with it off saves the
- * default, as it always did. A reply running now keeps its model: the change is from the next request. */
+ * default, as it always did; CYCLE is Ctrl+P / Ctrl+N (CYCLE_BACK the latter), which never saves: a stray key must not
+ * change every later conversation. A reply running now keeps its model: the change is from the next request. */
+#define USE_PICK 0
+#define USE_SAVE 1
+#define USE_CYCLE 2
+#define USE_CYCLE_BACK 3
+#define USE_LAUNCH 4 /* --model's word matched one model: used for this run, saved nowhere */
 static void use_model(app *a, int i, int explicit_save) {
     char before[16], was[sizeof a->model];
     int offered = 0, remember = remember_model();
@@ -4289,7 +4372,17 @@ static void use_model(app *a, int i, int explicit_save) {
     (void)snprintf(a->model, sizeof a->model, "%s", a->mp_models[i]);
     a->window = a->mp_window[i];
     a->key_seg_at = 0; /* the footer's key is the new model's */
-    if (remember || explicit_save) {
+    if (explicit_save == USE_LAUNCH) {
+        notice(a, DIM, "--model %s: using %s", a->mp_filter, a->model);
+    } else if (explicit_save >= USE_CYCLE) {
+        char back[48];
+        key_label(explicit_save == USE_CYCLE ? "app.model.cycleBackward" : "app.model.cycleForward", a->km, back, sizeof back);
+        if (strcmp(back, "Unbound") == 0) {
+            notice(a, DIM, "model %s, this conversation only (was %s)", a->model, was);
+        } else {
+            notice(a, DIM, "model %s, this conversation only; %s goes back to %s", a->model, back, was);
+        }
+    } else if (remember || explicit_save) {
         const char *args[] = {"models", remember ? "--last" : "--default", a->model, NULL};
         char *out = NULL;
         if (run_sync(a, args, &out) == 0) {
@@ -4607,7 +4700,6 @@ static void picker_choose(app *a, int save) {
 /* Every key and paste while the picker is open, as decoded: none reaches the editor or the running
  * request. Esc and Ctrl+C close it and never interrupt; the wheel and a click work on it alone. */
 static void picker_key(app *a, const tui_key *k) {
-    size_t len = strlen(a->mp_filter);
     a->esc_at = 0;
     a->ctrl_c_at = 0;
     if (k->kind == TUI_KEY_MOUSE) {
@@ -4667,17 +4759,9 @@ static void picker_key(app *a, const tui_key *k) {
         picker_close(a);
         break;
     case TUI_KEY_BACKSPACE:
-        while (len > 0 && ((unsigned char)a->mp_filter[len - 1] & 0xC0) == 0x80) {
-            len--;
-        }
-        if (len > 0) {
-            a->mp_filter[len - 1] = '\0';
-        }
-        filter_models(a);
-        break;
     case TUI_KEY_KILL_START:
     case TUI_KEY_DELETE_WORD:
-        a->mp_filter[0] = '\0';
+        (void)tui_filter_edit(a->mp_filter, sizeof a->mp_filter, k); /* the keys every filter shares */
         filter_models(a);
         break;
     case TUI_KEY_CHAR:
@@ -4750,15 +4834,11 @@ static int model_profile(app *a, const char *name) {
     return found;
 }
 
-static void model_command(app *a, const char *arg) {
-    int pick = -1, keyed = 0, any = 0, models = 0, keyed_at = -1, any_at = -1, only = -1, usable = 0, usable_at = -1;
-    if (!*arg) {
-        open_models(a, NULL);
-        return;
-    }
-    if (model_profile(a, arg)) {
-        return;
-    }
+/* The picker's matcher over ARG: the one model it names (an index, or -1), with the filter left
+ * set to ARG and the rows ranked, so opening the picker shows what ARG matched. *COUNT is how many
+ * models matched. A keyed model beats the rest, then any one match, then one usable. */
+static int model_match(app *a, const char *arg, int *count) {
+    int keyed = 0, any = 0, models = 0, keyed_at = -1, any_at = -1, only = -1, usable = 0, usable_at = -1;
     load_models_in(a, 1, 1);
     load_recent(a);
     picker_extras(a);
@@ -4785,17 +4865,67 @@ static void model_command(app *a, const char *arg) {
             any_at = (int)i;
         }
     }
-    pick = keyed == 1 ? keyed_at : keyed == 0 && any == 1 ? any_at : keyed + any == 0 && usable == 1 ? usable_at
+    *count = models;
+    return keyed == 1 ? keyed_at : keyed == 0 && any == 1 ? any_at : keyed + any == 0 && usable == 1 ? usable_at
                                                                    : models == 1 ? only : -1;
+}
+
+static void open_picker_filtered(app *a) {
+    memset(&a->mpv, 0, sizeof a->mpv);
+    a->mp_remember = remember_model();
+    a->mp_open = 1;
+    (void)refresh_catalog(a);
+}
+
+static void model_command(app *a, const char *arg) {
+    int models, pick;
+    if (!*arg) {
+        open_models(a, NULL);
+        return;
+    }
+    if (model_profile(a, arg)) {
+        return;
+    }
+    pick = model_match(a, arg, &models);
     if (pick >= 0) {
         a->mp_filter[0] = '\0';
         use_model(a, pick, 0);
         return;
     }
-    memset(&a->mpv, 0, sizeof a->mpv);
-    a->mp_remember = remember_model();
-    a->mp_open = 1;
-    (void)refresh_catalog(a);
+    open_picker_filtered(a);
+}
+
+/* --model WORD that is no provider/id and no listed model: the picker's matcher decides, so a word
+ * that would have failed at the first message is settled now. One clear match that has the word in
+ * its name is used for this run (nothing saved); otherwise the picker opens filtered by the word, and
+ * says so when nothing matches. A provider/id is the person's own naming (a model the list does not
+ * know may be right), and a bare claude- id is Anthropic's: both are left alone. */
+static void launch_model(app *a) {
+    int models, pick, listed = 0;
+    if (!a->o->model_named || !a->model[0] || strchr(a->model, '/') || strncmp(a->model, "claude-", 7) == 0) {
+        return;
+    }
+    load_models_in(a, 1, 1);
+    for (int i = 0; i < a->nmodels; i++) {
+        listed |= strcmp(a->mp_models[i], a->model) == 0;
+    }
+    if (listed) {
+        return;
+    }
+    {
+        char word[sizeof a->model];
+        (void)snprintf(word, sizeof word, "%s", a->model);
+        pick = model_match(a, word, &models);
+        if (pick >= 0 && has_text(a->mp_models[pick], word)) {
+            a->told_model = 1; /* main's note was about the word, not the model it matched */
+            use_model(a, pick, USE_LAUNCH);
+            a->mp_filter[0] = '\0';
+            return;
+        }
+        notice(a, YELLOW, models ? "--model %s matches several models: pick one. Without one, %s is not a model and the first message will fail (/model chooses)"
+                                 : "--model %s matches no model: the first message will fail unless you choose one (/model)", word, word);
+        open_picker_filtered(a);
+    }
 }
 
 /* ---- /model's "Add an endpoint": a name, a URL and an optional key ---------------
@@ -4913,6 +5043,7 @@ static void ep_submit(app *a) {
         ep_clear(a);
         a->ep = EP_KEY;
     } else if (a->ep == EP_KEY) {
+        a->ep_len = pic_cred_trim(a->ep_field, a->ep_field, sizeof a->ep_field);
         if (a->ep_len && pic_cred_check("the key", a->ep_field, err, sizeof err) != 0) {
             (void)snprintf(a->ep_err, sizeof a->ep_err, "%s", err);
             return;
@@ -7950,15 +8081,20 @@ static void overlay_key(app *a, const tui_key *k) {
         ov_free(a);
         break;
     case TUI_KEY_BACKSPACE:
+    case TUI_KEY_KILL_START:
+    case TUI_KEY_DELETE_WORD:
         if (ov_filterable(a)) {
-            while (len > 0 && ((unsigned char)a->ov_filter[len - 1] & 0xC0) == 0x80) {
-                len--;
-            }
-            if (len > 0) {
-                a->ov_filter[len - 1] = '\0';
-            }
+            (void)tui_filter_edit(a->ov_filter, sizeof a->ov_filter, k); /* the keys every filter shares */
             ov_refilter(a);
         }
+        break;
+    case TUI_KEY_HOME:
+    case TUI_KEY_CTRL_HOME:
+        a->ov_sel = 0;
+        break;
+    case TUI_KEY_END:
+    case TUI_KEY_CTRL_END:
+        a->ov_sel = a->ov_m ? (int)a->ov_m - 1 : 0;
         break;
     case TUI_KEY_CHAR:
         if (a->ov == OV_REMOTE) {
@@ -8046,7 +8182,7 @@ static void cycle_model(app *a, int dir) {
     if (n < 2) {
         notice(a, DIM, pl.n ? "only one model in the scope (/scoped-models changes it)" : "only one model available");
     } else {
-        use_model(a, list[at < 0 ? (dir < 0 ? n - 1 : 0) : (at + (dir < 0 ? n - 1 : 1)) % n], 0);
+        use_model(a, list[at < 0 ? (dir < 0 ? n - 1 : 0) : (at + (dir < 0 ? n - 1 : 1)) % n], dir < 0 ? USE_CYCLE_BACK : USE_CYCLE);
     }
     free(list);
     patterns_free(&pl);
@@ -8809,6 +8945,54 @@ static int keychk_start(app *a, const char *const *args, long limit_ms) {
     return 0;
 }
 
+/* FNV-1a of TEXT, never 0 (0: none). */
+static unsigned long long text_hash(const char *text) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (; *text; text++) {
+        h = (h ^ (unsigned char)*text) * 1099511628211ULL;
+    }
+    return h ? h : 1;
+}
+
+/* Keys just saved: each one's free check goes out in turn (after the running one, if any), and
+ * when it answers a refusal is said in words with the way to forget the key. */
+static void saved_next(app *a) {
+    char id[PIC_CRED_PROVIDER_CAP + PIC_CRED_LABEL_CAP + 2];
+    const char *args[] = {"auth", "status", "--check", id, NULL};
+    if (a->sv_run || a->nsv == 0 || a->keychk_on) {
+        return;
+    }
+    (void)snprintf(id, sizeof id, "%s:%s", a->sv[0].provider, a->sv[0].label);
+    (void)keychk_start(a, args, 12000);
+    a->sv_run = a->keychk_on;
+    if (!a->sv_run) { /* checks are off: none of them goes out */
+        a->nsv = 0;
+    }
+}
+
+static void saved_check(app *a, const char *provider, const char *label) {
+    if (a->nsv < (int)(sizeof a->sv / sizeof a->sv[0])) {
+        (void)snprintf(a->sv[a->nsv].provider, sizeof a->sv[0].provider, "%s", provider);
+        (void)snprintf(a->sv[a->nsv].label, sizeof a->sv[0].label, "%s", label && *label ? label : "default");
+        a->nsv++;
+    }
+    saved_next(a);
+}
+
+static void saved_report(app *a) {
+    char words[400], row[PIC_CRED_PROVIDER_CAP + PIC_CRED_LABEL_CAP + 2];
+    int v = pic_cred_verdict(a->sv[0].provider, a->sv[0].label, words, sizeof words);
+    (void)snprintf(row, sizeof row, strcmp(a->sv[0].label, "default") == 0 ? "%s" : "%s:%s", a->sv[0].provider, a->sv[0].label);
+    if (v == 1) {
+        notice(a, RED, "pic: %s It is saved all the same; /logout %s forgets it.", words, row);
+    } else if (v == 2) {
+        notice(a, DIM, "%s It is saved.", words);
+    }
+    a->sv_run = 0;
+    a->nsv--;
+    memmove(a->sv, a->sv + 1, (size_t)a->nsv * sizeof a->sv[0]);
+}
+
 /* The active key of the model's provider, once, as the interface starts. */
 static void keychk_startup(app *a) {
     char provider[PIC_CRED_PROVIDER_CAP];
@@ -8849,7 +9033,11 @@ static void pump_keychk(app *a) {
     if (a->au.on) {
         au_build(a);
     }
-    if (a->keychk_more) {
+    if (a->sv_run) {
+        saved_report(a);
+    }
+    saved_next(a);
+    if (a->keychk_more && !a->keychk_on) {
         const char *args[] = {"auth", "status", "--refresh", NULL};
         a->keychk_more = 0;
         (void)keychk_start(a, args, 12000);
@@ -9051,6 +9239,10 @@ static void au_build(app *a) {
         }
     }
     (void)cl_each("get_providers", "$.providers", au_provider, &r);
+    /* a saved endpoint's key is the store's row under its name, and listed with the rest */
+    (void)cl_each_sql("get_endpoints", "SELECT json_extract(value, '$.name') FROM json_each(?1, '$.endpoints')"
+                                       " WHERE json_extract(value, '$.hasKey')",
+                      NULL, au_provider, &r);
     if ((row = au_row(&r)) != NULL) {
         row->id = strdup("+");
         row->group = strdup("");
@@ -10250,8 +10442,9 @@ static void login_save_key(app *a) {
     char err[256] = "";
     int ok = login_provider(a, a->lg_provider, &m) == 0,
         rc = ok ? pic_cred_login_as(a->lg_provider, a->lg_label[0] ? a->lg_label : NULL, a->lg_key, err, sizeof err) : -1;
-    char provider[64];
+    char provider[64], label[PIC_CRED_LABEL_CAP];
     (void)snprintf(provider, sizeof provider, "%s", a->lg_provider);
+    (void)snprintf(label, sizeof label, "%s", a->lg_label);
     login_end(a);
     draw(a); /* the panel goes before the notice is added, so no frame repaints it */
     if (ok && rc != 0) {
@@ -10261,6 +10454,9 @@ static void login_save_key(app *a) {
                provider, m.key_env);
     } else if (ok) {
         notice(a, DIM, "Saved the API key for %s, sealed, in ~/.pic/pic.sqlite.", provider);
+    }
+    if (ok && rc == 0) {
+        saved_check(a, provider, label);
     }
 }
 
@@ -10374,10 +10570,26 @@ static void login_submit(app *a) {
     a->lg_err[0] = '\0';
     switch (a->lg) {
     case LG_KEY:
+        a->lg_len = pic_cred_trim(a->lg_field, a->lg_field, sizeof a->lg_field);
         if (pic_cred_check("the key", a->lg_field, err, sizeof err) != 0) {
             (void)snprintf(a->lg_err, sizeof a->lg_err, "%s", err);
             return;
         }
+        if (pic_cred_shape("the key", a->lg_field, err, sizeof err) != 0) {
+            unsigned h = 5381;
+            for (const char *c = a->lg_field; *c; c++) {
+                h = h * 33 + (unsigned char)*c;
+            }
+            if (!h) {
+                h = 1;
+            }
+            if (a->lg_shape_hash != h) { /* once: Enter again saves it anyway */
+                a->lg_shape_hash = h;
+                (void)snprintf(a->lg_err, sizeof a->lg_err, "%s; Enter again saves it anyway", err);
+                return;
+            }
+        }
+        a->lg_shape_hash = 0;
         memcpy(a->lg_key, a->lg_field, a->lg_len + 1);
         login_clear_field(a);
         login_store_then(a, 1);
@@ -11851,18 +12063,9 @@ static int hs_key(app *a, const tui_key *k) {
         hs_find(a, a->hs.at);
         return 1;
     case TUI_KEY_BACKSPACE:
-        while (n > 0 && ((unsigned char)a->hs.q[n - 1] & 0xC0) == 0x80) {
-            n--;
-        }
-        if (n > 0) {
-            n--;
-        }
-        a->hs.q[n] = '\0';
-        hs_find(a, -1);
-        return 1;
     case TUI_KEY_KILL_START:
     case TUI_KEY_DELETE_WORD:
-        a->hs.q[0] = '\0';
+        (void)tui_filter_edit(a->hs.q, sizeof a->hs.q, k); /* the keys every filter shares */
         hs_find(a, -1);
         return 1;
     case TUI_KEY_ACTION:
@@ -11917,7 +12120,6 @@ static void search_type(app *a, const char *t, size_t len) {
  * the key as decoded, before the keybindings turn it into what the editor wants (Enter, Escape). 1 when used. */
 static int search_key(app *a, tui_key *k) {
     char q[512];
-    size_t n;
     if (k->kind == TUI_KEY_MOUSE) {
         return 0;
     }
@@ -11938,7 +12140,6 @@ static int search_key(app *a, tui_key *k) {
         return 1;
     }
     (void)snprintf(q, sizeof q, "%s", tui_render_search_query(a->r));
-    n = strlen(q);
     switch (k->kind) {
     case TUI_KEY_CHAR:
         search_type(a, k->text, strlen(k->text));
@@ -11947,23 +12148,9 @@ static int search_key(app *a, tui_key *k) {
         search_type(a, k->paste, k->paste_len);
         return 1;
     case TUI_KEY_BACKSPACE:
-        while (n > 0 && ((unsigned char)q[n - 1] & 0xC0) == 0x80) {
-            n--;
-        }
-        q[n > 0 ? n - 1 : 0] = '\0';
-        tui_render_search_set(a->r, q);
-        return 1;
     case TUI_KEY_KILL_START:
-        tui_render_search_set(a->r, "");
-        return 1;
     case TUI_KEY_DELETE_WORD:
-        while (n > 0 && q[n - 1] == ' ') {
-            n--;
-        }
-        while (n > 0 && q[n - 1] != ' ') {
-            n--;
-        }
-        q[n] = '\0';
+        (void)tui_filter_edit(q, sizeof q, k); /* the keys every filter shares */
         tui_render_search_set(a->r, q);
         return 1;
     default:
@@ -12301,6 +12488,11 @@ static void on_key(app *a, tui_key *k) {
         follow_next = 1;
         k = &enter;
     }
+    /* the newest history entry before this key: a submit that adds the same text is told by it, even
+     * when a full history evicts one entry as it adds */
+    size_t hist_n = tui_editor_history_count(a->ed);
+    unsigned long long hist_prev = hist_n && (k->kind == TUI_KEY_ENTER || k->kind == TUI_KEY_ALT_ENTER) ?
+                                       text_hash(tui_editor_history_at(a->ed, hist_n - 1)) : 0;
     if (tui_editor_key(a->ed, k) == TUI_EDIT_SUBMIT) {
         tui_attachment *images = NULL;
         size_t nimages = 0;
@@ -12314,6 +12506,28 @@ static void on_key(app *a, tui_key *k) {
             return;
         }
         msg = tui_editor_take_attached(a->ed, &images, &nimages);
+        if (msg && nimages == 0 && pic_cred_keyshaped(msg)) {
+            int again = a->key_held && strcmp(a->key_held, msg) == 0;
+            if (a->key_held) {
+                pic_cred_wipe(a->key_held, strlen(a->key_held));
+                free(a->key_held);
+                a->key_held = NULL;
+            }
+            if (!again) { /* a key sent as a message goes to the provider and into the journal and the title */
+                a->key_held = strdup(msg);
+                { /* Up must not bring the key back: it was added if the newest entry is it and was not before */
+                    size_t n = tui_editor_history_count(a->ed);
+                    if (n && strcmp(tui_editor_history_at(a->ed, n - 1), msg) == 0 && hist_prev != text_hash(msg)) {
+                        tui_editor_history_drop_last(a->ed);
+                    }
+                }
+                tui_editor_set(a->ed, msg);
+                notice(a, DIM, "This looks like an API key: /login stores it; Enter again sends it as a message.");
+                pic_cred_wipe(msg, strlen(msg));
+                free(msg);
+                msg = NULL;
+            }
+        }
         if (msg) {
             if (a->status[0] && !a->working) {
                 a->status[0] = '\0';
@@ -12363,7 +12577,7 @@ static void startup_header(app *a) {
     char *ctx = cl_ask("get_context_files", "", NULL, 0);
     size_t n = 0, cap;
     notice(a, BOLD, "pic %s", a->model);
-    if (a->o->model_note && !(a->o->resume && !a->o->model_named)) { /* resume says why, from the conversation */
+    if (a->o->model_note && !a->told_model && !(a->o->resume && !a->o->model_named)) { /* resume says why, from the conversation */
         a->told_model = 1;
         notice(a, strncmp(a->o->model_note, "No key", 6) == 0 ? YELLOW : DIM, "%s", a->o->model_note);
     }
@@ -12656,6 +12870,7 @@ int pic_tui_main(const pic_tui_options *o) {
         free(mode);
     }
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
+    launch_model(&a);
     startup_header(&a);
     warn_flush(&a);
     char *told = full && mouse_left ? cl_setting("mouseNoticeShown") : NULL;
@@ -13009,6 +13224,10 @@ done:
     tui_themeset_free(&a.themes);
     free(a.startup_warn);
     if (a.ed) {
+        if (a.key_held) {
+            pic_cred_wipe(a.key_held, strlen(a.key_held));
+            free(a.key_held);
+        }
         tui_editor_free(a.ed);
     }
     if (a.r) {

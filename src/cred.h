@@ -160,6 +160,10 @@ void pic_cred_scrub(char *msg, const char *key);
 /* Makes LABEL PROVIDER's active key (the setting activeKey:PROVIDER), when
  * PROVIDER has it (ENV and LITERAL as a request has them). 0, or -1 with err. */
 int pic_cred_use(const char *provider, const char *label, const char *env, const char *literal, char *err, size_t errcap);
+/* What is recorded of the key LABEL (NULL or "default": PROVIDER's own), read as a verdict with no check
+ * sent: 1 when it was refused (the words in `words`: 'NAME refused the key "default" (HTTP 401:
+ * ...)'), 2 when it is out of credit or limited (words likewise), else 0 with words empty. */
+int pic_cred_verdict(const char *provider, const char *label, char *words, size_t cap);
 /* One of PROVIDER's credentials, as pic_cred_entries lists them. */
 typedef struct {
     const char *provider, *label, *name;
@@ -295,6 +299,18 @@ int pic_cred_refresh(const char *provider, const char *stale, char *buf, size_t 
 /* A key check pic_cred_get and pic_cred_login share: 0, or -1 with err
  * (never the value) when KEY is empty, too long or not header-safe. */
 int pic_cred_check(const char *what, const char *key, char *err, size_t errcap);
+/* A key a person pasted, by its shape: 0, or -1 with err when it is plainly something else: a web
+ * address (http:// or https://), or a file path (~/ ./ ../, or a / that names a file that exists; a key
+ * may begin with a '/'). Only a pasted bearer key is judged; callers offer a way past. */
+int pic_cred_shape(const char *what, const char *key, char *err, size_t errcap);
+/* Stores KEY as PROVIDER's own key exactly as given: no trimming (a Basic password is not a paste). */
+int pic_cred_login_exact(const char *provider, const char *key, char *err, size_t errcap);
+/* Whether TEXT, as a whole, is one token of a known API key's shape (sk-..., gsk_..., xai-..., AIza...)
+ * and long enough to be one: 1 or 0. For a message typed at the prompt by mistake. */
+int pic_cred_keyshaped(const char *text);
+/* IN without the spaces, tabs and line breaks at its edges, copied to OUT (at
+ * most CAP - 1 bytes): its length. A paste's edges are not part of the key. */
+size_t pic_cred_trim(const char *in, char *out, size_t cap);
 
 /* Whether a request for PROVIDER (with the model's ENV and LITERAL) would
  * read the store while it is still locked: 1 or 0. An interface uses it to

@@ -259,3 +259,18 @@ wait 200
 send \x04\x04
 EOT
 printf 'PASS: an ambiguous id prefix is said\n'
+
+# A key typed as a message is held, not kept: Ctrl-C clears it and Up brings back the last prompt, not the key.
+KK="sk-ergo-held-$$-abcdefghij"
+drive keyhist <<EOT
+expect pic fake/m
+send $KK\r
+expect This looks like an API key
+send \x03
+wait 200
+send \e[A
+expect > ambiguous one
+send \x15
+send \x04\x04
+EOT
+printf 'PASS: a held key is not put on the prompt history\n'

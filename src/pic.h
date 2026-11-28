@@ -475,6 +475,10 @@ int pic_submit_hooked(pic_store *s, const char *request_key, const char *content
                       char *session_out, size_t session_cap);
 /* A new session continuing from entry AT (0: the head) of session FROM. */
 int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap);
+/* A point to fork session SESSION from that is not in a request still running: with AT 0, the
+ * latest on its path (0 in *POINT when there is none); else AT itself when it is one, else 0.
+ * 0, or -1 with the error. */
+int pic_fork_point(pic_store *s, const char *session, sqlite3_int64 at, sqlite3_int64 *point);
 /* Pi's /tree with a summary: a new session continuing from entry AT (any
  * that ends a turn) with a summary of what conversation FROM leaves behind,
  * asked of PROVIDER with INSTRUCTIONS (may be NULL) as its additional focus

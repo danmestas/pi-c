@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 #include "models.h"
@@ -493,6 +494,37 @@ static char *models_priced(const pic_model *m, const char *raw_usage) {
 
 /* ---- resolution ------------------------------------------------------- */
 
+/* The catalog's models whose id holds a bare NAME (case aside), up to three, as provider/id. */
+typedef struct {
+    const char *name;
+    char list[320];
+    int n;
+} near_models;
+
+static int near_model(void *ctx, const char *provider, const char *json) {
+    near_models *k = ctx;
+    const char *id = strstr(json, "\"id\":\"");
+    char one[200];
+    size_t n = 0, used = strlen(k->list), want = strlen(k->name);
+    if (!id || !want) {
+        return 0;
+    }
+    for (id += 6; id[n] && id[n] != '"' && n < sizeof one - 1; n++) {
+        one[n] = id[n];
+    }
+    one[n] = '\0';
+    for (size_t i = 0; i + want <= n; i++) {
+        if (strncasecmp(one + i, k->name, want) == 0) {
+            if (used + n + strlen(provider) + 4 < sizeof k->list) {
+                (void)snprintf(k->list + used, sizeof k->list - used, "%s%s/%s", k->n ? ", " : "", provider, one);
+                k->n++;
+            }
+            break;
+        }
+    }
+    return k->n >= 3;
+}
+
 static int models_resolve(const char *name, pic_model *out, char *err, size_t errcap) {
     char path[1024] = "", *file, *prov_obj = NULL, *model_obj = NULL, *s;
     char *cat_obj = NULL, endpoint_url[PIC_ENDPOINT_URL_CAP] = "";
@@ -577,7 +609,21 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
         copy(out->provider, sizeof out->provider, "anthropic");
         copy(out->id, sizeof out->id, name);
     } else {
-        (void)snprintf(err, errcap, "unknown model %s: name it as provider/model (e.g. openrouter/%s)", name, name);
+        if (strchr(name, '/')) { /* a provider prefix no provider, models file entry or saved endpoint answers to */
+            (void)snprintf(err, errcap,
+                           "unknown model %s: no provider is named %.*s (a model is named provider/model; pic models lists the names, "
+                           "pic auth status the providers with a key)",
+                           name, (int)(strchr(name, '/') - name), name);
+        } else {
+            near_models near = {name, "", 0};
+            (void)pic_catalog_each(near_model, &near);
+            if (near.n) {
+                (void)snprintf(err, errcap, "unknown model %s: name it as provider/model; did you mean %s? (pic models lists them)",
+                               name, near.list);
+            } else {
+                (void)snprintf(err, errcap, "unknown model %s: name it as provider/model; pic models lists them", name);
+            }
+        }
         goto done;
     }
     if (!out->id[0]) {
@@ -587,6 +633,7 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
     if (endpoint_url[0]) { /* an OpenAI-compatible server; its key is the store's row under its name */
         copy(out->api, sizeof out->api, API_CHAT);
         copy(out->base_url, sizeof out->base_url, endpoint_url);
+        out->saved_endpoint = 1;
         out->auth_basic = pic_endpoint_basic_user(out->provider, NULL, 0);
     } else if (builtin) {
         copy(out->api, sizeof out->api, builtin->api);

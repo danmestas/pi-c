@@ -533,7 +533,35 @@ static void chat_probe_read(const pic_model *m, const char *body, pic_key_health
     }
 }
 
-static const pic_provider_probe chat_probe = {chat_probe_request, chat_probe_read};
+/* OpenRouter, a key with no limit of its own: the account's balance is what the key can spend,
+ * and /credits says it: {"data":{"total_credits":385,"total_usage":380.66}}. */
+static int chat_probe_next(const pic_model *m, const char *body, pic_probe_request *req) {
+    char v[64];
+    if (chat_probe_of(m) != CHAT_PROBE_OPENROUTER || pic_json_get(body, "$.data.limit_remaining", v, sizeof v) == 0) {
+        return 0;
+    }
+    (void)snprintf(req->path, sizeof req->path, "/credits");
+    req->auth = PIC_AUTH_BEARER;
+    return 1;
+}
+
+static void chat_probe_read_more(const pic_model *m, const char *body, pic_key_health *h) {
+    char bought[64], used[64];
+    (void)m;
+    if (pic_json_get(body, "$.data.total_credits", bought, sizeof bought) != 0 ||
+        pic_json_get(body, "$.data.total_usage", used, sizeof used) != 0) {
+        return;
+    }
+    h->remaining = strtod(bought, NULL) - strtod(used, NULL);
+    h->has_remaining = 1;
+    h->currency[0] = '\0';
+    if (h->remaining <= 0) {
+        h->state = PIC_KEY_CREDIT;
+        (void)snprintf(h->reason, sizeof h->reason, "the account's credit is spent");
+    }
+}
+
+static const pic_provider_probe chat_probe = {chat_probe_request, chat_probe_read, chat_probe_next, chat_probe_read_more};
 
 const pic_provider_adapter pic_chat_adapter = {
     "openai-completions", chat_open, chat_cache_long, chat_norm_id,

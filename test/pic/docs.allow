@@ -5,7 +5,7 @@ PIC_WAKE_NOW_MS test seam: the wall clock loops keep time by, in ms (dev builds 
 PIC_INBOX_FAIL_SETTLE test seam: an inbox delivery whose settle fails after its command ran (dev builds only)
 PIC_TEST_RC test seam: /remote-control's host lookups, TAILSCALE_NAME|LOCAL_NAME|SSH[|TAILSCALE_IP] (dev builds only)
 PIC_TEST_PAIR_TTL test seam: a pairing offer's lifetime in seconds instead of 600 (dev builds only)
-PIC_NO_KEY_CHECKS test seam: the terminal interface starts no free check of a key on its own (pty_drive sets it; empty turns the checks on)
+PIC_NO_KEY_CHECKS test seam: no free check of a key starts on its own, after a login or in the terminal interface (pty_drive sets it; empty turns the checks on)
 PIC_PROBE_DEADLINE test seam: seconds a free check of a key may take, to test one that gets no answer
 PIC_NO_WATCH test seam: stands in for a platform with no file watch, so the inbox's stat fallback runs
 PIC_TEST_NESTED test seam: registers "nest", a tool that calls the tools its input names round by round through pic_tool_hooks.call, for the nested-call crash tests (dev builds only)
@@ -57,6 +57,7 @@ PIC_TEST_RC_STALL_MS test seam: how long a pic remote loop tick runs before the 
 PIC_TEST_RC_SLOW_PHASE test seam: TEXT:MS, pic remote sleeps MS once in the first loop phase, and once in the first job, whose name has TEXT, to test the stall and slow-job logs (dev builds only)
 PIC_TEST_RC_JOBS_LOG test seam: pic remote logs each job's queueing, start and end, to see where work waits (dev builds only)
 PIC_TEST_RC_JOB_MS test seam: TEXT:MS, pic remote sleeps MS in every job whose name has TEXT, a slow disk for the tests (dev builds only)
+PIC_TEST_RC_JOB_AFTER_MS test seam: TEXT:MS, pic remote sleeps MS after the work of every job whose name has TEXT, a worker held up after its commit (dev builds only)
 PIC_TEST_RC_STALL_FILE test seam: pic remote's loop is held while this file exists, so a test can make it stall (dev builds only)
 PIC_TEST_RC_PAGE test seam: the most journal entries one pic remote follow pass sends (dev builds only)
 PIC_TEST_RC_PUSH_HTTP test seam: pic remote takes a push subscription at http://127.0.0.1, the tests' push service (dev builds only)

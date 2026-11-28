@@ -112,9 +112,22 @@ static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, con
     } else {
         (void)snprintf(err, errcap, "HTTP %d%s%.300s", r->status, msg[0] ? ": " : "", msg);
     }
+    if ((h.state == PIC_KEY_CREDIT || h.state == PIC_KEY_INVALID || h.state == PIC_KEY_LIMITED) && s->credential[0] &&
+        strncmp(s->credential, "env:", 4) != 0 && m->key_env[0] && getenv(m->key_env) && *getenv(m->key_env)) { /* the stored key went; the variable did not */
+        size_t used = strlen(err);
+        (void)snprintf(err + used, errcap - used, " %s is also set, but the stored key is the one in use (pic auth use %s env picks the variable).",
+                       m->key_env, m->provider);
+    }
     if (r->status == 401 && m->auth_basic) { /* a saved endpoint's user and password */
         size_t used = strlen(err);
         (void)snprintf(err + used, errcap - used, " (the endpoint refused its user and password: pic endpoints add %s %s --basic sets them again)",
+                       m->provider, m->base_url);
+    }
+    if (r->status == 401 && m->saved_endpoint && !m->auth_basic) { /* a saved endpoint with no key, or a wrong one */
+        size_t used = strlen(err);
+        (void)snprintf(err + used, errcap - used,
+                       pic_cred_stored(m->provider) ? " (the saved key was refused: pic endpoints add %s %s --key asks for a new one)"
+                                                    : " (this endpoint has no key saved: pic endpoints add %s %s --key asks for one)",
                        m->provider, m->base_url);
     }
     return h.state == PIC_KEY_TRANSIENT;

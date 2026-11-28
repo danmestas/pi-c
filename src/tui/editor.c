@@ -415,6 +415,16 @@ void tui_editor_history_add(tui_editor *e, const char *text)
     e->hpos = e->nhist;
 }
 
+void tui_editor_history_drop_last(tui_editor *e)
+{
+    if (e->nhist > 0) {
+        size_t n = strlen(e->hist[e->nhist - 1]);
+        memset(e->hist[e->nhist - 1], 0, n); /* it may have been a secret */
+        free(e->hist[--e->nhist]);
+        e->hpos = e->nhist;
+    }
+}
+
 size_t tui_editor_history_count(const tui_editor *e)
 {
     return e->nhist;
