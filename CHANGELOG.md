@@ -3,6 +3,7 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+- A phone is no longer told "busy" about a command that went through: when a command takes long, either it finishes and the phone gets its answer, or the phone is told busy and nothing changed.
 ## 2026-11-28
 
 - A paired phone can start a conversation in a folder pic has not run in yet: it offers the subfolders of the folders that hold your workspaces, or of the folders `pic settings remote.folders` names, and the first conversation there makes its journal.
