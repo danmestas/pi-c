@@ -211,7 +211,7 @@ typedef struct {
     int clear_sent, clear_notice; /* a clear_queue is out; say what was restored when it answers */
     int abort_sent;   /* Esc sent abort over the pipe: SIGINT is the next rung */
     double cost;      /* the session's cost so far, when usage events carry one */
-    int ctrl_c_armed; /* a second Ctrl-C quits */
+    long ctrl_c_at; /* a Ctrl-C armed quitting at this time (ms): a second within QUIT_WINDOW_MS quits */
     long d_at;        /* a Ctrl+D on an empty editor was pressed at this time (ms): a second within QUIT_WINDOW_MS quits */
     /* Ctrl+R: reverse search through the editor's history */
     struct {
@@ -4433,7 +4433,7 @@ static void picker_choose(app *a, int save) {
 static void picker_key(app *a, const tui_key *k) {
     size_t len = strlen(a->mp_filter);
     a->esc_at = 0;
-    a->ctrl_c_armed = 0;
+    a->ctrl_c_at = 0;
     if (k->kind == TUI_KEY_MOUSE) {
         int line, col, hit = tui_render_hit(a->r, k->mx, k->my, &line, &col);
         if (hit == TUI_HIT_VIEW) {
@@ -9109,7 +9109,7 @@ static void au_key(app *a, const tui_key *k) {
     tui_panel_act act;
     char c = k->kind == TUI_KEY_CHAR && k->text[1] == '\0' ? k->text[0] : 0;
     a->esc_at = 0;
-    a->ctrl_c_armed = 0;
+    a->ctrl_c_at = 0;
     if (k->kind == TUI_KEY_MOUSE) {
         int line, col, hit = tui_render_hit(a->r, k->mx, k->my, &line, &col);
         if (hit == TUI_HIT_VIEW) {
@@ -9718,7 +9718,7 @@ static void mc_key(app *a, const tui_key *k) {
     tui_panel_act act;
     char c = k->kind == TUI_KEY_CHAR && k->text[1] == '\0' ? k->text[0] : 0;
     a->esc_at = 0;
-    a->ctrl_c_armed = 0;
+    a->ctrl_c_at = 0;
     if (k->kind == TUI_KEY_MOUSE) {
         int line, col, hit = tui_render_hit(a->r, k->mx, k->my, &line, &col);
         if (hit == TUI_HIT_VIEW) {
@@ -11508,7 +11508,7 @@ static void stg_pick(app *a, const char *id) {
 static void stg_key(app *a, const tui_key *k) {
     tui_panel_act act;
     a->esc_at = 0;
-    a->ctrl_c_armed = 0;
+    a->ctrl_c_at = 0;
     if (k->kind == TUI_KEY_MOUSE) { /* the wheel moves the selection and a click selects, on the panel only */
         int line, col, hit = tui_render_hit(a->r, k->mx, k->my, &line, &col);
         if (hit == TUI_HIT_VIEW) {
@@ -11776,7 +11776,7 @@ static void on_key(app *a, tui_key *k) {
         return;
     }
     if (k->kind != TUI_KEY_CTRL_C) {
-        a->ctrl_c_armed = 0;
+        a->ctrl_c_at = 0;
     }
     if (k->kind != TUI_KEY_CTRL_D) {
         a->d_at = 0;
@@ -11814,16 +11814,17 @@ static void on_key(app *a, tui_key *k) {
         if (a->working && !a->interrupted) { /* Claude Code: Ctrl+C interrupts a running reply; again, it exits */
             tui_key esc = {.kind = TUI_KEY_ESC};
             on_key(a, &esc);
-            a->ctrl_c_armed = 1;
+            a->ctrl_c_at = now_ms();
+            flash_for(a, "press ctrl+c again to quit", QUIT_WINDOW_MS);
             return;
         }
         if (!tui_editor_empty(a->ed)) {
             tui_editor_clear(a->ed);
-        } else if (a->ctrl_c_armed) {
+        } else if (a->ctrl_c_at && now_ms() - a->ctrl_c_at < QUIT_WINDOW_MS) {
             a->quit = 1;
         } else {
-            a->ctrl_c_armed = 1;
-            (void)snprintf(a->status, sizeof a->status, "press ctrl+c again to quit");
+            a->ctrl_c_at = now_ms();
+            flash_for(a, "press ctrl+c again to quit", QUIT_WINDOW_MS);
         }
         return;
     case TUI_KEY_CTRL_D:
