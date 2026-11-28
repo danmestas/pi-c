@@ -610,6 +610,38 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
 }
 
 
+/* SQL: entry E is a point pic_fork_point gives: AT (?2) or, with 0, any; ends a turn; not of a
+ * request still running. */
+#define FORK_POINT_SQL(e)                                                                                               \
+    "((?2 = 0 OR " e ".seq = ?2) AND " ENDS_TURN_SQL(e) " AND coalesce((SELECT status FROM pic_submission"            \
+    " WHERE id = " e ".submission_id), '') != 'admitted')"
+
+int pic_fork_point(pic_store *s, const char *session, sqlite3_int64 at, sqlite3_int64 *point) {
+    sqlite3_stmt *q = NULL;
+    *point = 0;
+    if (sqlite3_prepare_v2(
+            s->db,
+            /* back from the head, one entry at a time, stopping at the first point (a parent's seq is
+             * below its child's, so past AT there is none): a long path is not read whole */
+            "WITH RECURSIVE p(seq, hit) AS (SELECT x.seq, " FORK_POINT_SQL("x") " FROM pic_session s JOIN pic_entry x"
+            " ON x.seq = s.head_seq WHERE s.id = ?1"
+            " UNION ALL SELECT x.seq, " FORK_POINT_SQL("x") " FROM p JOIN pic_entry c ON c.seq = p.seq"
+            " JOIN pic_entry x ON x.seq = c.parent_seq WHERE NOT p.hit AND x.seq >= ?2)"
+            " SELECT coalesce(max(seq), 0) FROM p WHERE hit",
+            -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 2, at);
+    if (sqlite3_step(q) != SQLITE_ROW) {
+        sqlite3_finalize(q);
+        return sql_fail(s);
+    }
+    *point = sqlite3_column_int64(q, 0);
+    sqlite3_finalize(q);
+    return 0;
+}
+
 /* A started replay-unsafe effect may or may not have happened: record that and
  * never run it again. A started replay-safe effect is simply run again. A
  * started generation lost its reply: it failed, and the turn is asked again.

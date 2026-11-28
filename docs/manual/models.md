@@ -13,13 +13,17 @@ signed in to with a subscription ([sign-in](sign-in.md)). Other providers go in 
 
 ## Choosing a model
 
-`--model provider/id` picks the model for one command and saves nothing. In the terminal interface,
-`/model` opens the picker, `/model NAME` switches, and Ctrl+P cycles models; whichever you
-choose, the next new conversation, `pic ask` and `pic -p` start on it, and the first line says so
-(`your last choice`). pic says this once, not at every Ctrl+P step. A model changed by a client of
-`pic --mode rpc`, or from a phone through `pic remote`, saves nothing. To keep a fixed default
-instead, set `rememberModel` to false and save the default yourself with `pic models --default
-NAME`, or with Ctrl+S in the picker (which with `rememberModel` on only says it is already saved).
+`--model provider/id` picks the model for one command and saves nothing. In the terminal interface
+a bare word that names no listed model (`--model sonnet`) is matched as `/model` matches it: one
+clear match is used and named, several open the picker filtered by the word, and none says so.
+`/model` opens the picker and `/model NAME` switches; whichever you choose, the next new
+conversation, `pic ask` and `pic -p` start on it, and the first line says so (`your last choice`).
+Ctrl+P and Ctrl+N cycle models for this conversation only and save nothing, so a stray key never
+changes where later conversations start; the notice names the key that goes back. A model changed
+by a client of `pic --mode rpc`, or from a phone through `pic remote`, saves nothing. To keep a
+fixed default instead, set `rememberModel` to false and save the default yourself with
+`pic models --default NAME`, or with Ctrl+S in the picker (which with `rememberModel` on only says
+it is already saved).
 `pic models` lists the models whose provider has a key, `--all` every one, and `--refresh` fetches
 Pi's catalog now; `/scoped-models` (or `pic scoped-models --set PATTERN...`) chooses the models
 Ctrl+P cycles.
@@ -84,7 +88,8 @@ and selected, and ends with "type to search all N models". Each row has the mode
 its price per million tokens (input/output) and a mark: default, no key, key refused, out of credit,
 rate-limited, ChatGPT plan, or the endpoint it came from. Under the list are the selected model's
 context size and what Enter will do. Typing searches every model, those with no key too, after the
-ones you can use; exact and prefix matches come first. When nothing matches the picker says so and
+ones you can use; exact and prefix matches come first, and of models that differ only in their version numbers the
+newest comes first. When nothing matches the picker says so and
 stays open. Enter uses the selected model; choosing one with no key opens its login when you send.
 If the new model does not offer the thinking level you had, the line names the level it uses
 instead. `pic models --json` carries the same mark as `key`.

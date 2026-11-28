@@ -4074,8 +4074,55 @@ static void load_recent(app *a) {
     free(data);
 }
 
+/* A model name's version: the numbers after its stem, read left to right ("5", "4-5", "3.7"). The
+ * stem is what comes before the first digit; a date (six digits or more) ends the version and is
+ * dropped from REST; a number followed by b is a size (llama-3.3-70b), so the name has no version.
+ * 1 when it has one. */
+static int model_version(const char *m, size_t *stem, long v[6], int *nv, char *rest, size_t cap) {
+    const char *p = m + strcspn(m, "0123456789");
+    *stem = (size_t)(p - m);
+    *nv = 0;
+    while (isdigit((unsigned char)*p) && *nv < 6) {
+        size_t n = strspn(p, "0123456789");
+        if (n >= 6) { /* a date */
+            break;
+        }
+        if (p[n] == 'b' || p[n] == 'B') { /* a size */
+            return 0;
+        }
+        v[(*nv)++] = atol(p);
+        p += n;
+        if ((*p == '.' || *p == '-') && isdigit((unsigned char)p[1]) && strspn(p + 1, "0123456789") < 6) {
+            p++;
+        }
+    }
+    (void)snprintf(rest, cap, "%s", *p == '-' && strspn(p + 1, "0123456789") >= 6 ? "" : p);
+    return *nv > 0;
+}
+
+/* Negative when model A is the newer version of B, positive when B is newer, 0 when they are not
+ * versions of one name (other stem, other suffix, a size) or are the same: claude-sonnet-5 is newer
+ * than claude-sonnet-4-5, tide-10 than tide-9. The order they came in stands for the rest. */
+static int newer_first(const char *a, const char *b) {
+    long va[6], vb[6];
+    int na, nb;
+    size_t sa, sb;
+    char ra[160], rb[160];
+    if (!model_version(a, &sa, va, &na, ra, sizeof ra) || !model_version(b, &sb, vb, &nb, rb, sizeof rb) || sa != sb ||
+        strncmp(a, b, sa) != 0 || strcmp(ra, rb) != 0) {
+        return 0;
+    }
+    for (int i = 0; i < na || i < nb; i++) {
+        long x = i < na ? va[i] : 0, y = i < nb ? vb[i] : 0;
+        if (x != y) {
+            return x > y ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
 /* The picker's rows: with something typed, Pi's fuzzy order over every model, then exact and prefix
- * matches first and models with no key last. With nothing typed, the suggested models
+ * matches first, models with no key last, and within a rank the newer version of a name first. With nothing typed, the suggested models
  * (tui_models_suggest), the current one selected, then the picker's own rows. */
 static void filter_models(app *a) {
     a->mp_sel = 0;
@@ -4096,15 +4143,22 @@ static void filter_models(app *a) {
         return;
     }
     a->mp_n = tui_fuzzy_filter(a->mp_filter, (const char *const *)a->mp_search, (size_t)a->nmodels, a->mp_order);
-    for (size_t i = 1; i < a->mp_n; i++) { /* stable: the fuzzy order within a rank */
-        size_t at = a->mp_order[i];
-        int r = filter_rank(a, at, a->mp_filter);
-        size_t j = i;
-        while (j > 0 && filter_rank(a, a->mp_order[j - 1], a->mp_filter) > r) {
-            a->mp_order[j] = a->mp_order[j - 1];
-            j--;
+    {
+        int *rk = calloc((size_t)a->nmodels + 1, sizeof *rk); /* each model's rank, worked out once */
+        for (size_t i = 0; rk && i < a->mp_n; i++) {
+            rk[a->mp_order[i]] = filter_rank(a, a->mp_order[i], a->mp_filter);
         }
-        a->mp_order[j] = at;
+        for (size_t i = 1; rk && i < a->mp_n; i++) { /* stable: the fuzzy order within a rank */
+            size_t at = a->mp_order[i], j = i;
+            while (j > 0 && (rk[a->mp_order[j - 1]] > rk[at] ||
+                             (rk[a->mp_order[j - 1]] == rk[at] &&
+                              newer_first(a->mp_models[at], a->mp_models[a->mp_order[j - 1]]) < 0))) {
+                a->mp_order[j] = a->mp_order[j - 1];
+                j--;
+            }
+            a->mp_order[j] = at;
+        }
+        free(rk);
     }
 }
 
@@ -4116,9 +4170,17 @@ static int remember_model(void) {
     return on;
 }
 
+static void key_label(const char *action, const tui_keymap *km, char *out, size_t cap);
+
 /* Switches the conversation to model I. With rememberModel on the pick is also saved, so the next
  * conversation starts on it (`pic models --last`); EXPLICIT is Ctrl+S, which with it off saves the
- * default, as it always did. A reply running now keeps its model: the change is from the next request. */
+ * default, as it always did; CYCLE is Ctrl+P / Ctrl+N (CYCLE_BACK the latter), which never saves: a stray key must not
+ * change every later conversation. A reply running now keeps its model: the change is from the next request. */
+#define USE_PICK 0
+#define USE_SAVE 1
+#define USE_CYCLE 2
+#define USE_CYCLE_BACK 3
+#define USE_LAUNCH 4 /* --model's word matched one model: used for this run, saved nowhere */
 static void use_model(app *a, int i, int explicit_save) {
     char before[16], was[sizeof a->model];
     int offered = 0, remember = remember_model();
@@ -4127,7 +4189,17 @@ static void use_model(app *a, int i, int explicit_save) {
     (void)snprintf(was, sizeof was, "%s", a->model);
     (void)snprintf(a->model, sizeof a->model, "%s", a->mp_models[i]);
     a->window = a->mp_window[i];
-    if (remember || explicit_save) {
+    if (explicit_save == USE_LAUNCH) {
+        notice(a, DIM, "--model %s: using %s", a->mp_filter, a->model);
+    } else if (explicit_save >= USE_CYCLE) {
+        char back[48];
+        key_label(explicit_save == USE_CYCLE ? "app.model.cycleBackward" : "app.model.cycleForward", a->km, back, sizeof back);
+        if (strcmp(back, "Unbound") == 0) {
+            notice(a, DIM, "model %s, this conversation only (was %s)", a->model, was);
+        } else {
+            notice(a, DIM, "model %s, this conversation only; %s goes back to %s", a->model, back, was);
+        }
+    } else if (remember || explicit_save) {
         const char *args[] = {"models", remember ? "--last" : "--default", a->model, NULL};
         char *out = NULL;
         if (run_sync(a, args, &out) == 0) {
@@ -4445,7 +4517,6 @@ static void picker_choose(app *a, int save) {
 /* Every key and paste while the picker is open, as decoded: none reaches the editor or the running
  * request. Esc and Ctrl+C close it and never interrupt; the wheel and a click work on it alone. */
 static void picker_key(app *a, const tui_key *k) {
-    size_t len = strlen(a->mp_filter);
     a->esc_at = 0;
     a->ctrl_c_armed = 0;
     if (k->kind == TUI_KEY_MOUSE) {
@@ -4505,17 +4576,9 @@ static void picker_key(app *a, const tui_key *k) {
         picker_close(a);
         break;
     case TUI_KEY_BACKSPACE:
-        while (len > 0 && ((unsigned char)a->mp_filter[len - 1] & 0xC0) == 0x80) {
-            len--;
-        }
-        if (len > 0) {
-            a->mp_filter[len - 1] = '\0';
-        }
-        filter_models(a);
-        break;
     case TUI_KEY_KILL_START:
     case TUI_KEY_DELETE_WORD:
-        a->mp_filter[0] = '\0';
+        (void)tui_filter_edit(a->mp_filter, sizeof a->mp_filter, k); /* the keys every filter shares */
         filter_models(a);
         break;
     case TUI_KEY_CHAR:
@@ -4588,15 +4651,11 @@ static int model_profile(app *a, const char *name) {
     return found;
 }
 
-static void model_command(app *a, const char *arg) {
-    int pick = -1, keyed = 0, any = 0, models = 0, keyed_at = -1, any_at = -1, only = -1, usable = 0, usable_at = -1;
-    if (!*arg) {
-        open_models(a, NULL);
-        return;
-    }
-    if (model_profile(a, arg)) {
-        return;
-    }
+/* The picker's matcher over ARG: the one model it names (an index, or -1), with the filter left
+ * set to ARG and the rows ranked, so opening the picker shows what ARG matched. *COUNT is how many
+ * models matched. A keyed model beats the rest, then any one match, then one usable. */
+static int model_match(app *a, const char *arg, int *count) {
+    int keyed = 0, any = 0, models = 0, keyed_at = -1, any_at = -1, only = -1, usable = 0, usable_at = -1;
     load_models_in(a, 1, 1);
     load_recent(a);
     picker_extras(a);
@@ -4623,17 +4682,67 @@ static void model_command(app *a, const char *arg) {
             any_at = (int)i;
         }
     }
-    pick = keyed == 1 ? keyed_at : keyed == 0 && any == 1 ? any_at : keyed + any == 0 && usable == 1 ? usable_at
+    *count = models;
+    return keyed == 1 ? keyed_at : keyed == 0 && any == 1 ? any_at : keyed + any == 0 && usable == 1 ? usable_at
                                                                    : models == 1 ? only : -1;
+}
+
+static void open_picker_filtered(app *a) {
+    memset(&a->mpv, 0, sizeof a->mpv);
+    a->mp_remember = remember_model();
+    a->mp_open = 1;
+    (void)refresh_catalog(a);
+}
+
+static void model_command(app *a, const char *arg) {
+    int models, pick;
+    if (!*arg) {
+        open_models(a, NULL);
+        return;
+    }
+    if (model_profile(a, arg)) {
+        return;
+    }
+    pick = model_match(a, arg, &models);
     if (pick >= 0) {
         a->mp_filter[0] = '\0';
         use_model(a, pick, 0);
         return;
     }
-    memset(&a->mpv, 0, sizeof a->mpv);
-    a->mp_remember = remember_model();
-    a->mp_open = 1;
-    (void)refresh_catalog(a);
+    open_picker_filtered(a);
+}
+
+/* --model WORD that is no provider/id and no listed model: the picker's matcher decides, so a word
+ * that would have failed at the first message is settled now. One clear match that has the word in
+ * its name is used for this run (nothing saved); otherwise the picker opens filtered by the word, and
+ * says so when nothing matches. A provider/id is the person's own naming (a model the list does not
+ * know may be right), and a bare claude- id is Anthropic's: both are left alone. */
+static void launch_model(app *a) {
+    int models, pick, listed = 0;
+    if (!a->o->model_named || !a->model[0] || strchr(a->model, '/') || strncmp(a->model, "claude-", 7) == 0) {
+        return;
+    }
+    load_models_in(a, 1, 1);
+    for (int i = 0; i < a->nmodels; i++) {
+        listed |= strcmp(a->mp_models[i], a->model) == 0;
+    }
+    if (listed) {
+        return;
+    }
+    {
+        char word[sizeof a->model];
+        (void)snprintf(word, sizeof word, "%s", a->model);
+        pick = model_match(a, word, &models);
+        if (pick >= 0 && has_text(a->mp_models[pick], word)) {
+            a->told_model = 1; /* main's note was about the word, not the model it matched */
+            use_model(a, pick, USE_LAUNCH);
+            a->mp_filter[0] = '\0';
+            return;
+        }
+        notice(a, YELLOW, models ? "--model %s matches several models: pick one. Without one, %s is not a model and the first message will fail (/model chooses)"
+                                 : "--model %s matches no model: the first message will fail unless you choose one (/model)", word, word);
+        open_picker_filtered(a);
+    }
 }
 
 /* ---- /model's "Add an endpoint": a name, a URL and an optional key ---------------
@@ -7782,15 +7891,20 @@ static void overlay_key(app *a, const tui_key *k) {
         ov_free(a);
         break;
     case TUI_KEY_BACKSPACE:
+    case TUI_KEY_KILL_START:
+    case TUI_KEY_DELETE_WORD:
         if (ov_filterable(a)) {
-            while (len > 0 && ((unsigned char)a->ov_filter[len - 1] & 0xC0) == 0x80) {
-                len--;
-            }
-            if (len > 0) {
-                a->ov_filter[len - 1] = '\0';
-            }
+            (void)tui_filter_edit(a->ov_filter, sizeof a->ov_filter, k); /* the keys every filter shares */
             ov_refilter(a);
         }
+        break;
+    case TUI_KEY_HOME:
+    case TUI_KEY_CTRL_HOME:
+        a->ov_sel = 0;
+        break;
+    case TUI_KEY_END:
+    case TUI_KEY_CTRL_END:
+        a->ov_sel = a->ov_m ? (int)a->ov_m - 1 : 0;
         break;
     case TUI_KEY_CHAR:
         if (a->ov == OV_REMOTE) {
@@ -7873,7 +7987,7 @@ static void cycle_model(app *a, int dir) {
     if (n < 2) {
         notice(a, DIM, pl.n ? "only one model in the scope (/scoped-models changes it)" : "only one model available");
     } else {
-        use_model(a, list[at < 0 ? (dir < 0 ? n - 1 : 0) : (at + (dir < 0 ? n - 1 : 1)) % n], 0);
+        use_model(a, list[at < 0 ? (dir < 0 ? n - 1 : 0) : (at + (dir < 0 ? n - 1 : 1)) % n], dir < 0 ? USE_CYCLE_BACK : USE_CYCLE);
     }
     free(list);
     patterns_free(&pl);
@@ -11679,18 +11793,9 @@ static int hs_key(app *a, const tui_key *k) {
         hs_find(a, a->hs.at);
         return 1;
     case TUI_KEY_BACKSPACE:
-        while (n > 0 && ((unsigned char)a->hs.q[n - 1] & 0xC0) == 0x80) {
-            n--;
-        }
-        if (n > 0) {
-            n--;
-        }
-        a->hs.q[n] = '\0';
-        hs_find(a, -1);
-        return 1;
     case TUI_KEY_KILL_START:
     case TUI_KEY_DELETE_WORD:
-        a->hs.q[0] = '\0';
+        (void)tui_filter_edit(a->hs.q, sizeof a->hs.q, k); /* the keys every filter shares */
         hs_find(a, -1);
         return 1;
     case TUI_KEY_ACTION:
@@ -11745,7 +11850,6 @@ static void search_type(app *a, const char *t, size_t len) {
  * the key as decoded, before the keybindings turn it into what the editor wants (Enter, Escape). 1 when used. */
 static int search_key(app *a, tui_key *k) {
     char q[512];
-    size_t n;
     if (k->kind == TUI_KEY_MOUSE) {
         return 0;
     }
@@ -11766,7 +11870,6 @@ static int search_key(app *a, tui_key *k) {
         return 1;
     }
     (void)snprintf(q, sizeof q, "%s", tui_render_search_query(a->r));
-    n = strlen(q);
     switch (k->kind) {
     case TUI_KEY_CHAR:
         search_type(a, k->text, strlen(k->text));
@@ -11775,23 +11878,9 @@ static int search_key(app *a, tui_key *k) {
         search_type(a, k->paste, k->paste_len);
         return 1;
     case TUI_KEY_BACKSPACE:
-        while (n > 0 && ((unsigned char)q[n - 1] & 0xC0) == 0x80) {
-            n--;
-        }
-        q[n > 0 ? n - 1 : 0] = '\0';
-        tui_render_search_set(a->r, q);
-        return 1;
     case TUI_KEY_KILL_START:
-        tui_render_search_set(a->r, "");
-        return 1;
     case TUI_KEY_DELETE_WORD:
-        while (n > 0 && q[n - 1] == ' ') {
-            n--;
-        }
-        while (n > 0 && q[n - 1] != ' ') {
-            n--;
-        }
-        q[n] = '\0';
+        (void)tui_filter_edit(q, sizeof q, k); /* the keys every filter shares */
         tui_render_search_set(a->r, q);
         return 1;
     default:
@@ -12186,7 +12275,7 @@ static void startup_header(app *a) {
     char *ctx = cl_ask("get_context_files", "", NULL, 0);
     size_t n = 0, cap;
     notice(a, BOLD, "pic %s", a->model);
-    if (a->o->model_note && !(a->o->resume && !a->o->model_named)) { /* resume says why, from the conversation */
+    if (a->o->model_note && !a->told_model && !(a->o->resume && !a->o->model_named)) { /* resume says why, from the conversation */
         a->told_model = 1;
         notice(a, strncmp(a->o->model_note, "No key", 6) == 0 ? YELLOW : DIM, "%s", a->o->model_note);
     }
@@ -12479,6 +12568,7 @@ int pic_tui_main(const pic_tui_options *o) {
         free(mode);
     }
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
+    launch_model(&a);
     startup_header(&a);
     warn_flush(&a);
     char *told = full && mouse_left ? cl_setting("mouseNoticeShown") : NULL;

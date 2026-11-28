@@ -1950,9 +1950,15 @@ typedef struct {
 typedef struct {
     long long steps, most, deadline, inner;
     int spent;
+    atomic_int *fate; /* the job's: once its work committed, no deadline cuts what follows short */
 } rmt_budget;
 
 enum { RMT_JOB_QUEUED, RMT_JOB_RUNNING, RMT_JOB_FINISHED };
+
+/* A command's journal work and the loop's busy answer exclude each other, so busy is never said of
+ * a command that took effect: the first commit claims the job (COMMITTED), and the loop answers
+ * busy only if it claims it first (ABANDONED), after which the job's commits roll back. */
+enum { RMT_FATE_OPEN, RMT_FATE_COMMITTED, RMT_FATE_ABANDONED };
 
 struct rmt_job {
     rmt_job *next; /* in the pool's queue, then its finished list (the pool's lock) */
@@ -1979,6 +1985,7 @@ struct rmt_job {
     atomic_int state;
     atomic_llong started_ms;
     int answered;    /* the loop answered busy for it: what it finds is not sent */
+    atomic_int fate; /* RMT_FATE_*: whether its journal work committed, or the loop gave up on it first */
     int slow_said, overran;
     long long steps;
     rmt_lines out;   /* for the device */
@@ -2131,6 +2138,18 @@ static char *rmt_device_names(rmt_state *st) {
 static pthread_mutex_t rmt_user_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local rmt_budget *rmt_budget_now; /* the running job's, on a worker */
 
+/* Before work that does not go through the journal's connection (the user database, the process's
+ * own state): claim the job as committed. 0: go ahead; -1: the loop answered busy already, so do
+ * nothing. Outside a keyed job it always goes ahead. */
+static int rmt_job_claim(void) {
+    int open = RMT_FATE_OPEN;
+    atomic_int *fate = rmt_budget_now ? rmt_budget_now->fate : NULL;
+    return !fate || atomic_compare_exchange_strong(fate, &open, RMT_FATE_COMMITTED) ||
+                   open == RMT_FATE_COMMITTED
+               ? 0
+               : -1;
+}
+
 static void rmt_lines_add(rmt_lines *l, char *s) { /* takes S */
     if (!s) {
         return;
@@ -2196,6 +2215,10 @@ static int rmt_budget_spent(void *arg) {
     rmt_budget *b = arg;
     long long now;
     b->steps += 100;
+    if (b->fate && atomic_load(b->fate) == RMT_FATE_COMMITTED) {
+        /* it took effect: no deadline cuts reading its answer short, but the step cap still bounds it */
+        return b->most && b->steps > b->most;
+    }
     now = rmt_mono_ms();
     if ((b->most && b->steps > b->most) || (b->deadline && now > b->deadline)) {
         b->spent = 1;
@@ -2246,11 +2269,16 @@ static int rmt_follow_keep(rmt_journal *j, pic_follow *f) {
 
 #ifdef PIC_FAULTS
 /* The tests' seams on a worker: PIC_TEST_RC_JOB_MS="TEXT:MS" sleeps MS in every job whose name has
- * TEXT (a slow disk); PIC_TEST_RC_SLOW_PHASE, as the loop's phases, once. */
-static void rmt_job_seams(const rmt_job *jb) {
+ * TEXT (a slow disk); PIC_TEST_RC_SLOW_PHASE, as the loop's phases, once. AFTER: the job's work is
+ * done, and PIC_TEST_RC_JOB_AFTER_MS sleeps instead (a worker held up after its commit). */
+static void rmt_job_seams(const rmt_job *jb, int after) {
     static atomic_int slept;
     const char *names[2] = {"PIC_TEST_RC_JOB_MS", "PIC_TEST_RC_SLOW_PHASE"};
-    for (int k = 0; k < 2; k++) {
+    if (after) {
+        names[0] = "PIC_TEST_RC_JOB_AFTER_MS";
+        names[1] = NULL;
+    }
+    for (int k = 0; k < 2 && names[k]; k++) {
         const char *v = getenv(names[k]), *colon = v ? strrchr(v, ':') : NULL;
         char want[128];
         if (!colon || (k == 1 && atomic_load(&slept))) {
@@ -2280,31 +2308,46 @@ static void rmt_job_trace(const char *what, const rmt_job *jb) {
 #define rmt_job_trace(what, jb) ((void)0)
 #endif
 
+/* The journal connection's commit hook while JB runs: nonzero turns the commit into a rollback. */
+static int rmt_job_commit(void *arg) {
+    rmt_job *jb = arg;
+    int open = RMT_FATE_OPEN;
+    return !atomic_compare_exchange_strong(&jb->fate, &open, RMT_FATE_COMMITTED) && open == RMT_FATE_ABANDONED;
+}
+
 /* JB's work, on a worker (or on the loop before the workers start), within its budget. */
 static void rmt_job_run(rmt_job *jb) {
     rmt_budget b;
     memset(&b, 0, sizeof b);
+    b.fate = jb->key[0] ? &jb->fate : NULL;
     if (jb->budget_ms > 0) {
         b.deadline = rmt_mono_ms() + jb->budget_ms;
         b.most = RMT_MESSAGE_STEPS;
     }
 #ifdef PIC_FAULTS
-    rmt_job_seams(jb);
+    rmt_job_seams(jb, 0);
 #endif
     if (jb->j && jb->j->sopen) {
         sqlite3_progress_handler(jb->j->s.db, 100, rmt_budget_spent, &b);
+        if (jb->key[0]) {
+            (void)sqlite3_commit_hook(jb->j->s.db, rmt_job_commit, jb);
+        }
     }
     if (jb->user) {
         (void)pthread_mutex_lock(&rmt_user_mu);
     }
     rmt_budget_now = &b;
     jb->run(jb);
+#ifdef PIC_FAULTS
+    rmt_job_seams(jb, 1);
+#endif
     rmt_budget_now = NULL;
     if (jb->user) {
         (void)pthread_mutex_unlock(&rmt_user_mu);
     }
     if (jb->j && jb->j->sopen) {
         sqlite3_progress_handler(jb->j->s.db, 0, NULL, NULL);
+        (void)sqlite3_commit_hook(jb->j->s.db, NULL, NULL);
     }
     jb->overran = b.spent;
     jb->steps = b.steps;
@@ -2479,14 +2522,15 @@ static rmt_dev *rmt_job_dev(rmt_state *st, const rmt_job *jb) {
     return d->alive && memcmp(d->d.id, jb->dev, 16) == 0 ? d : NULL;
 }
 
-/* JB's lines to its device: busy instead when a command's statements ran out of time; none when
- * the loop answered busy already. */
+/* JB's lines to its device: busy instead when a command's statements ran out of time, or the loop
+ * gave up on it, before anything committed; none when the loop answered busy already. */
 static void rmt_job_reply(rmt_state *st, rmt_job *jb) {
     rmt_dev *d = rmt_job_dev(st, jb);
+    int fate = atomic_load(&jb->fate);
     if (!d || jb->answered) {
         return;
     }
-    if (jb->overran && jb->key[0]) {
+    if (jb->key[0] && (fate == RMT_FATE_ABANDONED || (jb->overran && fate != RMT_FATE_COMMITTED))) {
         rmt_error(st, d, jb->key, "busy", RMT_BUSY_TEXT);
         for (int k = 0; k < jb->nalias; k++) {
             rmt_error(st, d, jb->alias[k], "busy", RMT_BUSY_TEXT);
@@ -2671,7 +2715,10 @@ static void rmt_jobs_watch(rmt_state *st) {
             }
         } else if (state == RMT_JOB_RUNNING) {
             long long ran = now - atomic_load(&jb->started_ms);
-            if (jb->key[0] && !jb->answered && jb->budget_ms > 0 && ran > jb->budget_ms + RMT_JOB_GRACE_MS) {
+            int open = RMT_FATE_OPEN;
+            if (jb->key[0] && !jb->answered && jb->budget_ms > 0 && ran > jb->budget_ms + RMT_JOB_GRACE_MS &&
+                (atomic_load(&jb->fate) == RMT_FATE_ABANDONED ||
+                 atomic_compare_exchange_strong(&jb->fate, &open, RMT_FATE_ABANDONED))) { /* committed: its own answer comes */
                 rmt_dev *d = rmt_job_dev(st, jb);
                 if (d) {
                     rmt_error(st, d, jb->key, "busy", RMT_BUSY_TEXT);
@@ -4936,7 +4983,10 @@ static void rmt_set(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
             (void)snprintf(err, sizeof err, "%.64s has no key named \"%.40s\"", provider, label);
             line = rmt_pi_response(e->payload, t, 0, NULL, err);
         } else if (rmt_q_bool("SELECT json_extract(?1, '$.persist')", e->payload) && c->o->ask) {
-            line = c->o->ask(j->workspace, model, e->payload);
+            /* the saved key is written to the user database, which the journal's commit hook does not
+             * see: claim the job first, so a phone told busy finds nothing saved */
+            line = rmt_job_claim() == 0 ? c->o->ask(j->workspace, model, e->payload)
+                                        : rmt_pi_response(e->payload, t, 0, NULL, RMT_BUSY_TEXT);
         } else {
             char data[200];
             if (strncmp(model, provider, strlen(provider)) == 0 && model[strlen(provider)] == '/') {
@@ -5125,6 +5175,131 @@ static void rmt_archive(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     free(data);
 }
 
+/* fork_session (pic's own) {at}: a new conversation that goes on from entry AT of this one (absent:
+ * its end, the last point of a request no longer running), the phone's, with this one's permission
+ * mode; data {session: W/C, at}. The fork and its key are one commit, so busy means nothing was made,
+ * and a resend of the key (pic_fork_key, a table of its own) names the same conversation. */
+#define RMT_FORK_KEY_SQL                                                                                              \
+    "CREATE TABLE IF NOT EXISTS pic_fork_key(key TEXT PRIMARY KEY, session_id TEXT NOT NULL, asked INTEGER NOT NULL," \
+    " fork_id TEXT NOT NULL, at INTEGER NOT NULL, created_ms INTEGER NOT NULL)"
+static void rmt_fork(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
+    pic_store *s = &j->s;
+    rmt_env *e = &c->e;
+    char *asked = rmt_q("SELECT CASE WHEN json_type(?1, '$.at') IS NULL OR json_type(?1, '$.at') = 'null' THEN 0"
+                        " WHEN json_type(?1, '$.at') = 'integer' AND json_extract(?1, '$.at') > 0 THEN json_extract(?1, '$.at') END",
+                        1, e->payload);
+    sqlite3_int64 want = asked ? strtoll(asked, NULL, 10) : -1, at = 0;
+    sqlite3_stmt *q = NULL;
+    char id[64] = "", why[160] = "", *data = NULL, *line, seq[32];
+    int found = 0, other = 0, rc;
+    free(asked);
+    if (want < 0) {
+        rmt_out_error(jb, e->key, "bad_command", "fork_session's at is an entry's seq");
+        return;
+    }
+    (void)snprintf(c->row, sizeof c->row, "rc:%s:%s", jb->idb, e->key);
+    if (pic_begin(s) != 0 || pic_exec(s, RMT_FORK_KEY_SQL) != 0 ||
+        sqlite3_prepare_v2(s->db, "SELECT session_id, asked, fork_id, at FROM pic_fork_key WHERE key = ?1", -1, &q, NULL) != SQLITE_OK) {
+        goto fail;
+    }
+    sqlite3_bind_text(q, 1, c->row, -1, SQLITE_STATIC);
+    rc = sqlite3_step(q);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) { /* not "not found": a fork made under the key may be there */
+        goto fail;
+    }
+    if (rc == SQLITE_ROW) {
+        found = 1;
+        other = strcmp((const char *)sqlite3_column_text(q, 0), c->conv) != 0 || sqlite3_column_int64(q, 1) != want;
+        (void)snprintf(id, sizeof id, "%s", (const char *)sqlite3_column_text(q, 2));
+        at = sqlite3_column_int64(q, 3);
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (other) {
+        pic_rollback(s);
+        rmt_out_error(jb, e->key, "refused", "that key was used to fork another point or conversation");
+        return;
+    }
+    if (!found) {
+        if (pic_fork_point(s, c->conv, want, &at) != 0) {
+            goto fail;
+        }
+        if (!at && want) {
+            sqlite3_int64 running = 0;
+            if (sqlite3_prepare_v2(s->db,
+                                   "SELECT EXISTS (SELECT 1 FROM pic_entry x JOIN pic_submission u ON u.id = x.submission_id"
+                                   " WHERE x.seq = ?1 AND u.session_id = ?2 AND u.status = 'admitted')",
+                                   -1, &q, NULL) != SQLITE_OK) {
+                goto fail;
+            }
+            sqlite3_bind_int64(q, 1, want);
+            sqlite3_bind_text(q, 2, c->conv, -1, SQLITE_STATIC);
+            running = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0);
+            sqlite3_finalize(q);
+            q = NULL;
+            (void)snprintf(why, sizeof why,
+                           running ? "entry %lld is in the request still running: fork from an earlier entry, or once it ends"
+                                   : "entry %lld is not a point to fork from: it must be on this conversation and end a turn",
+                           (long long)want);
+        } else if (!at) {
+            (void)snprintf(why, sizeof why, "There is nothing to fork yet.");
+        }
+        if (why[0]) {
+            pic_rollback(s);
+            line = rmt_pi_response(e->payload, e->ptype, 0, NULL, why);
+            rmt_out_response(jb, e->key, line);
+            free(line);
+            return;
+        }
+        if (pic_fork(s, c->conv, at, id, sizeof id) != 0 ||
+            sqlite3_prepare_v2(s->db,
+                               "INSERT OR REPLACE INTO pic_session_origin(session_id, origin, parent) VALUES(?1, 'phone', NULL)", -1,
+                               &q, NULL) != SQLITE_OK) {
+            goto fail;
+        }
+        sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) != SQLITE_DONE) {
+            goto fail;
+        }
+        sqlite3_finalize(q);
+        q = NULL;
+        if (sqlite3_prepare_v2(s->db, "INSERT INTO pic_fork_key(key, session_id, asked, fork_id, at, created_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                               -1, &q, NULL) != SQLITE_OK) {
+            goto fail;
+        }
+        sqlite3_bind_text(q, 1, c->row, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, c->conv, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 3, want);
+        sqlite3_bind_text(q, 4, id, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 5, at);
+        sqlite3_bind_int64(q, 6, pic_wake_now_ms());
+        if (sqlite3_step(q) != SQLITE_DONE) {
+            goto fail;
+        }
+        sqlite3_finalize(q);
+        q = NULL;
+    }
+    if (pic_commit(s) != 0) {
+        goto fail;
+    }
+    (void)snprintf(seq, sizeof seq, "%lld", (long long)at);
+    data = rmt_q("SELECT json_object('session', ?1 || '/' || ?2, 'at', CAST(?3 AS INTEGER))", 3, j->path, id, seq);
+    line = data ? rmt_pi_response_keep(e->payload, e->ptype, data) : rmt_pi_response(e->payload, e->ptype, 0, NULL, "out of memory");
+    rmt_out_response(jb, e->key, line);
+    free(line);
+    free(data);
+    return;
+fail:
+    sqlite3_finalize(q);
+    {
+        int busy = rmt_busy(s);
+        char err[PIC_ERR_CAP];
+        (void)snprintf(err, sizeof err, "%s", s->err[0] ? s->err : sqlite3_errmsg(s->db));
+        pic_rollback(s);
+        rmt_out_error(jb, e->key, busy ? "busy" : "failed", busy ? RMT_BUSY_TEXT : err);
+    }
+}
+
 /* The command answer {id, value}, sent under the key ask-ID: the ask of the conversation answered,
  * first writer wins. data {result: answered, already_answered or expired, id, value, by} with the
  * answer that stands. A repeat of the key (or of the device's own answer) gets the same result:
@@ -5284,6 +5459,8 @@ static void rmt_cmd_run(rmt_job *jb) {
         rmt_answer(jb, j, c);
     } else if (strcmp(t, "set_permission_mode") == 0) {
         rmt_perm(jb, j, c);
+    } else if (strcmp(t, "fork_session") == 0) {
+        rmt_fork(jb, j, c);
     } else if (rmt_asked(t)) {
         rmt_ask(jb, j, c); /* get_credentials and the rest: names, kinds, states and numbers, never a key */
     } else {
@@ -5545,12 +5722,14 @@ static void rmt_compact_start(rmt_state *st, rmt_dev *d, int jx, rmt_cmdjob *c) 
 }
 
 /* A command's job applied on the loop: an inbox row kept for polling, a choice changed, a child
- * started; then its lines. Nothing is applied from a job whose statements ran out of time: what it
- * read may be cut short, and the phone, told busy, asks again. */
+ * started; then its lines. Nothing is applied from a job whose statements ran out of time before it
+ * committed: what it read may be cut short, and the phone, told busy, asks again. */
 static void rmt_cmd_done(rmt_state *st, rmt_job *jb) {
     rmt_cmdjob *c = jb->ctx;
     rmt_dev *d = rmt_job_dev(st, jb);
-    if (d && !jb->overran && !jb->answered) { /* told busy: the phone asks again, and its repeat applies them */
+    int fate = atomic_load(&jb->fate);
+    /* not when the phone is told busy: it asks again, and its repeat applies them */
+    if (d && !jb->answered && fate != RMT_FATE_ABANDONED && (!jb->overran || fate == RMT_FATE_COMMITTED)) {
         if (c->keep && rmt_cmd_find(d, jb->key) < 0) {
             (void)rmt_cmd_add(d, CMD_INBOX, jb->jx, jb->key, c->row, c->keep);
         }
@@ -5726,7 +5905,7 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
               strcmp(t, "unarchive_session") == 0 || strcmp(t, "purge_session") == 0 || strcmp(t, "get_wakes") == 0 ||
               strcmp(t, "pause_wake") == 0 || strcmp(t, "resume_wake") == 0 || strcmp(t, "stop_wake") == 0 ||
               strcmp(t, "pause_wakes") == 0 || strcmp(t, "approve_wake") == 0 || strcmp(t, "decline_wake") == 0 ||
-              strcmp(t, "answer") == 0 || strcmp(t, "set_permission_mode") == 0)) {
+              strcmp(t, "answer") == 0 || strcmp(t, "set_permission_mode") == 0 || strcmp(t, "fork_session") == 0)) {
             rmt_error(st, d, e->key, "not_available", "this command is not carried by remote control yet");
             return;
         }

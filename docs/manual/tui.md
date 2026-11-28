@@ -37,6 +37,14 @@ inline in the scrollback instead. The `fullscreen*` settings choose what fullscr
 exit, the scrollbar, copy on select and the mouse wheel's step; see
 [settings](../reference/settings.md). With `TERM=dumb` pic always draws inline.
 
+## Filters and pickers
+
+Every picker, the settings panel and the search boxes filter alike: the same fuzzy matcher
+(`sn5` finds `claude-sonnet-5`; words in any order), and the same editing keys. Backspace takes a
+character, Ctrl+W a word and Ctrl+U the whole filter; Home and End jump to the first and last row.
+Esc closes a picker; the settings panel clears its filter first. A hint longer than the window wraps
+rather than being cut.
+
 ## The mouse
 
 In fullscreen pic takes the mouse: the wheel scrolls the transcript, a drag selects and copies, and
