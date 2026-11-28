@@ -610,6 +610,30 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
 }
 
 
+int pic_fork_point(pic_store *s, const char *session, sqlite3_int64 at, sqlite3_int64 *point) {
+    sqlite3_stmt *q = NULL;
+    *point = 0;
+    if (sqlite3_prepare_v2(
+            s->db,
+            "WITH RECURSIVE p(seq) AS (SELECT head_seq FROM pic_session WHERE id = ?1"
+            " UNION ALL SELECT e.parent_seq FROM pic_entry e JOIN p ON e.seq = p.seq WHERE e.parent_seq IS NOT NULL)"
+            " SELECT coalesce(max(x.seq), 0) FROM pic_entry x JOIN p ON p.seq = x.seq"
+            " WHERE (?2 = 0 OR x.seq = ?2) AND " ENDS_TURN_SQL("x")
+            " AND coalesce((SELECT status FROM pic_submission WHERE id = x.submission_id), '') != 'admitted'",
+            -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 2, at);
+    if (sqlite3_step(q) != SQLITE_ROW) {
+        sqlite3_finalize(q);
+        return sql_fail(s);
+    }
+    *point = sqlite3_column_int64(q, 0);
+    sqlite3_finalize(q);
+    return 0;
+}
+
 /* A started replay-unsafe effect may or may not have happened: record that and
  * never run it again. A started replay-safe effect is simply run again. A
  * started generation lost its reply: it failed, and the turn is asked again.

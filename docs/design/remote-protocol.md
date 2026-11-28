@@ -592,9 +592,10 @@ abort, a day for a follow-up.
 | `set_credential` | pic's: the conversation's next requests go with that key of the model's provider, held as `set_model` is; with `persist`, the provider's saved key (`pic auth use`) | amendment, 2026-11-24 |
 | `compact` | `pic compact --now` in a process of its own; refused while a request runs | 2 |
 | `delete_session`, `restore_session` | pic's own, not Pi's: the conversation deleted (hidden from every list) or brought back, as `pic sessions delete` and `restore` do; deleting a running one is refused | amendment, 2026-11-24 |
+| `fork_session` | pic's own, not Pi's: a new conversation from this one's end or an entry, as `pic fork --at` makes it | amendment, 2026-11-28 |
 | `archive_session`, `unarchive_session` | pic's own, not Pi's: the conversation out of the lists until it is unarchived or sent a message, or back, as `pic archive` and `unarchive` do | amendment, 2026-11-26 |
 | `purge_session` | pic's own, not Pi's: a deleted conversation emptied for good now, as `pic sessions empty-trash` does for each | amendment, 2026-11-26 |
-| `clear_queue`, `cycle_model`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox, each added there as grapevine adds commands | later |
+| `clear_queue`, `cycle_model`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox (`fork_session` above forks), each added there as grapevine adds commands | later |
 | `switch_session` | not carried: the envelope's `session` selects the conversation | |
 | `export_html`, `extension_ui_response`, `login`, `logout`, `get_auth_status` | not carried; answered `not_available` | |
 
@@ -1369,6 +1370,33 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     workspace. `features` is unchanged.
   - Tier: client. Clock: none. Record: the folder's new journal, its row in pic's workspace
     registry, the setting `remote.folders`. Default: on.
+- Forking (2026-11-28): pic's own command `fork_session`, to a `W/C`, with payload
+  `{"type":"fork_session"}` or `{"type":"fork_session","at":SEQ}`, makes a new conversation that
+  goes on from this one, as `/fork` and `pic fork --at` do; this one is left as it was.
+  - `at` is an entry's `seq`, as events carry it: the new conversation holds every entry of this
+    one's path up to and including `SEQ`, which must be on that path and end a turn (a reply with
+    no tool call still waiting, a cancelled prompt; not a prompt its reply follows). Absent or
+    `null`, it is the conversation's end: the last such entry of a request that is not running, so
+    while a request runs the fork starts from where the last finished request ended, without the
+    running one.
+  - The answer is a Pi response line whose `data` is `{"session":"W/C2","at":SEQ}`: `C2` the new
+    conversation's id, in the same workspace, and `SEQ` the entry it was forked at (the end's, when
+    `at` was absent). The new conversation is a phone's (`origin` `phone`), has this one's
+    permission mode and no name (its `title` is this one's first prompt until it has one), and
+    the next `sessions` lists it. The fork and its key are one commit before the answer.
+  - Once per key: a resend of the key from the same device returns the same `data`, after a restart
+    of `pic remote` too, and makes nothing more. The same key with another `at` or another
+    conversation is `error` `refused` "that key was used for another command".
+  - Refusals, the response's `success: false` with `error`: `entry SEQ is not a point to fork from:
+    it must be on this conversation and end a turn`; `entry SEQ is in the request still running:
+    fork from an earlier entry, or once it ends`; `There is nothing to fork yet.` (no entry ends a
+    turn: an empty conversation, or one whose first request is running). An `at` that is not a
+    positive integer or `null` is `error` `bad_command`; `busy` as for any command, and then
+    nothing was made. An older pic answers `error` `not_available`, and a page then offers no fork.
+  - A page offers Fork on an entry and in the conversation's menu, opens the new conversation from
+    `data.session` once answered, and keeps the command in its outbox as any other. `features` is
+    unchanged. Tier: client. Clock: none. Record: a `pic_session` row (`forked_from`), its
+    `pic_session_origin` and `pic_permission` rows, and `pic_fork_key`. Default: on.
 
 ### Pairing from a paired phone
 
