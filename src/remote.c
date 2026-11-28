@@ -5119,6 +5119,7 @@ static int rmt_fresh_choice(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
         char err[PIC_ERR_CAP];
         if (strlen(label) >= sizeof c->fk || pic_model_resolve(name, &m, err, sizeof err) != 0 ||
             !pic_cred_has(m.provider, label, m.key_env, m.key_literal)) {
+            /* the provider as sent: NAME joins it to the id, and an id may hold a '/' too */
             char *prov = rmt_q("SELECT json_extract(?1, '$.provider')", 1, e->payload);
             (void)snprintf(msg, sizeof msg, "%.64s has no key named \"%.40s\"", prov ? prov : "", label);
             free(prov);

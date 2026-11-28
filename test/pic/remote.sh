@@ -1252,6 +1252,13 @@ answered k-choice-next-0001
 answered k-choice-clamp-001
 [ "$(ran_on k-choice-clamp-001)" = 'fake/m off fake' ] || fail "choices: a model chosen without a level: $(ran_on k-choice-clamp-001)"
 "$PIC" auth logout fake:second > /dev/null 2>&1 || fail "choices: removing the second key"
+# the conversation's key gone: its next prompt is refused, never sent on another key, nothing admitted
+script "$T/ph1" <<EOS
+cmd k-choice-gone-0001 {"type":"command","session":"$BJ/$NEWC","key":"k-choice-gone-0001","payload":{"type":"prompt","message":"once more"}}
+expect "key":"k-choice-gone-0001","payload":{"type":"response","command":"prompt","success":false,"error":"The key \"second\" this conversation went with is gone from fake: choose another with set_credential."}}
+EOS
+done_ok $PR "a conversation's key gone"
+[ "$(bq "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%:k-choice-gone-0001'")" = 0 ] || fail "choices: a prompt was admitted without its conversation's key"
 "$PIC" auth logout fake > /dev/null 2>&1 || fail "choices: removing fake's own key"
 "$PIC" auth logout anthropic:other > /dev/null 2>&1 || fail "choices: removing anthropic's key"
 printf 'PASS: a phone chooses the model, level and key of a new conversation, which keeps them; models and keys answer for a workspace or folder; a bad choice makes nothing\n'
