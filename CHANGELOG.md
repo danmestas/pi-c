@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- A model name nothing answers to now says which part is wrong: a name with an unknown provider names it, and a bare unknown name says to run `pic models` for the names.
 - `/auth` now lists a saved endpoint's key with the others, and an OpenRouter key with no spending limit of its own shows the account's balance from OpenRouter's credits.
 - A saved endpoint that answers 401 now says whether it has no key saved or the saved one was refused, with the `pic endpoints add NAME URL --key` that fixes it, and `--key` given a value says it takes none.
 - When a stored key is refused, out of credit or limited and the provider's environment variable is also set, the error now says the variable was not the one used and that `pic auth use PROVIDER env` picks it.
