@@ -550,6 +550,44 @@ EOS
     printf 'PASS: a command whose job runs past its budget is answered busy by the loop, once\n'
     kill "$RP"
     gone "$RP"
+
+    # A busy answer is never a lie. A command whose job has committed when it runs past its budget
+    # (PIC_TEST_RC_JOB_AFTER_MS holds the worker after the work) gets its own answer, not busy; one
+    # held before its work is answered busy and commits nothing. An abort while nothing runs: its
+    # row is written refused at once, so it changes nothing else.
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_RC_JOB_AFTER_MS="command abort:3500" "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+send {"type":"command","session":"$SESS","key":"k-late-0000000001","payload":{"type":"abort"}}
+expect "key":"k-late-0000000001"
+EOS
+    done_ok $PR "committed, then late"
+    grep -F 'k-late-0000000001' "$T/ph1.run" | grep -qF 'nothing to abort' ||
+        fail "committed, then late: not its own answer: $(grep -F k-late "$T/ph1.run")"
+    [ "$(q "SELECT count(*) FROM pic_inbox WHERE msg_key LIKE 'rc:%:k-late-0000000001'")" = 1 ] || fail "committed, then late: no row"
+    kill "$RP"
+    gone "$RP"
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_RC_JOB_MS="command abort:3500" PIC_TEST_RC_STALL_MS=1500 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+send {"type":"command","session":"$SESS","key":"k-early-000000001","payload":{"type":"abort"}}
+expect "code":"busy"
+EOS
+    done_ok $PR "late, then committing"
+    await "$RO" "command abort ended after"
+    [ "$(q "SELECT count(*) FROM pic_inbox WHERE msg_key LIKE 'rc:%:k-early-000000001'")" = 0 ] ||
+        fail "late, then committing: answered busy, yet its row was written"
+    printf 'PASS: a command that committed before its job ran late gets its answer; one answered busy commits nothing\n'
+    kill "$RP"
+    gone "$RP"
     remote
 fi
 
