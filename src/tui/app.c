@@ -4481,7 +4481,6 @@ static void picker_choose(app *a, int save) {
 /* Every key and paste while the picker is open, as decoded: none reaches the editor or the running
  * request. Esc and Ctrl+C close it and never interrupt; the wheel and a click work on it alone. */
 static void picker_key(app *a, const tui_key *k) {
-    size_t len = strlen(a->mp_filter);
     a->esc_at = 0;
     a->ctrl_c_armed = 0;
     if (k->kind == TUI_KEY_MOUSE) {
@@ -4541,17 +4540,9 @@ static void picker_key(app *a, const tui_key *k) {
         picker_close(a);
         break;
     case TUI_KEY_BACKSPACE:
-        while (len > 0 && ((unsigned char)a->mp_filter[len - 1] & 0xC0) == 0x80) {
-            len--;
-        }
-        if (len > 0) {
-            a->mp_filter[len - 1] = '\0';
-        }
-        filter_models(a);
-        break;
     case TUI_KEY_KILL_START:
     case TUI_KEY_DELETE_WORD:
-        a->mp_filter[0] = '\0';
+        (void)tui_filter_edit(a->mp_filter, sizeof a->mp_filter, k); /* the keys every filter shares */
         filter_models(a);
         break;
     case TUI_KEY_CHAR:
@@ -7861,15 +7852,20 @@ static void overlay_key(app *a, const tui_key *k) {
         ov_free(a);
         break;
     case TUI_KEY_BACKSPACE:
+    case TUI_KEY_KILL_START:
+    case TUI_KEY_DELETE_WORD:
         if (ov_filterable(a)) {
-            while (len > 0 && ((unsigned char)a->ov_filter[len - 1] & 0xC0) == 0x80) {
-                len--;
-            }
-            if (len > 0) {
-                a->ov_filter[len - 1] = '\0';
-            }
+            (void)tui_filter_edit(a->ov_filter, sizeof a->ov_filter, k); /* the keys every filter shares */
             ov_refilter(a);
         }
+        break;
+    case TUI_KEY_HOME:
+    case TUI_KEY_CTRL_HOME:
+        a->ov_sel = 0;
+        break;
+    case TUI_KEY_END:
+    case TUI_KEY_CTRL_END:
+        a->ov_sel = a->ov_m ? (int)a->ov_m - 1 : 0;
         break;
     case TUI_KEY_CHAR:
         if (a->ov == OV_REMOTE) {
@@ -11682,18 +11678,9 @@ static int hs_key(app *a, const tui_key *k) {
         hs_find(a, a->hs.at);
         return 1;
     case TUI_KEY_BACKSPACE:
-        while (n > 0 && ((unsigned char)a->hs.q[n - 1] & 0xC0) == 0x80) {
-            n--;
-        }
-        if (n > 0) {
-            n--;
-        }
-        a->hs.q[n] = '\0';
-        hs_find(a, -1);
-        return 1;
     case TUI_KEY_KILL_START:
     case TUI_KEY_DELETE_WORD:
-        a->hs.q[0] = '\0';
+        (void)tui_filter_edit(a->hs.q, sizeof a->hs.q, k); /* the keys every filter shares */
         hs_find(a, -1);
         return 1;
     case TUI_KEY_ACTION:
@@ -11748,7 +11735,6 @@ static void search_type(app *a, const char *t, size_t len) {
  * the key as decoded, before the keybindings turn it into what the editor wants (Enter, Escape). 1 when used. */
 static int search_key(app *a, tui_key *k) {
     char q[512];
-    size_t n;
     if (k->kind == TUI_KEY_MOUSE) {
         return 0;
     }
@@ -11769,7 +11755,6 @@ static int search_key(app *a, tui_key *k) {
         return 1;
     }
     (void)snprintf(q, sizeof q, "%s", tui_render_search_query(a->r));
-    n = strlen(q);
     switch (k->kind) {
     case TUI_KEY_CHAR:
         search_type(a, k->text, strlen(k->text));
@@ -11778,23 +11763,9 @@ static int search_key(app *a, tui_key *k) {
         search_type(a, k->paste, k->paste_len);
         return 1;
     case TUI_KEY_BACKSPACE:
-        while (n > 0 && ((unsigned char)q[n - 1] & 0xC0) == 0x80) {
-            n--;
-        }
-        q[n > 0 ? n - 1 : 0] = '\0';
-        tui_render_search_set(a->r, q);
-        return 1;
     case TUI_KEY_KILL_START:
-        tui_render_search_set(a->r, "");
-        return 1;
     case TUI_KEY_DELETE_WORD:
-        while (n > 0 && q[n - 1] == ' ') {
-            n--;
-        }
-        while (n > 0 && q[n - 1] != ' ') {
-            n--;
-        }
-        q[n] = '\0';
+        (void)tui_filter_edit(q, sizeof q, k); /* the keys every filter shares */
         tui_render_search_set(a->r, q);
         return 1;
     default:

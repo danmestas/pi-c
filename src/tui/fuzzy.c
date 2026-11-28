@@ -232,3 +232,36 @@ size_t tui_fuzzy_filter(const char *query, const char *const *texts, size_t n, s
     free(res);
     return nres;
 }
+
+int tui_fuzzy_has(const char *query, const char *text)
+{
+    size_t order;
+    return tui_fuzzy_filter(query, &text, 1, &order) == 1;
+}
+
+int tui_filter_edit(char *buf, size_t cap, const tui_key *k)
+{
+    size_t len = strlen(buf);
+    (void)cap;
+    switch (k->kind) {
+    case TUI_KEY_BACKSPACE:
+        while (len > 0 && ((unsigned char)buf[len - 1] & 0xC0) == 0x80)
+            len--;
+        if (len > 0)
+            len--;
+        break;
+    case TUI_KEY_DELETE_WORD:
+        while (len > 0 && fz_is_ws(buf[len - 1]))
+            len--;
+        while (len > 0 && !fz_is_ws(buf[len - 1]))
+            len--;
+        break;
+    case TUI_KEY_KILL_START:
+        len = 0;
+        break;
+    default:
+        return 0;
+    }
+    buf[len] = '\0';
+    return 1;
+}

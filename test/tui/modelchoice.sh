@@ -352,3 +352,29 @@ expect model good/tide-10
 send \x04\x04
 EOF2
 printf 'PASS: an ambiguous word picks the newest version with a key first\n'
+
+# The filter keys are the same in every picker: Ctrl+W takes a word, Ctrl+U everything, Home and End
+# move to the ends of the list.
+PIC_MODELS_FILE="$T/models2.json" GOOD_API_KEY=pic-tui-good drive keys --model good/base <<'EOF2'
+expect pic good/base
+send /model\r
+expect type to search all
+send tide qqqj
+expect No model matches
+send \x17
+expect good/tide-9
+send \x15
+send tide
+send \e[F
+expect fake/tide-11
+send \e
+send /scoped-models\r
+expect Scoped models
+send tide qqqj
+send \x17
+expect tide-9  [good]
+send \e
+wait 200
+send \x04\x04
+EOF2
+printf 'PASS: the model picker and the other pickers share their filter keys\n'
