@@ -1,6 +1,6 @@
 #!/bin/sh
 # The model last chosen in the terminal interface is the one the next conversation starts on:
-# a picker pick, /model NAME and Ctrl+P save it (and the first screen says "your last choice");
+# a picker pick and /model NAME save it (Ctrl+P only cycles: it saves nothing) (and the first screen says "your last choice");
 # --model and the setting rememberModel=false save nothing; ask and -p start on it too.
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
@@ -71,7 +71,7 @@ EOF2
 [ "$(saved)" = fake/m ] || fail "--model saved: $(saved)"
 printf 'PASS: --model saves nothing\n'
 
-# /model NAME and Ctrl+P save too; the confirmation is said once, not on every step.
+# /model NAME saves, Ctrl+P does not; the confirmation is said once, not on every step.
 drive slash <<'EOF2'
 expect pic fake/m
 send /model good/n\r
@@ -84,14 +84,15 @@ send \x04\x04
 EOF2
 n=$(grep -c 'new conversations start on it' "$T/slash.tx" || :)
 [ "$n" -le 2 ] || fail "confirmation repeated ($n)"
-now=$(saved)
-[ "$now" != fake/m ] || fail "slash/Ctrl+P: not saved"
+[ "$(saved)" = good/n ] || fail "/model NAME: not saved: $(saved)"
+grep -qF 'this conversation only; Ctrl+N goes back to good/n' "$T/slash.tx" || fail "Ctrl+P: no notice: $(screen "$T/slash.tx")"
+[ "$(saved)" = good/n ] || fail "Ctrl+P saved: $(saved)"
 drive cycled <<'EOF2'
+expect pic good/n
 expect (your last choice;
 send \x04\x04
 EOF2
-grep -q "pic $now" "$T/cycled.tx" || fail "cycled: did not start on $now: $(screen "$T/cycled.tx")"
-printf 'PASS: /model NAME and Ctrl+P save the model\n'
+printf 'PASS: /model NAME saves the model; Ctrl+P does not\n'
 
 # Ctrl+S in the picker is the same as Enter, and says it is already saved.
 drive ctrls --model good/m <<'EOF2'

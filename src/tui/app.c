@@ -4104,7 +4104,12 @@ static int remember_model(void) {
 
 /* Switches the conversation to model I. With rememberModel on the pick is also saved, so the next
  * conversation starts on it (`pic models --last`); EXPLICIT is Ctrl+S, which with it off saves the
- * default, as it always did. A reply running now keeps its model: the change is from the next request. */
+ * default, as it always did; CYCLE is Ctrl+P / Ctrl+N (CYCLE_BACK the latter), which never saves: a stray key must not
+ * change every later conversation. A reply running now keeps its model: the change is from the next request. */
+#define USE_PICK 0
+#define USE_SAVE 1
+#define USE_CYCLE 2
+#define USE_CYCLE_BACK 3
 static void use_model(app *a, int i, int explicit_save) {
     char before[16], was[sizeof a->model];
     int offered = 0, remember = remember_model();
@@ -4113,7 +4118,9 @@ static void use_model(app *a, int i, int explicit_save) {
     (void)snprintf(was, sizeof was, "%s", a->model);
     (void)snprintf(a->model, sizeof a->model, "%s", a->mp_models[i]);
     a->window = a->mp_window[i];
-    if (remember || explicit_save) {
+    if (explicit_save >= USE_CYCLE) {
+        notice(a, DIM, "model %s, this conversation only; %s goes back to %s", a->model, explicit_save == USE_CYCLE ? "Ctrl+N" : "Ctrl+P", was);
+    } else if (remember || explicit_save) {
         const char *args[] = {"models", remember ? "--last" : "--default", a->model, NULL};
         char *out = NULL;
         if (run_sync(a, args, &out) == 0) {
@@ -7858,7 +7865,7 @@ static void cycle_model(app *a, int dir) {
     if (n < 2) {
         notice(a, DIM, pl.n ? "only one model in the scope (/scoped-models changes it)" : "only one model available");
     } else {
-        use_model(a, list[at < 0 ? (dir < 0 ? n - 1 : 0) : (at + (dir < 0 ? n - 1 : 1)) % n], 0);
+        use_model(a, list[at < 0 ? (dir < 0 ? n - 1 : 0) : (at + (dir < 0 ? n - 1 : 1)) % n], dir < 0 ? USE_CYCLE_BACK : USE_CYCLE);
     }
     free(list);
     patterns_free(&pl);
