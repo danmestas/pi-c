@@ -110,6 +110,13 @@ first entry, `message_start` and `message_end` for user entries, `message_end` f
 `agent_end` once the request is not admitted. Entry events carry `seq`. Not rebuilt: turn events,
 queue updates, usage, compactions, hook and instruction entries, images.
 
+A conversation's entries are its path, as `pic log` walks it (`PIC_PATH_SEQS_SQL`): a fork's shared
+entries, from its fork point (its first own entry's parent, or its head while it has none) back
+along the parents, then the entries of its own requests. The follow, its first mark, earlier pages
+and `pic remote`'s `fetch`, `earlier` and images all read it, so a fork follows from what it
+shares. The walk stops at the first entry at or below the pass's start, so a pass reads only what
+is new.
+
 `--from end` inside a request whose lease is held starts with that request's `agent_start` and a
 `tool_execution_start` for each call out of `intent` with no result entry yet.
 

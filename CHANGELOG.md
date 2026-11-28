@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- A forked conversation now shows what it shares with the one it came from on a paired phone and in `pic attach`, instead of opening empty.
 - Keys are easier to get right: a pasted key is trimmed and checked with its provider as it is saved (a refusal says how to forget it), a pasted web address or file path is not taken for a key (`--force` saves it anyway), a message that is just a key waits for a second Enter, `/auth` lists a saved endpoint's key and an OpenRouter account's balance, a refused key's error says once what was refused and names the provider's other stored keys, a saved endpoint's 401 says how to add a key, and an unknown `--model haiku` lists the nearest real ids.
 - Pickers and filters behave alike: the settings panel filters with the same fuzzy matcher as the model picker, Backspace, Ctrl+W (a word) and Ctrl+U work the same in every filter, Home and End work in every list, and a hint too long for the window wraps instead of being cut.
 - When a word matches several models in the picker, the newest version of a name comes first (`claude-sonnet-5` ahead of `claude-sonnet-4-5`; a size such as `70b` is not a version), after the match quality and the models with a key, so Enter no longer lands on the oldest.

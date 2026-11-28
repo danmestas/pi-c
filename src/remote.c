@@ -3870,10 +3870,11 @@ static long long rmt_earlier(pic_store *s, const char *conv, long long from) {
     sqlite3_stmt *q = NULL;
     long long at = -1;
     if (sqlite3_prepare_v2(s->db,
-                           "WITH f(v) AS (SELECT CASE WHEN ?2 >= 0 THEN ?2 ELSE coalesce((SELECT min(e.seq) - 1 FROM pic_entry e"
-                           " WHERE e.submission_id = (SELECT max(id) FROM pic_submission WHERE session_id = ?1)), 0) END),"
-                           " r(id) AS (SELECT u.id FROM pic_submission u, f WHERE u.session_id = ?1 AND EXISTS (SELECT 1 FROM"
-                           " pic_entry x WHERE x.submission_id = u.id AND x.seq <= f.v) ORDER BY u.id DESC LIMIT ?3)"
+                           /* the requests along its path, a fork's shared ones too */
+                           "WITH r(id) AS (SELECT DISTINCT e.submission_id FROM pic_entry e WHERE e.seq IN "
+                           PIC_PATH_SEQS_SQL("?1", "-1", "(SELECT CASE WHEN ?2 >= 0 THEN ?2 ELSE coalesce((SELECT min(z.seq) - 1"
+                                             " FROM pic_entry z WHERE z.submission_id = " PIC_LATEST_REQUEST_SQL("?1") "), 0) END) + 1")
+                           " ORDER BY e.submission_id DESC LIMIT ?3)"
                            " SELECT max(0, (SELECT min(seq) FROM pic_entry WHERE submission_id = (SELECT min(id) FROM r)) - 1)",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
@@ -3906,8 +3907,8 @@ static void rmt_image(rmt_job *jb, rmt_journal *j, const rmt_env *e, const char 
                                "SELECT i.mime, i.data IS NULL, (i.sz + 2) / 3 * 4 + 512 > ?4, CASE WHEN i.data IS NOT NULL AND"
                                " (i.sz + 2) / 3 * 4 + 512 <= ?4 THEN pic_base64(sqlar_uncompress(i.data, i.sz)) END"
                                " FROM pic_attachment a JOIN pic_image i ON i.hash = a.image JOIN pic_entry x ON x.seq = a.entry_seq"
-                               " JOIN pic_submission u ON u.id = x.submission_id"
-                               " WHERE a.entry_seq = ?1 AND a.ordinal = ?2 AND u.session_id = ?3 AND x.kind = 'user'",
+                               " WHERE a.entry_seq = ?1 AND a.ordinal = ?2 AND x.kind = 'user' AND x.seq IN "
+                               PIC_PATH_SEQS_SQL("?3", "?1 - 1", "?1 + 1"),
                                -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(q, 1, e->seq);
             sqlite3_bind_int64(q, 2, atoll(index));
@@ -6814,8 +6815,8 @@ static void rmt_fetchjob_run(rmt_job *jb) {
                             * message goes twice, as message_start and message_end), one at least */
                            "SELECT coalesce(min(CASE WHEN n = 1 OR total <= ?4 THEN seq END), ?2) - 1 FROM (SELECT seq,"
                            " row_number() OVER w AS n, sum(bytes) OVER w AS total FROM (SELECT e.seq, 512 + min(length(e.body),"
-                           " 262144) * iif(e.kind = 'user', 2, 1) AS bytes FROM pic_submission u JOIN pic_entry e ON"
-                           " e.submission_id = u.id WHERE u.session_id = ?1 AND e.seq < ?2 ORDER BY e.seq DESC LIMIT ?3)"
+                           " 262144) * iif(e.kind = 'user', 2, 1) AS bytes FROM pic_entry e WHERE e.seq IN "
+                           PIC_PATH_SEQS_SQL("?1", "-1", "?2") " ORDER BY e.seq DESC LIMIT ?3)"
                            " WINDOW w AS (ORDER BY seq DESC))",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, g->conv, -1, SQLITE_STATIC);
@@ -6827,8 +6828,7 @@ static void rmt_fetchjob_run(rmt_job *jb) {
     sqlite3_finalize(q);
     q = NULL;
     if (from >= 0 && sqlite3_prepare_v2(j->s.db,
-                                        "SELECT EXISTS (SELECT 1 FROM pic_submission u JOIN pic_entry e ON e.submission_id = u.id"
-                                        " WHERE u.session_id = ?1 AND e.seq <= ?2)",
+                                        "SELECT EXISTS (SELECT 1 FROM " PIC_PATH_SEQS_SQL("?1", "-1", "?2 + 1") ")",
                                         -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, g->conv, -1, SQLITE_STATIC);
         sqlite3_bind_int64(q, 2, from);
@@ -6850,8 +6850,7 @@ static void rmt_fetchjob_run(rmt_job *jb) {
     first = from + 1 < g->before ? from + 1 : g->before;
     if (first < g->before) { /* the first entry sent, not merely the bound */
         if (sqlite3_prepare_v2(j->s.db,
-                               "SELECT min(e.seq) FROM pic_submission u JOIN pic_entry e ON e.submission_id = u.id"
-                               " WHERE u.session_id = ?1 AND e.seq > ?2 AND e.seq < ?3",
+                               "SELECT min(seq) FROM " PIC_PATH_SEQS_SQL("?1", "?2", "?3"),
                                -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_text(q, 1, g->conv, -1, SQLITE_STATIC);
             sqlite3_bind_int64(q, 2, from);

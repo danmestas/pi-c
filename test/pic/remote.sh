@@ -760,6 +760,23 @@ seen "session":"$DB/$F1"
 seen "session":"$DB/$F2"
 EOS
 done_ok $PR "fork: listed"
+# A fork reads as its path does (#124): a sync of it shows the entries it shares with the
+# conversation it came from and marks its head, with earlier requests to page back to; a fetch
+# pages back over them; pic attach shows them too.
+script "$T/ph1" <<EOS
+send {"type":"sync","session":"$DB/$F2","seq":-1}
+expect "text":"first question"
+expect {"type":"sync","session":"$DB/$F2","seq":$FAT,
+send {"type":"sync","session":"$DB/$F1","seq":-1}
+expect {"type":"sync","session":"$DB/$F1","seq":$FHEAD,
+send {"type":"fetch","session":"$DB/$F1","key":"k-fork-fetch-00001","payload":{"before":$FHEAD,"limit":200}}
+expect "key":"k-fork-fetch-00001","payload":{"done":true,"more":false}}
+EOS
+done_ok $PR "fork: followed"
+grep -F '"key":"k-fork-fetch-00001"' "$T/ph1.run" | grep -qF '"text":"first question"' || fail "fork: the fetch did not page back over the shared entries: $(grep -F k-fork-fetch "$T/ph1.run" | cut -c1-200)"
+grep -F "{\"type\":\"sync\",\"session\":\"$DB/$F1\",\"seq\":$FHEAD," "$T/ph1.run" | grep -qF '"earlier":' || fail "fork: the mark has no earlier: $(grep -F "$F1" "$T/ph1.run" | tail -2)"
+"$PIC" --db "$DB" attach --session "$F2" --no-follow > "$T/fattach.out" 2> "$T/fattach.err" || fail "fork: attach: $(cat "$T/fattach.err")"
+grep -qF '"text":"first question"' "$T/fattach.out" || fail "fork: pic attach shows nothing of the fork: $(head -c 300 "$T/fattach.out")"
 hold
 HSUB=$(q "SELECT max(id) FROM pic_submission WHERE session_id = '$SID'")
 HUSER=$(q "SELECT min(seq) FROM pic_entry WHERE submission_id = $HSUB")
