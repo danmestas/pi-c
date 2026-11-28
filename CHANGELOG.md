@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- A forked conversation now shows what it shares with the one it came from on a paired phone and in `pic attach`, instead of opening empty, and a prompt to it from the phone runs on that conversation's model (until the fork has a request of its own, the one the original last used). `pic fork` while a request runs starts from before that request, as the phone's fork does.
 - A paired phone can choose the model, thinking level and key a new conversation starts on, and `pic remote` refuses a choice it cannot run before it makes anything; the phone's page offers it once it is updated.
 - A pasted API key that pic holds for a second Enter is no longer put on the prompt history when Ctrl-C clears it.
 - `/resume`'s every-folder view reads the folders once per Tab (the newest 500, archived ones left out), and an id start several conversations share says "ambiguous".

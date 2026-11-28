@@ -276,10 +276,10 @@ DEV1B=$("$SQLITE3" :memory: "SELECT substr(json_extract(value, '\$.origin'), 8) 
 
 # A conversation to look at: one request, finished.
 # Connections: the first ask, the phone's prompt, the steer's hold, its reply and the follow-up, the
-# abort's hold, the fork's command and hold, the cut's hold and reply, then each crash's hold, reply
-# and follow-up.
+# abort's hold, a fork's own request, the fork's command and hold, the cut's hold and reply, then
+# each crash's hold, reply and follow-up.
 serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" \
-    "sse:$S/bash_out.sse" "sse:$S/bash_hold.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" \
+    "sse:$S/text.sse" "sse:$S/bash_out.sse" "sse:$S/bash_hold.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" \
     "sse:$S/text.sse" "sse:$S/text.sse" \
     "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse"
 pic ask 'first question' > /dev/null 2> "$T/ask.err" || fail "ask: $(cat "$T/ask.err")"
@@ -760,12 +760,64 @@ seen "session":"$DB/$F1"
 seen "session":"$DB/$F2"
 EOS
 done_ok $PR "fork: listed"
+# A fork reads as its path does (#124): a sync of it shows the entries it shares with the
+# conversation it came from and marks its head, with earlier requests to page back to; a fetch
+# pages back over them; pic attach shows them too.
+script "$T/ph1" <<EOS
+send {"type":"sync","session":"$DB/$F2","seq":-1}
+expect "text":"first question"
+expect {"type":"sync","session":"$DB/$F2","seq":$FAT,
+send {"type":"sync","session":"$DB/$F1","seq":-1}
+expect {"type":"sync","session":"$DB/$F1","seq":$FHEAD,
+send {"type":"fetch","session":"$DB/$F1","key":"k-fork-fetch-00001","payload":{"before":$FHEAD,"limit":200}}
+expect "key":"k-fork-fetch-00001","payload":{"done":true,"more":false}}
+EOS
+done_ok $PR "fork: followed"
+grep -F '"key":"k-fork-fetch-00001"' "$T/ph1.run" | grep -qF '"text":"first question"' || fail "fork: the fetch did not page back over the shared entries: $(grep -F k-fork-fetch "$T/ph1.run" | cut -c1-200)"
+grep -F "{\"type\":\"sync\",\"session\":\"$DB/$F1\",\"seq\":$FHEAD," "$T/ph1.run" | grep -qF '"earlier":' || fail "fork: the mark has no earlier: $(grep -F "$F1" "$T/ph1.run" | tail -2)"
+"$PIC" --db "$DB" attach --session "$F2" --no-follow > "$T/fattach.out" 2> "$T/fattach.err" || fail "fork: attach: $(cat "$T/fattach.err")"
+grep -qF '"text":"first question"' "$T/fattach.out" || fail "fork: pic attach shows nothing of the fork: $(head -c 300 "$T/fattach.out")"
+grep -F '"type":"agent_start"' "$T/fattach.out" | grep -qF "\"conversation\":\"$F2\"" || fail "fork: a shared request is not named as the fork's: $(grep -F agent_start "$T/fattach.out" | head -2)"
+grep -F '"type":"agent_start"' "$T/fattach.out" | grep -qF "\"conversation\":\"$SID\"" && fail "fork: a shared request is named as the source's"
+# A fork with a request of its own reads its shared entries, then its own; a fork of it reads both.
+script "$T/ph1" <<EOS
+cmd k-fork-own-000001 {"type":"command","session":"$DB/$F2","key":"k-fork-own-000001","payload":{"type":"prompt","message":"in the fork"}}
+expect "command":"prompt","success":true
+EOS
+done_ok $PR "fork: its own request"
+until_sql "SELECT status || ' ' || coalesce(error, '') FROM pic_submission WHERE request_key LIKE 'rc:%:k-fork-own-000001'" 'answered '
+script "$T/ph1" <<EOS
+cmd k-fork-00000000008 {"type":"command","session":"$DB/$F2","key":"k-fork-00000000008","payload":{"type":"fork_session"}}
+expect "command":"fork_session","success":true,"data":{"session":"$DB/
+EOS
+done_ok $PR "fork: a fork of a fork"
+F3=$(sed -n 's/.*"key":"k-fork-00000000008".*"data":{"session":"[^"]*\/\([0-9a-f]*\)".*/\1/p' "$T/ph1.run" | head -1)
+F2HEAD=$(q "SELECT head_seq FROM pic_session WHERE id = '$F2'")
+[ "$(q "SELECT head_seq FROM pic_session WHERE id = '$F3'")" = "$F2HEAD" ] || fail "fork of a fork: head"
+for f in "$F2" "$F3"; do
+    script "$T/ph1" <<EOS
+send {"type":"sync","session":"$DB/$f","seq":0}
+expect "text":"first question"
+expect "text":"in the fork"
+expect {"type":"sync","session":"$DB/$f","seq":$F2HEAD,
+EOS
+    done_ok $PR "fork: $f followed whole"
+done
 hold
 HSUB=$(q "SELECT max(id) FROM pic_submission WHERE session_id = '$SID'")
 HUSER=$(q "SELECT min(seq) FROM pic_entry WHERE submission_id = $HSUB")
 # its first command's result ends a turn: only its request still running keeps it from being the end
 HTOOL=$(q "SELECT max(seq) FROM pic_entry WHERE submission_id = $HSUB AND kind = 'tool_result'")
 [ -n "$HTOOL" ] || fail "fork: the held request has no result yet: $(q "SELECT seq, kind FROM pic_entry WHERE submission_id = $HSUB")"
+# pic fork at the terminal skips the running request as the phone does: a fork never shares one
+FC=$(pic fork "$SID" 2> "$T/fcli.err") || fail "fork: pic fork while running: $(cat "$T/fcli.err")"
+[ "$(q "SELECT head_seq FROM pic_session WHERE id = '$FC'")" = "$FWANT" ] || fail "fork: pic fork took the running request: head $(q "SELECT head_seq FROM pic_session WHERE id = '$FC'"), not $FWANT"
+"$PIC" --db "$DB" attach --session "$FC" --no-follow > "$T/fcattach.out" 2> "$T/fcattach.err" || fail "fork: attach: $(cat "$T/fcattach.err")"
+HKEY=$(q "SELECT request_key FROM pic_submission WHERE id = $HSUB")
+grep -qF "\"request\":\"$HKEY\"" "$T/fcattach.out" && fail "fork: attach shows the source's running request: $(grep -F "$HKEY" "$T/fcattach.out" | head -2)"
+grep -qF '"type":"agent_start"' "$T/fcattach.out" || fail "fork: attach shows nothing: $(head -c 200 "$T/fcattach.out")"
+if pic fork "$SID" --at "$HTOOL" > /dev/null 2> "$T/fcli2.err"; then fail "fork: pic fork --at an entry of the running request"; fi
+grep -qF "entry $HTOOL is in the request still running" "$T/fcli2.err" || fail "fork: pic fork --at: $(cat "$T/fcli2.err")"
 script "$T/ph1" <<EOS
 cmd k-fork-00000000005 {"type":"command","session":"$SESS","key":"k-fork-00000000005","payload":{"type":"fork_session"}}
 expect "command":"fork_session","success":true,"data":{"session":"$DB/
