@@ -1356,9 +1356,10 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
   - `+F`, with `F` exactly an `id` of the last `folders` pic made, starts a conversation there as
     `+W` does (`prompt` only). pic makes the folder's `.pic` (which ignores itself, and is named in
     a fossil or zit checkout's ignore rules) and its journal `F/.pic/journal.sqlite` unless it has
-    one; the `ack` and `response` carry `session` `F/.pic/journal.sqlite/C`, and the next `sessions`
-    lists it in `workspaces` with `id` `F/.pic/journal.sqlite`, and no longer in `folders`. A folder
-    whose journal could not be made stays in `folders`.
+    one; the `response` (and the `ack`, when one is sent, as for `+W`) carry `session`
+    `F/.pic/journal.sqlite/C`, and the next `sessions` lists it in `workspaces` with `id`
+    `F/.pic/journal.sqlite`, and no longer in `folders`. A folder whose journal could not be made
+    stays in `folders`.
   - Anything else is `error` `no_session` "no such workspace", and nothing is made: a path that is
     not one of `folders` (another spelling of it, a `..`, a link, a hidden folder, a folder
     elsewhere). A folder that is gone or is no longer that real path when the command runs is the
