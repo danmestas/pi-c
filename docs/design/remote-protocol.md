@@ -1462,7 +1462,11 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
   and the workspace's (a workspace's own only when it is trusted), in pic's order. A page lists them
   in its `/` menu after its own commands, and a prompt naming one is expanded as at the terminal.
   Nothing secret is in it; `sourceInfo.path` is the file's path on the computer. An older pic
-  answers `error` `not_available`, and a page then lists only its own commands. Tier: client. Clock:
+  answers `error` `not_available`, and a page then lists only its own commands. A name, description
+  or `argumentHint` is sent without control characters (tab, newline and return become a space;
+  other C0 controls, DEL, C1 controls and the bidi controls U+061C, U+200E, U+200F, U+202A to U+202E
+  and U+2066 to U+2069 are left out; a byte that is not UTF-8 becomes `?`) and cut on a character to
+  at most 200 bytes, `…` ending one that was cut, as `pic --mode rpc` sends it. Tier: client. Clock:
   none. Record: none. Default: on.
 
 ### Pairing from a paired phone

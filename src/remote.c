@@ -5017,7 +5017,11 @@ static void rmt_fresh_ask(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
             }
             if (!obj || strlen(name) >= sizeof model) {
                 char msg[320];
-                (void)snprintf(msg, sizeof msg, "Model not found: %.290s", name);
+                if (c->o->ask) {
+                    (void)snprintf(msg, sizeof msg, "Model not found: %.290s", name);
+                } else {
+                    (void)snprintf(msg, sizeof msg, "no model list is available");
+                }
                 line = rmt_pi_response(e->payload, t, 0, NULL, msg);
                 rmt_out_response(jb, e->key, line);
                 free(line);

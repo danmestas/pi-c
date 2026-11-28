@@ -5,7 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
-- `pic remote` lists your skills and prompt templates to a paired phone, for its `/` menu.
+- `pic remote` lists your skills and prompt templates to a paired phone, for its `/` menu. That list, and `get_commands` in `pic --mode rpc`, now leaves out control characters and cuts a name, description or hint at 200 bytes, so a project's file cannot flood or garble the screen.
 - A paired phone can choose the model, thinking level and key a new conversation starts on, and `pic remote` refuses a choice it cannot run before it makes anything; the phone's page offers it once it is updated.
 - A pasted API key that pic holds for a second Enter is no longer put on the prompt history when Ctrl-C clears it.
 - `/resume`'s every-folder view reads the folders once per Tab (the newest 500, archived ones left out), and an id start several conversations share says "ambiguous".
