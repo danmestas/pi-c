@@ -14,6 +14,9 @@ says how many files were changed after it), then what to restore:
 - **Restore conversation only**: the same new conversation; the files stay as they are.
 - **Restore files only**: the files go back; the conversation stays as it is.
 
+The messages the rewind undid stay in the scrollback above the line `─ rewound: the 2 messages
+above are undone; now in ID ─`, which says how many they are.
+
 To give Esc Esc back to Pi's `/tree`, set `doubleEscapeAction` to `tree` (or `fork`, or `none`).
 
 ## On the command line

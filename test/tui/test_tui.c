@@ -993,6 +993,16 @@ static void test_fuzzy(void)
     const char *ties[] = {"axb", "azb", "a-b"};
     order_is("ties keep input order", "ab", ties, 3, 3, (size_t)2, (size_t)0, (size_t)1);
     pass("fuzzy filter");
+
+    check_int("edit distance equal", tui_edit_distance("help", "help"), 0);
+    check_int("edit distance case folded", tui_edit_distance("HELP", "help"), 0);
+    check_int("edit distance transposition is one", tui_edit_distance("hlep", "help"), 1);
+    check_int("edit distance deletion", tui_edit_distance("opnrouter", "openrouter"), 1);
+    check_int("edit distance insertion", tui_edit_distance("modell", "model"), 1);
+    check_int("edit distance substitution", tui_edit_distance("modal", "model"), 1);
+    check_int("edit distance two edits", tui_edit_distance("rsume", "resume") + tui_edit_distance("hlpe", "help"), 3);
+    check_int("edit distance empty", tui_edit_distance("", "abc"), 3);
+    pass("edit distance");
 }
 
 /* ---- view: tool blocks, diffs, footer ---------------------------------- */

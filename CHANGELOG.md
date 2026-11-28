@@ -5,6 +5,19 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- A pasted API key that pic holds for a second Enter is no longer put on the prompt history when Ctrl-C clears it.
+- `/resume`'s every-folder view reads the folders once per Tab (the newest 500, archived ones left out), and an id start several conversations share says "ambiguous".
+- After a rewind the line says how many messages above it were undone, since they stay on screen.
+- Small words fixed: a stopped reply says "Your prompt is one Up away", `/new` says the last conversation is in `/resume`, a lone `!` does nothing instead of going to the model, the footer's key follows a model change at once, and the out-of-credit prompt names `/login`.
+- `/help` is now a short card of keys and commands grouped by what you want to do (stop, undo, new, resume, model, copy, newline, settings, quit), with `/help keys` for every key and `/help slash` for every command; `/hotkeys` and `/help keys` start at their first line in fullscreen, and the list of keys no longer says Esc Esc opens `/tree`.
+- The hint under a queued message now says "up to edit queued messages" (plain Up, not Alt+Up), and a prompt for a refused key offers `m` for another model, as the out-of-credit one does.
+- `/resume` now searches (`/`), shows each conversation's date, lists other folders with Tab, and `/resume WORD` or `pic tui --session WORD` with no such conversation shows the list searched for WORD instead of opening a conversation that does not exist; `pic sessions --all --json` is new.
+- A mistyped slash command (`/hlep`, `/clear`) now says "did you mean /help?" and puts the corrected line in the editor for Enter; `/login opnrouter` opens the provider list filtered by what you typed.
+- Ctrl-C and Esc Esc keep what they clear: Up brings the draft back; and a new conversation's Up and Ctrl+R start with the prompts typed in this folder before.
+- With `/rc` open, a key it does not take now closes it and is typed in the prompt, so the first letter is no longer lost; `s` asks before turning remote control off.
+- A second and later `!` command in the terminal no longer shows a false "request from elsewhere" notice or prints its output twice.
+- A second Ctrl-C quits only within a second of the first, as in Claude Code; later it just asks again, and the border says "press ctrl+c again to quit".
+- A paired phone can start a conversation in a folder pic has not run in yet: it offers the subfolders of the folders that hold your workspaces, or of the folders `pic settings remote.folders` names, and the first conversation there makes its journal.
 - Keys are easier to get right: a pasted key is trimmed and checked with its provider as it is saved (a refusal says how to forget it), a pasted web address or file path is not taken for a key (`--force` saves it anyway), a message that is just a key waits for a second Enter, `/auth` lists a saved endpoint's key and an OpenRouter account's balance, a refused key's error says once what was refused and names the provider's other stored keys, a saved endpoint's 401 says how to add a key, and an unknown `--model haiku` lists the nearest real ids.
 - Pickers and filters behave alike: the settings panel filters with the same fuzzy matcher as the model picker, Backspace, Ctrl+W (a word) and Ctrl+U work the same in every filter, Home and End work in every list, and a hint too long for the window wraps instead of being cut.
 - When a word matches several models in the picker, the newest version of a name comes first (`claude-sonnet-5` ahead of `claude-sonnet-4-5`; a size such as `70b` is not a version), after the match quality and the models with a key, so Enter no longer lands on the oldest.
