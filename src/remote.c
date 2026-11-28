@@ -1950,9 +1950,15 @@ typedef struct {
 typedef struct {
     long long steps, most, deadline, inner;
     int spent;
+    atomic_int *fate; /* the job's: once its work committed, no deadline cuts what follows short */
 } rmt_budget;
 
 enum { RMT_JOB_QUEUED, RMT_JOB_RUNNING, RMT_JOB_FINISHED };
+
+/* A command's journal work and the loop's busy answer exclude each other, so busy is never said of
+ * a command that took effect: the first commit claims the job (COMMITTED), and the loop answers
+ * busy only if it claims it first (ABANDONED), after which the job's commits roll back. */
+enum { RMT_FATE_OPEN, RMT_FATE_COMMITTED, RMT_FATE_ABANDONED };
 
 struct rmt_job {
     rmt_job *next; /* in the pool's queue, then its finished list (the pool's lock) */
@@ -1979,6 +1985,7 @@ struct rmt_job {
     atomic_int state;
     atomic_llong started_ms;
     int answered;    /* the loop answered busy for it: what it finds is not sent */
+    atomic_int fate; /* RMT_FATE_*: whether its journal work committed, or the loop gave up on it first */
     int slow_said, overran;
     long long steps;
     rmt_lines out;   /* for the device */
@@ -2131,6 +2138,18 @@ static char *rmt_device_names(rmt_state *st) {
 static pthread_mutex_t rmt_user_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local rmt_budget *rmt_budget_now; /* the running job's, on a worker */
 
+/* Before work that does not go through the journal's connection (the user database, the process's
+ * own state): claim the job as committed. 0: go ahead; -1: the loop answered busy already, so do
+ * nothing. Outside a keyed job it always goes ahead. */
+static int rmt_job_claim(void) {
+    int open = RMT_FATE_OPEN;
+    atomic_int *fate = rmt_budget_now ? rmt_budget_now->fate : NULL;
+    return !fate || atomic_compare_exchange_strong(fate, &open, RMT_FATE_COMMITTED) ||
+                   open == RMT_FATE_COMMITTED
+               ? 0
+               : -1;
+}
+
 static void rmt_lines_add(rmt_lines *l, char *s) { /* takes S */
     if (!s) {
         return;
@@ -2196,6 +2215,10 @@ static int rmt_budget_spent(void *arg) {
     rmt_budget *b = arg;
     long long now;
     b->steps += 100;
+    if (b->fate && atomic_load(b->fate) == RMT_FATE_COMMITTED) {
+        /* it took effect: no deadline cuts reading its answer short, but the step cap still bounds it */
+        return b->most && b->steps > b->most;
+    }
     now = rmt_mono_ms();
     if ((b->most && b->steps > b->most) || (b->deadline && now > b->deadline)) {
         b->spent = 1;
@@ -2246,11 +2269,16 @@ static int rmt_follow_keep(rmt_journal *j, pic_follow *f) {
 
 #ifdef PIC_FAULTS
 /* The tests' seams on a worker: PIC_TEST_RC_JOB_MS="TEXT:MS" sleeps MS in every job whose name has
- * TEXT (a slow disk); PIC_TEST_RC_SLOW_PHASE, as the loop's phases, once. */
-static void rmt_job_seams(const rmt_job *jb) {
+ * TEXT (a slow disk); PIC_TEST_RC_SLOW_PHASE, as the loop's phases, once. AFTER: the job's work is
+ * done, and PIC_TEST_RC_JOB_AFTER_MS sleeps instead (a worker held up after its commit). */
+static void rmt_job_seams(const rmt_job *jb, int after) {
     static atomic_int slept;
     const char *names[2] = {"PIC_TEST_RC_JOB_MS", "PIC_TEST_RC_SLOW_PHASE"};
-    for (int k = 0; k < 2; k++) {
+    if (after) {
+        names[0] = "PIC_TEST_RC_JOB_AFTER_MS";
+        names[1] = NULL;
+    }
+    for (int k = 0; k < 2 && names[k]; k++) {
         const char *v = getenv(names[k]), *colon = v ? strrchr(v, ':') : NULL;
         char want[128];
         if (!colon || (k == 1 && atomic_load(&slept))) {
@@ -2280,31 +2308,46 @@ static void rmt_job_trace(const char *what, const rmt_job *jb) {
 #define rmt_job_trace(what, jb) ((void)0)
 #endif
 
+/* The journal connection's commit hook while JB runs: nonzero turns the commit into a rollback. */
+static int rmt_job_commit(void *arg) {
+    rmt_job *jb = arg;
+    int open = RMT_FATE_OPEN;
+    return !atomic_compare_exchange_strong(&jb->fate, &open, RMT_FATE_COMMITTED) && open == RMT_FATE_ABANDONED;
+}
+
 /* JB's work, on a worker (or on the loop before the workers start), within its budget. */
 static void rmt_job_run(rmt_job *jb) {
     rmt_budget b;
     memset(&b, 0, sizeof b);
+    b.fate = jb->key[0] ? &jb->fate : NULL;
     if (jb->budget_ms > 0) {
         b.deadline = rmt_mono_ms() + jb->budget_ms;
         b.most = RMT_MESSAGE_STEPS;
     }
 #ifdef PIC_FAULTS
-    rmt_job_seams(jb);
+    rmt_job_seams(jb, 0);
 #endif
     if (jb->j && jb->j->sopen) {
         sqlite3_progress_handler(jb->j->s.db, 100, rmt_budget_spent, &b);
+        if (jb->key[0]) {
+            (void)sqlite3_commit_hook(jb->j->s.db, rmt_job_commit, jb);
+        }
     }
     if (jb->user) {
         (void)pthread_mutex_lock(&rmt_user_mu);
     }
     rmt_budget_now = &b;
     jb->run(jb);
+#ifdef PIC_FAULTS
+    rmt_job_seams(jb, 1);
+#endif
     rmt_budget_now = NULL;
     if (jb->user) {
         (void)pthread_mutex_unlock(&rmt_user_mu);
     }
     if (jb->j && jb->j->sopen) {
         sqlite3_progress_handler(jb->j->s.db, 0, NULL, NULL);
+        (void)sqlite3_commit_hook(jb->j->s.db, NULL, NULL);
     }
     jb->overran = b.spent;
     jb->steps = b.steps;
@@ -2479,14 +2522,15 @@ static rmt_dev *rmt_job_dev(rmt_state *st, const rmt_job *jb) {
     return d->alive && memcmp(d->d.id, jb->dev, 16) == 0 ? d : NULL;
 }
 
-/* JB's lines to its device: busy instead when a command's statements ran out of time; none when
- * the loop answered busy already. */
+/* JB's lines to its device: busy instead when a command's statements ran out of time, or the loop
+ * gave up on it, before anything committed; none when the loop answered busy already. */
 static void rmt_job_reply(rmt_state *st, rmt_job *jb) {
     rmt_dev *d = rmt_job_dev(st, jb);
+    int fate = atomic_load(&jb->fate);
     if (!d || jb->answered) {
         return;
     }
-    if (jb->overran && jb->key[0]) {
+    if (jb->key[0] && (fate == RMT_FATE_ABANDONED || (jb->overran && fate != RMT_FATE_COMMITTED))) {
         rmt_error(st, d, jb->key, "busy", RMT_BUSY_TEXT);
         for (int k = 0; k < jb->nalias; k++) {
             rmt_error(st, d, jb->alias[k], "busy", RMT_BUSY_TEXT);
@@ -2671,7 +2715,10 @@ static void rmt_jobs_watch(rmt_state *st) {
             }
         } else if (state == RMT_JOB_RUNNING) {
             long long ran = now - atomic_load(&jb->started_ms);
-            if (jb->key[0] && !jb->answered && jb->budget_ms > 0 && ran > jb->budget_ms + RMT_JOB_GRACE_MS) {
+            int open = RMT_FATE_OPEN;
+            if (jb->key[0] && !jb->answered && jb->budget_ms > 0 && ran > jb->budget_ms + RMT_JOB_GRACE_MS &&
+                (atomic_load(&jb->fate) == RMT_FATE_ABANDONED ||
+                 atomic_compare_exchange_strong(&jb->fate, &open, RMT_FATE_ABANDONED))) { /* committed: its own answer comes */
                 rmt_dev *d = rmt_job_dev(st, jb);
                 if (d) {
                     rmt_error(st, d, jb->key, "busy", RMT_BUSY_TEXT);
@@ -4936,7 +4983,10 @@ static void rmt_set(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
             (void)snprintf(err, sizeof err, "%.64s has no key named \"%.40s\"", provider, label);
             line = rmt_pi_response(e->payload, t, 0, NULL, err);
         } else if (rmt_q_bool("SELECT json_extract(?1, '$.persist')", e->payload) && c->o->ask) {
-            line = c->o->ask(j->workspace, model, e->payload);
+            /* the saved key is written to the user database, which the journal's commit hook does not
+             * see: claim the job first, so a phone told busy finds nothing saved */
+            line = rmt_job_claim() == 0 ? c->o->ask(j->workspace, model, e->payload)
+                                        : rmt_pi_response(e->payload, t, 0, NULL, RMT_BUSY_TEXT);
         } else {
             char data[200];
             if (strncmp(model, provider, strlen(provider)) == 0 && model[strlen(provider)] == '/') {
@@ -5672,12 +5722,14 @@ static void rmt_compact_start(rmt_state *st, rmt_dev *d, int jx, rmt_cmdjob *c) 
 }
 
 /* A command's job applied on the loop: an inbox row kept for polling, a choice changed, a child
- * started; then its lines. Nothing is applied from a job whose statements ran out of time: what it
- * read may be cut short, and the phone, told busy, asks again. */
+ * started; then its lines. Nothing is applied from a job whose statements ran out of time before it
+ * committed: what it read may be cut short, and the phone, told busy, asks again. */
 static void rmt_cmd_done(rmt_state *st, rmt_job *jb) {
     rmt_cmdjob *c = jb->ctx;
     rmt_dev *d = rmt_job_dev(st, jb);
-    if (d && !jb->overran && !jb->answered) { /* told busy: the phone asks again, and its repeat applies them */
+    int fate = atomic_load(&jb->fate);
+    /* not when the phone is told busy: it asks again, and its repeat applies them */
+    if (d && !jb->answered && fate != RMT_FATE_ABANDONED && (!jb->overran || fate == RMT_FATE_COMMITTED)) {
         if (c->keep && rmt_cmd_find(d, jb->key) < 0) {
             (void)rmt_cmd_add(d, CMD_INBOX, jb->jx, jb->key, c->row, c->keep);
         }

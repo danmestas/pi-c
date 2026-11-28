@@ -78,6 +78,11 @@ byte on a pipe in the loop's `select`.
   answers `busy` itself for a command that runs `RMT_JOB_GRACE_MS` (1 s) past that (stuck outside
   SQLite, say on a slow disk) or waits `RMT_JOB_WAIT_MS` (10 s) in its lane's queue (then it never
   runs). A repeat of a key whose job is in hand joins it.
+- **Busy is never a lie.** A command's first commit and the loop's `busy` exclude each other
+  (`rmt_job.fate`, claimed by a commit hook on the journal's connection, or by the loop): a job that
+  committed before the loop gave up on it sends its own answer however late, and once the loop has
+  answered `busy` the job's commits roll back. A phone told `busy` was told the truth: nothing
+  changed, and sending it again may succeed.
 - **Order of work.** Of the jobs whose lane is free, a phone's command goes first, from the device
   after the one served last, each device's in the order it sent them: one phone's burst waits its
   turn behind every other phone's commands. Background jobs (ticks, keeping, looks, last-seen
@@ -330,7 +335,8 @@ by `pic remote` itself does not change its own `data_version`, so it reads the t
   held to 200, entries of 200 KB go about ten a page, a fetch without a key is refused, the first
   page says there is no more, and with no poster thread the loop posts; and, after phone-started requests, that
   `pic remote` has no defunct child.
-- `PIC_TEST_RC_JOB_MS="TEXT:MS"` sleeps MS in every job whose name has TEXT (a slow disk), and
+- `PIC_TEST_RC_JOB_MS="TEXT:MS"` sleeps MS in every job whose name has TEXT (a slow disk),
+  `PIC_TEST_RC_JOB_AFTER_MS` the same after the job's work (a worker held up after its commit), and
   `PIC_TEST_RC_SLOW_PHASE` sleeps once in a job as in a loop phase. `remote.sh` queues 200
   commands behind slow jobs and checks that pings are answered within a second, each command once
   and in order, and that a command whose job overruns is answered busy; and has one phone ask
