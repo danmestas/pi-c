@@ -1946,6 +1946,7 @@ typedef struct {
 typedef struct {
     long long steps, most, deadline, inner;
     int spent;
+    atomic_int *fate; /* the job's: once its work committed, no deadline cuts what follows short */
 } rmt_budget;
 
 enum { RMT_JOB_QUEUED, RMT_JOB_RUNNING, RMT_JOB_FINISHED };
@@ -2131,6 +2132,18 @@ static char *rmt_device_names(rmt_state *st) {
  * calls into it, as one thread always did. */
 static pthread_mutex_t rmt_user_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local rmt_budget *rmt_budget_now; /* the running job's, on a worker */
+static _Thread_local atomic_int *rmt_fate_now;     /* the running keyed job's fate, on a worker */
+
+/* Before work that does not go through the journal's connection (the user database, the process's
+ * own state): claim the job as committed. 0: go ahead; -1: the loop answered busy already, so do
+ * nothing. Outside a keyed job it always goes ahead. */
+static int rmt_job_claim(void) {
+    int open = RMT_FATE_OPEN;
+    return !rmt_fate_now || atomic_compare_exchange_strong(rmt_fate_now, &open, RMT_FATE_COMMITTED) ||
+                   open == RMT_FATE_COMMITTED
+               ? 0
+               : -1;
+}
 
 static void rmt_lines_add(rmt_lines *l, char *s) { /* takes S */
     if (!s) {
@@ -2197,6 +2210,9 @@ static int rmt_budget_spent(void *arg) {
     rmt_budget *b = arg;
     long long now;
     b->steps += 100;
+    if (b->fate && atomic_load(b->fate) == RMT_FATE_COMMITTED) {
+        return 0; /* it took effect: what is left (reading its answer) runs to the end */
+    }
     now = rmt_mono_ms();
     if ((b->most && b->steps > b->most) || (b->deadline && now > b->deadline)) {
         b->spent = 1;
@@ -2297,6 +2313,7 @@ static int rmt_job_commit(void *arg) {
 static void rmt_job_run(rmt_job *jb) {
     rmt_budget b;
     memset(&b, 0, sizeof b);
+    b.fate = jb->key[0] ? &jb->fate : NULL;
     if (jb->budget_ms > 0) {
         b.deadline = rmt_mono_ms() + jb->budget_ms;
         b.most = RMT_MESSAGE_STEPS;
@@ -2314,11 +2331,13 @@ static void rmt_job_run(rmt_job *jb) {
         (void)pthread_mutex_lock(&rmt_user_mu);
     }
     rmt_budget_now = &b;
+    rmt_fate_now = jb->key[0] ? &jb->fate : NULL;
     jb->run(jb);
 #ifdef PIC_FAULTS
     rmt_job_seams(jb, 1);
 #endif
     rmt_budget_now = NULL;
+    rmt_fate_now = NULL;
     if (jb->user) {
         (void)pthread_mutex_unlock(&rmt_user_mu);
     }
@@ -4627,7 +4646,10 @@ static void rmt_set(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
             (void)snprintf(err, sizeof err, "%.64s has no key named \"%.40s\"", provider, label);
             line = rmt_pi_response(e->payload, t, 0, NULL, err);
         } else if (rmt_q_bool("SELECT json_extract(?1, '$.persist')", e->payload) && c->o->ask) {
-            line = c->o->ask(j->workspace, model, e->payload);
+            /* the saved key is written to the user database, which the journal's commit hook does not
+             * see: claim the job first, so a phone told busy finds nothing saved */
+            line = rmt_job_claim() == 0 ? c->o->ask(j->workspace, model, e->payload)
+                                        : rmt_pi_response(e->payload, t, 0, NULL, RMT_BUSY_TEXT);
         } else {
             char data[200];
             if (strncmp(model, provider, strlen(provider)) == 0 && model[strlen(provider)] == '/') {

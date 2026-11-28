@@ -573,7 +573,7 @@ EOS
     gone "$RP"
     nr=$((nr + 1))
     RO="$T/remote$nr.out"
-    PIC_TEST_RC_JOB_MS="command abort:3500" PIC_TEST_RC_STALL_MS=1500 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    PIC_TEST_RC_JOB_MS="command abort:6000" PIC_TEST_RC_STALL_MS=1500 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
     RP=$!
     bg $RP
     await "$RO" 'pic remote: connected'
@@ -585,6 +585,23 @@ EOS
     await "$RO" "command abort ended after"
     [ "$(q "SELECT count(*) FROM pic_inbox WHERE msg_key LIKE 'rc:%:k-early-000000001'")" = 0 ] ||
         fail "late, then committing: answered busy, yet its row was written"
+    kill "$RP"
+    gone "$RP"
+    # a saved key goes to the user database, which the journal's hook does not see: told busy, it is not saved
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_RC_JOB_MS="command set_credential:6000" "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+send {"type":"command","session":"$SESS","key":"k-early-persist001","payload":{"type":"set_credential","provider":"fake","label":"env","persist":true}}
+expect "code":"busy"
+EOS
+    done_ok $PR "a saved key, answered busy"
+    sleep 7 # the held job (6 s) has run its work by now
+    [ "$(uq "SELECT count(*) FROM picu_setting WHERE key = 'activeKey:fake'")" = 0 ] ||
+        fail "a saved key, answered busy: it was saved"
     printf 'PASS: a command that committed before its job ran late gets its answer; one answered busy commits nothing\n'
     kill "$RP"
     gone "$RP"
