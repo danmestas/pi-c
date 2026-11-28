@@ -1377,7 +1377,14 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
   lists). Each is optional; one left out is what a new conversation there starts on without it.
   The request records them as any request does (the submission's model and level, each
   generation's key). Later requests of that conversation go on with its model, level and key, as
-  after any request: a conversation keeps the key its replies went with.
+  after any request: a conversation keeps the key its replies went with, and `pic remote` passes
+  it to each of its requests unless `set_credential` or `set_model` holds another choice. A key
+  gone by then refuses the prompt, nothing admitted, with the response's `success: false` and
+  `error` `The key "L" this conversation went with is gone from P: choose another with
+  set_credential.`; this holds for every conversation a phone prompts. A model chosen without
+  `thinkingLevel` runs at the workspace's last level when it thinks at that one, else at the
+  nearest it does (`off` for a model that does not think); so does any request `pic remote`
+  starts, so a level never outlives the model it was chosen for.
   - Questions before the conversation exists: `get_available_models`,
     `get_available_thinking_levels`, `get_credentials`, `check_credentials` and `get_profiles` to
     `+W` or `+F` are answered as for a conversation there, and make nothing (no journal in a
@@ -1389,12 +1396,14 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     new-conversation screen's defaults. Any other question to `+W` or `+F` is `error` `bad_command`,
     as before.
   - Checked before anything is made, a folder's journal included: `provider` without `modelId` (or
-    either not a string) is `error` `bad_command` "provider and modelId must be strings"; a
+    either not a string) is `error` `bad_command` "provider and modelId must be strings" (the two
+    are matched apart, so an id may hold a `/` and a provider that does is no model's); a
     `credential` that is not a string is `bad_command` "credential is a key's label", and one sent
     without `provider` and `modelId` is `bad_command` "a credential is chosen with its model: send
     provider and modelId with it". These are the response's `success: false` with `error`: a model
     not available, `Model not found: P/M`; a level that is not one, `Invalid thinking level: L (off,
-    minimal, low, medium, high, xhigh, max)`; a level the model (the chosen one, else the one a new
+    minimal, low, medium, high, xhigh, max)`, `L` being `(not a string)` for one that is not a
+    string; a level the model (the chosen one, else the one a new
     conversation there starts on) does not think at, `thinking level L is not supported by P/M
     (supported: off)` with its levels; a label the provider has no key by, `P has no key named
     "L"`.

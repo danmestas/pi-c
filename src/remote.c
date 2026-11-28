@@ -4681,6 +4681,30 @@ static void rmt_start(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c, const char *co
     if (ch && ch->key[0]) { /* the phone's key for this conversation: the run's, as --key */
         (void)snprintf(c->keylabel, sizeof c->keylabel, "%s", ch->key);
     }
+    if (!fresh && !c->keylabel[0] && c->model[0] && (!ch || !ch->model[0])) {
+        /* a conversation keeps the key its replies went with (named-keys.md), as resume_choice keeps
+         * it for pic ask when no model is chosen: its last reply's key to this model's provider, while
+         * that key is there */
+        char own[256], level[32], label[PIC_CRED_LABEL_CAP], err[PIC_ERR_CAP];
+        pic_model m;
+        size_t pn;
+        if (pic_session_choice(&j->s, conv, own, sizeof own, level, sizeof level, label, sizeof label) == 1 && label[0] &&
+            pic_model_resolve(c->model, &m, err, sizeof err) == 0 && (pn = strlen(m.provider)) > 0 &&
+            strncmp(own, m.provider, pn) == 0 && own[pn] == '/') {
+            if (!pic_cred_has(m.provider, label, m.key_env, m.key_literal)) {
+                char msg[320];
+                char *line;
+                (void)snprintf(msg, sizeof msg,
+                               "The key \"%.40s\" this conversation went with is gone from %.64s: choose another with set_credential.",
+                               label, m.provider);
+                line = rmt_pi_response(c->e.payload, "prompt", 0, NULL, msg);
+                rmt_out_response(jb, c->e.key, line);
+                free(line);
+                return;
+            }
+            (void)snprintf(c->keylabel, sizeof c->keylabel, "%s", label);
+        }
+    }
     if (fresh) { /* the prompt's own choice, checked before anything was made (rmt_fresh_choice) */
         if (c->fm[0]) {
             (void)snprintf(c->model, sizeof c->model, "%s", c->fm);
@@ -4690,6 +4714,16 @@ static void rmt_start(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c, const char *co
         }
         if (c->fk[0]) {
             (void)snprintf(c->keylabel, sizeof c->keylabel, "%s", c->fk);
+        }
+    }
+    if (c->model[0] && c->thinking[0]) { /* a level the model thinks at: one carried from another model may not be */
+        pic_model m;
+        char err[PIC_ERR_CAP];
+        if (pic_model_resolve(c->model, &m, err, sizeof err) == 0) {
+            const char *at = pic_model_thinking_clamp(&m, c->thinking);
+            if (at && strcmp(at, c->thinking) != 0) {
+                (void)snprintf(c->thinking, sizeof c->thinking, "%s", at);
+            }
         }
     }
     if (images) {
@@ -5031,10 +5065,11 @@ static int rmt_fresh_choice(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     }
     if (name) { /* one of the available models, as set_model requires */
         char *all = c->o->ask ? c->o->ask(j->workspace, name, "{\"type\":\"get_available_models\"}") : NULL;
-        char *obj = all ? rmt_q("SELECT value FROM json_each(?1, '$.data.models') WHERE json_extract(value, '$.provider') || '/' ||"
-                                " json_extract(value, '$.id') = ?2",
-                                2, all, name)
-                        : c->o->ask ? NULL : pic_rpc_model_json(name, NULL);
+        /* provider and id compared apart: an id may hold a '/', a provider never does */
+        char *obj = all ? rmt_q("SELECT value FROM json_each(?1, '$.data.models') WHERE json_extract(value, '$.provider') ="
+                                " json_extract(?2, '$.provider') AND json_extract(value, '$.id') = json_extract(?2, '$.modelId')",
+                                2, all, e->payload)
+                        : c->o->ask || strchr(name, '/') != strrchr(name, '/') ? NULL : pic_rpc_model_json(name, NULL);
         free(all);
         if (!obj || strlen(name) >= sizeof c->fm) {
             free(obj);
@@ -5084,7 +5119,9 @@ static int rmt_fresh_choice(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
         char err[PIC_ERR_CAP];
         if (strlen(label) >= sizeof c->fk || pic_model_resolve(name, &m, err, sizeof err) != 0 ||
             !pic_cred_has(m.provider, label, m.key_env, m.key_literal)) {
-            (void)snprintf(msg, sizeof msg, "%.*s has no key named \"%.40s\"", (int)(strchr(name, '/') - name), name, label);
+            char *prov = rmt_q("SELECT json_extract(?1, '$.provider')", 1, e->payload);
+            (void)snprintf(msg, sizeof msg, "%.64s has no key named \"%.40s\"", prov ? prov : "", label);
+            free(prov);
             line = rmt_pi_response(e->payload, "prompt", 0, NULL, msg);
             goto done;
         }
@@ -5997,7 +6034,7 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
     /* what calls into pic's own state (models, keys, settings, the registry) */
     user = rmt_asked(t) || strcmp(t, "set_model") == 0 || strcmp(t, "set_credential") == 0 ||
            (strcmp(t, "prompt") == 0 && rmt_slash(c->e.payload)) || /* a skill or template reads the trust list */
-           (c->fresh && strcmp(t, "prompt") == 0); /* a new conversation's choice is checked against the models and keys */
+           strcmp(t, "prompt") == 0; /* its choice, or the key its conversation keeps, checked against the keys */
     (void)snprintf(what, sizeof what, "answering %s's command %s", d->d.name, t);
     if (!(jb = rmt_job_new(st, st->js[jx], d, rmt_cmd_run, rmt_cmd_done, rmt_cmdjob_drop, c, what))) {
         rmt_error(st, d, e->key, "failed", "out of memory");
