@@ -336,6 +336,7 @@ typedef struct {
     unsigned char *ov_on;
     size_t *ov_order, ov_m;
     int ov_n, ov_sel;
+    int rw_undone; /* the messages the chosen rewind undoes (this one and the newer ones) */
     char *ov_data; /* /share: the page waiting for a yes; the login choice: its provider */
     /* /login in place: the step, its provider and method, the masked field, and the sign-in child */
     int lg, lg_oauth;
@@ -5720,6 +5721,7 @@ static void rewind_open(app *a) {
 static void rewind_choose(app *a) {
     char seq[32], id[64];
     (void)snprintf(seq, sizeof seq, "%s", a->ov_id[a->ov_order[a->ov_sel]]);
+    a->rw_undone = (int)a->ov_order[a->ov_sel] + 1; /* the list is newest first */
     ov_open(a, OV_REWIND_MODE, "Restore to before this message?  (up/down \xc2\xb7 enter \xc2\xb7 esc)",
             "The conversation forks before the message (the old one stays in /resume); files go back to how they were.");
     (void)snprintf(id, sizeof id, "both %s", seq);
@@ -5815,7 +5817,8 @@ static void rewind_go(app *a, const char *id, int force) {
             hook_end(a, "other");
         }
         if (*conv) {
-            notice(a, DIM, "\xe2\x94\x80 rewound: now in %s \xe2\x94\x80", conv);
+            notice(a, DIM, "\xe2\x94\x80 rewound: the %d message%s above %s undone; now in %s \xe2\x94\x80", a->rw_undone,
+                   a->rw_undone == 1 ? "" : "s", a->rw_undone == 1 ? "is" : "are", conv);
             resume(a, conv);
         } else {
             a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';

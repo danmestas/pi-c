@@ -2104,7 +2104,7 @@ expect Restore conversation and files
 send \r
 expect restored a.txt
 expect deleted b.txt
-expect rewound: now in
+expect rewound: the 1 message above is undone; now in
 expect > second edit
 send \x15
 send \x04\x04
