@@ -85,6 +85,12 @@ const pic_tool_def *pic_tool_named(const char *name);
 /* Whether a started call to TOOL may run again: its registration's replay_safe, 0 when none. */
 int pic_tool_replay_safe(const char *tool);
 
+/* The model the next request goes to ("provider/id"), for a tool whose default depends on it
+ * (web_search: offered when the model's provider can search itself). Set before a session freezes
+ * its tools; a changed value makes the selection be made again. */
+void pic_toolset_model(const char *model);
+const char *pic_toolset_current_model(void); /* "" when none was set */
+
 /* The tools in play: by default the built-in tools that are on by default and every other
  * registered tool that is; --tools, --exclude-tools, --no-tools, --no-builtin-tools and the
  * defaultTools setting (SAVED, a comma list, or NULL) change them, by Pi's rules, over whatever is

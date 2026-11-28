@@ -31,6 +31,10 @@ hook runs with pic's whole environment, API keys included, plus `PIC_HOOK=1`. On
 commands you trust. A matcher accepts pic's tool names and Claude Code's (`Bash`, `Read`, `Edit`,
 `Write`, `Grep`, `Glob`, `LS`, `WebFetch`, `WebSearch`), and `tool_input` carries `file_path` as well as `path`.
 
+A provider's own web search ([web search](tools.md#web-search)) is not a tool call pic makes, so no hook
+sees it; with `webSearch` set to `brave` the search is pic's own `web_search`, which hooks see as
+`WebSearch`.
+
 ## What pic does with the output
 
 pic reads exit 2, `additionalContext`, `permissionDecision` and `decision: block` the way Claude

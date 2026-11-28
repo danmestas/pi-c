@@ -5558,7 +5558,7 @@ int main(int argc, char **argv) {
             long counted = 0;
             if (pic_begin(&s) != 0) {
                 rc = -1;
-            } else if (pic_sync_session(&s, workspace, 0, made_by.last) != 0 || pic_commit(&s) != 0) {
+            } else if ((pic_toolset_model(model), pic_sync_session(&s, workspace, 0, made_by.last)) != 0 || pic_commit(&s) != 0) {
                 pic_rollback(&s);
                 rc = -1;
             } else if (model_provider(&provider, model, claude_url, workspace, s.err, sizeof s.err) != 0) {
