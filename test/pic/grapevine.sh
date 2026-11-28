@@ -517,7 +517,13 @@ if [ -n "${DRIVE:-}" ]; then
     trc=0
     wait "$tp" || trc=$?
     apids=
-    [ "$trc" = 0 ] || fail "tui: driver exit $trc: $(cat "$T/tui.out")"
+    if [ "$trc" != 0 ]; then # what the screen last showed, and the journal, for an intermittent failure
+        printf '%s\n' '--- tui: last of the terminal transcript' >&2
+        tail -c 4000 "$T/tui.tx" | tr -d '\033' | tr -c '[:print:]\n' ' ' >&2
+        printf '\n%s\n' '--- tui: the journal' >&2
+        "$PIC" --db "$DB" --workspace "$WS" log 2>&1 | tail -30 >&2
+        fail "tui: driver exit $trc: $(cat "$T/tui.out")"
+    fi
     [ "$(q "SELECT status FROM pic_submission")" = answered ] || fail "tui: not resumed: $(q 'SELECT status FROM pic_submission')"
     [ "$(count "$LOG/3.req" 'steer from the terminal')" = 1 ] || fail "tui: the resumed request lost the steer"
     pic check > /dev/null || fail "tui: integrity"

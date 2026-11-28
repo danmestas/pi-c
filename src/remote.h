@@ -17,6 +17,9 @@ typedef struct {
     /* Answers LINE, a component's journal-free command (get_available_models), for MODEL in
      * WORKSPACE as pic --mode rpc does: Pi's response object, malloc'd, or NULL. NULL: none. */
     char *(*ask)(const char *workspace, const char *model, const char *line);
+    /* The model a conversation starts on when nothing names one ("provider/id"), as a new one at the
+     * terminal does; "" when none is known. NULL: none. */
+    void (*initial_model)(char *out, size_t cap);
     /* The context policy the journals are read with, for get_session_stats' context use. */
     const struct pic_context_policy *policy;
 } pic_remote_options;
