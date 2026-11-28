@@ -4996,7 +4996,7 @@ static void rmt_fresh_ask(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     char model[256], thinking[32], *line = NULL;
     rmt_fresh_model(j, c, model, sizeof model, thinking, sizeof thinking);
     if (strcmp(t, "get_available_thinking_levels") == 0) {
-        char levels[192], data[224];
+        char levels[192];
         /* for the model the payload names, as a prompt there would: the new-conversation screen's */
         if (rmt_q_bool("SELECT json_type(?1, '$.provider') IS NOT NULL OR json_type(?1, '$.modelId') IS NOT NULL", e->payload)) {
             char *name = rmt_q("SELECT CASE WHEN json_type(?1, '$.provider') = 'text' AND json_type(?1, '$.modelId') = 'text' THEN"
@@ -5030,8 +5030,13 @@ static void rmt_fresh_ask(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
             free(name);
         }
         (void)pic_rpc_levels(model, levels, sizeof levels);
-        (void)snprintf(data, sizeof data, "{\"levels\":%s}", levels);
-        line = rmt_pi_response(e->payload, t, 1, data, NULL);
+        { /* and the model they are for, the default's too: an older pic's answer has none */
+            char *named = rmt_q("SELECT json_object('levels', json(?1), 'model', CASE WHEN instr(?2, '/') > 1 THEN"
+                                " json_object('provider', substr(?2, 1, instr(?2, '/') - 1), 'id', substr(?2, instr(?2, '/') + 1)) END)",
+                                2, levels, model);
+            line = named ? rmt_pi_response_keep(e->payload, t, named) : rmt_pi_response(e->payload, t, 0, NULL, "out of memory");
+            free(named);
+        }
     } else if (c->o->ask) {
         line = c->o->ask(j->workspace, model, e->payload);
         if (line && strcmp(t, "get_available_models") == 0) {

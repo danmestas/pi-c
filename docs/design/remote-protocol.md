@@ -1427,7 +1427,9 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     as before.
   - `get_available_thinking_levels` to `+W` or `+F` (2026-11-28) may carry `provider` and
     `modelId`, as the prompt does, and then answers the levels of that model, so a page can offer
-    the levels of the model chosen on its new-conversation screen: `{"levels":[...]}`. A model that
+    the levels of the model chosen on its new-conversation screen: `{"levels":[...],"model":
+    {"provider":P,"id":M}}`, `model` the one they are for (the default's when none was sent, `null`
+    when pic knows none; an older pic's answer has no `model`, so a page can tell). A model that
     is not one of the workspace's `get_available_models` is the response's `success: false` with
     `error` `Model not found: P/M`; `provider` without `modelId`, or either not a string, is `error`
     `bad_command` "provider and modelId must be strings". Without them it answers for the model a

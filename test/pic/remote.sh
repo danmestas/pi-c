@@ -1224,9 +1224,9 @@ expect "key":"k-choice-models-01","payload":{"type":"response","command":"get_av
 seen "model":{"id":"m","name":"m","api":"anthropic-messages","provider":"fake"
 seen "thinkingLevel":null,"missing":[
 cmd k-choice-levels-01 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-levels-01","payload":{"type":"get_available_thinking_levels"}}
-expect "command":"get_available_thinking_levels","success":true,"data":{"levels":["off"]}
+expect "command":"get_available_thinking_levels","success":true,"data":{"levels":["off"],"model":{"provider":"fake","id":"m"}}
 cmd k-choice-levels-02 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-levels-02","payload":{"type":"get_available_thinking_levels","provider":"fake","modelId":"m2"}}
-expect "key":"k-choice-levels-02","payload":{"type":"response","command":"get_available_thinking_levels","success":true,"data":{"levels":["off",
+expect "key":"k-choice-levels-02","payload":{"id":null,"type":"response","command":"get_available_thinking_levels","success":true,"data":{"levels":["off",
 cmd k-choice-levels-03 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-levels-03","payload":{"type":"get_available_thinking_levels","provider":"fake","modelId":"nope"}}
 expect "key":"k-choice-levels-03","payload":{"type":"response","command":"get_available_thinking_levels","success":false,"error":"Model not found: fake/nope"}
 cmd k-choice-levels-04 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-levels-04","payload":{"type":"get_available_thinking_levels","provider":"fake"}}
@@ -1249,7 +1249,7 @@ cmd k-choice-bad-00005 {"type":"command","session":"+$RT/proj/beta","key":"k-cho
 expect {"type":"error","key":"k-choice-bad-00005","payload":{"code":"bad_command","message":"provider and modelId must be strings"}}
 EOS
 done_ok $PR "choices for a folder"
-grep -F '"key":"k-choice-levels-02"' "$T/ph1.run" | grep -qF '"high"' || fail "choices: m2's levels: $(grep -F k-choice-levels-02 "$T/ph1.run" | cut -c1-300)"
+grep -F '"key":"k-choice-levels-02"' "$T/ph1.run" | grep -F '"high"' | grep -qF '"model":{"provider":"fake","id":"m2"}' || fail "choices: m2's levels: $(grep -F k-choice-levels-02 "$T/ph1.run" | cut -c1-300)"
 [ -e "$RT/proj/beta/.pic" ] && fail "choices: a refused choice made beta's journal"
 script "$T/ph1" <<EOS
 send {"type":"command","session":"+$RT/proj/../outside","key":"k-folder-00000001","payload":{"type":"prompt","message":"x"}}
