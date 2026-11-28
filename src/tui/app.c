@@ -260,7 +260,7 @@ typedef struct {
     char *key_held;             /* a message that looked like an API key, held once for a second Enter */
     struct {
         char provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP];
-    } sv[4];                    /* keys just saved, to be checked in turn */
+    } sv[16];                   /* keys just saved, to be checked in turn */
     int nsv, sv_run;            /* how many wait (the first runs now when sv_run) */
     unsigned lg_shape_hash;     /* the pasted key a shape warning was given for (0: none) */
     long keychk_at, keychk_limit_ms; /* when it started; when to stop waiting for it */
@@ -8636,6 +8636,15 @@ static int keychk_start(app *a, const char *const *args, long limit_ms) {
     return 0;
 }
 
+/* FNV-1a of TEXT, never 0 (0: none). */
+static unsigned long long text_hash(const char *text) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (; *text; text++) {
+        h = (h ^ (unsigned char)*text) * 1099511628211ULL;
+    }
+    return h ? h : 1;
+}
+
 /* Keys just saved: each one's free check goes out in turn (after the running one, if any), and
  * when it answers a refusal is said in words with the way to forget the key. */
 static void saved_next(app *a) {
@@ -8653,7 +8662,7 @@ static void saved_next(app *a) {
 }
 
 static void saved_check(app *a, const char *provider, const char *label) {
-    if (a->nsv < 4) {
+    if (a->nsv < (int)(sizeof a->sv / sizeof a->sv[0])) {
         (void)snprintf(a->sv[a->nsv].provider, sizeof a->sv[0].provider, "%s", provider);
         (void)snprintf(a->sv[a->nsv].label, sizeof a->sv[0].label, "%s", label && *label ? label : "default");
         a->nsv++;
@@ -12088,7 +12097,11 @@ static void on_key(app *a, tui_key *k) {
         follow_next = 1;
         k = &enter;
     }
-    size_t hist_before = tui_editor_history_count(a->ed);
+    /* the newest history entry before this key: a submit that adds the same text is told by it, even
+     * when a full history evicts one entry as it adds */
+    size_t hist_n = tui_editor_history_count(a->ed);
+    unsigned long long hist_prev = hist_n && (k->kind == TUI_KEY_ENTER || k->kind == TUI_KEY_ALT_ENTER) ?
+                                       text_hash(tui_editor_history_at(a->ed, hist_n - 1)) : 0;
     if (tui_editor_key(a->ed, k) == TUI_EDIT_SUBMIT) {
         tui_attachment *images = NULL;
         size_t nimages = 0;
@@ -12111,8 +12124,11 @@ static void on_key(app *a, tui_key *k) {
             }
             if (!again) { /* a key sent as a message goes to the provider and into the journal and the title */
                 a->key_held = strdup(msg);
-                if (tui_editor_history_count(a->ed) > hist_before) { /* Up must not bring the key back */
-                    tui_editor_history_drop_last(a->ed);
+                { /* Up must not bring the key back: it was added if the newest entry is it and was not before */
+                    size_t n = tui_editor_history_count(a->ed);
+                    if (n && strcmp(tui_editor_history_at(a->ed, n - 1), msg) == 0 && hist_prev != text_hash(msg)) {
+                        tui_editor_history_drop_last(a->ed);
+                    }
                 }
                 tui_editor_set(a->ed, msg);
                 notice(a, DIM, "This looks like an API key: /login stores it; Enter again sends it as a message.");
