@@ -4298,25 +4298,27 @@ static void rmt_choice_copy(rmt_state *st, int jx, const char *conv, rmt_choice 
  * last. On the lane. */
 static void rmt_next_model(pic_store *s, const char *conv, int fresh, const rmt_choice *c, char *model, size_t mcap,
                            char *thinking, size_t tcap) {
-    sqlite3_stmt *q = NULL;
     model[0] = thinking[0] = '\0';
     if (fresh) {
-        c = NULL;
-    }
-    if (sqlite3_prepare_v2(s->db,
-                           "SELECT model, thinking FROM pic_submission WHERE (?2 OR session_id = ?1) AND model IS NOT NULL"
-                           " ORDER BY id DESC LIMIT 1",
-                           -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
-        sqlite3_bind_int(q, 2, fresh);
-        if (sqlite3_step(q) == SQLITE_ROW) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT model, thinking FROM pic_submission WHERE model IS NOT NULL ORDER BY id DESC LIMIT 1", -1,
+                               &q, NULL) == SQLITE_OK &&
+            sqlite3_step(q) == SQLITE_ROW) {
             (void)snprintf(model, mcap, "%s", (const char *)sqlite3_column_text(q, 0));
             if (sqlite3_column_type(q, 1) == SQLITE_TEXT) {
                 (void)snprintf(thinking, tcap, "%s", (const char *)sqlite3_column_text(q, 1));
             }
         }
+        sqlite3_finalize(q);
+        return;
     }
-    sqlite3_finalize(q);
+    { /* along the conversation and the ones it was forked from, as pic ask goes on: a fork has no
+       * request of its own until its first */
+        char label[PIC_CRED_LABEL_CAP];
+        if (pic_session_choice(s, conv, model, mcap, thinking, tcap, label, sizeof label) < 0) {
+            model[0] = thinking[0] = '\0';
+        }
+    }
     if (c && c->model[0]) {
         (void)snprintf(model, mcap, "%s", c->model);
     }

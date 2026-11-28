@@ -553,6 +553,51 @@ int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t
         (void)snprintf(s->err, sizeof s->err, rc ? "session prefix %s is not unique" : "no session %s (pic sessions lists them)", from);
         return -1;
     }
+    { /* a fork never shares a request still running: with no AT, it starts where the last one
+       * that ended did, as the phone's does; an AT in the running request is refused */
+        sqlite3_int64 running = 0;
+        sqlite3_stmt *r = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT EXISTS (SELECT 1 FROM pic_submission WHERE session_id = ?1 AND status = 'admitted')", -1,
+                               &r, NULL) != SQLITE_OK) {
+            rc = sql_fail(s);
+            if (own) {
+                pic_rollback(s);
+            }
+            return rc;
+        }
+        sqlite3_bind_text(r, 1, source, -1, SQLITE_STATIC);
+        running = sqlite3_step(r) == SQLITE_ROW && sqlite3_column_int(r, 0);
+        sqlite3_finalize(r);
+        if (running && at == 0) {
+            if (pic_fork_point(s, source, 0, &at) != 0 || at == 0) {
+                if (own) {
+                    pic_rollback(s);
+                }
+                if (at == 0) {
+                    (void)snprintf(s->err, sizeof s->err, "%s has nothing to fork yet: its first request is still running", source);
+                }
+                return -1;
+            }
+        } else if (running) {
+            sqlite3_int64 ok = 0, in_run = 0;
+            if (pic_fork_point(s, source, at, &ok) != 0 ||
+                query_int(s, "SELECT EXISTS (SELECT 1 FROM pic_entry x JOIN pic_submission u ON u.id = x.submission_id"
+                             " WHERE x.seq = ?1 AND u.status = 'admitted')", at, &in_run) != 0) {
+                if (own) {
+                    pic_rollback(s);
+                }
+                return -1;
+            }
+            if (!ok && in_run) {
+                if (own) {
+                    pic_rollback(s);
+                }
+                (void)snprintf(s->err, sizeof s->err,
+                               "entry %lld is in the request still running: fork from an earlier entry, or once it ends", (long long)at);
+                return -1;
+            }
+        }
+    }
     if (at > 0) {
         /* AT must be on the source session's path and end a turn. */
         sqlite3_stmt *v = NULL;

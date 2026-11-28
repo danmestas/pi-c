@@ -520,13 +520,13 @@ int pic_session_choice(pic_store *s, const char *session, char *model, size_t mc
                        char *label, size_t lcap);
 int pic_session_log(pic_store *s, const char *session, FILE *out);
 /* SQL: the entry session SID (SQL text, as "?1") goes on from when it shares its start with the one
- * it was forked from: its first own entry's parent, or, with none yet, its head; NULL for a
- * conversation of its own from the first. It never changes once made. */
+ * it was forked from: its first own entry's parent, or, while it has none, its head; NULL for a
+ * conversation of its own from the first. Fixed from its first own entry on; before that it moves
+ * only with its head. Its own entries are read once. */
 #define PIC_FORK_POINT_SQL(SID)                                                                                    \
-    "(SELECT CASE WHEN EXISTS (SELECT 1 FROM pic_submission w JOIN pic_entry x ON x.submission_id = w.id"            \
-    " WHERE w.session_id = " SID ") THEN (SELECT y.parent_seq FROM pic_entry y WHERE y.seq = (SELECT min(x.seq)"     \
-    " FROM pic_submission w JOIN pic_entry x ON x.submission_id = w.id WHERE w.session_id = " SID "))"            \
-    " ELSE (SELECT head_seq FROM pic_session WHERE id = " SID ") END)"
+    "(SELECT CASE WHEN f_f.m IS NULL THEN (SELECT head_seq FROM pic_session WHERE id = " SID ")"                    \
+    " ELSE (SELECT y.parent_seq FROM pic_entry y WHERE y.seq = f_f.m) END FROM (SELECT min(x.seq) AS m"            \
+    " FROM pic_submission w JOIN pic_entry x ON x.submission_id = w.id WHERE w.session_id = " SID ") f_f)"
 /* SQL: the seqs of the entries session SID reads as its own, as pic log walks them (its path), with
  * LOW < seq < HIGH: the shared entries, from its fork point back along the parents (the walk stops
  * at the first at or below LOW), then the entries of its own requests. A subquery, for IN. */

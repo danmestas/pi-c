@@ -256,12 +256,14 @@ static int att_agent_start(att_state *a, long long id) {
         return att_out(a, "       (a request is running)");
     }
     if (sqlite3_prepare_v2(a->s->db,
+                           /* the conversation followed: a fork's shared request is named as the fork's */
                            "SELECT json_patch('{}', json_object('type', 'agent_start', 'request', request_key, 'conversation',"
-                           " session_id, 'model', model)) FROM pic_submission WHERE id = ?",
+                           " ?2, 'model', model)) FROM pic_submission WHERE id = ?1",
                            -1, &q, NULL) != SQLITE_OK) {
         return att_sql_fail(a);
     }
     sqlite3_bind_int64(q, 1, id);
+    sqlite3_bind_text(q, 2, a->sid, -1, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW) {
         rc = att_out(a, (const char *)sqlite3_column_text(q, 0));
     }
@@ -460,7 +462,7 @@ static int att_live(att_state *a) {
 static const char att_entries_sql[] =
     "SELECT e.seq, e.kind, e.submission_id, coalesce(e.effect_id, 0),"
     " (SELECT min(x.seq) FROM pic_entry x WHERE x.submission_id = e.submission_id),"
-    " json_patch('{}', json_object('type', 'agent_start', 'request', u.request_key, 'conversation', u.session_id, 'model', u.model)),"
+    " json_patch('{}', json_object('type', 'agent_start', 'request', u.request_key, 'conversation', ?1, 'model', u.model)),"
     " CASE e.kind"
     "  WHEN 'user' THEN json_patch(json_object('type', 'message_end', 'seq', e.seq, 'message', json_object('role', 'user',"
     "   'content', " ATT_USER_CONTENT ")), json_object('origin', " PIC_ORIGIN_SQL "))"
@@ -567,12 +569,15 @@ static int att_entries(att_state *a) {
         return att_sql_fail(a);
     }
     if (rc == 0 && a->before > 0 && a->open) { /* a page that ends inside a request: it is not over */
-        if (sqlite3_prepare_v2(a->s->db, "SELECT 1 FROM pic_entry WHERE submission_id = ?1 AND seq >= ?2 LIMIT 1", -1, &q, NULL) !=
-            SQLITE_OK) {
+        if (sqlite3_prepare_v2(a->s->db,
+                               "SELECT 1 FROM pic_entry WHERE submission_id = ?1 AND seq IN " PIC_PATH_SEQS_SQL("?3", "?2 - 1", "9223372036854775807")
+                               " LIMIT 1",
+                               -1, &q, NULL) != SQLITE_OK) {
             return att_sql_fail(a);
         }
         sqlite3_bind_int64(q, 1, a->open);
         sqlite3_bind_int64(q, 2, a->before);
+        sqlite3_bind_text(q, 3, a->sid, -1, SQLITE_STATIC);
         a->capped = a->capped || sqlite3_step(q) == SQLITE_ROW;
         sqlite3_finalize(q);
     }
@@ -1157,7 +1162,9 @@ static int att_start(att_state *a) {
     a->last = a->from;
     if (a->from > 0) {
         if (sqlite3_prepare_v2(a->s->db,
-                               "SELECT u.id, u.status = 'admitted' FROM pic_entry e JOIN pic_submission u ON u.id = e.submission_id"
+                               /* a shared request ended where the fork began, whatever its own conversation does */
+                               "SELECT u.id, u.session_id = ?1 AND u.status = 'admitted' FROM pic_entry e JOIN pic_submission u"
+                               " ON u.id = e.submission_id"
                                " WHERE e.seq IN " PIC_PATH_SEQS_SQL("?1", "-1", "?2 + 1") " ORDER BY e.seq DESC LIMIT 1",
                                -1, &q, NULL) != SQLITE_OK) {
             return att_sql_fail(a);

@@ -110,12 +110,15 @@ first entry, `message_start` and `message_end` for user entries, `message_end` f
 `agent_end` once the request is not admitted. Entry events carry `seq`. Not rebuilt: turn events,
 queue updates, usage, compactions, hook and instruction entries, images.
 
-A conversation's entries are its path, as `pic log` walks it (`PIC_PATH_SEQS_SQL`): a fork's shared
-entries, from its fork point (its first own entry's parent, or its head while it has none) back
-along the parents, then the entries of its own requests. The follow, its first mark, earlier pages
-and `pic remote`'s `fetch`, `earlier` and images all read it, so a fork follows from what it
-shares. The walk stops at the first entry at or below the pass's start, so a pass reads only what
-is new.
+What a conversation reads (`PIC_PATH_SEQS_SQL`) is two sets of entries. The first is its fork
+point and that entry's parents, walked back by `parent_seq`; the fork point is the parent of its
+first own entry, or its head while it has none, and a conversation that is no fork has none. The
+second is every entry of its own requests (`pic_submission.session_id`). The follow, its first mark,
+earlier pages and `pic remote`'s `fetch`, `earlier` and images read those, so a fork follows from
+what it shares. The walk stops at the first entry at or below the pass's start, so a pass reads only
+what is new. A shared request is the fork's: its events name the fork as `conversation`, and it is
+never shown running (a fork never shares a running one: `pic fork` and `fork_session` without an
+entry start where the last ended request did, and refuse an entry of a running request).
 
 `--from end` inside a request whose lease is held starts with that request's `agent_start` and a
 `tool_execution_start` for each call out of `intent` with no result entry yet.
