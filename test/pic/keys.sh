@@ -147,6 +147,8 @@ serve "status:401:$T/auth.json"
 pic invalid -p x && fail "invalid: succeeded"
 [ "$(requests)" = 1 ] || fail "invalid: $(requests) requests"
 grep -q 'fake refused the key "second" (HTTP 401: invalid x-api-key)' "$T/out/invalid.err" || fail "invalid: $(cat "$T/out/invalid.err")"
+[ "$(grep -c 'refused the key' "$T/out/invalid.err")" = 1 ] || fail "invalid: the refusal was said twice: $(cat "$T/out/invalid.err")"
+grep -q 'fake also has the stored keys default: pic --key LABEL uses one' "$T/out/invalid.err" || fail "invalid: no other keys named: $(cat "$T/out/invalid.err")"
 status st4
 grep -q '^fake  *second\*  *API key  *refused since [0-9:]* (HTTP 401)' "$T/out/st4.out" || fail "st4: $(cat "$T/out/st4.out")"
 # A variable set beside a stored key is not the one that was refused: the message says so.

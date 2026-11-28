@@ -2913,6 +2913,44 @@ static int run_with_commands(pic_store *s, const char *workspace, pic_provider *
     return rc;
 }
 
+typedef struct {
+    const char *skip;
+    char list[200];
+} other_keys;
+
+static int other_key_entry(void *ctx, const pic_cred_entry *e) {
+    other_keys *o = ctx;
+    size_t used = strlen(o->list);
+    if (strcmp(e->label, o->skip) != 0 && strcmp(e->kind, "env") != 0 && strcmp(e->kind, "file") != 0 &&
+        used + strlen(e->label) + 3 < sizeof o->list) {
+        (void)snprintf(o->list + used, sizeof o->list - used, "%s%s", used ? ", " : "", e->label);
+    }
+    return 0;
+}
+
+/* A request refused for its key has said so already, on stderr, as it failed: the final line then
+ * names the provider's other stored keys instead of saying it again. */
+static void key_failure_hint(pic_store *s) {
+    pic_model m;
+    char probe[128], err[256];
+    other_keys o = {s->credential_label, ""};
+    if (strncmp(s->err, "submission ", 11) != 0 || !(s->key_state == PIC_KEY_INVALID || s->key_state == PIC_KEY_CREDIT ||
+                                                      s->key_state == PIC_KEY_LIMITED) || !s->credential_provider[0]) {
+        return;
+    }
+    (void)snprintf(probe, sizeof probe, "%s/x", s->credential_provider);
+    if (pic_model_resolve(probe, &m, err, sizeof err) == 0) {
+        (void)pic_cred_entries(s->credential_provider, m.key_env, m.key_literal, other_key_entry, &o);
+    }
+    if (o.list[0]) {
+        (void)snprintf(s->err, sizeof s->err, "%s also has the stored keys %s: pic --key LABEL uses one for a run, pic auth use %s LABEL "
+                       "from now on", s->credential_provider, o.list, s->credential_provider);
+    } else {
+        (void)snprintf(s->err, sizeof s->err, "the request failed (above); %s has no other stored key (pic auth login %s --as LABEL adds one)",
+                       s->credential_provider, s->credential_provider);
+    }
+}
+
 /* submit under a fresh key, run with the model's provider, print the answer. */
 /* SessionStart and UserPromptSubmit for a prompt to SESSION (NULL: a new
  * conversation, whose id is chosen now, so hooks see it, and *fresh set).
@@ -3085,6 +3123,9 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     catch_interrupt();
     rc = run_with_commands(s, workspace, &provider, exec_seconds);
     provider.free(&provider);
+    if (rc != 0 && !json_events) {
+        key_failure_hint(s);
+    }
     /* A pic ask on its own ends the conversation it started; the line mode
      * and the terminal (which owns its children's) end theirs on exit. */
     end_own(s, sid);

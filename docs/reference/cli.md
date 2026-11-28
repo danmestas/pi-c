@@ -84,7 +84,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--by-wake` | | `usage` | each loop's runs, the requests they made, and their tokens and cost |
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
-| `--key` | KEY, LABEL | `send`; any other command | `send`: the message's idempotency key (default: a random one), the same key and command again being one message; before a command: the provider the model resolves to uses its key LABEL for this run, and a key it does not have is an error |
+| `--key` | KEY, LABEL | `send`; any other command | `send`: the message's idempotency key (default: a random one), the same key and command again being one message; before a command: the provider the model resolves to uses its key LABEL for this run (`pic auth use P LABEL --for PATTERN` keeps a key for a family of models), and a key it does not have is an error |
 | `--basic` | | `endpoints add` | read a user and a password (echo off, or two lines of stdin) and seal them for HTTP Basic, instead of a bearer key |
 | `--hold-key-failures` | | `ask`, `run` | a reply refused for its key leaves the request unfinished instead of failed (the terminal interface's swap prompt) |
 | `--expires` | SECONDS | `send` | not delivered after this (default 600 for steer and abort, 86400 for follow_up; at most 604800) |
