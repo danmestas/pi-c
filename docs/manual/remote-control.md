@@ -247,7 +247,14 @@ remote stop`. Its messages go to `~/.pic/remote.log`. `pic remote uninstall` und
 the one the system started. `pic remote status` and `/rc devices` say whether it is set up.
 
 It needs the credential store's key in the Keychain or `~/.pic/master.key`, since no one is there
-to type a passphrase: `pic auth rekey keychain` (or `file`) moves it there. Installed before the
+to type a passphrase: `pic auth rekey keychain` (or `file`) moves it there.
+
+The system starts it with an environment of its own, not your shell's, so a key you keep only in
+an environment variable (set in `~/.zshenv`, or by a secrets manager) does not reach it. `pic
+remote install` and `pic remote status` name each such key with the command that stores it, `pic
+auth import VAR` ([named keys](named-keys.md)); `pic auth login PROVIDER --api-key` stores one you
+paste. The phone's model and key lists name the providers `pic remote` has no key for, with the
+same two commands. Installed before the
 first phone is paired, it waits for one. Over ssh with no one logged in at the screen, macOS starts
 it at the next login.
 
@@ -294,7 +301,8 @@ same way.
 - Choose the model and the thinking level the next request runs on, from the buttons above the box
   you type in. The choice lasts until a request starts with it, which then records it, so the
   conversation goes on with it as at the terminal; restarting `pic remote` before then forgets it.
-  The models offered are the ones with a key on the computer.
+  The models offered are the ones with a key `pic remote` can use; the others are named, with how
+  to give it one (see [Starting at login](#starting-at-login)).
 - See how full the context is, the tokens used and the cost so far, beside those buttons; they
   update when a request ends.
 - See every key and sign-in on the computer, as `/auth` lists them: their state, what is left and

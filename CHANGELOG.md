@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- A paired phone now names the providers `pic remote` has no key for and how to give it one, and `pic remote install` and `pic remote status` name each key you keep only in your shell's environment, which `pic remote` started at login cannot see, with `pic auth import VAR` to store it.
 - A prompt from a paired phone that names a skill (`/skill:NAME`) or a prompt template (`/NAME`) is expanded as at the terminal, instead of reaching the model as typed.
 
 ## 2026-11-27

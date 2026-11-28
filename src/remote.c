@@ -29,6 +29,7 @@
 #include "cred.h"
 #include "http.h"
 #include "inbox.h"
+#include "models.h"
 #include "net.h"
 #include "noise.h"
 #include "perm.h"
@@ -4549,6 +4550,45 @@ static int rmt_q_bool(const char *sql, const char *payload) {
     return yes;
 }
 
+/* One provider for rmt_missing: one that needs a key and has none pic remote can reach (none
+ * stored, its variable unset here), with the commands at the computer that give it one. */
+static int rmt_missing_one(void *ctx, const char *provider) {
+    sqlite3_str *o = ctx;
+    char name[160], err[256];
+    pic_model m;
+    (void)snprintf(name, sizeof name, "%s/x", provider);
+    if (pic_model_available(provider) || pic_model_resolve(name, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0 ||
+        !m.key_env[0]) {
+        return 0;
+    }
+    sqlite3_str_appendf(o, "%s{\"provider\":\"%w\",\"env\":\"%w\",\"fix\":[\"pic auth import %w\",\"pic auth login %w --api-key\"]}",
+                        sqlite3_str_length(o) > 1 ? "," : "", provider, m.key_env, m.key_env, provider);
+    return 0;
+}
+
+/* LINE, a Pi response, with data.missing: the providers pic remote has no key for, so a phone can
+ * say why one is not offered (a key only in a terminal's environment never reaches a pic remote
+ * the system started) and what fixes it. LINE itself when it failed. */
+static char *rmt_missing(char *line) {
+    sqlite3_str *o = sqlite3_str_new(NULL);
+    char *list, *out = NULL;
+    sqlite3_str_appendchar(o, 1, '[');
+    (void)pic_providers_each(rmt_missing_one, o);
+    sqlite3_str_appendchar(o, 1, ']');
+    list = sqlite3_str_finish(o);
+    if (list) {
+        out = rmt_q("SELECT json_set(?1, '$.data.missing', json(?2)) WHERE json_extract(?1, '$.success') = 1 AND"
+                    " json_type(?1, '$.data') = 'object'",
+                    2, line, list);
+    }
+    sqlite3_free(list);
+    if (!out) {
+        return line;
+    }
+    free(line);
+    return out;
+}
+
 /* Answers that need no row: the conversation's stats, the levels and models a phone can pick. */
 static void rmt_ask(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     rmt_env *e = &c->e;
@@ -4566,6 +4606,9 @@ static void rmt_ask(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
         line = rmt_pi_response(e->payload, t, 1, data, NULL);
     } else if (c->o->ask) { /* get_available_models: a component's */
         line = c->o->ask(j->workspace, model, e->payload);
+        if (line && (strcmp(t, "get_available_models") == 0 || strcmp(t, "get_credentials") == 0)) {
+            line = rmt_missing(line);
+        }
     }
     if (line) {
         rmt_out_response(jb, e->key, line);
@@ -9732,6 +9775,28 @@ static int rmt_status_stale(const char *st) {
     return stale;
 }
 
+/* One provider for rmt_shell_only: its key is in this shell's environment and nowhere pic remote
+ * started at login would find it. */
+static int rmt_shell_only_one(void *ctx, const char *provider) {
+    char name[160], err[256];
+    const char *v;
+    pic_model m;
+    (void)ctx;
+    (void)snprintf(name, sizeof name, "%s/x", provider);
+    if (pic_model_resolve(name, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0 || !m.key_env[0] ||
+        !(v = getenv(m.key_env)) || !*v || pic_cred_source_of(provider, m.key_env, m.key_literal) != PIC_CRED_ENV) {
+        return 0;
+    }
+    printf("%s (%s) is set in this shell only: pic remote started at login will not see it. pic auth import %s stores it "
+           "for pic remote.\n",
+           m.key_env, provider, m.key_env);
+    return 0;
+}
+
+/* A line for each provider whose key this shell has only in its environment: the login agent
+ * starts pic remote with the system's bare environment, never the shell's. */
+static void rmt_shell_only(void) { (void)pic_providers_each(rmt_shell_only_one, NULL); }
+
 /* pic remote status [--json]: whether one runs (its lock), and what it last wrote of itself. */
 static int rmt_status_cmd(int json) {
     int running = rmt_running_now(), devices = rmt_device_count();
@@ -9803,6 +9868,7 @@ static int rmt_status_cmd(int json) {
     }
     if (!json && agent[0]) {
         printf("It starts at login (%s).\n", agent);
+        rmt_shell_only();
     } else if (!json && pic_platform_get()->login_agent) {
         puts("It does not start at login: pic remote install sets that up.");
     }
@@ -9948,6 +10014,7 @@ static int rmt_install(const pic_remote_options *o) {
                             : "; it starts at your next login");
     }
     printf("Its messages go to %s. pic remote uninstall undoes this.\n", log);
+    rmt_shell_only();
     return 0;
 }
 

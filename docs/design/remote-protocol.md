@@ -1327,7 +1327,15 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
   `not_available`. Marks still carry `earlier`, and a `sync` from it still works, for pages from
   before. pic posts to the relay off its loop now, on two connections of its own, the second only
   for small posts, so a pong or an answer never waits behind a large page on its way to any phone.
-  Tier: client. Clock: none. Record: none. Default: on.
+  Tier: client. Clock: none. Record: none. Default: on.- Keys pic remote lacks (2026-11-28): the responses to `get_available_models` and
+  `get_credentials` carry `data.missing`, the providers that need a key and have none `pic remote`
+  can use (none stored, and its variable not set in `pic remote`'s own environment, which for one
+  the system started at login is not a terminal's), in pic's order:
+  `[{"provider":P,"env":VAR,"fix":["pic auth import VAR","pic auth login P --api-key"]}]`. `fix`
+  holds commands to run at the computer, each a line to show as it is: the first stores the value
+  a terminal has in `VAR`, the second a key the person pastes. An empty list is `[]`; an older pic sends no `missing`, and a page then shows nothing
+  for it. A page shows the list below the models and the keys, as "No key for pic remote", with
+  the commands. Tier: client. Clock: none. Record: none. Default: on.
 
 ### Pairing from a paired phone
 

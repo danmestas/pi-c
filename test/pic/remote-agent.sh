@@ -92,8 +92,9 @@ grep -qF 'home directory' "$T/notmine.err" || fail "not my home: $(cat "$T/notmi
 [ -e "$HOME/Library" ] || [ -e "$HOME/.config" ] && fail "not my home: wrote a file"
 printf 'PASS: without the stand-ins a test HOME is refused before anything runs\n'
 
-# launchd: a LaunchAgent for pic remote --login, booted out and in again; status says so.
-export PIC_TEST_AGENT="launchd:$T/bin"
+# launchd: a LaunchAgent for pic remote --login, booted out and in again; status says so. A key in
+# this shell's environment alone is named, with the command that stores it, until it is stored.
+export PIC_TEST_AGENT="launchd:$T/bin" OPENROUTER_API_KEY=agent-test-key
 PL="$HOME/Library/LaunchAgents/app.zeitforge.pic.remote.plist"
 run ld1 remote install
 [ "$rc" = 0 ] || fail "launchd: exit $rc: $(cat "$T/ld1.err")"
@@ -106,8 +107,14 @@ if command -v plutil > /dev/null 2>&1; then plutil -lint "$PL" > /dev/null || fa
 U=$(id -u)
 grep -qxF "launchctl bootstrap gui/$U $PL" "$T/calls" || fail "launchd: calls: $(cat "$T/calls")"
 grep -qF 'whenever you log in' "$T/ld1.out" || fail "launchd: says: $(cat "$T/ld1.out")"
+SHELLONLY='OPENROUTER_API_KEY (openrouter) is set in this shell only: pic remote started at login will not see it. pic auth import OPENROUTER_API_KEY stores it for pic remote.'
+grep -qxF "$SHELLONLY" "$T/ld1.out" || fail "launchd: the shell-only key: $(cat "$T/ld1.out")"
 run st1 remote status
 grep -qF 'starts at login (launchd)' "$T/st1.out" || fail "launchd: status: $(cat "$T/st1.out")"
+grep -qxF "$SHELLONLY" "$T/st1.out" || fail "launchd: status: the shell-only key: $(cat "$T/st1.out")"
+"$PIC" auth import OPENROUTER_API_KEY > /dev/null 2> "$T/import.err" < /dev/null || fail "import: $(cat "$T/import.err")"
+run st1b remote status
+grep -qF 'OPENROUTER_API_KEY' "$T/st1b.out" && fail "launchd: status after import: $(cat "$T/st1b.out")"
 run st1j remote status --json
 grep -qF '"loginAgent":"launchd"' "$T/st1j.out" || fail "launchd: status --json: $(cat "$T/st1j.out")"
 run ld2 remote install
@@ -124,7 +131,7 @@ grep -qF '"loginAgent":""' "$T/st2j.out" || fail "launchd: status after: $(cat "
 run lu2 remote uninstall
 [ "$rc" = 0 ] || fail "launchd: uninstall again: exit $rc"
 grep -qF 'was not' "$T/lu2.out" || fail "launchd: uninstall again: $(cat "$T/lu2.out")"
-printf 'PASS: launchd: install writes and boots a LaunchAgent, status names it, uninstall boots it out\n'
+printf 'PASS: launchd: install writes and boots a LaunchAgent, status names it and a key only this shell has, uninstall boots it out\n'
 
 # systemd --user: a unit enabled and started now; uninstall disables and stops it.
 export PIC_TEST_AGENT="systemd:$T/bin"

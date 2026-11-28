@@ -25,7 +25,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/pic-remote.XXXXXX")
 # pic keeps user state under HOME: never the real one.
 export HOME="$T/home"
 mkdir -p "$HOME/.pic"
-unset PIC_KEY_FD
+unset PIC_KEY_FD OPENROUTER_API_KEY # a provider with no key here: the phone is told how to give pic remote one
 export ANTHROPIC_API_KEY=pic-remote-test-key PIC_PI_EXPORT=0
 export PIC_NO_NATIVE_CLIPBOARD=1 # /rc copies its link: never the real clipboard
 # Every wait below is for an event, a record or a state, with a deadline only a failure waits out:
@@ -1389,6 +1389,7 @@ expect "text":"turn 1"
 expect "payload":{"running":false}}
 cmd k-ctl-models-00001 {"type":"command","session":"$SESSC","key":"k-ctl-models-00001","payload":{"type":"get_available_models","id":"am"}}
 expect "id":"m2"
+seen {"provider":"openrouter","env":"OPENROUTER_API_KEY","fix":["pic auth import OPENROUTER_API_KEY","pic auth login openrouter --api-key"]}
 cmd k-ctl-levels-00001 {"type":"command","session":"$SESSC","key":"k-ctl-levels-00001","payload":{"type":"get_available_thinking_levels"}}
 expect "command":"get_available_thinking_levels","success":true,"data":{"levels":[
 cmd k-ctl-setmod-00001 {"type":"command","session":"$SESSC","key":"k-ctl-setmod-00001","payload":{"type":"set_model","provider":"fake","modelId":"m2"}}
@@ -1429,6 +1430,7 @@ expect "model":{"provider":"fake","id":"m2"},"thinkingLevel":"high"
 cmd k-ctl-creds-000001 {"type":"command","session":"$SESSC","key":"k-ctl-creds-000001","payload":{"type":"get_credentials"}}
 expect "command":"get_credentials","success":true,"data":{"credentials":[
 seen "provider":"fake","label":"env","kind":"env"
+seen "missing":[
 cmd k-ctl-setkey-00001 {"type":"command","session":"$SESSC","key":"k-ctl-setkey-00001","payload":{"type":"set_credential","provider":"fake","label":"env"}}
 expect "command":"set_credential","success":true,"data":{"provider":"fake","label":"env","persist":false}
 cmd k-ctl-badkey-00001 {"type":"command","session":"$SESSC","key":"k-ctl-badkey-00001","payload":{"type":"set_credential","provider":"fake","label":"nosuch"}}
@@ -1456,7 +1458,14 @@ done_ok $PR controls
     fail "controls: the request's model: $(q "SELECT model, thinking FROM pic_submission WHERE request_key LIKE 'rc:%'")"
 [ "$(q "SELECT model FROM pic_submission WHERE request_key NOT LIKE 'rc:%' ORDER BY id DESC LIMIT 1")" = fake/m ] || fail "controls: earlier requests"
 ! grep -aqF "$ANTHROPIC_API_KEY" "$T/ph1.run" || fail "controls: a key reached the phone"
-printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, delete and undo, compaction once; the keys with their state and a key for the conversation, never a key itself; profiles; marks say where earlier requests start; the status names the phone and its conversation\n'
+for k in models creds; do # each provider pic remote has no key for, with the fix; never one it has
+    grep -F "\"key\":\"k-ctl-$k-" "$T/ph1.run" | grep -F '"success":true' | head -1 | sed 's/^<- //' > "$T/missing-$k.json"
+    [ "$("$SQLITE3" :memory: "SELECT count(*) FROM json_each(json(readfile('$T/missing-$k.json')), '\$.payload.data.missing')
+        WHERE json_extract(value, '\$.provider') = 'openrouter'")" = 1 ] || fail "controls: $k: no openrouter in missing: $(cat "$T/missing-$k.json")"
+    [ "$("$SQLITE3" :memory: "SELECT count(*) FROM json_each(json(readfile('$T/missing-$k.json')), '\$.payload.data.missing')
+        WHERE json_extract(value, '\$.provider') IN ('anthropic', 'fake')")" = 0 ] || fail "controls: $k: a provider with a key is missing"
+done
+printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, delete and undo, compaction once; the keys with their state and a key for the conversation, never a key itself; profiles; the providers pic remote has no key for, with the fix; marks say where earlier requests start; the status names the phone and its conversation\n'
 
 # Lists carry each conversation's start (created_ms) as startedMs, unchanged by later messages
 # (#114). Archiving from the phone takes it out of the lists until it is unarchived; a list asked
