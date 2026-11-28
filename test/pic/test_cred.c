@@ -126,7 +126,53 @@ static void test_store(void) {
 
     assert(pic_cred_login("anthropic", "sk-store-sentinel-1", err, sizeof err) == 0);
     assert(asked == 1 && pic_cred_stored("anthropic") == 1);
-    assert(pic_cred_login("anthropic", "bad key", err, sizeof err) == -1 && strstr(err, "header"));
+    assert(pic_cred_login("anthropic", "bad key", err, sizeof err) == -1 && strstr(err, "space or line break in the middle"));
+    assert(pic_cred_login("anthropic", "bad\nkey", err, sizeof err) == -1 && strstr(err, "space or line break in the middle"));
+    assert(pic_cred_login("anthropic", "bad\001key", err, sizeof err) == -1 && strstr(err, "header"));
+    {
+        /* A paste's edges are not the key: a trailing line break or padding is trimmed before the store. */
+        assert(pic_cred_login("anthropic", "  sk-padded-1\r\n", err, sizeof err) == 0);
+        assert(pic_cred_login("anthropic", " \n", err, sizeof err) == -1 && strstr(err, "empty"));
+        char trimmed[64];
+        assert(pic_cred_trim(" \tsk-x \r\n", trimmed, sizeof trimmed) == 4 && strcmp(trimmed, "sk-x") == 0);
+        assert(pic_cred_trim("sk-y", trimmed, sizeof trimmed) == 4 && strcmp(trimmed, "sk-y") == 0);
+        assert(pic_cred_trim("   ", trimmed, sizeof trimmed) == 0 && !trimmed[0]);
+    }
+    assert(pic_cred_keyshaped("sk-ant-api03-abcdefghijklmnopqrstuvwxyz\n"));
+    assert(pic_cred_keyshaped(" gsk_abcdefghijklmnopqrstuvwxyz0123 "));
+    assert(pic_cred_keyshaped("AIzaSyabcdefghijklmnopqrstuvwxyz012"));
+    assert(!pic_cred_keyshaped("sk-short"));                                     /* too short to be one */
+    assert(!pic_cred_keyshaped("sk-ant-api03-abcdefgh ijklmnopqrstuvwxyz"));     /* a sentence has spaces */
+    assert(!pic_cred_keyshaped("please explain the file layout in src/cred.c")); /* ordinary text */
+    assert(!pic_cred_keyshaped("skills-directory-layout-and-more-things"));      /* sk without the dash */
+    assert(!pic_cred_keyshaped(""));
+    {
+        /* A path or an address pasted by mistake is not a key; a key may begin with a '/'. */
+        assert(pic_cred_shape("the key", "/etc/hosts", err, sizeof err) == -1 && strstr(err, "file path"));
+        assert(pic_cred_shape("the key", "~/.keys/a", err, sizeof err) == -1 && strstr(err, "file path"));
+        assert(pic_cred_shape("the key", "./key.txt", err, sizeof err) == -1 && strstr(err, "file path"));
+        assert(pic_cred_shape("the key", "https://example.com/k", err, sizeof err) == -1 && strstr(err, "web address"));
+        assert(pic_cred_shape("the key", "http://example.com/k", err, sizeof err) == -1);
+        assert(pic_cred_shape("the key", "/Zm9vYmFyYmF6cXV4/not-a-file+abc=", err, sizeof err) == 0);
+        assert(pic_cred_shape("the key", "//pass-word", err, sizeof err) == 0);
+        assert(pic_cred_shape("the key", "sk-ant-api03-x", err, sizeof err) == 0);
+        /* A Basic password is stored as typed: no trimming, no judging of its shape. */
+        assert(pic_cred_login_exact("anthropic", "alice://pw/x", err, sizeof err) == 0);
+        assert(pic_cred_same("anthropic", NULL, "alice://pw/x", err, sizeof err) == 1);
+        assert(pic_cred_login_exact("anthropic", "alice:pw ", err, sizeof err) == -1); /* refused, never quietly altered */
+        /* The same key again, padded as pasted, is the same key. */
+        assert(pic_cred_login("anthropic", "sk-same-key-1", err, sizeof err) == 0);
+        assert(pic_cred_same("anthropic", NULL, "  sk-same-key-1\r\n", err, sizeof err) == 1);
+        /* A new value starts with no verdict: the old key's refusal is not the new key's. */
+        pic_key_health refused;
+        memset(&refused, 0, sizeof refused);
+        refused.state = PIC_KEY_INVALID;
+        refused.status = 401;
+        assert(pic_cred_health_note("anthropic", &refused) == 0);
+        assert(pic_cred_login("anthropic", "sk-replacement-1", err, sizeof err) == 0);
+        assert(pic_cred_health_of("anthropic", &refused) == 0 && refused.state == PIC_KEY_UNKNOWN);
+    }
+    assert(pic_cred_login("anthropic", "sk-store-sentinel-1", err, sizeof err) == 0);
     {
         /* One limit for login and use: a key a request could not send is refused at login. */
         char big[PIC_CRED_KEY_CAP + 1];

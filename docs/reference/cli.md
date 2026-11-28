@@ -9,7 +9,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 |---|---|---|---|
 | `--workspace` | DIR | any command | the workspace (default: the current directory); `import --claude` takes it too |
 | `--db` | PATH | any command | the journal (default `WORKSPACE/.pic/journal.sqlite`) |
-| `--model` | MODEL | any command | the model, as `provider/id` |
+| `--model` | MODEL | any command | the model, as `provider/id`; in the terminal interface a bare word that names no listed model is matched as `/model` does |
 | `--thinking` | LEVEL | any command | off, minimal, low, medium, high, xhigh, max; the model's supported ones |
 | `--exec-timeout` | SECONDS | any command | the bash tool's default timeout (600) |
 | `--tools`, `-t` | LIST | any command | only these tools, or `+name`/`-name` entries that change the default set (Pi's four, send_message, wake, web_fetch and web_search) |
@@ -45,7 +45,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--passphrase-fd` | N | any command | read the credential store's passphrase from descriptor N, a line per ask, instead of the terminal |
 | `--for` | PATTERN | `auth use` | make the choice a rule for the models PATTERN matches (`provider/id`, `*` any part) |
 | `--as` | LABEL | `auth login`, `login`, `auth import` | store the key as one of the provider's extra keys, named LABEL |
-| `--force` | | `auth import` | seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`) |
+| `--force` | | `auth import`, `login`, `auth login` | `auth import`: seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`); the others: save a key that looks like a web address or a file path |
 | `--yes` | | `auth reset` | forget the credential store without asking (needed with no terminal) |
 | `--no-browser` | | `auth login` | print the sign-in address and take the pasted redirect; open no browser |
 | `--all` | | `models`, `ps`, `loop` | every model, not only those with a key; finished processes too; ended loops too |
@@ -84,7 +84,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--by-wake` | | `usage` | each loop's runs, the requests they made, and their tokens and cost |
 | `--dry-run` | | `prune` | report what would be dropped |
 | `--kill` | ID or `--all` | `ps` | stop a process pic started, by process group |
-| `--key` | KEY, LABEL | `send`; any other command | `send`: the message's idempotency key (default: a random one), the same key and command again being one message; before a command: the provider the model resolves to uses its key LABEL for this run, and a key it does not have is an error |
+| `--key` | KEY, LABEL | `send`; any other command | `send`: the message's idempotency key (default: a random one), the same key and command again being one message; before a command: the provider the model resolves to uses its key LABEL for this run (`pic auth use P LABEL --for PATTERN` keeps a key for a family of models), and a key it does not have is an error |
 | `--basic` | | `endpoints add` | read a user and a password (echo off, or two lines of stdin) and seal them for HTTP Basic, instead of a bearer key |
 | `--hold-key-failures` | | `ask`, `run` | a reply refused for its key leaves the request unfinished instead of failed (the terminal interface's swap prompt) |
 | `--expires` | SECONDS | `send` | not delivered after this (default 600 for steer and abort, 86400 for follow_up; at most 604800) |
@@ -206,12 +206,16 @@ See [remote control](../manual/remote-control.md) for the relay.
 
 ### Sessions and export
 
-- `pic sessions [--json | --all]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
-  `--all`: the conversations of every workspace pic has opened, with the workspace first.
+- `pic sessions [--json | --all [--json]]`, `pic log [--json] [ID]`, `pic name ID NAME`, `pic fork ID [--at ENTRY]`.
+  `--all`: the conversations of every workspace pic has opened, with the workspace first; with
+  `--json`, one `{workspace, id, name, updatedMs, requests, first, running}` object per line.
   `pic sessions` shows each conversation's id, time, requests, the model its last request used, its
   title, and `(last request failed)` when it did (`pic log ID` says why). `--json` adds `title`,
   and the conversation's own `model`, `credential` (`provider:label`) and `thinking`, which going
   on with it uses ([a conversation keeps its own](../manual/models.md#a-conversation-keeps-its-own)).
+- `pic sessions prompts --json`: what was typed in this workspace's conversations (not `!` commands
+  or a phone's), the last 200 as `{"text"}` lines, oldest first; the terminal's Up and Ctrl+R in a new
+  conversation.
 - `pic archive ID|NAME...`, `pic unarchive ID|NAME...`, `pic sessions archived [--json]`: archive
   conversations (out of `pic sessions`, `/resume` and a phone's list until unarchived or sent a
   message), bring them back, or list the archived ones; `--json` rows carry `archived`
@@ -292,8 +296,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic auth reset [--yes]`: forget the store's passphrase and every key, sign-in and paired phone
   sealed under it, keeping settings, sessions and trust; asks first (with no terminal, only with
   `--yes`). See [a forgotten passphrase](../manual/credentials.md#a-forgotten-passphrase).
-  `pic auth status [--check | --refresh] [--active] [--expiring DAYS] [--json] [PROVIDER]`: every key of every
-  provider
+  `pic auth status [--check | --refresh] [--active] [--expiring DAYS] [--json] [PROVIDER[:LABEL]]`:
+  every key of every provider
   (stored, the variable, the models file's), the active one marked `*`, and what pic last learnt of
   each (`$4.12 left`, `valid, checked 2 min ago`, `out of credit since 14:02 (HTTP 402)`,
   `limited until 15:45`, `not used: a stored key wins`); never a value. `--check` first asks each

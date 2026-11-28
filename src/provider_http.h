@@ -115,6 +115,11 @@ typedef struct pic_provider_probe {
      * fill remaining and currency, or make it PIC_KEY_CREDIT when the reply
      * says nothing is left. NULL: a 200 means valid. */
     void (*read)(const pic_model *m, const char *body, pic_key_health *h);
+    /* After a 200, whether one more GET would tell more (a key with no spending limit says nothing of
+     * the account's balance): 1 with REQ filled in, else 0. NULL: never. */
+    int (*next)(const pic_model *m, const char *body, pic_probe_request *req);
+    /* Reads that second GET's 200 reply into H, as read does. */
+    void (*read_more)(const pic_model *m, const char *body, pic_key_health *h);
 } pic_provider_probe;
 
 typedef struct pic_provider_adapter {

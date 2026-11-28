@@ -71,7 +71,7 @@ GOOD_API_KEY=pic-tui-good FAKE_API_KEY=pic-tui-fake drive refused --model fake/m
 expect pic fake/m
 send hello there\r
 expect fake refused the key "env"
-expect or /model to pick another model
+expect m  another model
 send /model\r
 expect Select a model
 expect $3/$15 · key refused
@@ -306,3 +306,88 @@ first=$(plain "$T/suggest.tx" | awk '/type to search all/ { print; exit } { prin
 printf '%s' "$first" | grep -aq 'acme/widget' && fail "suggest: a model of another lab was suggested before it was used"
 plain "$T/suggest.tx" | grep -aq 'acme/widget-2  ' && fail "suggest: an unused model of another lab was suggested"
 printf 'PASS: with nothing typed the picker suggests a short list, models used lately first, and says how to search all\n'
+
+# --model with a word the picker's matcher knows: one clear match is used and named; several open
+# the picker filtered by the word; none says so. A full name that is listed starts as given, saved nowhere.
+GOOD_API_KEY=pic-tui-good drive launchone --model glm <<'EOF2'
+expect --model glm: using good/glm-flash-latest
+expect pic good/glm-flash-latest
+send \x04\x04
+EOF2
+GOOD_API_KEY=pic-tui-good drive launchmany --model flash <<'EOF2'
+expect --model flash matches several models
+expect > flash
+send \e
+wait 200
+send \x04\x04
+EOF2
+GOOD_API_KEY=pic-tui-good drive launchnone --model qqqj <<'EOF2'
+expect --model qqqj matches no model: the first message will fail unless you choose one
+expect No model matches "qqqj".
+send \e
+wait 200
+send \x04\x04
+EOF2
+GOOD_API_KEY=pic-tui-good drive launchfull --model good/m <<'EOF2'
+expect pic good/m
+send \x04\x04
+EOF2
+plain "$T/launchfull.tx" | grep -aq -- '--model good/m' && fail "launch: a listed name was reported as matched"
+GOOD_API_KEY=pic-tui-good drive launchown --model good/unlisted <<'EOF2'
+expect pic good/unlisted
+send \x04\x04
+EOF2
+plain "$T/launchown.tx" | grep -aq -- 'matches' && fail "launch: a provider/id was matched: $(screen "$T/launchown.tx")"
+printf 'PASS: --model resolves a word as the picker does: one match used and named, several open the picker, none says so\n'
+
+# An ambiguous word: equal matches go newest version first, and a model with a key above one without.
+cat > "$T/models2.json" <<EOM
+{"providers":{
+ "good":{"baseUrl":"http://127.0.0.1:$port","api":"anthropic-messages","apiKey":"\$GOOD_API_KEY","models":[
+  {"id":"base","contextWindow":200000},{"id":"sonnet-4-5","contextWindow":200000},{"id":"sonnet-5","contextWindow":200000},{"id":"llama-8b","contextWindow":200000},{"id":"llama-70b","contextWindow":200000},{"id":"tide-1","contextWindow":200000},{"id":"tide-9","contextWindow":200000},{"id":"tide-10","contextWindow":200000}]},
+ "fake":{"baseUrl":"http://127.0.0.1:$port","api":"anthropic-messages","apiKey":"\$FAKE_API_KEY","models":[
+  {"id":"tide-11","contextWindow":200000}]}}}
+EOM
+PIC_MODELS_FILE="$T/models2.json" GOOD_API_KEY=pic-tui-good drive newest --model good/base <<'EOF2'
+expect pic good/base
+send /model tide\r
+expect > tide
+send \r
+expect model good/tide-10
+send /model sonnet\r
+expect > sonnet
+send \r
+expect model good/sonnet-5
+send /model llama\r
+expect > llama
+send \r
+expect model good/llama-8b
+send \x04\x04
+EOF2
+printf 'PASS: an ambiguous word picks the newest version with a key first; a size is not a version\n'
+
+# The filter keys are the same in every picker: Ctrl+W takes a word, Ctrl+U everything, Home and End
+# move to the ends of the list.
+PIC_MODELS_FILE="$T/models2.json" GOOD_API_KEY=pic-tui-good drive keys --model good/base <<'EOF2'
+expect pic good/base
+send /model\r
+expect Select a model
+send tide qqqj
+expect No model matches
+send \x17
+expect good/tide-9
+send \x15
+send tide
+send \e[F
+expect fake/tide-11
+send \e
+send /scoped-models\r
+expect Scoped models
+send tide qqqj
+send \x17
+expect tide-9  [good]
+send \e
+wait 200
+send \x04\x04
+EOF2
+printf 'PASS: the model picker and the other pickers share their filter keys\n'

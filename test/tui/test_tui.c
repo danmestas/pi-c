@@ -749,6 +749,21 @@ static void test_editor(void)
         press(e, TUI_KEY_UP);
     text_is("history capped at 200", e, "m10");
     tui_editor_clear(e);
+    {
+        /* A message held back (it looked like a key) is dropped from the history again, full or not. */
+        for (int round = 0; round < 2; round++) {
+            size_t n = tui_editor_history_count(e);
+            type(e, "held-back-text");
+            take_is("take the held text", e, "held-back-text");
+            check_int("it is the newest entry", strcmp(tui_editor_history_at(e, tui_editor_history_count(e) - 1), "held-back-text") == 0, 1);
+            check_int("a full history evicts one as it adds", round > 0 || tui_editor_history_count(e) == n, 1);
+            tui_editor_history_drop_last(e);
+            check_int("the newest entry is not it", strcmp(tui_editor_history_at(e, tui_editor_history_count(e) - 1), "held-back-text") != 0, 1);
+            press(e, TUI_KEY_UP);
+            text_is("Up does not bring it back", e, "m209");
+            tui_editor_clear(e);
+        }
+    }
     pass("editor history");
 
     type(e, "foo bar  baz");
@@ -978,6 +993,16 @@ static void test_fuzzy(void)
     const char *ties[] = {"axb", "azb", "a-b"};
     order_is("ties keep input order", "ab", ties, 3, 3, (size_t)2, (size_t)0, (size_t)1);
     pass("fuzzy filter");
+
+    check_int("edit distance equal", tui_edit_distance("help", "help"), 0);
+    check_int("edit distance case folded", tui_edit_distance("HELP", "help"), 0);
+    check_int("edit distance transposition is one", tui_edit_distance("hlep", "help"), 1);
+    check_int("edit distance deletion", tui_edit_distance("opnrouter", "openrouter"), 1);
+    check_int("edit distance insertion", tui_edit_distance("modell", "model"), 1);
+    check_int("edit distance substitution", tui_edit_distance("modal", "model"), 1);
+    check_int("edit distance two edits", tui_edit_distance("rsume", "resume") + tui_edit_distance("hlpe", "help"), 3);
+    check_int("edit distance empty", tui_edit_distance("", "abc"), 3);
+    pass("edit distance");
 }
 
 /* ---- view: tool blocks, diffs, footer ---------------------------------- */
@@ -4361,6 +4386,69 @@ static void panel_info_row(tui_setting *r, const char *id, const char *group, co
     r->valid = valid;
 }
 
+/* One set of filter keys and one matcher across the pickers and the settings panel. */
+static void test_filter_unify(void)
+{
+    char *json = slurp_file("test/tui/fixtures/settings.json"), buf[64], *all;
+    tui_settings l = {NULL, 0, -1};
+    tui_panel p;
+    tui_lines out = {NULL, 0, 0};
+    tui_key k;
+    int crow, ccol;
+
+    memset(&k, 0, sizeof k);
+    (void)snprintf(buf, sizeof buf, "claude sonnet");
+    k.kind = TUI_KEY_DELETE_WORD;
+    check_int("filter edit takes Ctrl+W", tui_filter_edit(buf, sizeof buf, &k), 1);
+    check_str("filter edit deletes a word", buf, "claude ");
+    (void)tui_filter_edit(buf, sizeof buf, &k);
+    check_str("filter edit deletes the word before spaces", buf, "");
+    (void)snprintf(buf, sizeof buf, "a\xc3\xa9");
+    k.kind = TUI_KEY_BACKSPACE;
+    check_int("filter edit takes Backspace", tui_filter_edit(buf, sizeof buf, &k), 1);
+    check_str("filter edit backs over a whole character", buf, "a");
+    (void)snprintf(buf, sizeof buf, "two words");
+    k.kind = TUI_KEY_KILL_START;
+    (void)tui_filter_edit(buf, sizeof buf, &k);
+    check_str("filter edit Ctrl+U clears", buf, "");
+    k.kind = TUI_KEY_UP;
+    check_int("filter edit leaves other keys", tui_filter_edit(buf, sizeof buf, &k), 0);
+    check_int("fuzzy has", tui_fuzzy_has("hdtk", "Hide thinking"), 1);
+    check_int("fuzzy has not", tui_fuzzy_has("zzz", "Hide thinking"), 0);
+
+    check_int("filter parse", tui_settings_parse(json, &l), 0);
+    memset(&p, 0, sizeof p);
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "h");
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "d");
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "t");
+    (void)panel_send(&p, &l, TUI_KEY_CHAR, "k");
+    check_str("panel filter is fuzzy", p.sel, "hideThinking");
+    (void)snprintf(p.filter, sizeof p.filter, "hide thinking");
+    (void)panel_send(&p, &l, TUI_KEY_DELETE_WORD, NULL);
+    check_str("panel Ctrl+W deletes a word", p.filter, "hide ");
+    memset(&p, 0, sizeof p);
+
+    /* a long hint wraps inside the box instead of being cut, and the box keeps its height */
+    tui_panel_select(&p, &l, "defaultTools");
+    (void)panel_send(&p, &l, TUI_KEY_ENTER, NULL);
+    check_int("hint field open", p.field, 1);
+    check_int("hint box", tui_panel_lines(&p, &l, TUI_PANEL_BOX, 40, 6, &out, &crow, &ccol), 0);
+    panel_widths("hint box", &out, 40, 1);
+    check_int("hint box keeps its height", (long)out.n, 6 + TUI_PANEL_CHROME);
+    all = plain_join(&out);
+    plain_has("hint box whole", all, "send_message", 1);
+    free(all);
+    tui_lines_clear(&out);
+    check_int("hint dock", tui_panel_lines(&p, &l, TUI_PANEL_DOCK, 40, 6, &out, &crow, &ccol), 0);
+    all = plain_join(&out);
+    plain_has("hint dock whole", all, "send_message", 1);
+    free(all);
+    tui_lines_clear(&out);
+    tui_settings_free(&l);
+    free(json);
+    pass("filter keys, matcher and hints are shared");
+}
+
 static void test_panel_skin(void)
 {
     tui_settings l = {NULL, 0, -1};
@@ -4965,6 +5053,7 @@ int main(void)
     test_replies();
     test_remote_qr();
     test_panel();
+    test_filter_unify();
     test_panel_skin();
     test_mpanel();
     test_suggest();

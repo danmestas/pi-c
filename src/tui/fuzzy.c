@@ -232,3 +232,63 @@ size_t tui_fuzzy_filter(const char *query, const char *const *texts, size_t n, s
     free(res);
     return nres;
 }
+
+int tui_edit_distance(const char *a, const char *b)
+{
+    size_t n = strlen(a), m = strlen(b);
+    if (n > 63 || m > 63) /* command names and provider words only */
+        return (int)(n > m ? n : m);
+    int d[3][64]; /* rows i-2, i-1, i */
+    for (size_t j = 0; j <= m; j++)
+        d[0][j] = d[1][j] = (int)j;
+    for (size_t i = 1; i <= n; i++) {
+        int (*prev2)[64] = &d[(i + 1) % 3], (*prev)[64] = &d[(i + 2) % 3], (*cur)[64] = &d[i % 3];
+        (*cur)[0] = (int)i;
+        for (size_t j = 1; j <= m; j++) {
+            int ca = lower(a[i - 1]), cb = lower(b[j - 1]);
+            int v = (*prev)[j - 1] + (ca != cb);
+            if ((*prev)[j] + 1 < v)
+                v = (*prev)[j] + 1;
+            if ((*cur)[j - 1] + 1 < v)
+                v = (*cur)[j - 1] + 1;
+            if (i > 1 && j > 1 && ca == lower(b[j - 2]) && lower(a[i - 2]) == cb &&
+                (*prev2)[j - 2] + 1 < v)
+                v = (*prev2)[j - 2] + 1;
+            (*cur)[j] = v;
+        }
+    }
+    return d[n % 3][m];
+}
+
+int tui_fuzzy_has(const char *query, const char *text)
+{
+    size_t order;
+    return tui_fuzzy_filter(query, &text, 1, &order) == 1;
+}
+
+int tui_filter_edit(char *buf, size_t cap, const tui_key *k)
+{
+    size_t len = strlen(buf);
+    (void)cap;
+    switch (k->kind) {
+    case TUI_KEY_BACKSPACE:
+        while (len > 0 && ((unsigned char)buf[len - 1] & 0xC0) == 0x80)
+            len--;
+        if (len > 0)
+            len--;
+        break;
+    case TUI_KEY_DELETE_WORD:
+        while (len > 0 && fz_is_ws(buf[len - 1]))
+            len--;
+        while (len > 0 && !fz_is_ws(buf[len - 1]))
+            len--;
+        break;
+    case TUI_KEY_KILL_START:
+        len = 0;
+        break;
+    default:
+        return 0;
+    }
+    buf[len] = '\0';
+    return 1;
+}

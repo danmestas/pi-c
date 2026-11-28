@@ -475,6 +475,10 @@ int pic_submit_hooked(pic_store *s, const char *request_key, const char *content
                       char *session_out, size_t session_cap);
 /* A new session continuing from entry AT (0: the head) of session FROM. */
 int pic_fork(pic_store *s, const char *from, sqlite3_int64 at, char *out, size_t cap);
+/* A point to fork session SESSION from that is not in a request still running: with AT 0, the
+ * latest on its path (0 in *POINT when there is none); else AT itself when it is one, else 0.
+ * 0, or -1 with the error. */
+int pic_fork_point(pic_store *s, const char *session, sqlite3_int64 at, sqlite3_int64 *point);
 /* Pi's /tree with a summary: a new session continuing from entry AT (any
  * that ends a turn) with a summary of what conversation FROM leaves behind,
  * asked of PROVIDER with INSTRUCTIONS (may be NULL) as its additional focus
@@ -498,6 +502,8 @@ char *pic_session_last_line(pic_store *s, const char *session, size_t max);
 /* The conversations, most recent first: those archived (ARCHIVED), or the rest. */
 int pic_sessions(pic_store *s, int archived, FILE *out);
 int pic_sessions_json(pic_store *s, int archived, FILE *out);
+/* What was typed in this workspace's conversations, oldest first, one {"text"} per line. */
+int pic_prompts_json(pic_store *s, FILE *out);
 int pic_session_log_json(pic_store *s, const char *session, FILE *out);
 int pic_session_name(pic_store *s, const char *session, const char *name);
 /* A conversation id from an id, a unique prefix or "latest". */

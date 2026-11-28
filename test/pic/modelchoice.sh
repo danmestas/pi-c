@@ -88,3 +88,13 @@ ANTHROPIC_API_KEY=pic-mc-bad OPENROUTER_API_KEY=pic-mc-or pic -p 'x' < /dev/null
 grep -qF '(your saved default;' "$T/m.err" || fail "default after last: $(cat "$T/m.err")"
 pic settings --unset defaultModel > /dev/null
 printf 'PASS: a saved default and a last choice are named as the reason; --model is not echoed\n'
+
+# A model name nothing answers to says what to do next.
+pic --model nosuch/x -p 'x' < /dev/null > /dev/null 2> "$T/u1.err" && fail "an unknown provider ran"
+grep -qF 'unknown model nosuch/x: no provider is named nosuch (a model is named provider/model; pic models lists the names' "$T/u1.err" || fail "unknown provider: $(cat "$T/u1.err")"
+pic --model nosuchmodel -p 'x' < /dev/null > /dev/null 2> "$T/u2.err" && fail "an unknown bare model ran"
+grep -qF 'name it as provider/model; pic models lists them' "$T/u2.err" || fail "unknown model: $(cat "$T/u2.err")"
+pic --model haiku -p 'x' < /dev/null > /dev/null 2> "$T/u3.err" && fail "a bare haiku ran"
+grep -qE 'did you mean [a-z]+/[^ ,]*haiku' "$T/u3.err" || fail "nearest ids: $(cat "$T/u3.err")"
+grep -q 'openrouter/haiku' "$T/u3.err" && fail "suggested a made-up id"
+printf 'PASS: an unknown model name says what to run next, and names the nearest real ids\n'

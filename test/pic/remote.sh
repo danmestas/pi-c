@@ -276,9 +276,11 @@ DEV1B=$("$SQLITE3" :memory: "SELECT substr(json_extract(value, '\$.origin'), 8) 
 
 # A conversation to look at: one request, finished.
 # Connections: the first ask, the phone's prompt, the steer's hold, its reply and the follow-up, the
-# abort's hold, the cut's hold and reply, then each crash's hold, reply and follow-up.
+# abort's hold, the fork's command and hold, the cut's hold and reply, then each crash's hold, reply
+# and follow-up.
 serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" \
-    "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
+    "sse:$S/bash_out.sse" "sse:$S/bash_hold.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" \
+    "sse:$S/text.sse" "sse:$S/text.sse" \
     "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse"
 pic ask 'first question' > /dev/null 2> "$T/ask.err" || fail "ask: $(cat "$T/ask.err")"
 SID=$(q "SELECT id FROM pic_session ORDER BY updated_ms DESC LIMIT 1")
@@ -717,6 +719,70 @@ gone $HP
 [ "$(q "SELECT status || ' ' || error FROM pic_submission ORDER BY id DESC LIMIT 1")" = "failed cancelled" ] ||
     fail "abort: $(q 'SELECT status, error FROM pic_submission ORDER BY id DESC LIMIT 1')"
 printf 'PASS: an abort from the phone stops the running request\n'
+
+# fork_session (pic's own): a new conversation from the end of this one, or from an entry that ends a
+# turn, answered with its W/C; listed next as a phone's; a resend of the key gets the same
+# conversation and makes no second one; the key with another command is refused; a point that is
+# not one is the response's error. While a request runs, the end is where its last finished request
+# ended, and an entry of the running request is refused.
+FHEAD=$(q "SELECT head_seq FROM pic_session WHERE id = '$SID'")
+FSUB=$(q "SELECT min(id) FROM pic_submission WHERE session_id = '$SID'")
+FAT=$(q "SELECT max(seq) FROM pic_entry WHERE submission_id = $FSUB")
+FUSER=$(q "SELECT min(seq) FROM pic_entry WHERE submission_id = $FSUB AND kind = 'user'")
+FWANT=$FHEAD # the end before the held request
+script "$T/ph1" <<EOS
+cmd k-fork-00000000001 {"type":"command","session":"$SESS","key":"k-fork-00000000001","payload":{"type":"fork_session"}}
+expect "command":"fork_session","success":true,"data":{"session":"$DB/
+send {"type":"command","session":"$SESS","key":"k-fork-00000000001","payload":{"type":"fork_session"}}
+waitcount "key":"k-fork-00000000001","payload":{"id":null,"type":"response","command":"fork_session","success":true 2
+send {"type":"command","session":"$SESS","key":"k-fork-00000000001","payload":{"type":"fork_session","at":$FAT}}
+expect {"type":"error","key":"k-fork-00000000001","payload":{"code":"refused","message":"that key was used to fork another point or conversation"}}
+cmd k-fork-00000000002 {"type":"command","session":"$SESS","key":"k-fork-00000000002","payload":{"type":"fork_session","at":$FAT}}
+expect "command":"fork_session","success":true,"data":{"session":"$DB/
+cmd k-fork-00000000003 {"type":"command","session":"$SESS","key":"k-fork-00000000003","payload":{"type":"fork_session","at":$FUSER}}
+expect "command":"fork_session","success":false,"error":"entry $FUSER is not a point to fork from: it must be on this conversation and end a turn"
+cmd k-fork-00000000004 {"type":"command","session":"$SESS","key":"k-fork-00000000004","payload":{"type":"fork_session","at":"x"}}
+expect {"type":"error","key":"k-fork-00000000004","payload":{"code":"bad_command"
+EOS
+done_ok $PR "fork"
+F1=$(sed -n 's/.*"key":"k-fork-00000000001".*"command":"fork_session","success":true,"data":{"session":"[^"]*\/\([0-9a-f]*\)".*/\1/p' "$T/ph1.run" | sort -u)
+F2=$(sed -n 's/.*"key":"k-fork-00000000002".*"command":"fork_session","success":true,"data":{"session":"[^"]*\/\([0-9a-f]*\)".*/\1/p' "$T/ph1.run" | sort -u)
+[ -n "$F1" ] && [ "$(printf '%s\n' "$F1" | wc -l)" -eq 1 ] || fail "fork: the resend named another conversation: [$F1] $(grep k-fork-00000000001 "$T/ph1.run")"
+grep -qF "\"data\":{\"session\":\"$DB/$F1\",\"at\":$FHEAD}" "$T/ph1.run" || fail "fork: at the end: $(grep k-fork-00000000001 "$T/ph1.run")"
+grep -qF "\"data\":{\"session\":\"$DB/$F2\",\"at\":$FAT}" "$T/ph1.run" || fail "fork: at $FAT: $(grep k-fork-00000000002 "$T/ph1.run")"
+[ "$(q "SELECT count(*) FROM pic_session WHERE forked_from = '$SID'")" = 2 ] || fail "fork: forks: $(q "SELECT id, head_seq FROM pic_session WHERE forked_from = '$SID'")"
+[ "$(q "SELECT head_seq FROM pic_session WHERE id = '$F1'")" = "$FHEAD" ] || fail "fork: head of $F1"
+[ "$(q "SELECT head_seq FROM pic_session WHERE id = '$F2'")" = "$FAT" ] || fail "fork: head of $F2"
+[ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$F1'")" = phone ] || fail "fork: origin $(q "SELECT * FROM pic_session_origin WHERE session_id = '$F1'")"
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+seen "session":"$DB/$F1"
+seen "session":"$DB/$F2"
+EOS
+done_ok $PR "fork: listed"
+hold
+HSUB=$(q "SELECT max(id) FROM pic_submission WHERE session_id = '$SID'")
+HUSER=$(q "SELECT min(seq) FROM pic_entry WHERE submission_id = $HSUB")
+# its first command's result ends a turn: only its request still running keeps it from being the end
+HTOOL=$(q "SELECT max(seq) FROM pic_entry WHERE submission_id = $HSUB AND kind = 'tool_result'")
+[ -n "$HTOOL" ] || fail "fork: the held request has no result yet: $(q "SELECT seq, kind FROM pic_entry WHERE submission_id = $HSUB")"
+script "$T/ph1" <<EOS
+cmd k-fork-00000000005 {"type":"command","session":"$SESS","key":"k-fork-00000000005","payload":{"type":"fork_session"}}
+expect "command":"fork_session","success":true,"data":{"session":"$DB/
+cmd k-fork-00000000006 {"type":"command","session":"$SESS","key":"k-fork-00000000006","payload":{"type":"fork_session","at":$HUSER}}
+expect "command":"fork_session","success":false,"error":"entry $HUSER is in the request still running: fork from an earlier entry, or once it ends"
+cmd k-fork-00000000007 {"type":"command","session":"$SESS","key":"k-fork-00000000007","payload":{"type":"fork_session","at":$HTOOL}}
+expect "command":"fork_session","success":false,"error":"entry $HTOOL is in the request still running: fork from an earlier entry, or once it ends"
+cmd k-fork-abort-00001 {"type":"command","session":"$SESS","key":"k-fork-abort-00001","payload":{"type":"abort"}}
+expect "key":"k-fork-abort-00001","payload":{"type":"response","command":"abort","success":true
+EOS
+done_ok $PR "fork: running"
+gone $HP
+F5=$(sed -n 's/.*"key":"k-fork-00000000005".*"data":{"session":"[^"]*\/\([0-9a-f]*\)".*/\1/p' "$T/ph1.run" | head -1)
+[ "$(q "SELECT head_seq FROM pic_session WHERE id = '$F5'")" = "$FWANT" ] ||
+    fail "fork: while running: head $(q "SELECT head_seq FROM pic_session WHERE id = '$F5'"), not $FWANT ($(q "SELECT seq, submission_id, kind FROM pic_entry ORDER BY seq DESC LIMIT 6"))"
+"$PIC" --db "$DB" check > /dev/null || fail "fork: integrity"
+printf 'PASS: the phone forks a conversation at its end or at an entry, once per key, and while a request runs\n'
 
 # Two phones at once: each has its own session, its own followed conversation and its own answers.
 script "$T/ph4" <<EOS
@@ -2991,7 +3057,7 @@ if [ -n "${DRIVE:-}" ]; then
     grep -qx paired "$T/pht.out" || fail "tui pair: phone: $(cat "$T/pht.out")"
     [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "tui pair: rows"
     say 'send d' 'expect 1 then y: unpair' 'expect Phone TUI, ' 'send \e' 'expect d devices'
-    say 'send s' 'expect ○ Remote control is off'
+    say 'send s' 'expect Turn remote control off? [y/N]' 'send y' 'expect ○ Remote control is off'
     tx '○ Remote control is off'
     "$PIC" remote status > "$T/tuistatus.out"
     grep -qF 'pic remote is not running' "$T/tuistatus.out" || fail "tui s: $(cat "$T/tuistatus.out")"

@@ -457,7 +457,7 @@ static void anthropic_probe_request(const pic_model *m, pic_probe_request *req) 
     req->nextra = 1;
 }
 
-static const pic_provider_probe anthropic_probe = {anthropic_probe_request, NULL};
+static const pic_provider_probe anthropic_probe = {anthropic_probe_request, NULL, NULL, NULL};
 
 /* Tool-call ids take the default rule: [A-Za-z0-9_-], at most 64. */
 const pic_provider_adapter pic_anthropic_adapter = {
