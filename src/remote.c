@@ -4369,6 +4369,8 @@ typedef struct {
     int setm, setk, sett; /* the choice's model, key and level change to set's */
     rmt_choice set;
     char cand[256];  /* set_credential: the model the choice takes when it has none */
+    /* +W or +F: the prompt's choice for the new conversation's first request; "" none */
+    char fm[256], ft[32], fk[PIC_CRED_LABEL_CAP];
 } rmt_cmdjob;
 
 static void rmt_cmdjob_drop(void *p) {
@@ -4679,6 +4681,51 @@ static void rmt_start(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c, const char *co
     if (ch && ch->key[0]) { /* the phone's key for this conversation: the run's, as --key */
         (void)snprintf(c->keylabel, sizeof c->keylabel, "%s", ch->key);
     }
+    if (!fresh && !c->keylabel[0] && c->model[0] && (!ch || !ch->model[0])) {
+        /* a conversation keeps the key its replies went with (named-keys.md), as resume_choice keeps
+         * it for pic ask when no model is chosen: its last reply's key to this model's provider, while
+         * that key is there */
+        char own[256], level[32], label[PIC_CRED_LABEL_CAP], err[PIC_ERR_CAP];
+        pic_model m;
+        size_t pn;
+        if (pic_session_choice(&j->s, conv, own, sizeof own, level, sizeof level, label, sizeof label) == 1 && label[0] &&
+            pic_model_resolve(c->model, &m, err, sizeof err) == 0 && (pn = strlen(m.provider)) > 0 &&
+            strncmp(own, m.provider, pn) == 0 && own[pn] == '/') {
+            if (!pic_cred_has(m.provider, label, m.key_env, m.key_literal)) {
+                char msg[320];
+                char *line;
+                (void)snprintf(msg, sizeof msg,
+                               "The key \"%.40s\" this conversation went with is gone from %.64s: choose another with set_credential.",
+                               label, m.provider);
+                line = rmt_pi_response(c->e.payload, "prompt", 0, NULL, msg);
+                rmt_out_response(jb, c->e.key, line);
+                free(line);
+                return;
+            }
+            (void)snprintf(c->keylabel, sizeof c->keylabel, "%s", label);
+        }
+    }
+    if (fresh) { /* the prompt's own choice, checked before anything was made (rmt_fresh_choice) */
+        if (c->fm[0]) {
+            (void)snprintf(c->model, sizeof c->model, "%s", c->fm);
+        }
+        if (c->ft[0]) {
+            (void)snprintf(c->thinking, sizeof c->thinking, "%s", c->ft);
+        }
+        if (c->fk[0]) {
+            (void)snprintf(c->keylabel, sizeof c->keylabel, "%s", c->fk);
+        }
+    }
+    if (c->model[0] && c->thinking[0]) { /* a level the model thinks at: one carried from another model may not be */
+        pic_model m;
+        char err[PIC_ERR_CAP];
+        if (pic_model_resolve(c->model, &m, err, sizeof err) == 0) {
+            const char *at = pic_model_thinking_clamp(&m, c->thinking);
+            if (at && strcmp(at, c->thinking) != 0) {
+                (void)snprintf(c->thinking, sizeof c->thinking, "%s", at);
+            }
+        }
+    }
     if (images) {
         const char *tmp = getenv("TMPDIR");
         char path[PATH_MAX];
@@ -4919,6 +4966,180 @@ static void rmt_ask(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
         rmt_out_error(jb, e->key, "failed", "no answer");
     }
     free(line);
+}
+
+/* The model and level a new conversation in J's workspace starts on, as rmt_start gives them: the
+ * workspace's last request's, else the model pic would start on. On the lane, under rmt_user_mu. */
+static void rmt_fresh_model(rmt_journal *j, const rmt_cmdjob *c, char *model, size_t mcap, char *thinking, size_t tcap) {
+    model[0] = thinking[0] = '\0';
+    if (j->sopen) {
+        rmt_next_model(&j->s, "", 1, NULL, model, mcap, thinking, tcap);
+    }
+    if (!model[0] && c->o->initial_model) {
+        c->o->initial_model(model, mcap);
+    }
+}
+
+/* Whether T is a question a phone may ask of +W or +F, before the conversation is made. */
+static int rmt_fresh_asked(const char *t) {
+    return strcmp(t, "get_available_models") == 0 || strcmp(t, "get_available_thinking_levels") == 0 ||
+           strcmp(t, "get_credentials") == 0 || strcmp(t, "check_credentials") == 0 || strcmp(t, "get_profiles") == 0;
+}
+
+/* get_available_models and the rest for +W or +F: answered for the model a new conversation there
+ * starts on, without making anything; get_available_models's data also says which, as model (Pi's
+ * model object, or null) and thinkingLevel (or null: pic's default). */
+static void rmt_fresh_ask(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
+    rmt_env *e = &c->e;
+    const char *t = e->ptype;
+    char model[256], thinking[32], *line = NULL;
+    rmt_fresh_model(j, c, model, sizeof model, thinking, sizeof thinking);
+    if (strcmp(t, "get_available_thinking_levels") == 0) {
+        char levels[192], data[224];
+        (void)pic_rpc_levels(model, levels, sizeof levels);
+        (void)snprintf(data, sizeof data, "{\"levels\":%s}", levels);
+        line = rmt_pi_response(e->payload, t, 1, data, NULL);
+    } else if (c->o->ask) {
+        line = c->o->ask(j->workspace, model, e->payload);
+        if (line && strcmp(t, "get_available_models") == 0) {
+            char *obj = model[0] ? pic_rpc_model_json(model, NULL) : NULL;
+            char *with = rmt_q("SELECT json_set(?1, '$.data.model', json(coalesce(?2, 'null')), '$.data.thinkingLevel', ?3)"
+                               " WHERE json_extract(?1, '$.success') = 1 AND json_type(?1, '$.data') = 'object'",
+                               3, line, obj, thinking[0] ? thinking : NULL);
+            free(obj);
+            if (with) {
+                free(line);
+                line = with;
+            }
+        }
+        if (line && (strcmp(t, "get_available_models") == 0 || strcmp(t, "get_credentials") == 0)) {
+            line = rmt_missing(line);
+        }
+    }
+    if (line) {
+        rmt_out_response(jb, e->key, line);
+    } else {
+        rmt_out_error(jb, e->key, "failed", "no answer");
+    }
+    free(line);
+}
+
+/* A prompt to +W or +F may carry its first request's choice: provider and modelId (one of the
+ * workspace's get_available_models), thinkingLevel, and credential (a key of that model's provider,
+ * by label). 0: kept in C (fm, ft, fk) for rmt_start; -1: refused, answered, and nothing made. A
+ * prompt already admitted or starting under its key is not checked again: its repeat reports it. */
+static int rmt_fresh_choice(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
+    rmt_env *e = &c->e;
+    char *name = NULL, *level = NULL, *label = NULL, *line = NULL, conv[64], msg[400];
+    int rc = -1, has_model, has_level, has_label;
+    (void)snprintf(c->row, sizeof c->row, "rc:%s:%s", jb->idb, e->key);
+    if (c->known || (j->sopen && rmt_admitted(&j->s, c->row, conv))) {
+        return 0;
+    }
+    has_model = rmt_q_bool("SELECT json_type(?1, '$.provider') IS NOT NULL OR json_type(?1, '$.modelId') IS NOT NULL", e->payload);
+    has_level = rmt_q_bool("SELECT json_type(?1, '$.thinkingLevel') IS NOT NULL", e->payload);
+    has_label = rmt_q_bool("SELECT json_type(?1, '$.credential') IS NOT NULL", e->payload);
+    if (has_model) {
+        name = rmt_q("SELECT CASE WHEN json_type(?1, '$.provider') = 'text' AND json_type(?1, '$.modelId') = 'text' THEN"
+                     " json_extract(?1, '$.provider') || '/' || json_extract(?1, '$.modelId') END",
+                     1, e->payload);
+    }
+    if (has_level) {
+        level = rmt_q("SELECT CASE json_type(?1, '$.thinkingLevel') WHEN 'text' THEN json_extract(?1, '$.thinkingLevel') END", 1,
+                      e->payload);
+    }
+    if (has_label) {
+        label = rmt_q("SELECT CASE json_type(?1, '$.credential') WHEN 'text' THEN json_extract(?1, '$.credential') END", 1, e->payload);
+    }
+    if (has_model && !name) {
+        rmt_out_error(jb, e->key, "bad_command", "provider and modelId must be strings");
+        goto done;
+    }
+    if (has_label && !label) {
+        rmt_out_error(jb, e->key, "bad_command", "credential is a key's label");
+        goto done;
+    }
+    if (has_label && !has_model) {
+        rmt_out_error(jb, e->key, "bad_command", "a credential is chosen with its model: send provider and modelId with it");
+        goto done;
+    }
+    if (name) { /* one of the available models, as set_model requires */
+        char *all = c->o->ask ? c->o->ask(j->workspace, name, "{\"type\":\"get_available_models\"}") : NULL;
+        /* provider and id compared apart: an id may hold a '/', a provider never does */
+        char *obj = all ? rmt_q("SELECT value FROM json_each(?1, '$.data.models') WHERE json_extract(value, '$.provider') ="
+                                " json_extract(?2, '$.provider') AND json_extract(value, '$.id') = json_extract(?2, '$.modelId')",
+                                2, all, e->payload)
+                        : c->o->ask || strchr(name, '/') != strrchr(name, '/') ? NULL : pic_rpc_model_json(name, NULL);
+        free(all);
+        if (!obj || strlen(name) >= sizeof c->fm) {
+            free(obj);
+            (void)snprintf(msg, sizeof msg, "Model not found: %.290s", name);
+            line = rmt_pi_response(e->payload, "prompt", 0, NULL, msg);
+            goto done;
+        }
+        free(obj);
+    }
+    if (has_level && (!level || pic_thinking_index(level) < 0)) {
+        (void)snprintf(msg, sizeof msg, "Invalid thinking level: %.40s (off, minimal, low, medium, high, xhigh, max)",
+                       level ? level : "(not a string)");
+        line = rmt_pi_response(e->payload, "prompt", 0, NULL, msg);
+        goto done;
+    }
+    if (level) { /* one the model thinks at, else its run would refuse it after the conversation was made */
+        char model[256], dflt[32];
+        const char *levels[PIC_THINKING_LEVELS];
+        pic_model m;
+        int n, ok = 0;
+        if (name) {
+            (void)snprintf(model, sizeof model, "%s", name);
+        } else {
+            rmt_fresh_model(j, c, model, sizeof model, dflt, sizeof dflt);
+        }
+        if (model[0] && pic_model_resolve(model, &m, msg, sizeof msg) == 0) {
+            size_t used = 0;
+            n = pic_model_thinking_levels(&m, levels);
+            for (int i = 0; i < n; i++) {
+                ok |= strcmp(levels[i], level) == 0;
+            }
+            if (!ok) {
+                used = (size_t)snprintf(msg, sizeof msg, "thinking level %.32s is not supported by %.200s (supported: ", level, model);
+                for (int i = 0; i < n && used < sizeof msg; i++) {
+                    used += (size_t)snprintf(msg + used, sizeof msg - used, "%s%s", i ? ", " : "", levels[i]);
+                }
+                if (used < sizeof msg) {
+                    (void)snprintf(msg + used, sizeof msg - used, ")");
+                }
+                line = rmt_pi_response(e->payload, "prompt", 0, NULL, msg);
+                goto done;
+            }
+        }
+    }
+    if (label) {
+        pic_model m;
+        char err[PIC_ERR_CAP];
+        if (strlen(label) >= sizeof c->fk || pic_model_resolve(name, &m, err, sizeof err) != 0 ||
+            !pic_cred_has(m.provider, label, m.key_env, m.key_literal)) {
+            /* the provider as sent: NAME joins it to the id, and an id may hold a '/' too */
+            char *prov = rmt_q("SELECT json_extract(?1, '$.provider')", 1, e->payload);
+            (void)snprintf(msg, sizeof msg, "%.64s has no key named \"%.40s\"", prov ? prov : "", label);
+            free(prov);
+            line = rmt_pi_response(e->payload, "prompt", 0, NULL, msg);
+            goto done;
+        }
+    }
+    (void)snprintf(c->fm, sizeof c->fm, "%s", name ? name : "");
+    (void)snprintf(c->ft, sizeof c->ft, "%s", level ? level : "");
+    (void)snprintf(c->fk, sizeof c->fk, "%s", label ? label : "");
+    rc = 0;
+done:
+    if (line) {
+        rmt_out_response(jb, e->key, line);
+    }
+    free(line);
+    free(name);
+    free(level);
+    free(label);
+    return rc;
 }
 
 /* set_model, set_credential and set_thinking_level: the conversation's next request runs on the
@@ -5425,6 +5646,17 @@ static void rmt_cmd_run(rmt_job *jb) {
     if (!c->fresh) {
         rmt_choice_copy(c->st, c->jx, c->conv, &c->ch);
     }
+    if (c->fresh && strcmp(t, "prompt") != 0) { /* nothing is made but by a prompt, a folder's journal included */
+        if (rmt_fresh_asked(t)) {
+            rmt_fresh_ask(jb, j, c);
+        } else {
+            rmt_out_error(jb, c->e.key, "bad_command", "a new conversation starts with a prompt");
+        }
+        return;
+    }
+    if (c->fresh && strcmp(t, "prompt") == 0 && rmt_fresh_choice(jb, j, c) != 0) {
+        return; /* refused before anything is made */
+    }
     if (!j->sopen && c->create && rmt_folder_open(jb, j) != 0) {
         return; /* said */
     }
@@ -5929,7 +6161,8 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
     }
     /* what calls into pic's own state (models, keys, settings, the registry) */
     user = rmt_asked(t) || strcmp(t, "set_model") == 0 || strcmp(t, "set_credential") == 0 ||
-           (strcmp(t, "prompt") == 0 && rmt_slash(c->e.payload)); /* a skill or template reads the trust list */
+           (strcmp(t, "prompt") == 0 && rmt_slash(c->e.payload)) || /* a skill or template reads the trust list */
+           strcmp(t, "prompt") == 0; /* its choice, or the key its conversation keeps, checked against the keys */
     (void)snprintf(what, sizeof what, "answering %s's command %s", d->d.name, t);
     if (!(jb = rmt_job_new(st, st->js[jx], d, rmt_cmd_run, rmt_cmd_done, rmt_cmdjob_drop, c, what))) {
         rmt_error(st, d, e->key, "failed", "out of memory");

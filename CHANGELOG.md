@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- A paired phone can choose the model, thinking level and key a new conversation starts on, and `pic remote` refuses a choice it cannot run before it makes anything; the phone's page offers it once it is updated.
 - A pasted API key that pic holds for a second Enter is no longer put on the prompt history when Ctrl-C clears it.
 - `/resume`'s every-folder view reads the folders once per Tab (the newest 500, archived ones left out), and an id start several conversations share says "ambiguous".
 - After a rewind the line says how many messages above it were undone, since they stay on screen.

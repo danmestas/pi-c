@@ -1400,6 +1400,53 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     unchanged. Tier: client. Clock: none. Record: a `pic_session` row (`forked_from`), its
     `pic_session_origin` and `pic_permission` rows, and `pic_fork_key`. Default: on.
 
+- A new conversation's choices (2026-11-28): a `prompt` to `+W` or `+F` may carry its first
+  request's model, thinking level and key, as members of the prompt's payload named as `set_model`
+  names them: `provider` and `modelId` (both, strings: one of the workspace's
+  `get_available_models`), `thinkingLevel` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+  `max`) and `credential` (the label of a key of that model's provider, one `get_credentials`
+  lists). Each is optional; one left out is what a new conversation there starts on without it.
+  The request records them as any request does (the submission's model and level, each
+  generation's key). Later requests of that conversation go on with its model, level and key, as
+  after any request: a conversation keeps the key its replies went with, and `pic remote` passes
+  it to each of its requests unless `set_credential` or `set_model` holds another choice. A key
+  gone by then refuses the prompt, nothing admitted, with the response's `success: false` and
+  `error` `The key "L" this conversation went with is gone from P: choose another with
+  set_credential.`; this holds for every conversation a phone prompts. A model chosen without
+  `thinkingLevel` runs at the workspace's last level when it thinks at that one, else at the
+  nearest it does (`off` for a model that does not think); so does any request `pic remote`
+  starts, so a level never outlives the model it was chosen for.
+  - Questions before the conversation exists: `get_available_models`,
+    `get_available_thinking_levels`, `get_credentials`, `check_credentials` and `get_profiles` to
+    `+W` or `+F` are answered as for a conversation there, and make nothing (no journal in a
+    folder). `get_available_models`'s `data` also carries `model`, Pi's model object for the model a
+    new conversation there starts on (the workspace's last request's, else the one pic starts on at
+    the terminal: the saved default, or the first provider with a key), `null` when pic knows none,
+    and `thinkingLevel`, the workspace's last request's level, `null` for pic's default; it and
+    `get_credentials` carry `missing` as for a conversation. A page shows those as the
+    new-conversation screen's defaults. Any other question to `+W` or `+F` is `error` `bad_command`,
+    as before.
+  - Checked before anything is made, a folder's journal included: `provider` without `modelId` (or
+    either not a string) is `error` `bad_command` "provider and modelId must be strings" (the two
+    are matched apart, so an id may hold a `/` and a provider that does is no model's); a
+    `credential` that is not a string is `bad_command` "credential is a key's label", and one sent
+    without `provider` and `modelId` is `bad_command` "a credential is chosen with its model: send
+    provider and modelId with it". These are the response's `success: false` with `error`: a model
+    not available, `Model not found: P/M`; a level that is not one, `Invalid thinking level: L (off,
+    minimal, low, medium, high, xhigh, max)`, `L` being `(not a string)` for one that is not a
+    string; a level the model (the chosen one, else the one a new
+    conversation there starts on) does not think at, `thinking level L is not supported by P/M
+    (supported: off)` with its levels; a label the provider has no key by, `P has no key named
+    "L"`.
+  - Once per key, as any prompt: a resend of a prompt already admitted under its key reports the
+    first (its `session` the conversation made then) without checking the choice again. `busy` as
+    for any command, and then nothing was made. An older pic ignores the four members (the request
+    starts on what it would have) and answers the questions to `+W` or `+F` `bad_command` (to `+F`
+    after making the folder's journal); a page tells an older pic by `get_available_models` to `+W`
+    failing, and then offers no choice.
+  - Tier: client. Clock: none. Record: the request's model and level (`pic_submission`) and key
+    (`pic_generation.credential`), as for any request. Default: on.
+
 ### Pairing from a paired phone
 
 Status: accepted, 2026-11-23. A paired phone may let a new device pair, with nobody at the
