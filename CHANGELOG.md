@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- A phone is no longer told "busy" about a command that went through: when a command takes long, either it finishes and the phone gets its answer, or the phone is told busy and nothing changed.
 - Pickers and filters behave alike: the settings panel filters with the same fuzzy matcher as the model picker, Backspace, Ctrl+W (a word) and Ctrl+U work the same in every filter, Home and End work in every list, and a hint too long for the window wraps instead of being cut.
 - When a word matches several models in the picker, the newest version of a name comes first (`claude-sonnet-5` ahead of `claude-sonnet-4-5`; a size such as `70b` is not a version), after the match quality and the models with a key, so Enter no longer lands on the oldest.
 - `pic --model WORD` in the terminal interface matches a loose word as `/model` does: one clear match is used and named, several open the picker filtered by the word, and none says so, instead of failing at the first message.
