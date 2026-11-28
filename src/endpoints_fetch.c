@@ -173,7 +173,7 @@ int pic_endpoint_add(const char *name, const char *url, const char *user, const 
         (void)snprintf(joined, sizeof joined, "%s:%s", user, key);
         key = joined;
     }
-    if (key && pic_cred_login(name, key, err, errcap) != 0) {
+    if (key && (user ? pic_cred_login_exact(name, key, err, errcap) : pic_cred_login(name, key, err, errcap)) != 0) {
         pic_cred_wipe(joined, sizeof joined);
         return -1;
     }

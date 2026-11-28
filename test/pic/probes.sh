@@ -224,16 +224,22 @@ grep -q "^x-api-key: $KB" "$T/log"/*.req || fail "save: the new key was not the 
 printf '%s\n' "$KB" | "$PIC" --db "$T/j" --workspace "$T/ws" auth login anthropic --api-key --as spare > "$T/out/sv2.out" 2> "$T/out/sv2.err" || fail "save named: $(cat "$T/out/sv2.err")"
 grep -q 'pic auth logout anthropic:spare forgets it' "$T/out/sv2.err" || fail "save named: $(cat "$T/out/sv2.err")"
 [ "$(requests)" = 2 ] || fail "save named: $(requests) requests, wanted one more, for the new key alone"
+case $(state_of anthropic) in "invalid|"*) ;; *) fail "save: the refused key's verdict was not recorded: $(state_of anthropic)" ;; esac
+printf '%s\n' "$KG" | PIC_NO_KEY_CHECKS=1 "$PIC" --db "$T/j" --workspace "$T/ws" login anthropic > /dev/null 2> "$T/out/sv2b.err" || fail "save replaced: $(cat "$T/out/sv2b.err")"
+[ -z "$(state_of anthropic)" ] || fail "save: a replaced key kept the old key's verdict with no check to replace it: $(state_of anthropic)"
 serve "at:/v1/models=head:200:$T/models.json.body:anthropic-ratelimit-requests-remaining: 99"
 printf '%s\n' "$KG" | "$PIC" --db "$T/j" --workspace "$T/ws" login anthropic > "$T/out/sv3.out" 2> "$T/out/sv3.err" || fail "save good: $(cat "$T/out/sv3.err")"
 [ ! -s "$T/out/sv3.err" ] || fail "save: a valid key was complained of: $(cat "$T/out/sv3.err")"
-case $(state_of anthropic) in "ok|"*) ;; *) fail "save: a replaced key kept the old verdict: $(state_of anthropic)" ;; esac
+case $(state_of anthropic) in "ok|"*) ;; *) fail "save: the valid key was not recorded valid: $(state_of anthropic)" ;; esac
 PIC_NO_KEY_CHECKS=1 sh -c 'printf "%s\n" "$1" | "$2" --db "$3" --workspace "$4" login openai > /dev/null 2>&1' sh "$KI" "$PIC" "$T/j" "$T/ws" || fail "save with checks off"
 [ "$(requests)" = 1 ] || fail "save: PIC_NO_KEY_CHECKS did not stop the check ($(requests) requests)"
-printf '%s\n' "/Users/me/.keys/anthropic" | "$PIC" --db "$T/j" --workspace "$T/ws" login anthropic > /dev/null 2> "$T/out/sv4.err" && fail "save: a file path was taken for a key"
+printf '%s\n' "/etc/hosts" | "$PIC" --db "$T/j" --workspace "$T/ws" login anthropic > /dev/null 2> "$T/out/sv4.err" && fail "save: a file path was taken for a key"
 grep -q 'looks like a file path' "$T/out/sv4.err" || fail "save: $(cat "$T/out/sv4.err")"
+grep -q -- '--force saves it all the same' "$T/out/sv4.err" || fail "save: no way past: $(cat "$T/out/sv4.err")"
 printf '%s\n' "https://example.com/key" | "$PIC" --db "$T/j" --workspace "$T/ws" login anthropic > /dev/null 2> "$T/out/sv5.err" && fail "save: a web address was taken for a key"
 grep -q 'looks like a web address' "$T/out/sv5.err" || fail "save: $(cat "$T/out/sv5.err")"
+printf '%s\n' "/Zm9vYmFy-$$-slash" | PIC_NO_KEY_CHECKS=1 "$PIC" --db "$T/j" --workspace "$T/ws" login anthropic > /dev/null 2> "$T/out/sv6.err" || fail "save: a key that begins with a slash was refused: $(cat "$T/out/sv6.err")"
+printf '%s\n' "https://example.com/key" | PIC_NO_KEY_CHECKS=1 "$PIC" --db "$T/j" --workspace "$T/ws" login anthropic --force > /dev/null 2> "$T/out/sv7.err" || fail "save: --force did not go past the shape check: $(cat "$T/out/sv7.err")"
 printf 'PASS: a key is checked as it is saved (a refusal says how to forget it), a replaced key sheds its old verdict, a path or an address is not taken for a key\n'
 
 # ---- never in print, JSON or RPC mode ----

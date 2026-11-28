@@ -147,9 +147,22 @@ static void test_store(void) {
     assert(!pic_cred_keyshaped("skills-directory-layout-and-more-things"));      /* sk without the dash */
     assert(!pic_cred_keyshaped(""));
     {
-        /* A path or an address pasted by mistake is not a key; the store keeps nothing of it. */
-        assert(pic_cred_login("anthropic", "/Users/me/.keys/a", err, sizeof err) == -1 && strstr(err, "file path"));
-        assert(pic_cred_login("anthropic", "https://example.com/k", err, sizeof err) == -1 && strstr(err, "web address"));
+        /* A path or an address pasted by mistake is not a key; a key may begin with a '/'. */
+        assert(pic_cred_shape("the key", "/etc/hosts", err, sizeof err) == -1 && strstr(err, "file path"));
+        assert(pic_cred_shape("the key", "~/.keys/a", err, sizeof err) == -1 && strstr(err, "file path"));
+        assert(pic_cred_shape("the key", "./key.txt", err, sizeof err) == -1 && strstr(err, "file path"));
+        assert(pic_cred_shape("the key", "https://example.com/k", err, sizeof err) == -1 && strstr(err, "web address"));
+        assert(pic_cred_shape("the key", "http://example.com/k", err, sizeof err) == -1);
+        assert(pic_cred_shape("the key", "/Zm9vYmFyYmF6cXV4/not-a-file+abc=", err, sizeof err) == 0);
+        assert(pic_cred_shape("the key", "//pass-word", err, sizeof err) == 0);
+        assert(pic_cred_shape("the key", "sk-ant-api03-x", err, sizeof err) == 0);
+        /* A Basic password is stored as typed: no trimming, no judging of its shape. */
+        assert(pic_cred_login_exact("anthropic", "alice://pw/x", err, sizeof err) == 0);
+        assert(pic_cred_same("anthropic", NULL, "alice://pw/x", err, sizeof err) == 1);
+        assert(pic_cred_login_exact("anthropic", "alice:pw ", err, sizeof err) == -1); /* refused, never quietly altered */
+        /* The same key again, padded as pasted, is the same key. */
+        assert(pic_cred_login("anthropic", "sk-same-key-1", err, sizeof err) == 0);
+        assert(pic_cred_same("anthropic", NULL, "  sk-same-key-1\r\n", err, sizeof err) == 1);
         /* A new value starts with no verdict: the old key's refusal is not the new key's. */
         pic_key_health refused;
         memset(&refused, 0, sizeof refused);

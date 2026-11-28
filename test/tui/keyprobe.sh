@@ -122,3 +122,25 @@ tr -d '\r' < "$(grep -l "x-api-key: $KS" "$T/log"/*.req | head -1)" | grep -qx "
 "$PIC" --db "$T/j" --workspace "$T/ws" auth status 2> /dev/null | grep -q '^fake  *default.*API key' || fail "saved: the refused key was not kept"
 ! grep -aqF -- "$KS" "$T/saved.tx" || fail "saved: the key reached the screen"
 printf 'PASS: /login checks the key it saves and says how to forget a refused one; a key typed as a message waits for a second Enter\n'
+
+# A pasted web address is not taken for a key at once: Enter again saves it anyway. A key that begins with a
+# slash is saved without a word.
+serve "at:/v1/models=status:200:$T/models.body"
+drive shape <<EOF2
+expect pic fake/m
+send /login fake\r
+expect API key for fake:
+send \e[200~https://example.com/k\e[201~
+send \r
+expect looks like a web address
+expect Enter again saves it anyway
+send \r
+expect Saved the API key for fake
+send /login fake\r
+expect API key for fake:
+send \e[200~/Zm9vYmFy-slash-key\e[201~
+send \r
+expect Saved the API key for fake
+send \x04\x04
+EOF2
+printf 'PASS: a web address needs a second Enter to be saved as a key; a key beginning with a slash does not\n'

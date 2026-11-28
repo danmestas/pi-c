@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
@@ -905,8 +906,12 @@ int pic_cred_check(const char *what, const char *key, char *err, size_t errcap) 
 }
 
 int pic_cred_shape(const char *what, const char *key, char *err, size_t errcap) {
-    if (key[0] == '/' || strstr(key, "://")) {
-        (void)snprintf(err, errcap, "%s looks like %s, not an API key", what, key[0] == '/' ? "a file path" : "a web address");
+    struct stat sb;
+    int url = strncmp(key, "http://", 7) == 0 || strncmp(key, "https://", 8) == 0;
+    int path = strncmp(key, "~/", 2) == 0 || strncmp(key, "./", 2) == 0 || strncmp(key, "../", 3) == 0 ||
+               (key[0] == '/' && stat(key, &sb) == 0); /* a key may start with a '/': only a file that exists is a path */
+    if (url || path) {
+        (void)snprintf(err, errcap, "%s looks like %s, not an API key", what, url ? "a web address" : "a file path");
         return -1;
     }
     return 0;
@@ -1766,10 +1771,14 @@ static int cred_row_name(const char *provider, const char *label, char *out, siz
     return 0;
 }
 
-int pic_cred_same(const char *provider, const char *label, const char *key, char *err, size_t errcap) {
-    char name[PIC_CRED_NAME_CAP], *plain = NULL;
+int pic_cred_same(const char *provider, const char *label, const char *pasted, char *err, size_t errcap) {
+    char name[PIC_CRED_NAME_CAP], *plain = NULL, key[PIC_CRED_KEY_CAP + 64];
     const char *kind;
-    size_t n = 0, klen = strlen(key);
+    size_t n = 0, klen;
+    if (strlen(pasted) >= sizeof key) {
+        return 0;
+    }
+    klen = pic_cred_trim(pasted, key, sizeof key); /* as the login stores it */
     unsigned char diff;
     int rc;
     if (cred_row_name(provider, label, name, sizeof name) != 0) {
@@ -1783,6 +1792,7 @@ int pic_cred_same(const char *provider, const char *label, const char *key, char
         diff |= (unsigned char)(plain[i] ^ key[i]);
     }
     free_plain(plain, n);
+    pic_cred_wipe(key, sizeof key);
     return diff == 0;
 }
 
@@ -1799,8 +1809,7 @@ static int login_as_trimmed(const char *provider, const char *label, const char 
     if (label && *label && strcmp(label, "default") != 0 && pic_cred_label_check(label, err, errcap) != 0) {
         return -1;
     }
-    if (pic_cred_check("the key", key, err, errcap) != 0 || pic_cred_shape("the key", key, err, errcap) != 0 ||
-        unlock(1, err, errcap) != 0) {
+    if (pic_cred_check("the key", key, err, errcap) != 0 || unlock(1, err, errcap) != 0) {
         return -1;
     }
     if (cred_row_name(provider, label, name, sizeof name) != 0) {
@@ -1846,6 +1855,10 @@ int pic_cred_verdict(const char *provider, const char *label, char *words, size_
         return 2;
     }
     return 0;
+}
+
+int pic_cred_login_exact(const char *provider, const char *key, char *err, size_t errcap) {
+    return login_as_trimmed(provider, NULL, key, err, errcap);
 }
 
 int pic_cred_login_command(const char *provider, const char *label, const char *command, char *err, size_t errcap) {

@@ -163,7 +163,7 @@ fi
 if [ "$FAULTS" = yes ]; then
     # --basic: a user and a password, two lines of stdin, sealed under the endpoint's name and sent
     # as HTTP Basic with the fetch and with requests; never printed, never in models.json.
-    PW="pic-basic-sentinel-$$"
+    PW="//pic-basic-sentinel-$$" # begins like a path: a password is stored as typed
     CR=$(printf '\r')
     WANT=$(printf '%s' "alice:$PW" | base64 | tr -d '\n')
     serve basic "status:200:$T/list1.json" "sse:$C/text.sse" "status:401:-" "status:401:-"

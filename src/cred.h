@@ -299,9 +299,12 @@ int pic_cred_refresh(const char *provider, const char *stale, char *buf, size_t 
 /* A key check pic_cred_get and pic_cred_login share: 0, or -1 with err
  * (never the value) when KEY is empty, too long or not header-safe. */
 int pic_cred_check(const char *what, const char *key, char *err, size_t errcap);
-/* A key a person pasted, by its shape: 0, or -1 with err when it is plainly something else (a file
- * path, a web address). pic_cred_check says nothing of these: a stored value is never judged by it. */
+/* A key a person pasted, by its shape: 0, or -1 with err when it is plainly something else: a web
+ * address (http:// or https://), or a file path (~/ ./ ../, or a / that names a file that exists; a key
+ * may begin with a '/'). Only a pasted bearer key is judged; callers offer a way past. */
 int pic_cred_shape(const char *what, const char *key, char *err, size_t errcap);
+/* Stores KEY as PROVIDER's own key exactly as given: no trimming (a Basic password is not a paste). */
+int pic_cred_login_exact(const char *provider, const char *key, char *err, size_t errcap);
 /* Whether TEXT, as a whole, is one token of a known API key's shape (sk-..., gsk_..., xai-..., AIza...)
  * and long enough to be one: 1 or 0. For a message typed at the prompt by mistake. */
 int pic_cred_keyshaped(const char *text);

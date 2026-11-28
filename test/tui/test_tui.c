@@ -749,6 +749,17 @@ static void test_editor(void)
         press(e, TUI_KEY_UP);
     text_is("history capped at 200", e, "m10");
     tui_editor_clear(e);
+    {
+        /* A message held back (it looked like a key) is dropped from the history again. */
+        size_t n = tui_editor_history_count(e);
+        type(e, "held-back-text");
+        take_is("take the held text", e, "held-back-text");
+        check_int("it entered the history", (int)tui_editor_history_count(e) > (int)n || n == 200, 1);
+        tui_editor_history_drop_last(e);
+        press(e, TUI_KEY_UP);
+        text_is("Up does not bring it back", e, "m209");
+        tui_editor_clear(e);
+    }
     pass("editor history");
 
     type(e, "foo bar  baz");

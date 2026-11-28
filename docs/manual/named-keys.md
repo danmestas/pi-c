@@ -85,9 +85,9 @@ setting `offline` on nothing checks, `--check` and `check_credentials` included.
 
 ## In the terminal interface
 
-`/auth` (or `/key`) lists every provider's keys, and a saved endpoint's, with their state; Enter makes one its provider's
-active key, from the next request, or replaces a refused one ([/auth](auth.md)). The footer names the key (`· key second`) when the provider has more
-than one or uses its variable, and warns in red when one is known to be bad (`! out of credit`,
+`/auth` (or `/key`) lists every provider's keys, and a saved endpoint's, with their state; Enter
+makes one its provider's active key, from the next request, or replaces a refused one
+([/auth](auth.md)). The footer names the key (`· key second`) when the provider has more than one or uses its variable, and warns in red when one is known to be bad (`! out of credit`,
 `! limited until 15:45`).
 
 When a reply is refused for its key, the request stops where it is and asks:

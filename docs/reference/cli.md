@@ -45,7 +45,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--passphrase-fd` | N | any command | read the credential store's passphrase from descriptor N, a line per ask, instead of the terminal |
 | `--for` | PATTERN | `auth use` | make the choice a rule for the models PATTERN matches (`provider/id`, `*` any part) |
 | `--as` | LABEL | `auth login`, `login`, `auth import` | store the key as one of the provider's extra keys, named LABEL |
-| `--force` | | `auth import` | seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`) |
+| `--force` | | `auth import`, `login`, `auth login` | `auth import`: seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`); the others: save a key that looks like a web address or a file path |
 | `--yes` | | `auth reset` | forget the credential store without asking (needed with no terminal) |
 | `--no-browser` | | `auth login` | print the sign-in address and take the pasted redirect; open no browser |
 | `--all` | | `models`, `ps`, `loop` | every model, not only those with a key; finished processes too; ended loops too |

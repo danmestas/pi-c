@@ -5,14 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
-- A bare model name pic does not know (`--model haiku`) now lists the nearest real ids, and a print-mode run whose key was refused says so once and names the provider's other stored keys with how to use one (`--key LABEL`).
-- A model name nothing answers to now says which part is wrong: a name with an unknown provider names it, and a bare unknown name says to run `pic models` for the names.
-- `/auth` now lists a saved endpoint's key with the others, and an OpenRouter key with no spending limit of its own shows the account's balance from OpenRouter's credits.
-- A saved endpoint that answers 401 now says whether it has no key saved or the saved one was refused, with the `pic endpoints add NAME URL --key` that fixes it, and `--key` given a value says it takes none.
-- When a stored key is refused, out of credit or limited and the provider's environment variable is also set, the error now says the variable was not the one used and that `pic auth use PROVIDER env` picks it.
-- A key you save is checked with its provider at once: if the provider refuses it, `pic login`, `pic auth login`, `pic auth import` and `/login` say so and name the command that forgets it (the key stays saved). A pasted file path or web address is not taken for a key, and a replaced key no longer keeps the old key's verdict.
-- A message that is just an API key (`sk-...`, `gsk_...`, `xai-...`) is held when you press Enter, with a note that `/login` stores keys; Enter again sends it.
-- A key pasted with a space or line break at either end is trimmed before it is stored or checked, and one with a space or line break in the middle is refused in those words.
+- Keys are easier to get right: a pasted key is trimmed and checked with its provider as it is saved (a refusal says how to forget it), a pasted web address or file path is not taken for a key (`--force` saves it anyway), a message that is just a key waits for a second Enter, `/auth` lists a saved endpoint's key and an OpenRouter account's balance, a refused key's error says once what was refused and names the provider's other stored keys, a saved endpoint's 401 says how to add a key, and an unknown `--model haiku` lists the nearest real ids.
 - A paired phone can start a conversation in a folder pic has not run in yet: it offers the subfolders of the folders that hold your workspaces, or of the folders `pic settings remote.folders` names, and the first conversation there makes its journal.
 - A paired phone now names the providers `pic remote` has no key for and how to give it one, and `pic remote install` and `pic remote status` name each key you keep only in your shell's environment, which `pic remote` started at login cannot see, with `pic auth import VAR` to store it.
 - A prompt from a paired phone that names a skill (`/skill:NAME`) or a prompt template (`/NAME`) is expanded as at the terminal, instead of reaching the model as typed.

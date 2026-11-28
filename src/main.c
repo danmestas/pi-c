@@ -1271,6 +1271,8 @@ static int record_expiry(const pic_model *m, const char *label, const char *when
 
 /* --expires WHEN on auth login and auth import, recorded once the key is stored. */
 static const char *login_expires;
+/* --force on login and auth login: a value that looks like a path or a web address is stored all the same. */
+static int login_force;
 
 /* A key just saved, asked of its provider at once: a refusal is said now, with the way to forget it,
  * instead of at the first request. The key stays saved. */
@@ -1300,6 +1302,17 @@ static int key_login(const char *provider, const char *label, const pic_model *m
         pic_cred_wipe(key, sizeof key);
         fprintf(stderr, "pic: %s\n", err);
         return 1;
+    }
+    {
+        char pasted[PIC_CRED_KEY_CAP + 64];
+        (void)pic_cred_trim(key, pasted, sizeof pasted);
+        if (!login_force && pic_cred_shape("the key", pasted, err, sizeof err) != 0) {
+            pic_cred_wipe(key, sizeof key);
+            pic_cred_wipe(pasted, sizeof pasted);
+            fprintf(stderr, "pic: %s (--force saves it all the same)\n", err);
+            return 1;
+        }
+        pic_cred_wipe(pasted, sizeof pasted);
     }
     if (auth_json) { /* the same key again changes nothing, and says so */
         int changed, in_use;
@@ -1397,6 +1410,10 @@ static const char *as_label(const char *label) {
 static int login_command(int argc, char **argv) {
     pic_model m;
     const char *label, *provider = argc >= 1 ? argv[0] : NULL, *as = NULL;
+    if (argc >= 2 && strcmp(argv[argc - 1], "--force") == 0) {
+        login_force = 1;
+        argc--;
+    }
     if (argc == 3 && strcmp(argv[1], "--as") == 0) {
         if ((as = as_label(argv[2])) && !*as) {
             return 2;
@@ -1443,6 +1460,8 @@ static int auth_login(int argc, char **argv) {
     for (int k = 0; k < argc; k++) {
         if (strcmp(argv[k], "--api-key") == 0) {
             api_key = 1;
+        } else if (strcmp(argv[k], "--force") == 0) {
+            login_force = 1;
         } else if (strcmp(argv[k], "--json") == 0) {
             auth_json = 1;
         } else if (strcmp(argv[k], "--expires") == 0 && k + 1 < argc) {

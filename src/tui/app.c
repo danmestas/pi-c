@@ -258,8 +258,11 @@ typedef struct {
     app_child keychk; /* the background free check of keys: pic auth status --refresh */
     int keychk_on, keychk_more; /* running; an all-keys check wanted when it ends */
     char *key_held;             /* a message that looked like an API key, held once for a second Enter */
-    char sv_provider[PIC_CRED_PROVIDER_CAP], sv_label[PIC_CRED_LABEL_CAP]; /* a key just saved, to be checked */
-    int sv_wait, sv_run;        /* its check waits for the running one; is running now */
+    struct {
+        char provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP];
+    } sv[4];                    /* keys just saved, to be checked in turn */
+    int nsv, sv_run;            /* how many wait (the first runs now when sv_run) */
+    unsigned lg_shape_hash;     /* the pasted key a shape warning was given for (0: none) */
     long keychk_at, keychk_limit_ms; /* when it started; when to stop waiting for it */
     tui_commands skl; /* skills (names without "skill:"): /skill:name ARGS goes to the request as typed */
     tui_commands tpl; /* prompt templates: /name ARGS goes to the request as typed */
@@ -8633,33 +8636,43 @@ static int keychk_start(app *a, const char *const *args, long limit_ms) {
     return 0;
 }
 
-/* A key just saved: its free check goes out at once (after the running one, if any), and when it
- * answers a refusal is said in words with the way to forget the key. */
-static void saved_check(app *a, const char *provider, const char *label) {
+/* Keys just saved: each one's free check goes out in turn (after the running one, if any), and
+ * when it answers a refusal is said in words with the way to forget the key. */
+static void saved_next(app *a) {
     char id[PIC_CRED_PROVIDER_CAP + PIC_CRED_LABEL_CAP + 2];
     const char *args[] = {"auth", "status", "--check", id, NULL};
-    (void)snprintf(a->sv_provider, sizeof a->sv_provider, "%s", provider);
-    (void)snprintf(a->sv_label, sizeof a->sv_label, "%s", label && *label ? label : "default");
-    (void)snprintf(id, sizeof id, "%s:%s", provider, a->sv_label);
-    a->sv_wait = a->sv_run = 0;
-    if (a->keychk_on) {
-        a->sv_wait = 1;
+    if (a->sv_run || a->nsv == 0 || a->keychk_on) {
         return;
     }
+    (void)snprintf(id, sizeof id, "%s:%s", a->sv[0].provider, a->sv[0].label);
     (void)keychk_start(a, args, 12000);
     a->sv_run = a->keychk_on;
+    if (!a->sv_run) { /* checks are off: none of them goes out */
+        a->nsv = 0;
+    }
+}
+
+static void saved_check(app *a, const char *provider, const char *label) {
+    if (a->nsv < 4) {
+        (void)snprintf(a->sv[a->nsv].provider, sizeof a->sv[0].provider, "%s", provider);
+        (void)snprintf(a->sv[a->nsv].label, sizeof a->sv[0].label, "%s", label && *label ? label : "default");
+        a->nsv++;
+    }
+    saved_next(a);
 }
 
 static void saved_report(app *a) {
     char words[400], row[PIC_CRED_PROVIDER_CAP + PIC_CRED_LABEL_CAP + 2];
-    int v = pic_cred_verdict(a->sv_provider, a->sv_label, words, sizeof words);
-    a->sv_run = 0;
-    (void)snprintf(row, sizeof row, strcmp(a->sv_label, "default") == 0 ? "%s" : "%s:%s", a->sv_provider, a->sv_label);
+    int v = pic_cred_verdict(a->sv[0].provider, a->sv[0].label, words, sizeof words);
+    (void)snprintf(row, sizeof row, strcmp(a->sv[0].label, "default") == 0 ? "%s" : "%s:%s", a->sv[0].provider, a->sv[0].label);
     if (v == 1) {
         notice(a, RED, "pic: %s It is saved all the same; /logout %s forgets it.", words, row);
     } else if (v == 2) {
         notice(a, DIM, "%s It is saved.", words);
     }
+    a->sv_run = 0;
+    a->nsv--;
+    memmove(a->sv, a->sv + 1, (size_t)a->nsv * sizeof a->sv[0]);
 }
 
 /* The active key of the model's provider, once, as the interface starts. */
@@ -8705,9 +8718,7 @@ static void pump_keychk(app *a) {
     if (a->sv_run) {
         saved_report(a);
     }
-    if (a->sv_wait) {
-        saved_check(a, a->sv_provider, a->sv_label);
-    }
+    saved_next(a);
     if (a->keychk_more && !a->keychk_on) {
         const char *args[] = {"auth", "status", "--refresh", NULL};
         a->keychk_more = 0;
@@ -10241,11 +10252,25 @@ static void login_submit(app *a) {
     switch (a->lg) {
     case LG_KEY:
         a->lg_len = pic_cred_trim(a->lg_field, a->lg_field, sizeof a->lg_field);
-        if (pic_cred_check("the key", a->lg_field, err, sizeof err) != 0 ||
-            pic_cred_shape("the key", a->lg_field, err, sizeof err) != 0) {
+        if (pic_cred_check("the key", a->lg_field, err, sizeof err) != 0) {
             (void)snprintf(a->lg_err, sizeof a->lg_err, "%s", err);
             return;
         }
+        if (pic_cred_shape("the key", a->lg_field, err, sizeof err) != 0) {
+            unsigned h = 5381;
+            for (const char *c = a->lg_field; *c; c++) {
+                h = h * 33 + (unsigned char)*c;
+            }
+            if (!h) {
+                h = 1;
+            }
+            if (a->lg_shape_hash != h) { /* once: Enter again saves it anyway */
+                a->lg_shape_hash = h;
+                (void)snprintf(a->lg_err, sizeof a->lg_err, "%s; Enter again saves it anyway", err);
+                return;
+            }
+        }
+        a->lg_shape_hash = 0;
         memcpy(a->lg_key, a->lg_field, a->lg_len + 1);
         login_clear_field(a);
         login_store_then(a, 1);
@@ -12063,6 +12088,7 @@ static void on_key(app *a, tui_key *k) {
         follow_next = 1;
         k = &enter;
     }
+    size_t hist_before = tui_editor_history_count(a->ed);
     if (tui_editor_key(a->ed, k) == TUI_EDIT_SUBMIT) {
         tui_attachment *images = NULL;
         size_t nimages = 0;
@@ -12085,6 +12111,9 @@ static void on_key(app *a, tui_key *k) {
             }
             if (!again) { /* a key sent as a message goes to the provider and into the journal and the title */
                 a->key_held = strdup(msg);
+                if (tui_editor_history_count(a->ed) > hist_before) { /* Up must not bring the key back */
+                    tui_editor_history_drop_last(a->ed);
+                }
                 tui_editor_set(a->ed, msg);
                 notice(a, DIM, "This looks like an API key: /login stores it; Enter again sends it as a message.");
                 pic_cred_wipe(msg, strlen(msg));
@@ -12778,6 +12807,10 @@ done:
     tui_themeset_free(&a.themes);
     free(a.startup_warn);
     if (a.ed) {
+        if (a.key_held) {
+            pic_cred_wipe(a.key_held, strlen(a.key_held));
+            free(a.key_held);
+        }
         tui_editor_free(a.ed);
     }
     if (a.r) {
