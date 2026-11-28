@@ -249,18 +249,17 @@ the one the system started. `pic remote status` and `/rc devices` say whether it
 It needs the credential store's key in the Keychain or `~/.pic/master.key`, since no one is there
 to type a passphrase: `pic auth rekey keychain` (or `file`) moves it there.
 
-The system starts it with an environment of its own, not your shell's, so a key you keep only in
-an environment variable (set in `~/.zshenv`, or by a secrets manager) does not reach it. `pic
-remote install` and `pic remote status` name each such key and two ways to give it one: store the
-command that prints it, `pic auth login PROVIDER --command 'doppler secrets get NAME --plain'`
-([keys from a command](named-keys.md#keys-from-a-command)), which runs at each request, so nothing
-secret is written and a rotated key is picked up; or `pic auth login PROVIDER --api-key` to store
-one you paste. The command runs with the usual install folders (`/opt/homebrew/bin`,
-`/usr/local/bin`, `~/.local/bin`) added to the system's bare `PATH`. The phone's model and key
-lists name the providers `pic remote` has no key for, with the same two commands. Installed before
-the
-first phone is paired, it waits for one. Over ssh with no one logged in at the screen, macOS starts
-it at the next login.
+The system starts it with an environment of its own, not your shell's, so a key you keep only in an
+environment variable (set in `~/.zshenv`, or by a secrets manager) does not reach it. `pic remote
+install` and `pic remote status` name each such key and two ways to give it one: store the command
+that prints it, `pic auth login PROVIDER --command 'doppler secrets get NAME --plain'` ([keys from a
+command](named-keys.md#keys-from-a-command)), which runs at each request, so nothing secret is
+written and a rotated key is picked up; or `pic auth login PROVIDER --api-key` to store one you
+paste. The command runs with the usual install folders (`/opt/homebrew/bin`, `/usr/local/bin`,
+`~/.local/bin`) added to the system's bare `PATH`. The phone's model and key lists name the
+providers `pic remote` has no key for, with the same two commands. Installed before the first phone
+is paired, it waits for one. Over ssh with no one logged in at the screen, macOS starts it at the
+next login.
 
 ### Keeping the connection
 
@@ -290,14 +289,16 @@ same way.
   separated by `:`, `~` for your home folder, as `pic settings remote.folders ~/projects:~/work`);
   unset, they are the subfolders of the folders that hold your workspaces, but never of your home
   folder itself, a temporary folder, anything under `/Volumes`, or your Desktop, Documents,
-  Downloads, Library, Movies, Music and Pictures folders (name one in the setting to offer it). Hidden folders are left out, and so is a link to a folder
-  elsewhere. The first conversation in such a folder makes its `.pic` folder and journal, as
-  running pic there would, and from then on it is a workspace like the others. Files go up to a
-  folder once it is a workspace, so send the first message on its own.
-- Send a prompt. When the conversation is idle this starts a request, in a process of its own, so
-  it keeps running if `pic remote` stops. A prompt naming a [skill](prompts-and-skills.md) (`/skill:NAME`) or
-  a prompt template (`/NAME`) is expanded as at the terminal. Steer a running request, queue a follow-up, and stop it
-  with abort: these are delivered once, by whoever runs the conversation.
+  Downloads, Library, Movies, Music and Pictures folders or anything inside them (name one in the
+  setting to offer it). Hidden folders are left out, and so is a link to a folder elsewhere. The
+  first conversation in such a folder makes its `.pic` folder and journal, as running pic there
+  would, and from then on it is a workspace like the others. Files go up to a folder once it is a
+  workspace, so send the first message on its own.
+- Send a prompt. When the conversation is idle this starts a request, in a process of its own, so it
+  keeps running if `pic remote` stops. A prompt naming a [skill](prompts-and-skills.md)
+  (`/skill:NAME`) or a prompt template (`/NAME`) is expanded as at the terminal. Steer a running
+  request, queue a follow-up, and stop it with abort: these are delivered once, by whoever runs the
+  conversation.
 - Send photos with a message: the attach button offers the photo library and the camera, and on a
   computer's browser you can paste or drop them. The page shrinks each one to the size models work
   at before it is sent, up to eight a message. Images in the conversation, from the phone or pasted

@@ -2919,8 +2919,8 @@ static int rmt_home_or_above(const char *dir) {
 
 /* Whether DIR, as a default root, is better left out: under /Volumes (a mount that may hang),
  * or one of the home folder's private folders, where reading raises the system's privacy prompts
- * and the names are not projects (Desktop, Documents, Downloads, Library, Movies, Music, Pictures,
- * iCloud). The setting remote.folders can still name any of them. */
+ * and the names are not projects (Desktop, Documents, Downloads, Library, Movies, Music, Pictures;
+ * iCloud's folder is under Library). The setting remote.folders can still name any of them. */
 static int rmt_private_root(const char *dir) {
     static const char *const mine[] = {"Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", NULL};
     const char *home = getenv("HOME");
