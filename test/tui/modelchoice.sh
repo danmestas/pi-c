@@ -322,7 +322,7 @@ wait 200
 send \x04\x04
 EOF2
 GOOD_API_KEY=pic-tui-good drive launchnone --model qqqj <<'EOF2'
-expect --model qqqj matches no model
+expect --model qqqj matches no model: the first message will fail unless you choose one
 expect No model matches "qqqj".
 send \e
 wait 200
@@ -344,7 +344,7 @@ printf 'PASS: --model resolves a word as the picker does: one match used and nam
 cat > "$T/models2.json" <<EOM
 {"providers":{
  "good":{"baseUrl":"http://127.0.0.1:$port","api":"anthropic-messages","apiKey":"\$GOOD_API_KEY","models":[
-  {"id":"base","contextWindow":200000},{"id":"tide-1","contextWindow":200000},{"id":"tide-9","contextWindow":200000},{"id":"tide-10","contextWindow":200000}]},
+  {"id":"base","contextWindow":200000},{"id":"sonnet-4-5","contextWindow":200000},{"id":"sonnet-5","contextWindow":200000},{"id":"llama-8b","contextWindow":200000},{"id":"llama-70b","contextWindow":200000},{"id":"tide-1","contextWindow":200000},{"id":"tide-9","contextWindow":200000},{"id":"tide-10","contextWindow":200000}]},
  "fake":{"baseUrl":"http://127.0.0.1:$port","api":"anthropic-messages","apiKey":"\$FAKE_API_KEY","models":[
   {"id":"tide-11","contextWindow":200000}]}}}
 EOM
@@ -354,16 +354,24 @@ send /model tide\r
 expect > tide
 send \r
 expect model good/tide-10
+send /model sonnet\r
+expect > sonnet
+send \r
+expect model good/sonnet-5
+send /model llama\r
+expect > llama
+send \r
+expect model good/llama-8b
 send \x04\x04
 EOF2
-printf 'PASS: an ambiguous word picks the newest version with a key first\n'
+printf 'PASS: an ambiguous word picks the newest version with a key first; a size is not a version\n'
 
 # The filter keys are the same in every picker: Ctrl+W takes a word, Ctrl+U everything, Home and End
 # move to the ends of the list.
 PIC_MODELS_FILE="$T/models2.json" GOOD_API_KEY=pic-tui-good drive keys --model good/base <<'EOF2'
 expect pic good/base
 send /model\r
-expect type to search all
+expect Select a model
 send tide qqqj
 expect No model matches
 send \x17

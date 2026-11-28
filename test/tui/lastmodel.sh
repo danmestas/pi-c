@@ -1,7 +1,8 @@
 #!/bin/sh
 # The model last chosen in the terminal interface is the one the next conversation starts on:
-# a picker pick and /model NAME save it (Ctrl+P only cycles: it saves nothing) (and the first screen says "your last choice");
-# --model and the setting rememberModel=false save nothing; ask and -p start on it too.
+# a picker pick and /model NAME save it, and the first screen says "your last choice". Ctrl+P only
+# cycles and saves nothing, as --model and the setting rememberModel=false save nothing; ask and -p
+# start on it too.
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
@@ -85,7 +86,7 @@ EOF2
 n=$(grep -c 'new conversations start on it' "$T/slash.tx" || :)
 [ "$n" -le 2 ] || fail "confirmation repeated ($n)"
 [ "$(saved)" = good/n ] || fail "/model NAME: not saved: $(saved)"
-grep -qF 'this conversation only; Ctrl+N goes back to good/n' "$T/slash.tx" || fail "Ctrl+P: no notice: $(screen "$T/slash.tx")"
+grep -qF 'this conversation only; Shift+Ctrl+P goes back to good/n' "$T/slash.tx" || fail "Ctrl+P: no notice: $(screen "$T/slash.tx")"
 [ "$(saved)" = good/n ] || fail "Ctrl+P saved: $(saved)"
 drive cycled <<'EOF2'
 expect pic good/n

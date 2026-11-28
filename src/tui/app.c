@@ -4060,42 +4060,51 @@ static void load_recent(app *a) {
     free(data);
 }
 
-/* Negative when model A is the newer version of B: the names are the same but for their numbers
- * (claude-sonnet-4-5, claude-sonnet-5), and A's numbers are the greater, read left to right as
- * numbers (tide-10 is newer than tide-9). 0 for any other pair, so the order they came in stands. */
-static int newer_first(const char *a, const char *b) {
-    int cmp = 0;
-    while (*a && *b) {
-        if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
-            const char *ea, *eb;
-            while (*a == '0') {
-                a++;
-            }
-            while (*b == '0') {
-                b++;
-            }
-            ea = a;
-            eb = b;
-            while (isdigit((unsigned char)*ea)) {
-                ea++;
-            }
-            while (isdigit((unsigned char)*eb)) {
-                eb++;
-            }
-            if (!cmp) {
-                cmp = (ea - a) != (eb - b) ? ((ea - a) > (eb - b) ? -1 : 1) : strncmp(a, b, (size_t)(ea - a)) > 0 ? -1
-                      : strncmp(a, b, (size_t)(ea - a)) < 0 ? 1 : 0;
-            }
-            a = ea;
-            b = eb;
-        } else if (*a == *b) {
-            a++;
-            b++;
-        } else {
+/* A model name's version: the numbers after its stem, read left to right ("5", "4-5", "3.7"). The
+ * stem is what comes before the first digit; a date (six digits or more) ends the version and is
+ * dropped from REST; a number followed by b is a size (llama-3.3-70b), so the name has no version.
+ * 1 when it has one. */
+static int model_version(const char *m, size_t *stem, long v[6], int *nv, char *rest, size_t cap) {
+    const char *p = m + strcspn(m, "0123456789");
+    *stem = (size_t)(p - m);
+    *nv = 0;
+    while (isdigit((unsigned char)*p) && *nv < 6) {
+        size_t n = strspn(p, "0123456789");
+        if (n >= 6) { /* a date */
+            break;
+        }
+        if (p[n] == 'b' || p[n] == 'B') { /* a size */
             return 0;
         }
+        v[(*nv)++] = atol(p);
+        p += n;
+        if ((*p == '.' || *p == '-') && isdigit((unsigned char)p[1]) && strspn(p + 1, "0123456789") < 6) {
+            p++;
+        }
     }
-    return *a || *b ? 0 : cmp;
+    (void)snprintf(rest, cap, "%s", *p == '-' && strspn(p + 1, "0123456789") >= 6 ? "" : p);
+    return *nv > 0;
+}
+
+/* Negative when model A is the newer version of B, positive when B is newer, 0 when they are not
+ * versions of one name (other stem, other suffix, a size) or are the same: claude-sonnet-5 is newer
+ * than claude-sonnet-4-5, tide-10 than tide-9. The order they came in stands for the rest. */
+static int newer_first(const char *a, const char *b) {
+    long va[6], vb[6];
+    int na, nb;
+    size_t sa, sb;
+    char ra[160], rb[160];
+    if (!model_version(a, &sa, va, &na, ra, sizeof ra) || !model_version(b, &sb, vb, &nb, rb, sizeof rb) || sa != sb ||
+        strncmp(a, b, sa) != 0 || strcmp(ra, rb) != 0) {
+        return 0;
+    }
+    for (int i = 0; i < na || i < nb; i++) {
+        long x = i < na ? va[i] : 0, y = i < nb ? vb[i] : 0;
+        if (x != y) {
+            return x > y ? -1 : 1;
+        }
+    }
+    return 0;
 }
 
 /* The picker's rows: with something typed, Pi's fuzzy order over every model, then exact and prefix
@@ -4120,17 +4129,22 @@ static void filter_models(app *a) {
         return;
     }
     a->mp_n = tui_fuzzy_filter(a->mp_filter, (const char *const *)a->mp_search, (size_t)a->nmodels, a->mp_order);
-    for (size_t i = 1; i < a->mp_n; i++) { /* stable: the fuzzy order within a rank */
-        size_t at = a->mp_order[i];
-        int r = filter_rank(a, at, a->mp_filter);
-        size_t j = i;
-        while (j > 0 && (filter_rank(a, a->mp_order[j - 1], a->mp_filter) > r ||
-                         (filter_rank(a, a->mp_order[j - 1], a->mp_filter) == r &&
-                          newer_first(a->mp_models[at], a->mp_models[a->mp_order[j - 1]]) < 0))) {
-            a->mp_order[j] = a->mp_order[j - 1];
-            j--;
+    {
+        int *rk = calloc((size_t)a->nmodels + 1, sizeof *rk); /* each model's rank, worked out once */
+        for (size_t i = 0; rk && i < a->mp_n; i++) {
+            rk[a->mp_order[i]] = filter_rank(a, a->mp_order[i], a->mp_filter);
         }
-        a->mp_order[j] = at;
+        for (size_t i = 1; rk && i < a->mp_n; i++) { /* stable: the fuzzy order within a rank */
+            size_t at = a->mp_order[i], j = i;
+            while (j > 0 && (rk[a->mp_order[j - 1]] > rk[at] ||
+                             (rk[a->mp_order[j - 1]] == rk[at] &&
+                              newer_first(a->mp_models[at], a->mp_models[a->mp_order[j - 1]]) < 0))) {
+                a->mp_order[j] = a->mp_order[j - 1];
+                j--;
+            }
+            a->mp_order[j] = at;
+        }
+        free(rk);
     }
 }
 
@@ -4141,6 +4155,8 @@ static int remember_model(void) {
     free(v);
     return on;
 }
+
+static void key_label(const char *action, const tui_keymap *km, char *out, size_t cap);
 
 /* Switches the conversation to model I. With rememberModel on the pick is also saved, so the next
  * conversation starts on it (`pic models --last`); EXPLICIT is Ctrl+S, which with it off saves the
@@ -4162,7 +4178,13 @@ static void use_model(app *a, int i, int explicit_save) {
     if (explicit_save == USE_LAUNCH) {
         notice(a, DIM, "--model %s: using %s", a->mp_filter, a->model);
     } else if (explicit_save >= USE_CYCLE) {
-        notice(a, DIM, "model %s, this conversation only; %s goes back to %s", a->model, explicit_save == USE_CYCLE ? "Ctrl+N" : "Ctrl+P", was);
+        char back[48];
+        key_label(explicit_save == USE_CYCLE ? "app.model.cycleBackward" : "app.model.cycleForward", a->km, back, sizeof back);
+        if (strcmp(back, "Unbound") == 0) {
+            notice(a, DIM, "model %s, this conversation only (was %s)", a->model, was);
+        } else {
+            notice(a, DIM, "model %s, this conversation only; %s goes back to %s", a->model, back, was);
+        }
     } else if (remember || explicit_save) {
         const char *args[] = {"models", remember ? "--last" : "--default", a->model, NULL};
         char *out = NULL;
@@ -4703,8 +4725,8 @@ static void launch_model(app *a) {
             a->mp_filter[0] = '\0';
             return;
         }
-        notice(a, YELLOW, models ? "--model %s matches several models: pick one (Esc keeps %s)"
-                                 : "--model %s matches no model: pick one (Esc keeps %s)", word, word);
+        notice(a, YELLOW, models ? "--model %s matches several models: pick one. Without one, %s is not a model and the first message will fail (/model chooses)"
+                                 : "--model %s matches no model: the first message will fail unless you choose one (/model)", word, word);
         open_picker_filtered(a);
     }
 }
