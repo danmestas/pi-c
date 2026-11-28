@@ -55,6 +55,16 @@ what an edit or write that meets the other's change is told. Upgrading pic to a 
 journal format needs the other pics in that project closed first; pic says so and changes nothing
 until they are.
 
+## Finding one in /resume
+
+`/resume` lists this folder's conversations with the date of their last message. `/` starts a
+search: what you type keeps only the rows with it (in the id, the title, the date), Backspace edits
+it and Esc clears it. Tab shows the conversations of every folder pic has opened, each with its
+folder; one in another folder cannot be opened from here, so Enter says where to go
+(`pic tui --session ID` there). `/resume WORD` and `pic tui --session WORD` open the conversation
+whose id, the start of its id, or name is WORD; when none is, pic says so and shows the list
+searched for WORD, rather than opening a conversation that does not exist.
+
 ## Archiving
 
 Archiving a conversation puts it away without deleting it: it leaves `pic sessions`, `/resume` and

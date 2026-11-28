@@ -43,7 +43,8 @@ int pic_peer_wake(const char *db, const char *ws, const char *conv);
 void pic_peer_self(const char *path);
 
 /* pic sessions --all: every workspace this user has opened, with its conversations, one line
- * each (WORKSPACE  ID  NAME  REQUESTS  FIRST), live ones marked. 0, or -1 with ERR. */
-int pic_peer_sessions_all(FILE *out, char *err, size_t cap);
+ * each (WORKSPACE  ID  NAME  REQUESTS  FIRST), live ones marked; JSON: one {workspace, id, name,
+ * updatedMs, requests, first, running} object per line. 0, or -1 with ERR. */
+int pic_peer_sessions_all(FILE *out, int json, char *err, size_t cap);
 
 #endif

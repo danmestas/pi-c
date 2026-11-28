@@ -233,6 +233,33 @@ size_t tui_fuzzy_filter(const char *query, const char *const *texts, size_t n, s
     return nres;
 }
 
+int tui_edit_distance(const char *a, const char *b)
+{
+    size_t n = strlen(a), m = strlen(b);
+    if (n > 63 || m > 63) /* command names and provider words only */
+        return (int)(n > m ? n : m);
+    int d[3][64]; /* rows i-2, i-1, i */
+    for (size_t j = 0; j <= m; j++)
+        d[0][j] = d[1][j] = (int)j;
+    for (size_t i = 1; i <= n; i++) {
+        int (*prev2)[64] = &d[(i + 1) % 3], (*prev)[64] = &d[(i + 2) % 3], (*cur)[64] = &d[i % 3];
+        (*cur)[0] = (int)i;
+        for (size_t j = 1; j <= m; j++) {
+            int ca = lower(a[i - 1]), cb = lower(b[j - 1]);
+            int v = (*prev)[j - 1] + (ca != cb);
+            if ((*prev)[j] + 1 < v)
+                v = (*prev)[j] + 1;
+            if ((*cur)[j - 1] + 1 < v)
+                v = (*cur)[j - 1] + 1;
+            if (i > 1 && j > 1 && ca == lower(b[j - 2]) && lower(a[i - 2]) == cb &&
+                (*prev2)[j - 2] + 1 < v)
+                v = (*prev2)[j - 2] + 1;
+            (*cur)[j] = v;
+        }
+    }
+    return d[n % 3][m];
+}
+
 int tui_fuzzy_has(const char *query, const char *text)
 {
     size_t order;

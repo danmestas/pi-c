@@ -6,7 +6,7 @@ conversation and `pic tui --session ID` that one; `pic -r` opens with the conver
 In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/thinking`, `/tree`,
 `/fork`, `/compact`, `/export`, `/share`, `/resume` and the rest of Pi's commands); Alt+P picks a
 model (Ctrl+L redraws the screen), Ctrl+P cycles models, Shift+Tab cycles thinking levels, Esc stops
-a reply. `/help` shows the keys and commands, and `/help TOPIC` a topic of this manual.
+a reply. `/help` shows a short card of the keys and commands, `/help keys` every key, and `/help TOPIC` a topic of this manual. A long answer such as `/hotkeys` or `/help keys` is shown from its first line in fullscreen.
 
 When the conversation `pic tui -c` (or `/resume`) continues has a request a crash cut off, it says
 so: Enter finishes it there, Esc drops it (journaled as a cancel; its prompt stays in the context,
@@ -153,6 +153,12 @@ wrap; `searchClose` (Esc) closes it, and so does the open key again. While it is
 keyboard (PageUp/PageDown and the other scroll keys still scroll). Differences from Pi: the query is
 edited at its end only (Backspace, Ctrl+W, Ctrl+U, paste), the box's arrows are not clickable, and
 case folding covers ASCII, Latin, Greek and Cyrillic.
+
+## Prompt history
+
+Up and Ctrl+R walk back through what you typed: in a new conversation, the prompts of this folder's
+earlier conversations; in a resumed one, its own. Ctrl+C and Esc Esc empty the editor, but what was
+in it goes onto the history, so Up brings the cleared draft back.
 
 ## Commands worth knowing
 

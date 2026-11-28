@@ -1,6 +1,8 @@
 # Slash commands
 
 Typed in the terminal interface's editor. `/` opens the command menu: Tab completes, Enter runs.
+A slip (`/hlep`) or Claude Code's name for one (`/clear`) puts the nearest command in the editor,
+and Enter runs it; `/login opnrouter` opens the provider list filtered by the word.
 
 | Command | Arguments | What it does |
 |---|---|---|
@@ -11,7 +13,7 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/thinking` | [level] | set the thinking level |
 | `/tree` | | navigate the conversation tree (switch branches) |
 | `/new` | | start a new conversation |
-| `/resume` | [ID] | resume another conversation; in its picker `d` deletes, Space marks, `u` undoes, `a` archives |
+| `/resume` | [ID] | resume another conversation (an id, the start of one, or a name; else the list searched for it); in its picker `/` searches, Tab shows every folder, `d` deletes, Space marks, `u` undoes, `a` archives |
 | `/delete` | [ID or NAME] | delete this conversation, or another ([deleting](../manual/sessions.md#deleting)) |
 | `/restore` | [ID or NAME] | bring back the conversation deleted last, or that one |
 | `/trash` | | list the deleted conversations; Enter restores one |
@@ -46,7 +48,7 @@ Typed in the terminal interface's editor. `/` opens the command menu: Tab comple
 | `/codemode` | [on\|off] | switch the codemode tool for this session, the open conversation included ([codemode](../manual/codemode.md)) |
 | `/mcp` | [add ARGS] | the MCP servers, those needing attention first, with their tools and revision; Enter lists a server's tools, `r` reconnects, `e` turns one off or on, `d` removes, `a` adds; `/mcp add` takes `pic mcp add`'s arguments ([MCP servers](../manual/mcp.md)) |
 | `/hotkeys` | | show keyboard shortcuts |
-| `/help` | [TOPIC] | the keyboard shortcuts and this list, or a topic of the manual (`pic help` lists them) |
+| `/help` | [TOPIC] | a short card of the keys and commands by what you want to do; `/help keys` has every key, `/help slash` every command, `/help TOPIC` a topic of the manual (`pic help` lists them) |
 | `/quit` | | quit pic |
 | `/exit` | | the same as `/quit` |
 | `/skill:NAME` | [ARGS] | send the skill's instructions and ARGS (see `pic skills`) |

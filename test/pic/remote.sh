@@ -2964,7 +2964,7 @@ if [ -n "${DRIVE:-}" ]; then
     grep -qx paired "$T/pht.out" || fail "tui pair: phone: $(cat "$T/pht.out")"
     [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "tui pair: rows"
     say 'send d' 'expect 1 then y: unpair' 'expect Phone TUI, ' 'send \e' 'expect d devices'
-    say 'send s' 'expect ○ Remote control is off'
+    say 'send s' 'expect Turn remote control off? [y/N]' 'send y' 'expect ○ Remote control is off'
     tx '○ Remote control is off'
     "$PIC" remote status > "$T/tuistatus.out"
     grep -qF 'pic remote is not running' "$T/tuistatus.out" || fail "tui s: $(cat "$T/tuistatus.out")"

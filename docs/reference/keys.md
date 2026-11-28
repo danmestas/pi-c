@@ -29,7 +29,7 @@ the same job, and Pi's stays as an alternate where it can; everything is overrid
 | `app.model.select` | Alt+P | Ctrl+L | Ctrl+L redraws in Claude Code; Option+P is its model picker (`/model` and Ctrl+P cycling work too) |
 | `app.screen.redraw` (pic's) | Ctrl+L | | Claude Code's Ctrl+L |
 | `app.exit` | Ctrl+D twice within 800 ms, on an empty editor | Ctrl+D once | Claude Code asks for the second press and says so ("press ctrl+d again to exit"); with text in the editor Ctrl+D still deletes forward |
-| `app.history.search` (pic's) | Ctrl+R | | Claude Code's Ctrl+R over this conversation's prompts (those of a resumed one included): type to filter (case-insensitive), Ctrl+R again for an older match, Enter takes the match into the editor (it is not sent), Esc cancels |
+| `app.history.search` (pic's) | Ctrl+R | | Claude Code's Ctrl+R over this conversation's prompts (those of a resumed one included, and in a new one this folder's earlier prompts): type to filter (case-insensitive), Ctrl+R again for an older match, Enter takes the match into the editor (it is not sent), Esc cancels |
 | `app.credential.select` (pic's) | none | | `/auth`; bound to no key, since it opens by its slash command |
 | `app.mouse.toggle` (pic's) | Alt+M | | turns fullscreen mouse capture off and on for the session (`/mouse`); M for mouse, and Alt+M is free in Pi's defaults |
 | `app.settings.open` (pic's) | F2 | | opens and closes the [settings panel](../manual/settings-panel.md) over anything, a running reply included (`/settings`); Cmd+, never reaches a terminal program, and every Ctrl letter is taken |

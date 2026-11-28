@@ -80,8 +80,8 @@ expect continuing
 expect wait for me
 send /resume\r
 expect Resume a conversation
-expect   1  wait for me
-expect   2  main
+expect wait for me
+expect main
 send \e[B
 wait 200
 send \r
@@ -99,12 +99,12 @@ drive trash <<'EOF'
 expect pic fake/m
 send /resume\r
 expect d: delete
-expect   1  wait for me
+expect wait for me
 send d
 expect Deleted "wait for me". u to undo
 send u
 expect Restored "wait for me".
-expect   1  wait for me
+expect wait for me
 send \x7f
 expect Deleted "wait for me". u to undo
 send u
@@ -135,13 +135,13 @@ drive archive <<'EOF'
 expect pic fake/m
 send /resume\r
 expect a: archive
-expect   1  wait for me
+expect wait for me
 send a
 expect Archived "wait for me". /archived lists it.
 send \x1b
 send /archived\r
 expect Archived conversations (up/down, enter: resume, a: unarchive, esc):
-expect   1  wait for me
+expect wait for me
 send a
 expect Unarchived "wait for me".
 expect no archived conversations
@@ -369,6 +369,8 @@ send /changelog\r
 expect What's New
 send /login nosuch\r
 expect unknown provider nosuch
+send \e
+wait 200
 send /logout\r
 expect d removes the selected key or sign-in
 send \e
@@ -762,7 +764,7 @@ expect Follow-up: !echo nope
 send \x15
 send queued one\r
 expect Steering: queued one
-expect alt+up to edit all queued messages
+expect up to edit queued messages
 send \e[1;3A
 expect Restored 2 queued messages to editor
 expect > queued one
@@ -916,7 +918,7 @@ send go\r
 expect $ touch started
 send steer this\r
 expect Steering: steer this
-expect alt+up to edit all queued messages
+expect up to edit queued messages
 expect All done.
 send \x04\x04
 EOF2
@@ -2102,7 +2104,7 @@ expect Restore conversation and files
 send \r
 expect restored a.txt
 expect deleted b.txt
-expect rewound: now in
+expect rewound: the 1 message above is undone; now in
 expect > second edit
 send \x15
 send \x04\x04
