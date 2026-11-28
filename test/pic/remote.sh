@@ -276,9 +276,11 @@ DEV1B=$("$SQLITE3" :memory: "SELECT substr(json_extract(value, '\$.origin'), 8) 
 
 # A conversation to look at: one request, finished.
 # Connections: the first ask, the phone's prompt, the steer's hold, its reply and the follow-up, the
-# abort's hold, the fork's hold, the cut's hold and reply, then each crash's hold, reply and follow-up.
+# abort's hold, the fork's command and hold, the cut's hold and reply, then each crash's hold, reply
+# and follow-up.
 serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" \
-    "sse:$S/bash_hold.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
+    "sse:$S/bash_out.sse" "sse:$S/bash_hold.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" \
+    "sse:$S/text.sse" "sse:$S/text.sse" \
     "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse"
 pic ask 'first question' > /dev/null 2> "$T/ask.err" || fail "ask: $(cat "$T/ask.err")"
 SID=$(q "SELECT id FROM pic_session ORDER BY updated_ms DESC LIMIT 1")
@@ -663,7 +665,7 @@ expect "command":"fork_session","success":true,"data":{"session":"$DB/
 send {"type":"command","session":"$SESS","key":"k-fork-00000000001","payload":{"type":"fork_session"}}
 waitcount "key":"k-fork-00000000001","payload":{"id":null,"type":"response","command":"fork_session","success":true 2
 send {"type":"command","session":"$SESS","key":"k-fork-00000000001","payload":{"type":"fork_session","at":$FAT}}
-expect {"type":"error","key":"k-fork-00000000001","payload":{"code":"refused"
+expect {"type":"error","key":"k-fork-00000000001","payload":{"code":"refused","message":"that key was used to fork another point or conversation"}}
 cmd k-fork-00000000002 {"type":"command","session":"$SESS","key":"k-fork-00000000002","payload":{"type":"fork_session","at":$FAT}}
 expect "command":"fork_session","success":true,"data":{"session":"$DB/
 cmd k-fork-00000000003 {"type":"command","session":"$SESS","key":"k-fork-00000000003","payload":{"type":"fork_session","at":$FUSER}}
@@ -690,11 +692,16 @@ done_ok $PR "fork: listed"
 hold
 HSUB=$(q "SELECT max(id) FROM pic_submission WHERE session_id = '$SID'")
 HUSER=$(q "SELECT min(seq) FROM pic_entry WHERE submission_id = $HSUB")
+# its first command's result ends a turn: only its request still running keeps it from being the end
+HTOOL=$(q "SELECT max(seq) FROM pic_entry WHERE submission_id = $HSUB AND kind = 'tool_result'")
+[ -n "$HTOOL" ] || fail "fork: the held request has no result yet: $(q "SELECT seq, kind FROM pic_entry WHERE submission_id = $HSUB")"
 script "$T/ph1" <<EOS
 cmd k-fork-00000000005 {"type":"command","session":"$SESS","key":"k-fork-00000000005","payload":{"type":"fork_session"}}
 expect "command":"fork_session","success":true,"data":{"session":"$DB/
 cmd k-fork-00000000006 {"type":"command","session":"$SESS","key":"k-fork-00000000006","payload":{"type":"fork_session","at":$HUSER}}
 expect "command":"fork_session","success":false,"error":"entry $HUSER is in the request still running: fork from an earlier entry, or once it ends"
+cmd k-fork-00000000007 {"type":"command","session":"$SESS","key":"k-fork-00000000007","payload":{"type":"fork_session","at":$HTOOL}}
+expect "command":"fork_session","success":false,"error":"entry $HTOOL is in the request still running: fork from an earlier entry, or once it ends"
 cmd k-fork-abort-00001 {"type":"command","session":"$SESS","key":"k-fork-abort-00001","payload":{"type":"abort"}}
 expect "key":"k-fork-abort-00001","payload":{"type":"response","command":"abort","success":true
 EOS

@@ -112,14 +112,14 @@ byte on a pipe in the loop's `select`.
   meanwhile.
 
 `pic remote` takes no lease and writes no journal rows except inbox rows, keyed admissions, a
-conversation's name (`set_session_name`) and the commands' own rows in the table above. One per user: `~/.pic/remote.lock`. It writes
-`~/.pic/remote.status` (JSON: pid, state, relay, devices, attempts, the next try, the last error,
-`exe`, `exeStamp`, `startedMs`, `streamOpenedAt` (UTC, null while not connected), `recycles`, and
-`phones`, each phone in a session now with the `W/C` it follows
-or null and whether its page is showing; replaced by a rename) when the stream's state or the phones
-change and every 5 s; the interface's footer reads `phones` through `pic remote status --json`;
-`pic remote status` trusts it only while the lock is held, and `pic remote stop` sends SIGTERM to
-its pid.
+conversation's name (`set_session_name`) and the commands' own rows in the table above. One per
+user: `~/.pic/remote.lock`. It writes `~/.pic/remote.status` (JSON: pid, state, relay, devices,
+attempts, the next try, the last error, `exe`, `exeStamp`, `startedMs`, `streamOpenedAt` (UTC, null
+while not connected), `recycles`, and `phones`, each phone in a session now with the `W/C` it
+follows or null and whether its page is showing; replaced by a rename) when the stream's state or
+the phones change and every 5 s; the interface's footer reads `phones` through
+`pic remote status --json`; `pic remote status` trusts it only while the lock is held, and
+`pic remote stop` sends SIGTERM to its pid.
 
 ## A newer pic installed
 

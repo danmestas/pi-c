@@ -1385,8 +1385,10 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     permission mode and no name (its `title` is this one's first prompt until it has one), and
     the next `sessions` lists it. The fork and its key are one commit before the answer.
   - Once per key: a resend of the key from the same device returns the same `data`, after a restart
-    of `pic remote` too, and makes nothing more. The same key with another `at` or another
-    conversation is `error` `refused` "that key was used for another command".
+    of `pic remote` too, and makes nothing more, even once the fork was deleted and purged: it then
+    names the purged conversation, which every command answers `error` `no_session`. The same key
+    with another `at` or another conversation is `error` `refused` "that key was used to fork
+    another point or conversation".
   - Refusals, the response's `success: false` with `error`: `entry SEQ is not a point to fork from:
     it must be on this conversation and end a turn`; `entry SEQ is in the request still running:
     fork from an earlier entry, or once it ends`; `There is nothing to fork yet.` (no entry ends a

@@ -106,6 +106,13 @@ indexes readers look up by, `pic_entry_submission`, `pic_submission_session` and
 back, is slower, or (`pic remote`'s Pi entries, which without `pic_generation_entry` copy all of
 `pic_generation`) is refused when they are absent.
 
+`pic_fork_key(key, session_id, asked, fork_id, at, created_ms)` is another, made by the first
+phone's fork in a journal (`pic remote`'s `fork_session`, [remote](remote.md)) rather than by
+`pic_open`: one row per fork a phone asked for, so a resend of its key names the same fork. Its rows
+are never pruned, as a conversation's id is never reused; a resend after the fork was purged gets
+the same answer, naming the purged conversation, and the phone's commands to it then answer
+`no_session`.
+
 ## Who may work a conversation
 
 A process advances a conversation (runs its request, journals work under way for it, cancels or

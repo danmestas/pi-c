@@ -5141,7 +5141,7 @@ static void rmt_fork(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     sqlite3_int64 want = asked ? strtoll(asked, NULL, 10) : -1, at = 0;
     sqlite3_stmt *q = NULL;
     char id[64] = "", why[160] = "", *data = NULL, *line, seq[32];
-    int found = 0, other = 0;
+    int found = 0, other = 0, rc;
     free(asked);
     if (want < 0) {
         rmt_out_error(jb, e->key, "bad_command", "fork_session's at is an entry's seq");
@@ -5153,7 +5153,11 @@ static void rmt_fork(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
         goto fail;
     }
     sqlite3_bind_text(q, 1, c->row, -1, SQLITE_STATIC);
-    if (sqlite3_step(q) == SQLITE_ROW) {
+    rc = sqlite3_step(q);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) { /* not "not found": a fork made under the key may be there */
+        goto fail;
+    }
+    if (rc == SQLITE_ROW) {
         found = 1;
         other = strcmp((const char *)sqlite3_column_text(q, 0), c->conv) != 0 || sqlite3_column_int64(q, 1) != want;
         (void)snprintf(id, sizeof id, "%s", (const char *)sqlite3_column_text(q, 2));
@@ -5163,7 +5167,7 @@ static void rmt_fork(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     q = NULL;
     if (other) {
         pic_rollback(s);
-        rmt_out_error(jb, e->key, "refused", "that key was used for another command");
+        rmt_out_error(jb, e->key, "refused", "that key was used to fork another point or conversation");
         return;
     }
     if (!found) {
