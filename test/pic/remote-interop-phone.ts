@@ -153,14 +153,14 @@ try {
   conn.unfollow();
   conn.follow(info.session);
   const again = await until(() => (conn.replica?.synced ? conn.replica : null), 20_000, "the mark after following again");
-  if (again.earlier === undefined) die("follow: no earlier point for a conversation of two requests");
+  if (again.earlierPage === undefined) die("follow: no earlier point for a conversation of two requests");
   const latest = again.entries.length;
   if (!conn.loadEarlier()) die("loadEarlier refused");
   await until(() => again.synced && again.entries.length > latest, 20_000, "the earlier request");
   const texts = again.entries.map((e) => JSON.stringify(e.event));
   if (!texts.some((t) => t.includes("first question"))) die(`earlier: no first question in ${texts.length} events`);
   if (new Set(again.entries.map((e, i) => `${e.seq}:${texts[i]}`)).size !== again.entries.length) die("earlier: an event twice");
-  if (again.earlier !== undefined) die(`earlier: still more before the first request: ${again.earlier}`);
+  if (again.earlierPage !== undefined) die(`earlier: still more before the first request: ${JSON.stringify(again.earlierPage)}`);
   say(`earlier ${latest} ${again.entries.length}`);
   if (errors.length) die(`errors: ${errors.join("; ")}`);
 
