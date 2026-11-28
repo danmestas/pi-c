@@ -1147,6 +1147,14 @@ cmd k-skill-0000000002 {"type":"command","session":"+$W4","key":"k-skill-0000000
 expect "key":"k-skill-0000000002","session":"$W4/
 EOS
 done_ok $PR "skill"
+# The / menu's list (#125): get_commands, answered as pic --mode rpc answers it, for a conversation.
+script "$T/ph1" <<EOS
+cmd k-commands-000001 {"type":"command","session":"$SESSK","key":"k-commands-000001","payload":{"type":"get_commands"}}
+expect "key":"k-commands-000001","payload":{"type":"response","command":"get_commands","success":true,"data":{"commands":[
+seen {"name":"review","description":"Review a change","source":"prompt"
+seen {"name":"skill:bellard","description":"Small and exact","source":"skill"
+EOS
+done_ok $PR "commands"
 until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-skill-0000000002'" answered
 grep -qF "<skill name=\\\"bellard\\\" location=\\\"$HOME/.pic/skills/bellard/SKILL.md\\\">\\nReferences are relative to $HOME/.pic/skills/bellard.\\n\\n# Bellard\\nKeep it small.\\n</skill>\\n\\ncheck this" "$LOG/2.req" ||
     fail "skill: the model got $(grep -o '"messages".*' "$LOG/2.req" | cut -c1-300)"

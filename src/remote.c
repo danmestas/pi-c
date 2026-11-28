@@ -5375,7 +5375,7 @@ done:
 static int rmt_asked(const char *t) {
     return strcmp(t, "get_session_stats") == 0 || strcmp(t, "get_available_thinking_levels") == 0 ||
            strcmp(t, "get_available_models") == 0 || strcmp(t, "get_credentials") == 0 || strcmp(t, "check_credentials") == 0 ||
-           strcmp(t, "get_profiles") == 0;
+           strcmp(t, "get_profiles") == 0 || strcmp(t, "get_commands") == 0;
 }
 
 /* J, a folder's journal, made as running pic in the folder makes it (its .pic ignoring itself, and
@@ -5898,7 +5898,8 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
               strcmp(t, "follow_up") == 0 || strcmp(t, "abort") == 0 || strcmp(t, "prompt") == 0 ||
               strcmp(t, "get_session_stats") == 0 || strcmp(t, "get_available_thinking_levels") == 0 ||
               strcmp(t, "get_available_models") == 0 || strcmp(t, "get_credentials") == 0 ||
-              strcmp(t, "check_credentials") == 0 || strcmp(t, "get_profiles") == 0 || strcmp(t, "set_model") == 0 ||
+              strcmp(t, "check_credentials") == 0 || strcmp(t, "get_profiles") == 0 || strcmp(t, "get_commands") == 0 ||
+              strcmp(t, "set_model") == 0 ||
               strcmp(t, "set_session_name") == 0 || strcmp(t, "set_credential") == 0 || strcmp(t, "set_thinking_level") == 0 ||
               strcmp(t, "compact") == 0 ||
               strcmp(t, "delete_session") == 0 || strcmp(t, "restore_session") == 0 || strcmp(t, "archive_session") == 0 ||

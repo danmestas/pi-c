@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- `pic remote` lists your skills and prompt templates to a paired phone, for its `/` menu.
 - A pasted API key that pic holds for a second Enter is no longer put on the prompt history when Ctrl-C clears it.
 - `/resume`'s every-folder view reads the folders once per Tab (the newest 500, archived ones left out), and an id start several conversations share says "ambiguous".
 - After a rewind the line says how many messages above it were undone, since they stay on screen.

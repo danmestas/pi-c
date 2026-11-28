@@ -1399,6 +1399,14 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     `data.session` once answered, and keeps the command in its outbox as any other. `features` is
     unchanged. Tier: client. Clock: none. Record: a `pic_session` row (`forked_from`), its
     `pic_session_origin` and `pic_permission` rows, and `pic_fork_key`. Default: on.
+- `get_commands` (2026-11-28): answered for a `W/C` as `pic --mode rpc` answers it, for the
+  conversation's workspace: `data.commands`, `[{"name","description","source","sourceInfo"}]` with
+  `argumentHint` for a template, `source` `prompt` (a template, `name` as typed after `/`) or
+  `skill` (`name` `skill:NAME`), the person's and the workspace's (a workspace's own only when it
+  is trusted), in pic's order. A page lists them in its `/` menu after its own commands, and a
+  prompt naming one is expanded as at the terminal. Nothing secret is in it; `sourceInfo.path` is
+  the file's path on the computer. An older pic answers `error` `not_available`, and a page then
+  lists only its own commands. Tier: client. Clock: none. Record: none. Default: on.
 
 ### Pairing from a paired phone
 
