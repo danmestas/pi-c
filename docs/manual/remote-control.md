@@ -247,9 +247,19 @@ remote stop`. Its messages go to `~/.pic/remote.log`. `pic remote uninstall` und
 the one the system started. `pic remote status` and `/rc devices` say whether it is set up.
 
 It needs the credential store's key in the Keychain or `~/.pic/master.key`, since no one is there
-to type a passphrase: `pic auth rekey keychain` (or `file`) moves it there. Installed before the
-first phone is paired, it waits for one. Over ssh with no one logged in at the screen, macOS starts
-it at the next login.
+to type a passphrase: `pic auth rekey keychain` (or `file`) moves it there.
+
+The system starts it with an environment of its own, not your shell's, so a key you keep only in an
+environment variable (set in `~/.zshenv`, or by a secrets manager) does not reach it. `pic remote
+install` and `pic remote status` name each such key and two ways to give it one: store the command
+that prints it, `pic auth login PROVIDER --command 'doppler secrets get NAME --plain'` ([keys from a
+command](named-keys.md#keys-from-a-command)), which runs at each request, so nothing secret is
+written and a rotated key is picked up; or `pic auth login PROVIDER --api-key` to store one you
+paste. The command runs with the usual install folders (`/opt/homebrew/bin`, `/usr/local/bin`,
+`~/.local/bin`) added to the system's bare `PATH`. The phone's model and key lists name the
+providers `pic remote` has no key for, with the same two commands. Installed before the first phone
+is paired, it waits for one. Over ssh with no one logged in at the screen, macOS starts it at the
+next login.
 
 ### Keeping the connection
 
@@ -274,10 +284,21 @@ same way.
   last activity and the first line of its last message, marked Running, or Needs attention when
   its last request failed, and how many helpers it has running; the list is newest first, narrowed
   by workspace, and searched by what you type.
-- Start a new conversation in any workspace pic knows, or go back to any earlier one.
-- Send a prompt. When the conversation is idle this starts a request, in a process of its own, so
-  it keeps running if `pic remote` stops. Steer a running request, queue a follow-up, and stop it
-  with abort: these are delivered once, by whoever runs the conversation.
+- Start a new conversation in any workspace pic knows, or in a folder pic has not run in yet, or go
+  back to any earlier one. The folders offered are the subfolders of `remote.folders` (folders
+  separated by `:`, `~` for your home folder, as `pic settings remote.folders ~/projects:~/work`);
+  unset, they are the subfolders of the folders that hold your workspaces, but never of your home
+  folder itself, a temporary folder, anything under `/Volumes`, or your Desktop, Documents,
+  Downloads, Library, Movies, Music and Pictures folders or anything inside them (name one in the
+  setting to offer it). Hidden folders are left out, and so is a link to a folder elsewhere. The
+  first conversation in such a folder makes its `.pic` folder and journal, as running pic there
+  would, and from then on it is a workspace like the others. Files go up to a folder once it is a
+  workspace, so send the first message on its own.
+- Send a prompt. When the conversation is idle this starts a request, in a process of its own, so it
+  keeps running if `pic remote` stops. A prompt naming a [skill](prompts-and-skills.md)
+  (`/skill:NAME`) or a prompt template (`/NAME`) is expanded as at the terminal. Steer a running
+  request, queue a follow-up, and stop it with abort: these are delivered once, by whoever runs the
+  conversation.
 - Send photos with a message: the attach button offers the photo library and the camera, and on a
   computer's browser you can paste or drop them. The page shrinks each one to the size models work
   at before it is sent, up to eight a message. Images in the conversation, from the phone or pasted
@@ -293,7 +314,8 @@ same way.
 - Choose the model and the thinking level the next request runs on, from the buttons above the box
   you type in. The choice lasts until a request starts with it, which then records it, so the
   conversation goes on with it as at the terminal; restarting `pic remote` before then forgets it.
-  The models offered are the ones with a key on the computer.
+  The models offered are the ones with a key `pic remote` can use; the others are named, with how
+  to give it one (see [Starting at login](#starting-at-login)).
 - See how full the context is, the tokens used and the cost so far, beside those buttons; they
   update when a request ends.
 - See every key and sign-in on the computer, as `/auth` lists them: their state, what is left and

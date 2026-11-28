@@ -3683,6 +3683,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
         return -1;
     }
     /* Hook context journaled since the last request goes with this one. */
+    pic_toolset_model(provider->model); /* a tool may be on by default for some models only */
     if (pic_begin(s) != 0 || sync_session(s, workspace, provider->context_window, submission) != 0 || pic_hooks_deliver(s, submission) != 0 ||
         run_stmt(s, "INSERT INTO pic_generation(submission_id,turn,attempt,state) VALUES(?,?,?,'started')", "iii",
                  submission, turn, attempts + 1) != 0 ||
@@ -4608,7 +4609,7 @@ static char *with_revealed(pic_store *s, int64_t submission, char *tools) {
     while (sqlite3_step(q) == SQLITE_ROW) {
         const pic_tool_def *d = pic_tool_named((const char *)sqlite3_column_text(q, 0));
         sqlite3_stmt *m = NULL;
-        if (d && sqlite3_prepare_v2(s->db,
+        if (d && !pic_tool_codemode_only(d) && sqlite3_prepare_v2(s->db,
                                     "SELECT json_insert(?1, '$[#]', json(?2)) WHERE NOT EXISTS"
                                     " (SELECT 1 FROM json_each(?1) WHERE json_extract(value, '$.name') = ?3)",
                                     -1, &m, NULL) == SQLITE_OK) {

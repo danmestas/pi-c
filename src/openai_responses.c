@@ -4,12 +4,16 @@
  * authoritative and fills in anything the per-item events lacked; status
  * completed is stop (toolUse with function calls), incomplete for
  * max_output_tokens is length, anything else fails the stream. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1 /* strdup and the rest of POSIX under -std=c11 on glibc */
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "openai_responses.h"
+#include "stripctl.h"
 
 static int ors_fail(pic_responses *r, const char *fmt, ...) {
     va_list ap;
@@ -240,6 +244,7 @@ char *pic_responses_native(pic_responses *r) {
 
 char *pic_responses_neutral(pic_responses *r) {
     char *native = pic_responses_native(r), *out = NULL;
+    (void)pic_strip_register(r->db); /* a search's titles and queries come from the open web */
     if (!native) {
         return NULL;
     }
@@ -254,8 +259,15 @@ char *pic_responses_neutral(pic_responses *r) {
         "   (SELECT group_concat(json_extract(s.value,'$.text'), char(10,10)) FROM json_each(o.value,'$.summary') s),"
         "   (SELECT group_concat(json_extract(c.value,'$.text'), char(10,10)) FROM json_each(o.value,'$.content') c), ''),"
         "   'signature', o.value || '')"
+        " WHEN 'web_search_call' THEN json_object('type','text','text','Searched the web'"
+        "   || coalesce(' for: ' || pic_strip(coalesce(json_extract(o.value,'$.action.query'),"
+        "     (SELECT group_concat(q.value, ', ') FROM json_each(o.value,'$.action.queries') q))), '') || char(10))"
         " WHEN 'message' THEN json_object('type','text','text',coalesce((SELECT group_concat(coalesce("
-        "   json_extract(c.value,'$.text'), json_extract(c.value,'$.refusal')), '') FROM json_each(o.value,'$.content') c),''))"
+        "   json_extract(c.value,'$.text'), json_extract(c.value,'$.refusal')), '') FROM json_each(o.value,'$.content') c),'')"
+        "   || coalesce((SELECT char(10,10) || 'Sources:' || group_concat(char(10) || '- ' || t || ' (' || u || ')', '') FROM"
+        "     (SELECT pic_strip(json_extract(a.value,'$.url')) AS u, min(pic_strip(coalesce(json_extract(a.value,'$.title'),''))) AS t"
+        "      FROM json_each(o.value,'$.content') c, json_each(c.value,'$.annotations') a"
+        "      WHERE json_extract(a.value,'$.type') = 'url_citation' GROUP BY u ORDER BY min(a.id))), ''))"
         " WHEN 'function_call' THEN json_object('type','toolCall','id',"
         "   coalesce(json_extract(o.value,'$.call_id'),'') || '|' || coalesce(json_extract(o.value,'$.id'),''),"
         "   'name',coalesce(json_extract(o.value,'$.name'),''),'arguments',"

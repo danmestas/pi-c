@@ -25,7 +25,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/pic-remote.XXXXXX")
 # pic keeps user state under HOME: never the real one.
 export HOME="$T/home"
 mkdir -p "$HOME/.pic"
-unset PIC_KEY_FD
+unset PIC_KEY_FD OPENROUTER_API_KEY # a provider with no key here: the phone is told how to give pic remote one
 export ANTHROPIC_API_KEY=pic-remote-test-key PIC_PI_EXPORT=0
 export PIC_NO_NATIVE_CLIPBOARD=1 # /rc copies its link: never the real clipboard
 # Every wait below is for an event, a record or a state, with a deadline only a failure waits out:
@@ -1054,6 +1054,137 @@ named=$(grep -F '"key":"k-newconv-00000001"' "$T/ph1.run" | grep -o "\"session\"
 [ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$NEW'")" = phone ] || fail "new conversation: origin $(q "SELECT origin FROM pic_session_origin WHERE session_id = '$NEW'")"
 printf 'PASS: a phone starts a new conversation in any workspace pic knows; its key again starts nothing; one workspace is listed on its own\n'
 
+# A phone's prompt naming a skill or a prompt template reaches the model expanded, as pic ask
+# expands it: in a conversation it continues and in one it starts, and the journal keeps the
+# expanded text. An unknown /name is sent as typed, as Pi's.
+W2_DB=$DB W2_WS=$WS W2_LOG=$LOG W2_MODELS=$PIC_MODELS_FILE W2_SPID=$spid
+spid=
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+cp "$T/models1.json" "$T/models1.keep" # the file pic remote's runs read: this server, for now
+cp "$PIC_MODELS_FILE" "$T/models1.json"
+mkdir -p "$HOME/.pic/skills/bellard" "$HOME/.pic/prompts"
+printf -- '---\nname: bellard\ndescription: Small and exact\n---\n\n# Bellard\nKeep it small.\n' > "$HOME/.pic/skills/bellard/SKILL.md"
+printf -- '---\ndescription: Review a change\n---\nReview $1 with care.\n' > "$HOME/.pic/prompts/review.md"
+pic ask 'skills here' > /dev/null 2> "$T/ask4.err" || fail "ask: $(cat "$T/ask4.err")"
+W4=$DB
+SESSK="$DB/$(q "SELECT id FROM pic_session")"
+sleep 1.5 # pic remote reads the registry again within a second of a change
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "id":"$W4"
+send {"type":"sync","session":"$SESSK","seq":-1}
+expect "running":false
+cmd k-skill-0000000001 {"type":"command","session":"$SESSK","key":"k-skill-0000000001","payload":{"type":"prompt","message":"/skill:bellard check this"}}
+expect "command":"prompt","success":true
+seen :k-skill-0000000001","status":"answered"
+cmd k-skill-0000000002 {"type":"command","session":"+$W4","key":"k-skill-0000000002","payload":{"type":"prompt","message":"/review the diff"}}
+expect "key":"k-skill-0000000002","session":"$W4/
+EOS
+done_ok $PR "skill"
+until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-skill-0000000002'" answered
+grep -qF "<skill name=\\\"bellard\\\" location=\\\"$HOME/.pic/skills/bellard/SKILL.md\\\">\\nReferences are relative to $HOME/.pic/skills/bellard.\\n\\n# Bellard\\nKeep it small.\\n</skill>\\n\\ncheck this" "$LOG/2.req" ||
+    fail "skill: the model got $(grep -o '"messages".*' "$LOG/2.req" | cut -c1-300)"
+grep -qF '/skill:bellard' "$LOG/2.req" && fail "skill: the command reached the model as typed"
+grep -qF 'Review the with care.' "$LOG/3.req" || fail "template: the model got $(grep -o '"messages".*' "$LOG/3.req" | cut -c1-300)"
+[ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body LIKE '<skill name=\"bellard\"%check this'")" = 1 ] ||
+    fail "skill: the journal does not keep the expanded text: $(q "SELECT body FROM pic_entry WHERE kind = 'user'")"
+script "$T/ph1" <<EOS
+send {"type":"sync","session":"$SESSK","seq":-1}
+expect "running":false
+cmd k-skill-0000000003 {"type":"command","session":"$SESSK","key":"k-skill-0000000003","payload":{"type":"prompt","message":"/nosuch x"}}
+expect "command":"prompt","success":true
+seen :k-skill-0000000003","status":"answered"
+EOS
+done_ok $PR "unknown template"
+grep -qF '"/nosuch x"' "$LOG/4.req" || fail "unknown: the model got $(grep -o '"messages".*' "$LOG/4.req" | cut -c1-300)"
+rm -rf "$HOME/.pic/skills/bellard" "$HOME/.pic/prompts/review.md"
+mv -f "$T/models1.keep" "$T/models1.json"
+kill "$spid" 2> /dev/null
+DB=$W2_DB WS=$W2_WS LOG=$W2_LOG PIC_MODELS_FILE=$W2_MODELS spid=$W2_SPID
+printf 'PASS: a phone prompt naming a skill or a template reaches the model expanded, in a conversation and a new one\n'
+
+# A phone starts a conversation in a folder pic has not run in yet, among the immediate subfolders
+# of remote.folders (unset: the folders holding the workspaces pic knows, never the home folder or
+# above it, nor a temporary one), and its journal is made then, as running pic there makes it. A
+# hidden folder, a link out of the folder, a path through .. and anything else are never offered
+# and never made; a folder that becomes a workspace is listed as one.
+W5_DB=$DB W5_WS=$WS W5_LOG=$LOG W5_MODELS=$PIC_MODELS_FILE W5_SPID=$spid
+spid=
+serve "sse:$S/text.sse"
+cp "$T/models1.json" "$T/models1.keep" # the file pic remote's runs read: this server, for now
+cp "$PIC_MODELS_FILE" "$T/models1.json"
+RT=$(cd "$T" && pwd -P)
+mkdir -p "$T/proj/alpha" "$T/proj/beta" "$T/proj/.hidden" "$T/outside" "$T/other/gamma"
+ln -s "$T/outside" "$T/proj/away"
+ln -s "$T/proj/beta" "$T/proj/beta-too"
+"$PIC" --workspace "$T/proj/alpha" check > /dev/null 2>&1 || fail "folders: check in alpha"
+"$PIC" settings defaultModel fake/m > /dev/null # a new journal's first request: no conversation to take a model from
+sleep 1.5 # pic remote reads the registry again within a second of a change
+folders() { # NAME: the folders of the last sessions the phone got, one id a line, in NAME.ids
+    grep -F '"folders":[' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/$1.json"
+    "$SQLITE3" :memory: "SELECT json_extract(value, '\$.id') || ' ' || json_extract(value, '\$.name') || ' ' ||
+        json_extract(value, '\$.root') FROM json_each(json(readfile('$T/$1.json')), '\$.payload.folders')" > "$T/$1.ids"
+}
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "folders":[
+EOS
+done_ok $PR "folders"
+folders fl1
+grep -qxF "$RT/proj/beta beta $RT/proj" "$T/fl1.ids" || fail "folders: beta not offered: $(cat "$T/fl1.ids")"
+[ "$(grep -c "^$RT/proj/" "$T/fl1.ids")" = 1 ] || fail "folders: more than beta under proj: $(cat "$T/fl1.ids")"
+grep -qF "$RT/outside" "$T/fl1.ids" && fail "folders: a link out offered: $(cat "$T/fl1.ids")"
+grep -q "^$RT/[^/ ]* " "$T/fl1.ids" && fail "folders: the home folder's own folder offered: $(cat "$T/fl1.ids")"
+script "$T/ph1" <<EOS
+send {"type":"command","session":"+$RT/proj/../outside","key":"k-folder-00000001","payload":{"type":"prompt","message":"x"}}
+expect {"type":"error","key":"k-folder-00000001","payload":{"code":"no_session"
+send {"type":"command","session":"+$RT/outside","key":"k-folder-00000002","payload":{"type":"prompt","message":"x"}}
+expect {"type":"error","key":"k-folder-00000002","payload":{"code":"no_session"
+send {"type":"command","session":"+$RT/proj/away","key":"k-folder-00000003","payload":{"type":"prompt","message":"x"}}
+expect {"type":"error","key":"k-folder-00000003","payload":{"code":"no_session"
+send {"type":"command","session":"+$RT/proj/.hidden","key":"k-folder-00000004","payload":{"type":"prompt","message":"x"}}
+expect {"type":"error","key":"k-folder-00000004","payload":{"code":"no_session"
+cmd k-folder-00000005 {"type":"command","session":"+$RT/proj/beta","key":"k-folder-00000005","payload":{"type":"prompt","message":"in a new folder"}}
+expect "key":"k-folder-00000005","session":"$RT/proj/beta/.pic/journal.sqlite/
+EOS
+done_ok $PR "a new folder"
+BJ="$RT/proj/beta/.pic/journal.sqlite"
+for d in "$RT/outside" "$RT/proj/away" "$RT/proj/.hidden"; do [ -e "$d/.pic" ] && fail "folders: made $d/.pic"; done
+i=0
+until [ "$("$SQLITE3" -cmd ".timeout 10000" "$BJ" "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-folder-00000005'" 2> /dev/null)" = answered ]; do
+    i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "folders: the request in beta: $("$SQLITE3" "$BJ" 'SELECT status, error FROM pic_submission' 2>&1)"; sleep 0.05
+done
+[ "$(cat "$RT/proj/beta/.pic/.gitignore")" = '*' ] || fail "folders: beta's .pic does not ignore itself"
+[ "$(uq "SELECT count(*) FROM picu_workspace WHERE path = '$RT/proj/beta'")" = 1 ] || fail "folders: beta is not registered"
+sleep 1.5
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "folders":[
+send {"type":"command","session":"+$RT/proj/beta","key":"k-folder-00000005","payload":{"type":"prompt","message":"in a new folder"}}
+expect "key":"k-folder-00000005","session":"$RT/proj/beta/.pic/journal.sqlite/
+EOS
+done_ok $PR "folders again"
+[ "$("$SQLITE3" -cmd ".timeout 10000" "$BJ" "SELECT count(*) FROM pic_submission")" = 1 ] || fail "folders: the key again started another request"
+grep -F '"folders":[' "$T/ph1.run" | tail -1 | grep -qF "\"id\":\"$BJ\",\"workspace\":\"$RT/proj/beta\"" ||
+    fail "folders: beta is not a workspace now: $(grep -F '"folders":[' "$T/ph1.run" | tail -1)"
+folders fl2
+grep -qF "$RT/proj/beta" "$T/fl2.ids" && fail "folders: beta is still a folder: $(cat "$T/fl2.ids")"
+"$PIC" settings remote.folders "$T/other" > /dev/null || fail "folders: the setting"
+sleep 1.5
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "folders":[
+EOS
+done_ok $PR "the setting"
+folders fl3
+[ "$(cat "$T/fl3.ids")" = "$RT/other/gamma gamma $RT/other" ] || fail "folders: remote.folders: $(cat "$T/fl3.ids")"
+"$PIC" settings --unset remote.folders > /dev/null || fail "folders: unset"
+"$PIC" settings --unset defaultModel > /dev/null
+mv -f "$T/models1.keep" "$T/models1.json"
+kill "$spid" 2> /dev/null
+DB=$W5_DB WS=$W5_WS LOG=$W5_LOG PIC_MODELS_FILE=$W5_MODELS spid=$W5_SPID
+printf 'PASS: a phone starts a conversation in a subfolder of remote.folders, its journal made then; nothing outside is offered or made\n'
+
 # The phone's workspace list: a workspace whose directory is gone is not listed and its row is
 # forgotten; a row naming the user database is mended to the workspace's own journal, or not
 # listed; a file that is no journal is not listed; a journal at an older schema is updated and
@@ -1411,6 +1542,7 @@ expect "text":"turn 1"
 expect "payload":{"running":false}}
 cmd k-ctl-models-00001 {"type":"command","session":"$SESSC","key":"k-ctl-models-00001","payload":{"type":"get_available_models","id":"am"}}
 expect "id":"m2"
+seen {"provider":"openrouter","env":"OPENROUTER_API_KEY","fix":["pic auth login openrouter --command 'COMMAND THAT PRINTS THE KEY'","pic auth login openrouter --api-key"]}
 cmd k-ctl-levels-00001 {"type":"command","session":"$SESSC","key":"k-ctl-levels-00001","payload":{"type":"get_available_thinking_levels"}}
 expect "command":"get_available_thinking_levels","success":true,"data":{"levels":[
 cmd k-ctl-setmod-00001 {"type":"command","session":"$SESSC","key":"k-ctl-setmod-00001","payload":{"type":"set_model","provider":"fake","modelId":"m2"}}
@@ -1451,6 +1583,7 @@ expect "model":{"provider":"fake","id":"m2"},"thinkingLevel":"high"
 cmd k-ctl-creds-000001 {"type":"command","session":"$SESSC","key":"k-ctl-creds-000001","payload":{"type":"get_credentials"}}
 expect "command":"get_credentials","success":true,"data":{"credentials":[
 seen "provider":"fake","label":"env","kind":"env"
+seen "missing":[
 cmd k-ctl-setkey-00001 {"type":"command","session":"$SESSC","key":"k-ctl-setkey-00001","payload":{"type":"set_credential","provider":"fake","label":"env"}}
 expect "command":"set_credential","success":true,"data":{"provider":"fake","label":"env","persist":false}
 cmd k-ctl-badkey-00001 {"type":"command","session":"$SESSC","key":"k-ctl-badkey-00001","payload":{"type":"set_credential","provider":"fake","label":"nosuch"}}
@@ -1478,7 +1611,14 @@ done_ok $PR controls
     fail "controls: the request's model: $(q "SELECT model, thinking FROM pic_submission WHERE request_key LIKE 'rc:%'")"
 [ "$(q "SELECT model FROM pic_submission WHERE request_key NOT LIKE 'rc:%' ORDER BY id DESC LIMIT 1")" = fake/m ] || fail "controls: earlier requests"
 ! grep -aqF "$ANTHROPIC_API_KEY" "$T/ph1.run" || fail "controls: a key reached the phone"
-printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, delete and undo, compaction once; the keys with their state and a key for the conversation, never a key itself; profiles; marks say where earlier requests start; the status names the phone and its conversation\n'
+for k in models creds; do # each provider pic remote has no key for, with the fix; never one it has
+    grep -F "\"key\":\"k-ctl-$k-" "$T/ph1.run" | grep -F '"success":true' | head -1 | sed 's/^<- //' > "$T/missing-$k.json"
+    [ "$("$SQLITE3" :memory: "SELECT count(*) FROM json_each(json(readfile('$T/missing-$k.json')), '\$.payload.data.missing')
+        WHERE json_extract(value, '\$.provider') = 'openrouter'")" = 1 ] || fail "controls: $k: no openrouter in missing: $(cat "$T/missing-$k.json")"
+    [ "$("$SQLITE3" :memory: "SELECT count(*) FROM json_each(json(readfile('$T/missing-$k.json')), '\$.payload.data.missing')
+        WHERE json_extract(value, '\$.provider') IN ('anthropic', 'fake')")" = 0 ] || fail "controls: $k: a provider with a key is missing"
+done
+printf 'PASS: controls from the phone: models and levels, a choice the next request records, stats, the name, delete and undo, compaction once; the keys with their state and a key for the conversation, never a key itself; profiles; the providers pic remote has no key for, with the fix; marks say where earlier requests start; the status names the phone and its conversation\n'
 
 # Lists carry each conversation's start (created_ms) as startedMs, unchanged by later messages
 # (#114). Archiving from the phone takes it out of the lists until it is unarchived; a list asked

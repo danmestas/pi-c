@@ -3,6 +3,9 @@
  * The reply is capped (2 MB, 20 s); each result is cut to a title, a URL and a snippet, HTML
  * markup and entities in them are turned to plain text, and control characters are dropped, since
  * these words come from the open web and go to the model and to every screen that shows the call. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1 /* strdup and the rest of POSIX under -std=c11 on glibc */
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +20,7 @@
 #include "userdb.h"
 #include "webfetch.h"
 #include "websearch.h"
+#include "websearch_native.h"
 
 #define WS_ENDPOINT "https://api.search.brave.com/res/v1/web/search"
 #define WS_MAX_BODY (2u * 1024u * 1024u)
@@ -355,7 +359,7 @@ out:
  * with --tools it is offered without one and explains how to add it. */
 static int ws_on(void) {
     const char *env = getenv("BRAVE_API_KEY");
-    return pic_cred_stored(PIC_WEBSEARCH_KEY) || (env && *env);
+    return pic_cred_stored(PIC_WEBSEARCH_KEY) || (env && *env) || pic_websearch_native_possible();
 }
 
 /* A GET that changes nothing here, so a replay after a crash is safe; it still sends words to a

@@ -3,12 +3,17 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+- A phone is no longer told "busy" about a command that went through: when a command takes long, either it finishes and the phone gets its answer, or the phone is told busy and nothing changed.
 ## 2026-11-28
 
-- A phone is no longer told "busy" about a command that went through: when a command takes long, either it finishes and the phone gets its answer, or the phone is told busy and nothing changed.
+- A paired phone can start a conversation in a folder pic has not run in yet: it offers the subfolders of the folders that hold your workspaces, or of the folders `pic settings remote.folders` names, and the first conversation there makes its journal.
+- A paired phone now names the providers `pic remote` has no key for and how to give it one, and `pic remote install` and `pic remote status` name each key you keep only in your shell's environment, which `pic remote` started at login cannot see, with `pic auth import VAR` to store it.
+- A prompt from a paired phone that names a skill (`/skill:NAME`) or a prompt template (`/NAME`) is expanded as at the terminal, instead of reaching the model as typed.
 
 ## 2026-11-27
 
+- MCP servers can share resources with the model: while a server offers them, `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource` list and read them (text as text, images as images). You can now leave out or offer single tools of a server with `pic mcp exposure`, `--tool-exposure`, a project's `toolExposure` or `e` in `/mcp`'s tool list (a project's file can only narrow what you set); exposure `codemode` keeps a server's tools for codemode scripts and turns codemode on; and `--no-mcp` runs without any server. Codemode scripts now see MCP servers' tools at all.
+- `web_search` now uses the model provider's own search when it has one (Anthropic, OpenAI with an API key, xAI, OpenRouter): the provider runs it, the sources are kept in the conversation and shown, and the provider charges per search on your account. Brave stays the fallback for other models, a ChatGPT sign-in and Gemini; `pic settings webSearch brave` always uses Brave. In `ask-all` and `read-only` the call stays Brave's so it can be asked about or refused.
 - The model can search the web with the new `web_search` tool, offered once you add a Brave key: it asks Brave Search for up to 10 results and gets each one's title, address and a short snippet, then can read a page with `web_fetch`. Add your Brave key once with `pic login brave-search` (or `/login brave-search`, or set `BRAVE_API_KEY`); `--tools +web_search` offers it without one and it says how. `offline` or `--exclude-tools web_search` turns it off.
 - On Linux, `pic update` now shows why it failed instead of an empty message, a phone's prompt into an existing conversation starts it instead of failing with a blank session name, and `pic remote pair` takes its y or n answer without Enter.
 - Permission modes: a conversation can ask you before edits (`ask-edits`), before every command or change (`ask-all`), or refuse changes (`read-only`). Set one with `/permissions`, `--permission-mode`, the `permissionMode` setting, or from a paired phone; a call that asks waits for Allow, Allow for this conversation or Deny from the terminal, the phone or `pic answer`, even across a restart. A PreToolUse hook's `ask` now asks too. The default, `allow`, asks nothing.

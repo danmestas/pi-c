@@ -54,6 +54,7 @@ static const struct {
     {"cacheRetention", PIC_APPLY_NEXT_REQUEST},
     {"autoUpdate", PIC_APPLY_NEXT_USE},
     {"autoUpdate.source", PIC_APPLY_NEXT_USE},
+    {"webSearch", PIC_APPLY_NEXT_REQUEST},
     {"offline", PIC_APPLY_NOW},
     {"permissionMode", PIC_APPLY_NEW_CONVERSATION},
     {"readOnlyTools", PIC_APPLY_NEXT_REQUEST},
@@ -73,6 +74,7 @@ static const struct {
     {"remote.invite", PIC_APPLY_NEXT_USE},
     {"remote.phonePairing", PIC_APPLY_NEXT_USE},
     {"remote.notify", PIC_APPLY_REPLY_END},
+    {"remote.folders", PIC_APPLY_NEXT_USE},
     {"keyExpiryWarnDays", PIC_APPLY_NEXT_USE},
     {"passphraseCommand", PIC_APPLY_NEXT_USE},
 };

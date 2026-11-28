@@ -6,7 +6,7 @@ The Claude Code hook events pic fires. How hooks are configured and what their o
 | Event | When | Can block |
 |---|---|---|
 | `SessionStart` | a conversation opens; output becomes context | no |
-| `UserPromptSubmit` | before a message is sent; output becomes context; its input's `origin` is `user`, or who sent it (`session:JOURNAL/CONVERSATION` for another conversation, `cli`, `attach`, `remote:DEVICE`) | yes |
+| `UserPromptSubmit` | before a message is sent; output becomes context; its input's `origin` is `user`, or who sent it (`session:JOURNAL/CONVERSATION` for another conversation, `cli`, `attach`, `remote:DEVICE`; a phone's prompt arrives with its skill or template already expanded) | yes |
 | `PreToolUse` | before a tool call; `permissionDecision` or exit 2 denies it, as does a required hook that does not finish | yes |
 | `PostToolUse` | after a tool call, and as `Bash` after a `!` or `pic bash` command; output becomes context; a required hook that does not finish withholds the output | yes |
 | `PreCompact` | before a compaction; output becomes context | no |

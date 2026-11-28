@@ -156,7 +156,7 @@ serve "at:/v1/models=status:200:$T/models.json.body" "at:/openai/v1/models=statu
     "at:/api/v1/key=status:200:$T/or3.json" "at:/user/balance=status:200:$T/dsboth.json"
 pic good auth status --check || fail "good: $(cat "$T/out/good.err")"
 row good anthropic default 'API key  *valid, checked just now'
-row good openai default 'API key  *valid · last request failed [0-9:]* (limited until [0-9:]*)'
+row good openai default 'API key  *valid · last request failed [0-9: -]* (limited until [0-9: -]*)'
 row good openrouter default 'API key  *\$3.00 left'
 row good deepseek env 'DEEPSEEK_API_KEY  *\$12.50 left'
 printf 'PASS: a refused key is valid again at once; a limit stays until it lifts; a balance replaces a spent one\n'

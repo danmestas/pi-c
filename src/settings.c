@@ -128,6 +128,10 @@ static const pic_setting_def pst_rows[] = {
     {"autoUpdate.source", "", "autoUpdate.source", NULL, G_BEHAVIOUR, "Auto update source", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0,
      T_LINE, "pic's own clone in ~/.pic/src", "A checkout of pic's trunk to build from, which update pulls and builds in.",
      PIC_APPLY_NEXT_USE},
+    /* websearch_native.c: only brave turns the provider's own search off */
+    {"webSearch", "auto", "webSearch", NULL, G_BEHAVIOUR, "Web search", PIC_SET_CHOICE, {"auto", "brave"}, {NULL}, 0, 0, NULL, NULL,
+     "Where web_search searches: the model provider's own search (billed by it), or always Brave.",
+     PIC_APPLY_NEXT_REQUEST},
     /* userdb.c pic_offline (catalog_fetch.c, keyprobe.c), app.c: only true is on */
     {"offline", "false", "offline", NULL, G_BEHAVIOUR, "Offline", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
      "Send nothing but requests to the model: no model catalog fetch from pi.dev, no free check of a key.",
@@ -204,6 +208,10 @@ static const pic_setting_def pst_rows[] = {
      {NULL}, 0, 0, NULL, NULL,
      "Which finished requests notify paired phones: all, those a phone started or steered, or none.",
      PIC_APPLY_REPLY_END},
+    /* remote.c rmt_folders_scan: folders separated by ':'; unset, the folders holding the workspaces */
+    {"remote.folders", "", "remote.folders", NULL, G_PHONES, "Phone folders", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0, T_LINE,
+     "the folders holding your workspaces",
+     "Folders, separated by :, whose subfolders a phone may start a conversation in.", PIC_APPLY_NEXT_USE},
 
     /* main.c expiry_notice, app.c: how many days ahead a key's expiry is warned of */
     {"keyExpiryWarnDays", "7", "keyExpiryWarnDays", NULL, G_SIGNIN, "Warn of expiry", PIC_SET_NUMBER, {NULL}, {NULL}, 0, 3650,
