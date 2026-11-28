@@ -149,6 +149,13 @@ pic invalid -p x && fail "invalid: succeeded"
 grep -q 'fake refused the key "second" (HTTP 401: invalid x-api-key)' "$T/out/invalid.err" || fail "invalid: $(cat "$T/out/invalid.err")"
 status st4
 grep -q '^fake  *second\*  *API key  *refused since [0-9:]* (HTTP 401)' "$T/out/st4.out" || fail "st4: $(cat "$T/out/st4.out")"
+# A variable set beside a stored key is not the one that was refused: the message says so.
+serve "status:401:$T/auth.json"
+(FAKE_API_KEY="$E1" && export FAKE_API_KEY && pic shadow -p x) && fail "shadow: succeeded"
+[ "$(sent_key 1)" != "$E1" ] || fail "shadow: the variable was sent beside a stored key"
+grep -q 'FAKE_API_KEY is also set, but the stored key is the one in use (pic auth use fake env picks the variable)' "$T/out/shadow.err" || fail "shadow: $(cat "$T/out/shadow.err")"
+pic noshadow -p x && fail "noshadow: succeeded"
+grep -q 'also set' "$T/out/noshadow.err" && fail "noshadow: said a variable was set when none was"
 # A refusal that quotes part of the key (as OpenAI's does, masked) keeps none of it.
 head6=$(printf %s "$K2" | cut -c1-6)
 tail4=$(printf %s "$K2" | rev | cut -c1-4 | rev)

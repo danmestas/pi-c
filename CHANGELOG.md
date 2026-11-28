@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- When a stored key is refused, out of credit or limited and the provider's environment variable is also set, the error now says the variable was not the one used and that `pic auth use PROVIDER env` picks it.
 - A key you save is checked with its provider at once: if the provider refuses it, `pic login`, `pic auth login`, `pic auth import` and `/login` say so and name the command that forgets it (the key stays saved). A pasted file path or web address is not taken for a key, and a replaced key no longer keeps the old key's verdict.
 - A message that is just an API key (`sk-...`, `gsk_...`, `xai-...`) is held when you press Enter, with a note that `/login` stores keys; Enter again sends it.
 - A key pasted with a space or line break at either end is trimmed before it is stored or checked, and one with a space or line break in the middle is refused in those words.

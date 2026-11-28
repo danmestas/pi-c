@@ -36,7 +36,8 @@ As in Pi, a stored credential owns its provider. A request uses the first of the
 If none exists the request fails with an error naming `pic login`. A stored credential that cannot
 be used (a damaged row, a sign-in whose refresh failed) is an error; pic does not quietly fall
 back to the variable. So an exported variable that is out of credit or stale never hides a key you
-stored; `pic logout PROVIDER` returns the provider to its variable.
+stored; `pic logout PROVIDER` returns the provider to its variable. When a stored key is refused
+while its variable is set, the error says the variable was not the one used.
 
 `pic auth status` lists every key, marks the one in use, and says of a variable a stored key hides
 `not used: a stored key wins`; the provider list in `/login` says the same.
