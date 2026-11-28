@@ -4984,7 +4984,8 @@ static void rmt_fresh_model(rmt_journal *j, const rmt_cmdjob *c, char *model, si
 /* Whether T is a question a phone may ask of +W or +F, before the conversation is made. */
 static int rmt_fresh_asked(const char *t) {
     return strcmp(t, "get_available_models") == 0 || strcmp(t, "get_available_thinking_levels") == 0 ||
-           strcmp(t, "get_credentials") == 0 || strcmp(t, "check_credentials") == 0 || strcmp(t, "get_profiles") == 0;
+           strcmp(t, "get_credentials") == 0 || strcmp(t, "check_credentials") == 0 || strcmp(t, "get_profiles") == 0 ||
+           strcmp(t, "get_commands") == 0;
 }
 
 /* get_available_models and the rest for +W or +F: answered for the model a new conversation there
@@ -4996,10 +4997,51 @@ static void rmt_fresh_ask(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     char model[256], thinking[32], *line = NULL;
     rmt_fresh_model(j, c, model, sizeof model, thinking, sizeof thinking);
     if (strcmp(t, "get_available_thinking_levels") == 0) {
-        char levels[192], data[224];
+        char levels[192];
+        /* for the model the payload names, as a prompt there would: the new-conversation screen's */
+        if (rmt_q_bool("SELECT json_type(?1, '$.provider') IS NOT NULL OR json_type(?1, '$.modelId') IS NOT NULL", e->payload)) {
+            char *name = rmt_q("SELECT CASE WHEN json_type(?1, '$.provider') = 'text' AND json_type(?1, '$.modelId') = 'text' THEN"
+                               " json_extract(?1, '$.provider') || '/' || json_extract(?1, '$.modelId') END",
+                               1, e->payload);
+            char *obj = NULL;
+            if (!name) {
+                rmt_out_error(jb, e->key, "bad_command", "provider and modelId must be strings");
+                return;
+            }
+            if (c->o->ask) { /* one of the available models, provider and id compared apart */
+                char *all = c->o->ask(j->workspace, name, "{\"type\":\"get_available_models\"}");
+                obj = all ? rmt_q("SELECT value FROM json_each(?1, '$.data.models') WHERE json_extract(value, '$.provider') ="
+                                  " json_extract(?2, '$.provider') AND json_extract(value, '$.id') = json_extract(?2, '$.modelId')",
+                                  2, all, e->payload)
+                          : NULL;
+                free(all);
+            }
+            if (!obj || strlen(name) >= sizeof model) {
+                char msg[320];
+                if (c->o->ask) {
+                    (void)snprintf(msg, sizeof msg, "Model not found: %.290s", name);
+                } else {
+                    (void)snprintf(msg, sizeof msg, "no model list is available");
+                }
+                line = rmt_pi_response(e->payload, t, 0, NULL, msg);
+                rmt_out_response(jb, e->key, line);
+                free(line);
+                free(obj);
+                free(name);
+                return;
+            }
+            (void)snprintf(model, sizeof model, "%s", name);
+            free(obj);
+            free(name);
+        }
         (void)pic_rpc_levels(model, levels, sizeof levels);
-        (void)snprintf(data, sizeof data, "{\"levels\":%s}", levels);
-        line = rmt_pi_response(e->payload, t, 1, data, NULL);
+        { /* and the model they are for, the default's too: an older pic's answer has none */
+            char *named = rmt_q("SELECT json_object('levels', json(?1), 'model', CASE WHEN instr(?2, '/') > 1 THEN"
+                                " json_object('provider', substr(?2, 1, instr(?2, '/') - 1), 'id', substr(?2, instr(?2, '/') + 1)) END)",
+                                2, levels, model);
+            line = named ? rmt_pi_response_keep(e->payload, t, named) : rmt_pi_response(e->payload, t, 0, NULL, "out of memory");
+            free(named);
+        }
     } else if (c->o->ask) {
         line = c->o->ask(j->workspace, model, e->payload);
         if (line && strcmp(t, "get_available_models") == 0) {
@@ -5597,7 +5639,7 @@ done:
 static int rmt_asked(const char *t) {
     return strcmp(t, "get_session_stats") == 0 || strcmp(t, "get_available_thinking_levels") == 0 ||
            strcmp(t, "get_available_models") == 0 || strcmp(t, "get_credentials") == 0 || strcmp(t, "check_credentials") == 0 ||
-           strcmp(t, "get_profiles") == 0;
+           strcmp(t, "get_profiles") == 0 || strcmp(t, "get_commands") == 0;
 }
 
 /* J, a folder's journal, made as running pic in the folder makes it (its .pic ignoring itself, and
@@ -6131,7 +6173,8 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
               strcmp(t, "follow_up") == 0 || strcmp(t, "abort") == 0 || strcmp(t, "prompt") == 0 ||
               strcmp(t, "get_session_stats") == 0 || strcmp(t, "get_available_thinking_levels") == 0 ||
               strcmp(t, "get_available_models") == 0 || strcmp(t, "get_credentials") == 0 ||
-              strcmp(t, "check_credentials") == 0 || strcmp(t, "get_profiles") == 0 || strcmp(t, "set_model") == 0 ||
+              strcmp(t, "check_credentials") == 0 || strcmp(t, "get_profiles") == 0 || strcmp(t, "get_commands") == 0 ||
+              strcmp(t, "set_model") == 0 ||
               strcmp(t, "set_session_name") == 0 || strcmp(t, "set_credential") == 0 || strcmp(t, "set_thinking_level") == 0 ||
               strcmp(t, "compact") == 0 ||
               strcmp(t, "delete_session") == 0 || strcmp(t, "restore_session") == 0 || strcmp(t, "archive_session") == 0 ||

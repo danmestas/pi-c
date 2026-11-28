@@ -253,7 +253,7 @@ interface shows as `from NAME:` using `pic remote devices --json`.
 | `get_available_models` and the other journal-free questions to `+W` or `+F` | answered for the model a new conversation there starts on (`rmt_fresh_model`: the workspace's last request's, else the root's `initial_model`); nothing is made |
 | `prompt`, request running | the inbox, as a steer would |
 | `get_state`, `get_messages`, `get_session_stats`, `get_available_thinking_levels` | answered from the journal (the stats' context estimate by the policy the root hands over); no row |
-| `get_available_models` | the root's registry through `pic_remote_options.ask`, journal-free; no row |
+| `get_available_models`, `get_commands` | the root's registry through `pic_remote_options.ask`, journal-free (`get_commands` for the conversation's workspace); no row |
 | `set_model`, `set_thinking_level` | no row: a choice per conversation in memory (`rmt_choice`, 32 at most), passed as `--model` and `--thinking` to the next `pic submit` and `pic run` there and dropped when that starts; `pic submit` with `--model` records both on the submission, as ask does |
 | `set_session_name` | `pic_session_name`, as RPC mode |
 | `fork_session` | `pic_fork_point` and `pic_fork` (the source's permission mode copied), the new conversation's origin `phone` and a `pic_fork_key` row (`rc:DEVICE:KEY`, the source, the `at` asked, the fork and its `at`), in one transaction on the job's connection; a resend reads the row |

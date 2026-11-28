@@ -1400,7 +1400,6 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     `data.session` once answered, and keeps the command in its outbox as any other. `features` is
     unchanged. Tier: client. Clock: none. Record: a `pic_session` row (`forked_from`), its
     `pic_session_origin` and `pic_permission` rows, and `pic_fork_key`. Default: on.
-
 - A new conversation's choices (2026-11-28): a `prompt` to `+W` or `+F` may carry its first
   request's model, thinking level and key, as members of the prompt's payload named as `set_model`
   names them: `provider` and `modelId` (both, strings: one of the workspace's
@@ -1427,6 +1426,16 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     `get_credentials` carry `missing` as for a conversation. A page shows those as the
     new-conversation screen's defaults. Any other question to `+W` or `+F` is `error` `bad_command`,
     as before.
+  - `get_available_thinking_levels` to `+W` or `+F` (2026-11-28) may carry `provider` and
+    `modelId`, as the prompt does, and then answers the levels of that model, so a page can offer
+    the levels of the model chosen on its new-conversation screen: `{"levels":[...],"model":
+    {"provider":P,"id":M}}`, `model` the one they are for (the default's when none was sent, `null`
+    when pic knows none; an older pic's answer has no `model`, so a page can tell). A model that
+    is not one of the workspace's `get_available_models` is the response's `success: false` with
+    `error` `Model not found: P/M`; `provider` without `modelId`, or either not a string, is `error`
+    `bad_command` "provider and modelId must be strings". Without them it answers for the model a
+    new conversation there starts on, as before. An older pic ignores them and answers for that
+    model.
   - Checked before anything is made, a folder's journal included: `provider` without `modelId` (or
     either not a string) is `error` `bad_command` "provider and modelId must be strings" (the two
     are matched apart, so an id may hold a `/` and a provider that does is no model's); a
@@ -1447,6 +1456,19 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     failing, and then offers no choice.
   - Tier: client. Clock: none. Record: the request's model and level (`pic_submission`) and key
     (`pic_generation.credential`), as for any request. Default: on.
+- `get_commands` (2026-11-28): answered for a `W/C`, and for `+W` or `+F` before a conversation is
+  made there (nothing is made), as `pic --mode rpc` answers it, for that workspace: `data.commands`,
+  `[{"name","description","source","sourceInfo"}]` with `argumentHint` for a template, `source`
+  `prompt` (a template, `name` as typed after `/`) or `skill` (`name` `skill:NAME`), the person's
+  and the workspace's (a workspace's own only when it is trusted), in pic's order. A page lists them
+  in its `/` menu after its own commands, and a prompt naming one is expanded as at the terminal.
+  Nothing secret is in it; `sourceInfo.path` is the file's path on the computer. An older pic
+  answers `error` `not_available`, and a page then lists only its own commands. A name, description
+  or `argumentHint` is sent without control characters (tab, newline and return become a space;
+  other C0 controls, DEL, C1 controls and the bidi controls U+061C, U+200E, U+200F, U+202A to U+202E
+  and U+2066 to U+2069 are left out; a byte that is not UTF-8 becomes `?`) and cut on a character to
+  at most 200 bytes, `…` ending one that was cut, as `pic --mode rpc` sends it. Tier: client. Clock:
+  none. Record: none. Default: on.
 
 ### Pairing from a paired phone
 
