@@ -5175,6 +5175,131 @@ static void rmt_archive(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     free(data);
 }
 
+/* fork_session (pic's own) {at}: a new conversation that goes on from entry AT of this one (absent:
+ * its end, the last point of a request no longer running), the phone's, with this one's permission
+ * mode; data {session: W/C, at}. The fork and its key are one commit, so busy means nothing was made,
+ * and a resend of the key (pic_fork_key, a table of its own) names the same conversation. */
+#define RMT_FORK_KEY_SQL                                                                                              \
+    "CREATE TABLE IF NOT EXISTS pic_fork_key(key TEXT PRIMARY KEY, session_id TEXT NOT NULL, asked INTEGER NOT NULL," \
+    " fork_id TEXT NOT NULL, at INTEGER NOT NULL, created_ms INTEGER NOT NULL)"
+static void rmt_fork(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
+    pic_store *s = &j->s;
+    rmt_env *e = &c->e;
+    char *asked = rmt_q("SELECT CASE WHEN json_type(?1, '$.at') IS NULL OR json_type(?1, '$.at') = 'null' THEN 0"
+                        " WHEN json_type(?1, '$.at') = 'integer' AND json_extract(?1, '$.at') > 0 THEN json_extract(?1, '$.at') END",
+                        1, e->payload);
+    sqlite3_int64 want = asked ? strtoll(asked, NULL, 10) : -1, at = 0;
+    sqlite3_stmt *q = NULL;
+    char id[64] = "", why[160] = "", *data = NULL, *line, seq[32];
+    int found = 0, other = 0, rc;
+    free(asked);
+    if (want < 0) {
+        rmt_out_error(jb, e->key, "bad_command", "fork_session's at is an entry's seq");
+        return;
+    }
+    (void)snprintf(c->row, sizeof c->row, "rc:%s:%s", jb->idb, e->key);
+    if (pic_begin(s) != 0 || pic_exec(s, RMT_FORK_KEY_SQL) != 0 ||
+        sqlite3_prepare_v2(s->db, "SELECT session_id, asked, fork_id, at FROM pic_fork_key WHERE key = ?1", -1, &q, NULL) != SQLITE_OK) {
+        goto fail;
+    }
+    sqlite3_bind_text(q, 1, c->row, -1, SQLITE_STATIC);
+    rc = sqlite3_step(q);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) { /* not "not found": a fork made under the key may be there */
+        goto fail;
+    }
+    if (rc == SQLITE_ROW) {
+        found = 1;
+        other = strcmp((const char *)sqlite3_column_text(q, 0), c->conv) != 0 || sqlite3_column_int64(q, 1) != want;
+        (void)snprintf(id, sizeof id, "%s", (const char *)sqlite3_column_text(q, 2));
+        at = sqlite3_column_int64(q, 3);
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (other) {
+        pic_rollback(s);
+        rmt_out_error(jb, e->key, "refused", "that key was used to fork another point or conversation");
+        return;
+    }
+    if (!found) {
+        if (pic_fork_point(s, c->conv, want, &at) != 0) {
+            goto fail;
+        }
+        if (!at && want) {
+            sqlite3_int64 running = 0;
+            if (sqlite3_prepare_v2(s->db,
+                                   "SELECT EXISTS (SELECT 1 FROM pic_entry x JOIN pic_submission u ON u.id = x.submission_id"
+                                   " WHERE x.seq = ?1 AND u.session_id = ?2 AND u.status = 'admitted')",
+                                   -1, &q, NULL) != SQLITE_OK) {
+                goto fail;
+            }
+            sqlite3_bind_int64(q, 1, want);
+            sqlite3_bind_text(q, 2, c->conv, -1, SQLITE_STATIC);
+            running = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0);
+            sqlite3_finalize(q);
+            q = NULL;
+            (void)snprintf(why, sizeof why,
+                           running ? "entry %lld is in the request still running: fork from an earlier entry, or once it ends"
+                                   : "entry %lld is not a point to fork from: it must be on this conversation and end a turn",
+                           (long long)want);
+        } else if (!at) {
+            (void)snprintf(why, sizeof why, "There is nothing to fork yet.");
+        }
+        if (why[0]) {
+            pic_rollback(s);
+            line = rmt_pi_response(e->payload, e->ptype, 0, NULL, why);
+            rmt_out_response(jb, e->key, line);
+            free(line);
+            return;
+        }
+        if (pic_fork(s, c->conv, at, id, sizeof id) != 0 ||
+            sqlite3_prepare_v2(s->db,
+                               "INSERT OR REPLACE INTO pic_session_origin(session_id, origin, parent) VALUES(?1, 'phone', NULL)", -1,
+                               &q, NULL) != SQLITE_OK) {
+            goto fail;
+        }
+        sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) != SQLITE_DONE) {
+            goto fail;
+        }
+        sqlite3_finalize(q);
+        q = NULL;
+        if (sqlite3_prepare_v2(s->db, "INSERT INTO pic_fork_key(key, session_id, asked, fork_id, at, created_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                               -1, &q, NULL) != SQLITE_OK) {
+            goto fail;
+        }
+        sqlite3_bind_text(q, 1, c->row, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, c->conv, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 3, want);
+        sqlite3_bind_text(q, 4, id, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 5, at);
+        sqlite3_bind_int64(q, 6, pic_wake_now_ms());
+        if (sqlite3_step(q) != SQLITE_DONE) {
+            goto fail;
+        }
+        sqlite3_finalize(q);
+        q = NULL;
+    }
+    if (pic_commit(s) != 0) {
+        goto fail;
+    }
+    (void)snprintf(seq, sizeof seq, "%lld", (long long)at);
+    data = rmt_q("SELECT json_object('session', ?1 || '/' || ?2, 'at', CAST(?3 AS INTEGER))", 3, j->path, id, seq);
+    line = data ? rmt_pi_response_keep(e->payload, e->ptype, data) : rmt_pi_response(e->payload, e->ptype, 0, NULL, "out of memory");
+    rmt_out_response(jb, e->key, line);
+    free(line);
+    free(data);
+    return;
+fail:
+    sqlite3_finalize(q);
+    {
+        int busy = rmt_busy(s);
+        char err[PIC_ERR_CAP];
+        (void)snprintf(err, sizeof err, "%s", s->err[0] ? s->err : sqlite3_errmsg(s->db));
+        pic_rollback(s);
+        rmt_out_error(jb, e->key, busy ? "busy" : "failed", busy ? RMT_BUSY_TEXT : err);
+    }
+}
+
 /* The command answer {id, value}, sent under the key ask-ID: the ask of the conversation answered,
  * first writer wins. data {result: answered, already_answered or expired, id, value, by} with the
  * answer that stands. A repeat of the key (or of the device's own answer) gets the same result:
@@ -5334,6 +5459,8 @@ static void rmt_cmd_run(rmt_job *jb) {
         rmt_answer(jb, j, c);
     } else if (strcmp(t, "set_permission_mode") == 0) {
         rmt_perm(jb, j, c);
+    } else if (strcmp(t, "fork_session") == 0) {
+        rmt_fork(jb, j, c);
     } else if (rmt_asked(t)) {
         rmt_ask(jb, j, c); /* get_credentials and the rest: names, kinds, states and numbers, never a key */
     } else {
@@ -5778,7 +5905,7 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
               strcmp(t, "unarchive_session") == 0 || strcmp(t, "purge_session") == 0 || strcmp(t, "get_wakes") == 0 ||
               strcmp(t, "pause_wake") == 0 || strcmp(t, "resume_wake") == 0 || strcmp(t, "stop_wake") == 0 ||
               strcmp(t, "pause_wakes") == 0 || strcmp(t, "approve_wake") == 0 || strcmp(t, "decline_wake") == 0 ||
-              strcmp(t, "answer") == 0 || strcmp(t, "set_permission_mode") == 0)) {
+              strcmp(t, "answer") == 0 || strcmp(t, "set_permission_mode") == 0 || strcmp(t, "fork_session") == 0)) {
             rmt_error(st, d, e->key, "not_available", "this command is not carried by remote control yet");
             return;
         }
