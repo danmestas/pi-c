@@ -25,7 +25,7 @@ printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-m
 drive() { # NAME: run pic with the script on stdin
     name=$1
     shift
-    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode regular --db "$T/j" --workspace "$T/ws" --model fake/m "$@" ||
+    "$DRIVE" "$T/$name.tx" 80 24 "$PIC" --tui-mode "${MODE:-regular}" --db "$T/j" --workspace "$T/ws" --model fake/m "$@" ||
         fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
 }
 
@@ -172,3 +172,26 @@ send \x04\x04
 EOT
 ! plain "$T/badid.tx" | grep -q 'continuing zzzz' || fail "badid: a conversation that does not exist was opened"
 printf 'PASS: /resume searches, shows dates and other folders, and refuses an unknown id with the list\n'
+
+# /help is a short card by intent; /help keys has every key; long output starts at its first line.
+drive card <<'EOT'
+expect pic fake/m
+send /help\r
+expect Stop
+expect Undo
+expect Newline
+expect Quit
+expect /help keys
+send \x04\x04
+EOT
+plain "$T/card.tx" > "$T/card.txt"
+! grep -q 'Defaults that differ from Pi' "$T/card.txt" || fail "card: /help still prints the whole key table"
+! grep -q '^/settings ' "$T/card.txt" || fail "card: /help still prints the command table"
+[ "$(wc -l < "$T/card.txt")" -lt 60 ] || fail "card: /help is long ($(wc -l < "$T/card.txt") lines)"
+(MODE=fullscreen && drive hotkeysfs) <<'EOT'
+expect fake/m
+send /hotkeys\r
+expect Application:
+send \x04\x04
+EOT
+printf 'PASS: /help is a card, /help keys has the table, and long output is shown from its first line\n'

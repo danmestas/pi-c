@@ -211,6 +211,7 @@ typedef struct {
     int clear_sent, clear_notice; /* a clear_queue is out; say what was restored when it answers */
     int abort_sent;   /* Esc sent abort over the pipe: SIGINT is the next rung */
     double cost;      /* the session's cost so far, when usage events carry one */
+    long top_rows; /* fullscreen: after the next draw, scroll the view up this many rows (show_from_top) */
     long ctrl_c_at; /* a Ctrl-C armed quitting at this time (ms): a second within QUIT_WINDOW_MS quits */
     long d_at;        /* a Ctrl+D on an empty editor was pressed at this time (ms): a second within QUIT_WINDOW_MS quits */
     /* Ctrl+R: reverse search through the editor's history */
@@ -8540,7 +8541,7 @@ static void copy_last(app *a) {
 /* What /hotkeys adds to the bindings of keybindings.json: input that is not an action. */
 static const char hotkeys_extra[] =
     "\nOther:\n"
-    "  Esc Esc on an empty editor  open /tree\n"
+    "  Esc Esc on an empty editor  open /rewind (the setting doubleEscapeAction: tree, fork or none)\n"
     "  !cmd   run a bash command, recorded in the conversation (the model sees it with your next message)\n"
     "  !!cmd  run a bash command, output stays out of the context       Esc  cancel it\n"
     "  Fullscreen: the wheel scrolls the transcript, dragging selects (copied at once, or with the copy key when\n"
@@ -10742,11 +10743,30 @@ static void in_workspace(const app *a, const char *p, char *out, size_t cap) {
 
 /* /help TOPIC: the manual's topic as markdown between two rules, as
  * /changelog shows its text; keys adds the bindings in effect. */
+/* The text just committed took N rows: in fullscreen, when it is longer than the transcript, the view
+ * starts at its first line rather than its last, which is where reading begins. */
+static void show_from_top(app *a, size_t n) {
+    long keep = a->rows - 8; /* the transcript's rows, with room to spare for the dock */
+    if (tui_render_is_fullscreen(a->r) && keep > 1 && (long)n > keep) {
+        a->top_rows = (long)n - keep; /* the layout is only known after the next draw */
+    }
+}
+
+static size_t wrapped_rows(const app *a, const char *text) {
+    tui_lines w = {NULL, 0, 0};
+    size_t n = 0;
+    if (tui_wrap(text, strlen(text), a->cols > 2 ? (size_t)a->cols : 2, &w) == 0) {
+        n = w.n;
+    }
+    tui_lines_clear(&w);
+    return n;
+}
+
 static void help_topic(app *a, const char *name) {
     char *md = cl_help_text(name);
     tui_lines l = {NULL, 0, 0};
     tui_md_opts o;
-    size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
+    size_t cols = a->cols > 2 ? (size_t)a->cols : 2, shown;
     if (!md) {
         char *topics = cl_help_topics(", ");
         notice(a, RED, "no help topic %s; the topics: %s", name, topics ? topics : "");
@@ -10758,13 +10778,21 @@ static void help_topic(app *a, const char *name) {
     md_opts(a, &o);
     (void)tui_markdown(md, strlen(md), cols, &o, &l);
     (void)tui_border_line(NULL, NULL, cols, &l);
+    shown = l.n;
     commit_lines(a, &l);
     free(md);
     if (strcmp(name, "keys") == 0) {
         char *keys = a->km ? tui_keymap_hotkeys(a->km) : NULL;
-        notice(a, DIM, "In effect now:\n%s%s", keys ? keys : "", hotkeys_extra);
+        app_text t = {NULL, 0, 0};
+        (void)text_add(&t, "In effect now:\n", 15);
+        (void)text_add(&t, keys ? keys : "", keys ? strlen(keys) : 0);
+        (void)text_add(&t, hotkeys_extra, strlen(hotkeys_extra));
+        notice(a, DIM, "%s", t.buf ? t.buf : "");
+        shown += t.buf ? wrapped_rows(a, t.buf) : 0;
+        free(t.buf);
         free(keys);
     }
+    show_from_top(a, shown);
 }
 
 /* The command nearest to the unknown LINE ("/name"), when it is a slip of a letter or two or another
@@ -10822,31 +10850,28 @@ static void app_command(app *a, char *line) {
         }
     } else if (strcmp(line, "/help") == 0 && *arg) {
         help_topic(a, arg);
-    } else if (strcmp(line, "/help") == 0 || strcmp(line, "/hotkeys") == 0) {
-        {
-            char *keys = a->km ? tui_keymap_hotkeys(a->km) : NULL;
-            notice(a, DIM, "%s%s", keys ? keys : "", hotkeys_extra);
-            free(keys);
-        }
-        if (strcmp(line, "/help") == 0) {
-            app_text t = {NULL, 0, 0};
-            for (size_t i = 0; i < NCOMMANDS; i++) {
-                char row[256];
-                (void)snprintf(row, sizeof row, "/%-13s %-18s %s\n", commands[i].name, commands[i].hint, commands[i].what);
-                (void)text_add(&t, row, strlen(row));
-            }
-            (void)text_add(&t, "/help TOPIC shows a topic of the manual:", 40);
-            {
-                char *topics = cl_help_topics(" ");
-                if (topics) {
-                    (void)text_add(&t, " ", 1);
-                    (void)text_add(&t, topics, strlen(topics));
-                }
-                free(topics);
-            }
-            notice(a, DIM, "%s", t.buf ? t.buf : "");
-            free(t.buf);
-        }
+    } else if (strcmp(line, "/help") == 0) {
+        notice(a, DIM,
+               "Keys and commands\n"
+               "  Stop      Esc, or Ctrl+C: stops the reply and keeps what it wrote\n"
+               "  Undo      /rewind, or Esc Esc on an empty prompt: back to an earlier message\n"
+               "  New       /new starts a conversation\n"
+               "  Resume    /resume finds an earlier one; /tree switches branches\n"
+               "  Model     /model picks one; /thinking sets how hard it thinks\n"
+               "  Copy      /copy copies the last reply\n"
+               "  Newline   \\ then Enter\n"
+               "  Settings  /settings; /auth for keys and sign-ins\n"
+               "  Quit      /quit, or Ctrl+D twice\n"
+               "  More      /help keys: every key  /help slash: every command  /help TOPIC: the manual");
+    } else if (strcmp(line, "/hotkeys") == 0) {
+        char *keys = a->km ? tui_keymap_hotkeys(a->km) : NULL;
+        app_text t = {NULL, 0, 0};
+        (void)text_add(&t, keys ? keys : "", keys ? strlen(keys) : 0);
+        (void)text_add(&t, hotkeys_extra, strlen(hotkeys_extra));
+        notice(a, DIM, "%s", t.buf ? t.buf : "");
+        show_from_top(a, t.buf ? wrapped_rows(a, t.buf) : 0);
+        free(t.buf);
+        free(keys);
     } else if (strcmp(line, "/new") == 0) {
         if (a->conversation[0] && !a->working) {
             hook_end(a, "clear");
@@ -12656,6 +12681,13 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         sync_title(&a);
         draw(&a);
+        if (a.top_rows) {
+            long up = a.top_rows;
+            a.top_rows = 0;
+            if (tui_render_scroll(a.r, -up)) {
+                draw(&a);
+            }
+        }
         p[n++] = (struct pollfd){STDIN_FILENO, POLLIN, 0};
         p[n++] = (struct pollfd){wake_pipe[0], POLLIN, 0};
         if (a.run.out >= 0) {

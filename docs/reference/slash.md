@@ -48,7 +48,7 @@ and Enter runs it; `/login opnrouter` opens the provider list filtered by the wo
 | `/codemode` | [on\|off] | switch the codemode tool for this session, the open conversation included ([codemode](../manual/codemode.md)) |
 | `/mcp` | [add ARGS] | the MCP servers, those needing attention first, with their tools and revision; Enter lists a server's tools, `r` reconnects, `e` turns one off or on, `d` removes, `a` adds; `/mcp add` takes `pic mcp add`'s arguments ([MCP servers](../manual/mcp.md)) |
 | `/hotkeys` | | show keyboard shortcuts |
-| `/help` | [TOPIC] | the keyboard shortcuts and this list, or a topic of the manual (`pic help` lists them) |
+| `/help` | [TOPIC] | a short card of the keys and commands by what you want to do; `/help keys` has every key, `/help slash` every command, `/help TOPIC` a topic of the manual (`pic help` lists them) |
 | `/quit` | | quit pic |
 | `/exit` | | the same as `/quit` |
 | `/skill:NAME` | [ARGS] | send the skill's instructions and ARGS (see `pic skills`) |
