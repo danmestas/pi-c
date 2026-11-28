@@ -9,7 +9,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 |---|---|---|---|
 | `--workspace` | DIR | any command | the workspace (default: the current directory); `import --claude` takes it too |
 | `--db` | PATH | any command | the journal (default `WORKSPACE/.pic/journal.sqlite`) |
-| `--model` | MODEL | any command | the model, as `provider/id`; in the terminal interface a word that names no listed model is matched as `/model` does |
+| `--model` | MODEL | any command | the model, as `provider/id`; in the terminal interface a bare word that names no listed model is matched as `/model` does |
 | `--thinking` | LEVEL | any command | off, minimal, low, medium, high, xhigh, max; the model's supported ones |
 | `--exec-timeout` | SECONDS | any command | the bash tool's default timeout (600) |
 | `--tools`, `-t` | LIST | any command | only these tools, or `+name`/`-name` entries that change the default set (Pi's four, send_message, wake, web_fetch and web_search) |

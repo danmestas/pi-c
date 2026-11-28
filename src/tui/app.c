@@ -4676,12 +4676,14 @@ static void model_command(app *a, const char *arg) {
     open_picker_filtered(a);
 }
 
-/* --model WORD that no listed model is named exactly: the picker's matcher decides, so a word that
- * would have failed at the first message is settled now. One clear match is used for this run
- * (nothing saved); several open the picker filtered by the word; none says so and opens it too. */
+/* --model WORD that is no provider/id and no listed model: the picker's matcher decides, so a word
+ * that would have failed at the first message is settled now. One clear match that has the word in
+ * its name is used for this run (nothing saved); otherwise the picker opens filtered by the word, and
+ * says so when nothing matches. A provider/id is the person's own naming (a model the list does not
+ * know may be right), and a bare claude- id is Anthropic's: both are left alone. */
 static void launch_model(app *a) {
     int models, pick, listed = 0;
-    if (!a->o->model_named || !a->model[0]) {
+    if (!a->o->model_named || !a->model[0] || strchr(a->model, '/') || strncmp(a->model, "claude-", 7) == 0) {
         return;
     }
     load_models_in(a, 1, 1);
@@ -4695,7 +4697,7 @@ static void launch_model(app *a) {
         char word[sizeof a->model];
         (void)snprintf(word, sizeof word, "%s", a->model);
         pick = model_match(a, word, &models);
-        if (pick >= 0) {
+        if (pick >= 0 && has_text(a->mp_models[pick], word)) {
             a->told_model = 1; /* main's note was about the word, not the model it matched */
             use_model(a, pick, USE_LAUNCH);
             a->mp_filter[0] = '\0';

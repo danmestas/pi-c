@@ -333,6 +333,11 @@ expect pic good/m
 send \x04\x04
 EOF2
 plain "$T/launchfull.tx" | grep -aq -- '--model good/m' && fail "launch: a listed name was reported as matched"
+GOOD_API_KEY=pic-tui-good drive launchown --model good/unlisted <<'EOF2'
+expect pic good/unlisted
+send \x04\x04
+EOF2
+plain "$T/launchown.tx" | grep -aq -- 'matches' && fail "launch: a provider/id was matched: $(screen "$T/launchown.tx")"
 printf 'PASS: --model resolves a word as the picker does: one match used and named, several open the picker, none says so\n'
 
 # An ambiguous word: equal matches go newest version first, and a model with a key above one without.
