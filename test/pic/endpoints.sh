@@ -128,10 +128,22 @@ grep -q 'unknown' "$T/gone.err" || fail "removed endpoint: $(cat "$T/gone.err")"
 pic endpoints remove proxy 2> /dev/null && fail "removing twice succeeded"
 printf 'PASS: remove forgets the endpoint and its models\n'
 
+# A 401 from an endpoint with no key says how to add one; --key takes no value.
+serve nokey "status:200:$T/list1.json" "status:401:-"
+pic endpoints add noauth "http://127.0.0.1:$port/v1" > /dev/null 2> "$T/n.err" || fail "add noauth: $(cat "$T/n.err")"
+pic --model noauth/claude-y ask hi > /dev/null 2> "$T/n2.err" && fail "a 401 ask succeeded"
+grep -q "this endpoint has no key saved: pic endpoints add noauth http://127.0.0.1:$port/v1 --key asks for one" "$T/n2.err" ||
+    fail "401 with no key: $(cat "$T/n2.err")"
+pic endpoints add noauth "http://127.0.0.1:$port/v1" --key sk-typed-on-the-line > /dev/null 2> "$T/n3.err" && fail "--key took a value"
+grep -q -- '--key takes no value' "$T/n3.err" || fail "--key value: $(cat "$T/n3.err")"
+grep -q 'sk-typed-on-the-line' "$T/n3.err" && fail "the value was echoed"
+pic endpoints remove noauth > /dev/null
+printf 'PASS: a 401 from an endpoint with no key says how to add one; --key takes no value, and says so\n'
+
 if [ "$FAULTS" = yes ]; then
     # A key: sealed under the endpoint's name, sent with the fetch and with requests.
     KEY="pic-endpoint-sentinel-$$"
-    serve keyed "status:200:$T/list1.json" "sse:$C/text.sse"
+    serve keyed "status:200:$T/list1.json" "sse:$C/text.sse" "status:401:-"
     printf '%s\n' "$KEY" | PIC_TEST_PASSPHRASE=pass pic endpoints add keyed "http://127.0.0.1:$port/v1" --key > "$T/k.out" 2> "$T/k.err" ||
         fail "add with a key: $(cat "$T/k.err")"
     grep -q 'with its key, sealed' "$T/k.out" || fail "keyed add said: $(cat "$T/k.out")"
@@ -141,6 +153,9 @@ if [ "$FAULTS" = yes ]; then
     grep -qi "^authorization: Bearer $KEY" "$T/keyed/2.req" || fail "the request did not send the key"
     grep -q '"model":"claude-y"' "$T/keyed/2.req" || fail "keyed request model"
     grep -c "$KEY" "$T/k.out" "$T/k.err" "$T/k2.err" | grep -qv ':0$' && fail "the key was printed"
+    PIC_TEST_PASSPHRASE=pass pic --model keyed/claude-y ask hi > /dev/null 2> "$T/k3.err" && fail "a 401 keyed ask succeeded"
+    grep -q "the saved key was refused: pic endpoints add keyed http://127.0.0.1:$port/v1 --key asks for a new one" "$T/k3.err" ||
+        fail "401 with a key: $(cat "$T/k3.err")"
     pic endpoints remove keyed > /dev/null || fail "remove keyed"
     pic keys | grep -q 'keyed' && fail "the key outlived its endpoint"
     printf 'PASS: an endpoint'"'"'s key is sealed under its name and sent with its fetch and requests\n'

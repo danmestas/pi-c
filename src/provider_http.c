@@ -123,6 +123,13 @@ static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, con
         (void)snprintf(err + used, errcap - used, " (the endpoint refused its user and password: pic endpoints add %s %s --basic sets them again)",
                        m->provider, m->base_url);
     }
+    if (r->status == 401 && m->saved_endpoint && !m->auth_basic) { /* a saved endpoint with no key, or a wrong one */
+        size_t used = strlen(err);
+        (void)snprintf(err + used, errcap - used,
+                       pic_cred_stored(m->provider) ? " (the saved key was refused: pic endpoints add %s %s --key asks for a new one)"
+                                                    : " (this endpoint has no key saved: pic endpoints add %s %s --key asks for one)",
+                       m->provider, m->base_url);
+    }
     return h.state == PIC_KEY_TRANSIENT;
 }
 

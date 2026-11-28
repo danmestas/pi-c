@@ -730,6 +730,11 @@ static int endpoints_command(int argc, char **argv) {
                count == 1 ? "" : "s", argv[1]);
         return 0;
     }
+    if (strcmp(argv[0], "add") == 0 && argc > 4 && (strcmp(argv[3], "--key") == 0 || strcmp(argv[3], "--basic") == 0)) {
+        fprintf(stderr, "pic: %s takes no value: pic asks for it with echo off (or reads it from stdin), so it stays out of your shell history\n",
+                argv[3]);
+        return 2;
+    }
     if (strcmp(argv[0], "remove") == 0 && argc == 2) {
         int r = pic_endpoint_remove(argv[1]);
         if (r < 0) {

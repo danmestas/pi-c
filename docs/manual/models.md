@@ -124,7 +124,9 @@ a password, with echo off or as two lines of stdin, seals them together under th
 and sends `Authorization: Basic ...` with the model fetch and with every request. They are never
 written to `models.json` or printed: `pic endpoints list` and `pic auth status` show "user NAME,
 password set". When the server answers 401, the error says to run `pic endpoints add NAME URL
---basic` again.
+--basic` again. A 401 from an endpoint without `--basic` says whether it has no key saved or the
+saved one was refused, and gives `pic endpoints add NAME URL --key`, which asks for the key itself:
+`--key` takes no value, so the key stays out of your shell history, and pic says so if you give one.
 
 An endpoint never replaces a provider: its name cannot be one pic already has, and adding one
 changes no other model, key or your default. Choosing one of its models is like choosing any
