@@ -498,6 +498,8 @@ char *pic_session_last_line(pic_store *s, const char *session, size_t max);
 /* The conversations, most recent first: those archived (ARCHIVED), or the rest. */
 int pic_sessions(pic_store *s, int archived, FILE *out);
 int pic_sessions_json(pic_store *s, int archived, FILE *out);
+/* What was typed in this workspace's conversations, oldest first, one {"text"} per line. */
+int pic_prompts_json(pic_store *s, FILE *out);
 int pic_session_log_json(pic_store *s, const char *session, FILE *out);
 int pic_session_name(pic_store *s, const char *session, const char *name);
 /* A conversation id from an id, a unique prefix or "latest". */

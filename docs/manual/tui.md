@@ -146,6 +146,12 @@ keyboard (PageUp/PageDown and the other scroll keys still scroll). Differences f
 edited at its end only (Backspace, Ctrl+W, Ctrl+U, paste), the box's arrows are not clickable, and
 case folding covers ASCII, Latin, Greek and Cyrillic.
 
+## Prompt history
+
+Up and Ctrl+R walk back through what you typed: in a new conversation, the prompts of this folder's
+earlier conversations; in a resumed one, its own. Ctrl+C and Esc Esc empty the editor, but what was
+in it goes onto the history, so Up brings the cleared draft back.
+
 ## Commands worth knowing
 
 - **`/reload`** re-reads the keybindings file, the theme files and the theme setting, along with the

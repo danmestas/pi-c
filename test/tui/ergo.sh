@@ -16,7 +16,7 @@ export HOME="$T/home" ANTHROPIC_API_KEY=pic-tui-test-key PIC_MODELS_FILE="$T/mod
 export T
 export PIC_NO_NATIVE_CLIPBOARD=1
 unset PIC_TEST_PASSPHRASE OPENAI_API_KEY GROQ_API_KEY
-"$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
+"$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
 spid=$!
 i=0
 while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
@@ -71,3 +71,32 @@ for w in two three; do
     [ "$(grep -c "^\$ echo out-$w\$" "$T/bang.txt")" = "$n1" ] || fail "bang: out-$w drawn more often than the first command's output"
 done
 printf 'PASS: a ! command after the first shows no notice and prints once\n'
+
+# A cleared draft comes back with Up; a new conversation's Up brings this folder's earlier prompts.
+"$PIC" --db "$T/j" --workspace "$T/ws" --model fake/m ask 'older folder prompt' > /dev/null 2>&1 || fail "ask"
+"$PIC" --db "$T/j" --workspace "$T/ws" --model fake/m ask 'newer folder prompt' > /dev/null 2>&1 || fail "ask"
+drive draft <<'EOT'
+expect pic fake/m
+send \e[A
+expect > newer folder prompt
+send \e[A
+expect > older folder prompt
+send \x15
+send half typed
+expect > half typed
+send \x03
+wait 100
+send \e[A
+expect > half typed
+send \x15
+send second draft
+send \e
+wait 100
+send \e
+wait 100
+send \e[A
+expect > second draft
+send \x15
+send \x04\x04
+EOT
+printf 'PASS: Ctrl-C and Esc Esc keep the cleared draft one Up away; a new conversation has the folder's prompts\n'

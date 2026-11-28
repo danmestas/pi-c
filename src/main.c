@@ -5633,6 +5633,9 @@ int main(int argc, char **argv) {
         }
     } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 2 && strcmp(argv[i + 1], "--json") == 0) {
         rc = pic_sessions_json(&s, 0, stdout);
+    } else if (strcmp(argv[i], "sessions") == 0 && argc - i == 3 && strcmp(argv[i + 1], "prompts") == 0 &&
+               strcmp(argv[i + 2], "--json") == 0) {
+        rc = pic_prompts_json(&s, stdout);
     } else if (strcmp(argv[i], "sessions") == 0 && argc - i >= 2 && argc - i <= 3 && strcmp(argv[i + 1], "archived") == 0 &&
                (argc - i == 2 || strcmp(argv[i + 2], "--json") == 0)) {
         rc = argc - i == 3 ? pic_sessions_json(&s, 1, stdout) : pic_sessions(&s, 1, stdout);

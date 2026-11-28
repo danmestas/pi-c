@@ -2681,6 +2681,36 @@ static void load_title(app *a) {
     free(out);
 }
 
+/* A new conversation's Up and Ctrl+R start with what was typed in this folder before. */
+static void history_seed(app *a) {
+    const char *args[] = {"sessions", "prompts", "--json", NULL};
+    char *out = NULL;
+    if (run_sync(a, args, &out) == 0) {
+        for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
+            char *t;
+            nl = strchr(line, '\n');
+            if (nl) {
+                *nl = '\0';
+            }
+            t = jget(a, line, "$.text");
+            if (t && *t) {
+                tui_editor_history_add(a->ed, t);
+            }
+            free(t);
+        }
+    }
+    free(out);
+}
+
+/* Ctrl+C and Esc Esc empty the editor; what was typed stays one Up away (Claude Code's). */
+static void clear_draft(app *a) {
+    const char *t = tui_editor_text(a->ed);
+    if (t[strspn(t, " \t\n")]) {
+        tui_editor_history_add(a->ed, t);
+    }
+    tui_editor_clear(a->ed);
+}
+
 static void on_event(app *a, const char *ev) {
     char *type = jget(a, ev, "$.type");
     if (!type) {
@@ -11826,7 +11856,7 @@ static void on_key(app *a, tui_key *k) {
             return;
         }
         if (!tui_editor_empty(a->ed)) {
-            tui_editor_clear(a->ed);
+            clear_draft(a);
         } else if (a->ctrl_c_at && now_ms() - a->ctrl_c_at < QUIT_WINDOW_MS) {
             a->quit = 1;
         } else {
@@ -11880,7 +11910,7 @@ static void on_key(app *a, tui_key *k) {
             long now = now_ms();
             if (a->esc_at && now - a->esc_at < 500) {
                 a->esc_at = 0;
-                tui_editor_clear(a->ed);
+                clear_draft(a);
             } else {
                 a->esc_at = now;
             }
@@ -12397,6 +12427,8 @@ int pic_tui_main(const pic_tui_options *o) {
         } else {
             resume(&a, o->resume);
         }
+    } else {
+        history_seed(&a);
     }
     if (o->pick) {
         open_picker(&a);
