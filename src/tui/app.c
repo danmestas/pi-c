@@ -1115,6 +1115,7 @@ static void stg_lines(app *a, tui_lines *tail, int *crow, int *ccol);
 static void overlay_lines(app *a, tui_lines *tail);
 static void login_lines(app *a, tui_lines *tail);
 static void overlay_key(app *a, const tui_key *k);
+static void on_key(app *a, tui_key *k);
 static void ov_free(app *a);
 static void submit(app *a, char *msg);
 static void restore_texts(app *a, char *const *texts, int n);
@@ -6013,7 +6014,9 @@ static void rc_render(app *a) {
         (void)snprintf(line, sizeof line, "%s\n", a->rc_note);
         rc_page_add(&page, &len, line);
     }
-    if (!a->rc_ssh && !a->rc_pairing && a->rc_devices > 0 && a->rc_view == RC_MAIN) {
+    if (a->rc_confirm == 10 && !a->rc_ssh && !a->rc_pairing && a->rc_view == RC_MAIN) {
+        (void)snprintf(a->ov_hint, sizeof a->ov_hint, "Turn remote control off? [y/N]");
+    } else if (!a->rc_ssh && !a->rc_pairing && a->rc_devices > 0 && a->rc_view == RC_MAIN) {
         (void)snprintf(line, sizeof line,
                        "c copy \xc2\xb7 q QR code \xc2\xb7 p pair \xc2\xb7 d devices \xc2\xb7 s turn %s \xc2\xb7 /rc ssh \xc2\xb7 esc close",
                        a->rc_on ? "off" : "on");
@@ -6144,7 +6147,9 @@ static void rc_key(app *a, char c) {
     if (a->rc_confirm) {
         int n = a->rc_confirm;
         a->rc_confirm = 0;
-        if (c == 'y' || c == 'Y') {
+        if ((c == 'y' || c == 'Y') && n == 10) {
+            rc_toggle(a, 0);
+        } else if (c == 'y' || c == 'Y') {
             rc_confirmed(a, n);
         }
         rc_render(a);
@@ -6156,8 +6161,8 @@ static void rc_key(app *a, char c) {
     if (c == 'r' && !(a->rc_on && a->rc_stale)) {
         return;
     }
-    if (c == 's' && a->rc_on) { /* off needs no key */
-        rc_toggle(a, 0);
+    if (c == 's' && a->rc_on) { /* off needs no key, but a stray s must not do it unasked */
+        a->rc_confirm = 10;
         rc_render(a);
         return;
     }
@@ -7642,27 +7647,27 @@ static void overlay_lines(app *a, tui_lines *tail) {
     }
 }
 
-/* A key on /rc out of a pairing. The two lines take c, q, p, d and s (and r for an older pic remote); any other key there goes
- * back to the conversation. The phones' page takes p, R and the numbers; the QR code's, nothing. */
-static void rc_page_key(app *a, char c) {
+/* A key on /rc out of a pairing. The two lines take c, q, p, d and s (and r for an older pic remote); any other key there closes the page
+ * and is returned (1), to be typed in the conversation. The phones' page takes p, R and the numbers; the QR code's, nothing. */
+static int rc_page_key(app *a, char c) {
     if (a->rc_ssh) {
         if (c == 'c' || c == 'C') {
             rc_copy(a);
             rc_render(a);
         }
-        return;
+        return 0;
     }
     if (a->rc_confirm) {
         rc_key(a, c);
-        return;
+        return 0;
     }
     if (a->rc_devices == 0 && a->rc_view != RC_DEVICES) {
         if (c == 'p') {
             rc_key(a, c);
-        } else {
-            ov_free(a);
+            return 0;
         }
-        return;
+        ov_free(a);
+        return 1;
     }
     if (a->rc_view == RC_DEVICES) {
         if (c == 'p') {
@@ -7672,16 +7677,16 @@ static void rc_page_key(app *a, char c) {
         if (c == 'p' || c == 'R' || c == 'u' || (c >= '1' && c <= '8')) {
             rc_key(a, c);
         }
-        return;
+        return 0;
     }
     if (a->rc_view == RC_QR) {
         if (a->rc_direct) {
             ov_free(a);
-            return;
+            return 1;
         }
         a->rc_view = RC_MAIN;
         rc_render(a);
-        return;
+        return 0;
     }
     switch (c) {
     case 'c':
@@ -7706,11 +7711,12 @@ static void rc_page_key(app *a, char c) {
             break;
         }
         ov_free(a);
-        break;
+        return 1;
     default:
         ov_free(a);
-        break;
+        return 1;
     }
+    return 0;
 }
 
 static void overlay_key(app *a, const tui_key *k) {
@@ -7781,8 +7787,9 @@ static void overlay_key(app *a, const tui_key *k) {
         if (a->ov == OV_REMOTE) {
             if (a->rc_pairing) {
                 rc_pair_key(a, k->text[0]);
-            } else {
-                rc_page_key(a, k->text[0]);
+            } else if (rc_page_key(a, k->text[0])) { /* the page closed on a key it does not take: the editor gets it */
+                tui_key typed = *k;
+                on_key(a, &typed);
             }
         } else if (a->ov == OV_WAKES) {
             wk_key(a, k->text[0]);
