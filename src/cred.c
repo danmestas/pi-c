@@ -871,12 +871,33 @@ static int header_safe(const char *what, const char *key, size_t cap, char *err,
         return -1;
     }
     for (size_t i = 0; i < n; i++) {
+        if (key[i] == ' ' || key[i] == '\t' || key[i] == '\r' || key[i] == '\n') {
+            (void)snprintf(err, errcap, "%s has a space or line break in the middle", what);
+            return -1;
+        }
         if ((unsigned char)key[i] < 0x21 || (unsigned char)key[i] > 0x7e) {
             (void)snprintf(err, errcap, "%s has a character that cannot go in a header", what);
             return -1;
         }
     }
     return 0;
+}
+
+size_t pic_cred_trim(const char *in, char *out, size_t cap) {
+    size_t n = strlen(in);
+    while (n && (*in == ' ' || *in == '\t' || *in == '\r' || *in == '\n')) {
+        in++;
+        n--;
+    }
+    while (n && (in[n - 1] == ' ' || in[n - 1] == '\t' || in[n - 1] == '\r' || in[n - 1] == '\n')) {
+        n--;
+    }
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(out, in, n);
+    out[n] = '\0';
+    return n;
 }
 
 int pic_cred_check(const char *what, const char *key, char *err, size_t errcap) {
@@ -1742,7 +1763,7 @@ int pic_cred_same(const char *provider, const char *label, const char *key, char
     return diff == 0;
 }
 
-int pic_cred_login_as(const char *provider, const char *label, const char *key, char *err, size_t errcap) {
+static int login_as_trimmed(const char *provider, const char *label, const char *key, char *err, size_t errcap) {
     char name[PIC_CRED_NAME_CAP];
     if (!provider || !*provider || strchr(provider, ':')) {
         (void)snprintf(err, errcap, "no provider named, or a provider name with a ':'");
@@ -1767,6 +1788,20 @@ int pic_cred_login_as(const char *provider, const char *label, const char *key, 
     }
     cred_meta_forget(name); /* a new value: the old one's expiry is not this one's */
     return 0;
+}
+
+int pic_cred_login_as(const char *provider, const char *label, const char *pasted, char *err, size_t errcap) {
+    char key[PIC_CRED_KEY_CAP + 64];
+    int rc;
+    /* A paste's edges are not the key; too long to trim stays too long to store. */
+    if (strlen(pasted) >= sizeof key) {
+        (void)snprintf(err, errcap, "the key is longer than %d bytes", PIC_CRED_KEY_CAP - 1);
+        return -1;
+    }
+    (void)pic_cred_trim(pasted, key, sizeof key);
+    rc = login_as_trimmed(provider, label, key, err, errcap);
+    pic_cred_wipe(key, sizeof key);
+    return rc;
 }
 
 int pic_cred_login_command(const char *provider, const char *label, const char *command, char *err, size_t errcap) {

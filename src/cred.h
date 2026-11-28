@@ -295,6 +295,9 @@ int pic_cred_refresh(const char *provider, const char *stale, char *buf, size_t 
 /* A key check pic_cred_get and pic_cred_login share: 0, or -1 with err
  * (never the value) when KEY is empty, too long or not header-safe. */
 int pic_cred_check(const char *what, const char *key, char *err, size_t errcap);
+/* IN without the spaces, tabs and line breaks at its edges, copied to OUT (at
+ * most CAP - 1 bytes): its length. A paste's edges are not part of the key. */
+size_t pic_cred_trim(const char *in, char *out, size_t cap);
 
 /* Whether a request for PROVIDER (with the model's ENV and LITERAL) would
  * read the store while it is still locked: 1 or 0. An interface uses it to

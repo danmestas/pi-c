@@ -4737,6 +4737,7 @@ static void ep_submit(app *a) {
         ep_clear(a);
         a->ep = EP_KEY;
     } else if (a->ep == EP_KEY) {
+        a->ep_len = pic_cred_trim(a->ep_field, a->ep_field, sizeof a->ep_field);
         if (a->ep_len && pic_cred_check("the key", a->ep_field, err, sizeof err) != 0) {
             (void)snprintf(a->ep_err, sizeof a->ep_err, "%s", err);
             return;
@@ -10185,6 +10186,7 @@ static void login_submit(app *a) {
     a->lg_err[0] = '\0';
     switch (a->lg) {
     case LG_KEY:
+        a->lg_len = pic_cred_trim(a->lg_field, a->lg_field, sizeof a->lg_field);
         if (pic_cred_check("the key", a->lg_field, err, sizeof err) != 0) {
             (void)snprintf(a->lg_err, sizeof a->lg_err, "%s", err);
             return;

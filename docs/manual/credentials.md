@@ -12,6 +12,9 @@ pic keys                     # stored keys: names and dates, never values
 pic logout anthropic         # remove it
 ```
 
+A key's leading and trailing spaces and line breaks are dropped before it is stored; one with a
+space or line break in the middle is refused.
+
 `/login [PROVIDER]` and `/logout [PROVIDER]` do the same in the terminal interface. A provider with
 a subscription sign-in can use that instead of a key: see [subscription sign-in](sign-in.md).
 

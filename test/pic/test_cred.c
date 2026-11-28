@@ -126,7 +126,19 @@ static void test_store(void) {
 
     assert(pic_cred_login("anthropic", "sk-store-sentinel-1", err, sizeof err) == 0);
     assert(asked == 1 && pic_cred_stored("anthropic") == 1);
-    assert(pic_cred_login("anthropic", "bad key", err, sizeof err) == -1 && strstr(err, "header"));
+    assert(pic_cred_login("anthropic", "bad key", err, sizeof err) == -1 && strstr(err, "space or line break in the middle"));
+    assert(pic_cred_login("anthropic", "bad\nkey", err, sizeof err) == -1 && strstr(err, "space or line break in the middle"));
+    assert(pic_cred_login("anthropic", "bad\001key", err, sizeof err) == -1 && strstr(err, "header"));
+    {
+        /* A paste's edges are not the key: a trailing line break or padding is trimmed before the store. */
+        assert(pic_cred_login("anthropic", "  sk-padded-1\r\n", err, sizeof err) == 0);
+        assert(pic_cred_login("anthropic", " \n", err, sizeof err) == -1 && strstr(err, "empty"));
+        char trimmed[64];
+        assert(pic_cred_trim(" \tsk-x \r\n", trimmed, sizeof trimmed) == 4 && strcmp(trimmed, "sk-x") == 0);
+        assert(pic_cred_trim("sk-y", trimmed, sizeof trimmed) == 4 && strcmp(trimmed, "sk-y") == 0);
+        assert(pic_cred_trim("   ", trimmed, sizeof trimmed) == 0 && !trimmed[0]);
+    }
+    assert(pic_cred_login("anthropic", "sk-store-sentinel-1", err, sizeof err) == 0);
     {
         /* One limit for login and use: a key a request could not send is refused at login. */
         char big[PIC_CRED_KEY_CAP + 1];
