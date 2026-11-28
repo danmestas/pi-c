@@ -2132,14 +2132,14 @@ static char *rmt_device_names(rmt_state *st) {
  * calls into it, as one thread always did. */
 static pthread_mutex_t rmt_user_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local rmt_budget *rmt_budget_now; /* the running job's, on a worker */
-static _Thread_local atomic_int *rmt_fate_now;     /* the running keyed job's fate, on a worker */
 
 /* Before work that does not go through the journal's connection (the user database, the process's
  * own state): claim the job as committed. 0: go ahead; -1: the loop answered busy already, so do
  * nothing. Outside a keyed job it always goes ahead. */
 static int rmt_job_claim(void) {
     int open = RMT_FATE_OPEN;
-    return !rmt_fate_now || atomic_compare_exchange_strong(rmt_fate_now, &open, RMT_FATE_COMMITTED) ||
+    atomic_int *fate = rmt_budget_now ? rmt_budget_now->fate : NULL;
+    return !fate || atomic_compare_exchange_strong(fate, &open, RMT_FATE_COMMITTED) ||
                    open == RMT_FATE_COMMITTED
                ? 0
                : -1;
@@ -2211,7 +2211,8 @@ static int rmt_budget_spent(void *arg) {
     long long now;
     b->steps += 100;
     if (b->fate && atomic_load(b->fate) == RMT_FATE_COMMITTED) {
-        return 0; /* it took effect: what is left (reading its answer) runs to the end */
+        /* it took effect: no deadline cuts reading its answer short, but the step cap still bounds it */
+        return b->most && b->steps > b->most;
     }
     now = rmt_mono_ms();
     if ((b->most && b->steps > b->most) || (b->deadline && now > b->deadline)) {
@@ -2331,13 +2332,11 @@ static void rmt_job_run(rmt_job *jb) {
         (void)pthread_mutex_lock(&rmt_user_mu);
     }
     rmt_budget_now = &b;
-    rmt_fate_now = jb->key[0] ? &jb->fate : NULL;
     jb->run(jb);
 #ifdef PIC_FAULTS
     rmt_job_seams(jb, 1);
 #endif
     rmt_budget_now = NULL;
-    rmt_fate_now = NULL;
     if (jb->user) {
         (void)pthread_mutex_unlock(&rmt_user_mu);
     }

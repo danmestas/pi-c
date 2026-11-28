@@ -602,6 +602,22 @@ EOS
     sleep 7 # the held job (6 s) has run its work by now
     [ "$(uq "SELECT count(*) FROM picu_setting WHERE key = 'activeKey:fake'")" = 0 ] ||
         fail "a saved key, answered busy: it was saved"
+    kill "$RP"
+    gone "$RP"
+    nr=$((nr + 1)) # the control: the same command, not held, saves the key
+    RO="$T/remote$nr.out"
+    "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+send {"type":"command","session":"$SESS","key":"k-late-persist0001","payload":{"type":"set_credential","provider":"fake","label":"env","persist":true}}
+expect "command":"set_credential","success":true
+EOS
+    done_ok $PR "a saved key, in time"
+    [ "$(uq "SELECT count(*) FROM picu_setting WHERE key = 'activeKey:fake'")" = 1 ] ||
+        fail "a saved key, in time: it was not saved"
+    uq "DELETE FROM picu_setting WHERE key = 'activeKey:fake'"
     printf 'PASS: a command that committed before its job ran late gets its answer; one answered busy commits nothing\n'
     kill "$RP"
     gone "$RP"
