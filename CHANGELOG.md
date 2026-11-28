@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-28
+
+- A prompt from a paired phone that names a skill (`/skill:NAME`) or a prompt template (`/NAME`) is expanded as at the terminal, instead of reaching the model as typed.
+
 ## 2026-11-27
 
 - The model can search the web with the new `web_search` tool, offered once you add a Brave key: it asks Brave Search for up to 10 results and gets each one's title, address and a short snippet, then can read a page with `web_fetch`. Add your Brave key once with `pic login brave-search` (or `/login brave-search`, or set `BRAVE_API_KEY`); `--tools +web_search` offers it without one and it says how. `offline` or `--exclude-tools web_search` turns it off.

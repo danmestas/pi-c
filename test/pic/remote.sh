@@ -983,6 +983,55 @@ named=$(grep -F '"key":"k-newconv-00000001"' "$T/ph1.run" | grep -o "\"session\"
 [ "$(q "SELECT origin FROM pic_session_origin WHERE session_id = '$NEW'")" = phone ] || fail "new conversation: origin $(q "SELECT origin FROM pic_session_origin WHERE session_id = '$NEW'")"
 printf 'PASS: a phone starts a new conversation in any workspace pic knows; its key again starts nothing; one workspace is listed on its own\n'
 
+# A phone's prompt naming a skill or a prompt template reaches the model expanded, as pic ask
+# expands it: in a conversation it continues and in one it starts, and the journal keeps the
+# expanded text. An unknown /name is sent as typed, as Pi's.
+W2_DB=$DB W2_WS=$WS W2_LOG=$LOG W2_MODELS=$PIC_MODELS_FILE W2_SPID=$spid
+spid=
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+cp "$T/models1.json" "$T/models1.keep" # the file pic remote's runs read: this server, for now
+cp "$PIC_MODELS_FILE" "$T/models1.json"
+mkdir -p "$HOME/.pic/skills/bellard" "$HOME/.pic/prompts"
+printf -- '---\nname: bellard\ndescription: Small and exact\n---\n\n# Bellard\nKeep it small.\n' > "$HOME/.pic/skills/bellard/SKILL.md"
+printf -- '---\ndescription: Review a change\n---\nReview $1 with care.\n' > "$HOME/.pic/prompts/review.md"
+pic ask 'skills here' > /dev/null 2> "$T/ask4.err" || fail "ask: $(cat "$T/ask4.err")"
+W4=$DB
+SESSK="$DB/$(q "SELECT id FROM pic_session")"
+sleep 1.5 # pic remote reads the registry again within a second of a change
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "id":"$W4"
+send {"type":"sync","session":"$SESSK","seq":-1}
+expect "running":false
+cmd k-skill-0000000001 {"type":"command","session":"$SESSK","key":"k-skill-0000000001","payload":{"type":"prompt","message":"/skill:bellard check this"}}
+expect "command":"prompt","success":true
+seen :k-skill-0000000001","status":"answered"
+cmd k-skill-0000000002 {"type":"command","session":"+$W4","key":"k-skill-0000000002","payload":{"type":"prompt","message":"/review the diff"}}
+expect "key":"k-skill-0000000002","session":"$W4/
+EOS
+done_ok $PR "skill"
+until_sql "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:k-skill-0000000002'" answered
+grep -qF "<skill name=\\\"bellard\\\" location=\\\"$HOME/.pic/skills/bellard/SKILL.md\\\">\\nReferences are relative to $HOME/.pic/skills/bellard.\\n\\n# Bellard\\nKeep it small.\\n</skill>\\n\\ncheck this" "$LOG/2.req" ||
+    fail "skill: the model got $(grep -o '"messages".*' "$LOG/2.req" | cut -c1-300)"
+grep -qF '/skill:bellard' "$LOG/2.req" && fail "skill: the command reached the model as typed"
+grep -qF 'Review the with care.' "$LOG/3.req" || fail "template: the model got $(grep -o '"messages".*' "$LOG/3.req" | cut -c1-300)"
+[ "$(q "SELECT count(*) FROM pic_entry WHERE kind = 'user' AND body LIKE '<skill name=\"bellard\"%check this'")" = 1 ] ||
+    fail "skill: the journal does not keep the expanded text: $(q "SELECT body FROM pic_entry WHERE kind = 'user'")"
+script "$T/ph1" <<EOS
+send {"type":"sync","session":"$SESSK","seq":-1}
+expect "running":false
+cmd k-skill-0000000003 {"type":"command","session":"$SESSK","key":"k-skill-0000000003","payload":{"type":"prompt","message":"/nosuch x"}}
+expect "command":"prompt","success":true
+seen :k-skill-0000000003","status":"answered"
+EOS
+done_ok $PR "unknown template"
+grep -qF '"/nosuch x"' "$LOG/4.req" || fail "unknown: the model got $(grep -o '"messages".*' "$LOG/4.req" | cut -c1-300)"
+rm -rf "$HOME/.pic/skills/bellard" "$HOME/.pic/prompts/review.md"
+mv -f "$T/models1.keep" "$T/models1.json"
+kill "$spid" 2> /dev/null
+DB=$W2_DB WS=$W2_WS LOG=$W2_LOG PIC_MODELS_FILE=$W2_MODELS spid=$W2_SPID
+printf 'PASS: a phone prompt naming a skill or a template reaches the model expanded, in a conversation and a new one\n'
+
 # The phone's workspace list: a workspace whose directory is gone is not listed and its row is
 # forgotten; a row naming the user database is mended to the workspace's own journal, or not
 # listed; a file that is no journal is not listed; a journal at an older schema is updated and

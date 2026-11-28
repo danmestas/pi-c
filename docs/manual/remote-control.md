@@ -276,7 +276,8 @@ same way.
   by workspace, and searched by what you type.
 - Start a new conversation in any workspace pic knows, or go back to any earlier one.
 - Send a prompt. When the conversation is idle this starts a request, in a process of its own, so
-  it keeps running if `pic remote` stops. Steer a running request, queue a follow-up, and stop it
+  it keeps running if `pic remote` stops. A prompt naming a [skill](prompts-and-skills.md) (`/skill:NAME`) or
+  a prompt template (`/NAME`) is expanded as at the terminal. Steer a running request, queue a follow-up, and stop it
   with abort: these are delivered once, by whoever runs the conversation.
 - Send photos with a message: the attach button offers the photo library and the camera, and on a
   computer's browser you can paste or drop them. The page shrinks each one to the size models work

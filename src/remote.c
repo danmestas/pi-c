@@ -34,9 +34,11 @@
 #include "perm.h"
 #include "pic.h"
 #include "platform.h"
+#include "prompts.h"
 #include "remote.h"
 #include "rpc.h"
 #include "sqlar.h"
+#include "skills.h"
 #include "sse.h"
 #include "userdb.h"
 #include "wake.h"
@@ -4346,6 +4348,33 @@ static char *rmt_prompt_files(rmt_journal *j, const char *payload, const char *t
     }
 }
 
+/* TEXT as pic ask submits it: a skill (/skill:NAME ARGS) or a prompt template (/NAME ARGS) of
+ * workspace WS expanded in *OUT, else *OUT NULL (an unknown name is sent as typed, as Pi's). -1
+ * with WHY when the skill named is gone. Reads the trust list: a job of the user lane. */
+static int rmt_expand(const char *ws, const char *text, char **out, char *why, size_t cap) {
+    char real[PATH_MAX];
+    int project, rc = 0;
+    *out = NULL;
+    if (text[0] != '/') {
+        return 0;
+    }
+    project = pic_trust_get(realpath(ws, real) ? real : ws) == 1;
+    if (strncmp(text, "/skill:", 7) == 0) {
+        pic_skills k;
+        if (pic_skills_load(&k, ws, project, NULL) == 0) {
+            rc = pic_skills_expand(&k, text, out, why, cap) < 0 ? -1 : 0;
+            pic_skills_free(&k);
+        }
+    } else {
+        pic_prompts p;
+        if (pic_prompts_load(&p, ws, project) == 0) {
+            *out = pic_prompts_expand(&p, text);
+            pic_prompts_free(&p);
+        }
+    }
+    return rc;
+}
+
 /* A prompt to start as a keyed admission and a detached run, for the loop to fork: its model,
  * thinking level and key, and its images in a file no one else can open (gone when it closes).
  * FRESH: CONV is a new conversation's id. On the lane. */
@@ -4385,7 +4414,17 @@ static void rmt_start(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c, const char *co
             return;
         }
     }
-    if (!(c->text = strdup(text))) {
+    { /* a skill or a template, expanded as pic ask does, so the journal keeps what the model got */
+        char why[PIC_ERR_CAP], *expanded = NULL;
+        if (rmt_expand(j->workspace, text, &expanded, why, sizeof why) != 0) {
+            char *line = rmt_pi_response(c->e.payload, "prompt", 0, NULL, why);
+            rmt_out_response(jb, c->e.key, line);
+            free(line);
+            return;
+        }
+        c->text = expanded;
+    }
+    if (!c->text && !(c->text = strdup(text))) {
         rmt_out_error(jb, c->e.key, "failed", "out of memory");
         return;
     }
@@ -5231,6 +5270,14 @@ static void rmt_coalesce(rmt_state *st, rmt_job *jb) {
     }
 }
 
+/* Whether a prompt's message starts with "/": a skill or a template, perhaps. */
+static int rmt_slash(const char *payload) {
+    char *m = rmt_q("SELECT substr(json_extract(?1, '$.message'), 1, 1) WHERE json_type(?1, '$.message') = 'text'", 1, payload);
+    int slash = m && m[0] == '/';
+    free(m);
+    return slash;
+}
+
 /* A command from D, on the loop: what needs no journal is answered here; the rest is a job on its
  * journal's lane, one per key at a time (a repeat while it is in hand joins it). */
 static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
@@ -5320,7 +5367,8 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
         c->names = strdup(rmt_names(st));
     }
     /* what calls into pic's own state (models, keys, settings, the registry) */
-    user = rmt_asked(t) || strcmp(t, "set_model") == 0 || strcmp(t, "set_credential") == 0;
+    user = rmt_asked(t) || strcmp(t, "set_model") == 0 || strcmp(t, "set_credential") == 0 ||
+           (strcmp(t, "prompt") == 0 && rmt_slash(c->e.payload)); /* a skill or template reads the trust list */
     (void)snprintf(what, sizeof what, "answering %s's command %s", d->d.name, t);
     if (!(jb = rmt_job_new(st, st->js[jx], d, rmt_cmd_run, rmt_cmd_done, rmt_cmdjob_drop, c, what))) {
         rmt_error(st, d, e->key, "failed", "out of memory");
