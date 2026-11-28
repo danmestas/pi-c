@@ -1,0 +1,24 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_w1","status":"in_progress","output":[]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_w1","summary":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_w1","summary":[{"type":"summary_text","text":"Search first."}],"encrypted_content":"ENC-RS-W"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":1,"item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"c language"}}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":""}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":"{\"path\":\"c.txt\",\"content\":\"c\"}","status":"completed"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_w2","status":"completed","output":[{"type":"reasoning","id":"rs_w1","summary":[{"type":"summary_text","text":"Search first."}],"encrypted_content":"ENC-RS-W"},{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"c language"}},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":"{\"path\":\"c.txt\",\"content\":\"c\"}","status":"completed"}],"usage":{"input_tokens":30,"output_tokens":20,"total_tokens":50}}}
+
