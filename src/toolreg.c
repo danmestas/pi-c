@@ -110,6 +110,15 @@ int pic_tool_register(const pic_tool_def *def) {
     return 0;
 }
 
+int pic_tool_register_new(const pic_tool_def *def) {
+    for (size_t i = 0; def && def->name && i < tr_n; i++) {
+        if (tr_tools[i] != def && strcmp(tr_tools[i]->name, def->name) == 0) {
+            return -1;
+        }
+    }
+    return pic_tool_register(def);
+}
+
 int pic_tool_unregister(const char *name) {
     for (size_t i = 0; name && i < tr_n; i++) {
         if (strcmp(tr_tools[i]->name, name) == 0) {

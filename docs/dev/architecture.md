@@ -162,12 +162,14 @@ hides the server) and takes the narrowest (`direct` > `deferred` > `codemode` > 
 the file that narrowed it; the server is enabled only when every layer allows it. A project entry
 with `command`, `url` or `type` under the name of a user's server is ignored with a warning on that
 server. A project server's tools, and a resource call that reaches one, stand for `mcp-project:NAME`
-(`pic_tool_stand_for`), which no `readOnlyTools` entry matches. Project entries find the user's
-server by its normalised name (`-` as `_`), as `pic mcp add` refuses a second name that normalises
-the same. Whether a server has resources comes from the capabilities `server/discover` or
-`initialize` gives, so listing a server asks again rather than using the cached revision.
-`pic_codemode_prepare` runs after `pic_mcp_register`, so the catalog scripts get has the MCP tools;
-`--no-mcp` skips `pic_mcp_register`.
+(`pic_tool_stand_for`), which no `readOnlyTools` entry matches. MCP tools register with
+`pic_tool_register_new`, which never takes another tool's place: a name another server's tool has
+gets the hash, and a project's tool whose name is one of the user's is left out (`pic mcp get` names
+it). Project entries find the user's server by its normalised name (`-` as `_`), as `pic mcp add`
+refuses a second name that normalises the same. Whether a server has resources comes from the
+capabilities `server/discover` or `initialize` gives, so listing a server asks again rather than
+using the cached revision. `pic_codemode_prepare` runs after `pic_mcp_register`, so the catalog
+scripts get has the MCP tools; `--no-mcp` skips `pic_mcp_register`.
 
 The resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`) are
 registered when a reachable server's capabilities named resources at its last listing (`resources`

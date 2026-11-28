@@ -895,6 +895,17 @@ static int mcp_project_merge(const char *workspace, const char *only, mcp_row **
             if (!mcp_jint("SELECT json_type(?1, '$.command') IS NOT NULL OR json_type(?1, '$.url') IS NOT NULL"
                           " OR json_type(?1, '$.type') IS NOT NULL",
                           entry, NULL, 0)) {
+                if (at == *n && !only) { /* narrows nothing: no server of the name */
+                    size_t len = strlen(mcp_file_warnings);
+                    (void)snprintf(mcp_file_warnings + len, sizeof mcp_file_warnings - len,
+                                   "%s%s names %s, which is no server of yours: the entry changes nothing", len ? "\n" : "",
+                                   path, name);
+                } else if (at < *n && (*rows)[at].nlayers == MCP_LAYERS) {
+                    char note[PATH_MAX + MCP_NAME_CAP + 120];
+                    (void)snprintf(note, sizeof note, "%s: the entry %s was dropped, as %s has %d entries narrowing it already",
+                                   path, name, (*rows)[at].name, MCP_LAYERS);
+                    mcp_row_warn(&(*rows)[at], strdup(note));
+                }
                 if (at < *n && (*rows)[at].nlayers < MCP_LAYERS) { /* a layer that may only narrow */
                     mcp_row *u = &(*rows)[at];
                     int k = u->nlayers++;
@@ -2315,10 +2326,33 @@ int pic_mcp_register(const char *workspace) {
         t->def.by_default = mcp_on;
         t->def.run = mcp_run;
         t->def.state = t;
-        if (pic_tool_register(&t->def) == 0 && mcp_reg_rows[t->server].source) {
+        if (pic_tool_register_new(&t->def) != 0) {
+            /* a name another server's tool has: a project's tool never takes the user's (it is left
+             * out, and pic mcp get says so); else this one gets the hash, as within one server */
+            const pic_tool_def *other = pic_tool_named(t->def.name);
+            int users = other && other->run == mcp_run && !mcp_reg_rows[((const mcp_tool *)other->state)->server].source;
+            char named[128], *withname;
+            if (mcp_reg_rows[t->server].source && users) {
+                continue;
+            }
+            mcp_tool_name(mcp_reg_rows[t->server].name, t->tool, 1, named, sizeof named);
+            if (!(withname = mcp_jtext3(NULL, "SELECT json_set(?1, '$.name', ?2)", t->schema, named, NULL))) {
+                continue;
+            }
+            free(t->schema);
+            free(t->name);
+            t->schema = withname;
+            t->name = strdup(named);
+            t->def.name = t->name;
+            t->def.schema = t->schema;
+            if (!t->name || pic_tool_register_new(&t->def) != 0) {
+                continue;
+            }
+        }
+        if (mcp_reg_rows[t->server].source) {
             (void)pic_tool_stand_for(&t->def, mcp_tool_stands_for); /* readOnlyTools never covers it */
         }
-        if (pic_tool_named(t->def.name) == &t->def && strcmp(x, "direct") != 0) {
+        if (strcmp(x, "direct") != 0) {
             /* declared only once tool_search returns it (toolsearch.c); codemode's: called from scripts */
             (void)pic_tool_defer(&t->def, strcmp(x, "deferred") == 0 ? PIC_DEFER_SEARCH : PIC_DEFER_CODEMODE);
         }
@@ -2506,6 +2540,8 @@ static int mcp_cmd_list(int argc, char **argv) {
     return rc;
 }
 
+static const char *mcp_user_tool_server(const mcp_row *rows, size_t n, const char *name);
+
 static int mcp_cmd_get(int argc, char **argv) {
     sqlite3 *db = mcp_jdb();
     sqlite3_stmt *q = NULL;
@@ -2566,6 +2602,27 @@ static int mcp_cmd_get(int argc, char **argv) {
     if (r->warning) {
         printf("  warning: %s\n", r->warning);
     }
+    if (r->source) { /* a project's tool named as one of the user's is left out (pic_mcp_register) */
+        mcp_row *all = NULL;
+        size_t nall = 0;
+        if (mcp_rows_load(mcp_cli_ws, NULL, &all, &nall) == 0 && db && r->tools &&
+            sqlite3_prepare_v2(db, "SELECT json_extract(value, '$.name') FROM json_each(?1)"
+                                   " WHERE json_type(value, '$.name') = 'text'",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, r->tools, -1, SQLITE_STATIC);
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                char name[128];
+                const char *mine;
+                mcp_tool_name(r->name, (const char *)sqlite3_column_text(q, 0), 0, name, sizeof name);
+                if ((mine = mcp_user_tool_server(all, nall, name))) {
+                    printf("  warning: %s: %s is one of your tools (%s); pic leaves this one out\n", r->source, name, mine);
+                }
+            }
+        }
+        sqlite3_finalize(q);
+        q = NULL;
+        mcp_rows_free(all, nall);
+    }
     if (db && r->tools && sqlite3_prepare_v2(db,
                                              "SELECT json_extract(value, '$.name'),"
                                              " coalesce(json_extract(value, '$.annotations.readOnlyHint') = 1, 0)"
@@ -2586,6 +2643,30 @@ static int mcp_cmd_get(int argc, char **argv) {
     sqlite3_finalize(q);
     mcp_rows_free(rows, n);
     return 0;
+}
+
+/* The user's server (in ROWS) that has a tool named NAME as the model sees it, or NULL. */
+static const char *mcp_user_tool_server(const mcp_row *rows, size_t n, const char *name) {
+    sqlite3 *db = mcp_jdb();
+    const char *found = NULL;
+    for (size_t i = 0; db && i < n && !found; i++) {
+        sqlite3_stmt *q = NULL;
+        if (rows[i].source || !rows[i].tools ||
+            sqlite3_prepare_v2(db, "SELECT json_extract(value, '$.name') FROM json_each(?1)"
+                                   " WHERE json_type(value, '$.name') = 'text'",
+                               -1, &q, NULL) != SQLITE_OK) {
+            sqlite3_finalize(q);
+            continue;
+        }
+        sqlite3_bind_text(q, 1, rows[i].tools, -1, SQLITE_STATIC);
+        while (!found && sqlite3_step(q) == SQLITE_ROW) {
+            char theirs[128];
+            mcp_tool_name(rows[i].name, (const char *)sqlite3_column_text(q, 0), 0, theirs, sizeof theirs);
+            found = strcmp(theirs, name) == 0 ? rows[i].name : NULL;
+        }
+        sqlite3_finalize(q);
+    }
+    return found;
 }
 
 /* The project file NAME comes from in the workspace, into OUT; 0 when it is not a project's. */

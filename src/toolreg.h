@@ -55,6 +55,9 @@ int pic_tool_register(const pic_tool_def *def);
  * the requests after, or a codemode script (codemode), the only caller that may run it: tool_search
  * never finds it and the model's own call to it is "not found". Codemode scripts call both kinds. */
 typedef enum { PIC_DEFER_SEARCH, PIC_DEFER_CODEMODE } pic_defer_reach;
+/* pic_tool_register for a tool that must not take another's place: -1 when a tool of DEF's name
+ * is registered already (DEF itself aside), and nothing changes. */
+int pic_tool_register_new(const pic_tool_def *def);
 /* Marks the registered tool DEF as deferred: it is runnable and chosen by the tool flags as any
  * tool, but its schema is left out of the tools a session declares until a tool_search call
  * returns it (src/toolsearch.c), and codemode's description does not list it. 0, or -1 when DEF

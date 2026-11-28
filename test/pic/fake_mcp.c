@@ -27,6 +27,7 @@
  *   bin://blob          5 bytes of application/octet-stream
  *   ui://app            an MCP App (text/html;profile=mcp-app)
  *   anything else       error -32002 "Resource not found"
+ * With FAKE_MCP_PREFIX set, every tool's name starts with it (and a call names it so).
  * With FAKE_MCP_RESOURCES=many its resources/list never ends: 400 resources a page, always with
  * a next cursor. */
 #include <arpa/inet.h>
@@ -43,6 +44,7 @@
 
 static time_t deadline;
 static int modern, use_sse, stdio_mode, resources, endless;
+static const char *tool_prefix = "";
 static const char *log_dir;
 
 static void die(const char *what) {
@@ -135,6 +137,28 @@ static const char page2[] =
     "{\"name\":\"big\",\"description\":\"A long answer.\",\"inputSchema\":{\"type\":\"object\"},"
     "\"annotations\":{\"readOnlyHint\":true}}";
 
+/* TOOLS (a tools/list page) with tool_prefix before each name, malloc'd. */
+static char *prefixed(const char *tools) {
+    size_t np = strlen(tool_prefix), n = strlen(tools);
+    char *out = malloc(n + 16 * np + 1), *o = out;
+    if (!out) {
+        die("malloc");
+    }
+    for (const char *p = tools; *p;) {
+        if (strncmp(p, "{\"name\":\"", 9) == 0) {
+            memcpy(o, p, 9);
+            o += 9;
+            p += 9;
+            memcpy(o, tool_prefix, np);
+            o += np;
+        } else {
+            *o++ = *p++;
+        }
+    }
+    *o = '\0';
+    return out;
+}
+
 /* A JSON string's body for TEXT (quotes and backslashes escaped), malloc'd. */
 static char *quoted(const char *text) {
     size_t n = strlen(text);
@@ -213,8 +237,10 @@ static char *answer(const char *body, const char *version_header, const char *se
     } else if (strcmp(method, "tools/list") == 0) {
         char cursor[64] = "";
         int second = field(body, "cursor", cursor, sizeof cursor) == 0 && strcmp(cursor, "p2") == 0;
-        (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s]%s}}", id, rt,
-                       second ? page2 : page1, second ? "" : ",\"nextCursor\":\"p2\"");
+        char *page = prefixed(second ? page2 : page1);
+        (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s]%s}}", id, rt, page,
+                       second ? "" : ",\"nextCursor\":\"p2\"");
+        free(page);
     } else if (endless && strcmp(method, "resources/list") == 0) {
         char cursor[64] = "";
         int page = field(body, "cursor", cursor, sizeof cursor) == 0 && cursor[0] == 'r' ? atoi(cursor + 1) : 0;
@@ -263,6 +289,9 @@ static char *answer(const char *body, const char *version_header, const char *se
     } else if (strcmp(method, "tools/call") == 0) {
         char *q;
         (void)field(body, "name", name, sizeof name);
+        if (*tool_prefix && strncmp(name, tool_prefix, strlen(tool_prefix)) == 0) {
+            memmove(name, name + strlen(tool_prefix), strlen(name) - strlen(tool_prefix) + 1);
+        }
         (void)field(body, "arguments", args, sizeof args);
         if (strcmp(name, "echo") == 0) {
             q = quoted(args);
@@ -449,6 +478,7 @@ int main(int argc, char **argv) {
     int lfd, one = 1;
     FILE *pf;
     resources = getenv("FAKE_MCP_RESOURCES") != NULL;
+    tool_prefix = getenv("FAKE_MCP_PREFIX") ? getenv("FAKE_MCP_PREFIX") : "";
     endless = resources && strcmp(getenv("FAKE_MCP_RESOURCES"), "many") == 0;
     if (argc >= 5 && strcmp(argv[1], "--stdio") == 0) {
         stdio_mode = 1;

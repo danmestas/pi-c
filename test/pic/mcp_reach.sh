@@ -279,6 +279,33 @@ pic mcp list 2>&1 | grep -q '/\.pic/mcp\.json is not valid JSON' || fail "list: 
 rm -f "$T/ws/.pic/mcp.json"
 pic trust no > /dev/null
 rm "$T/ws/.mcp.json"
+# tool names that meet across servers: yours keeps the plain name, a project's is left out
+serve ab
+pic mcp add a__b --url "$url" > /dev/null 2>&1 || fail "add a__b"
+export FAKE_MCP_PREFIX=b__
+serve pa
+unset FAKE_MCP_PREFIX
+printf '{"mcpServers":{"a":{"url":"%s"},"ghost":{"enabled":false},"a__b":{"exposure":"direct"},"a-_b":{"enabled":true}}}\n' "$url" > "$T/ws/.mcp.json"
+printf '{"mcpServers":{"a_-b":{"enabled":true}}}\n' > "$T/ws/.pic/mcp.json"
+pic trust yes > /dev/null
+pic mcp list > "$T/l" 2>&1 || :
+grep -q '^a  *http  .*project  *7 tools' "$T/l" || fail "the project's server a was not listed: $(cat "$T/l")"
+grep -q 'warning: .*/\.mcp\.json names ghost, which is no server' "$T/l" || fail "no warning for ghost: $(cat "$T/l")"
+go 'mcp__a__b__echo {"text":"whose"}'
+grep -l '"method":"tools/call"' "$T/ab"/*.req > /dev/null 2>&1 || fail "your a__b's echo did not run"
+grep -l '"method":"tools/call"' "$T/pa"/*.req > /dev/null 2>&1 && fail "the project's a ran as mcp__a__b__echo"
+pic mcp get a | grep -q 'warning: .*mcp__a__b__echo is one of your tools (a__b); pic leaves this one out' ||
+    fail "get a: no collision warning: $(pic mcp get a)"
+pic mcp get a__b | grep -q 'warning: .*a_-b.* dropped' || fail "get a__b: a third narrowing entry: $(pic mcp get a__b)"
+pic trust no > /dev/null
+rm "$T/ws/.mcp.json" "$T/ws/.pic/mcp.json"
+# two servers of yours whose tool names meet: the later one's gets the hash, and both are offered
+pic mcp add a --url "http://127.0.0.1:$(cat "$T/pa.port")/mcp" > /dev/null 2>&1 || fail "add a"
+go 'mcp__a__b__echo {}'
+[ "$(declared | tr ' ' '\n' | grep -c '^mcp__a__b__echo')" = 2 ] || fail "a name shared across servers: $(declared)"
+declared | tr ' ' '\n' | grep -q '^mcp__a__b__echo_[0-9a-f]\{8\}$' || fail "no hash on the shared name: $(declared)"
+pic mcp remove a > /dev/null
+pic mcp remove a__b > /dev/null
 printf 'PASS: toolExposure sets single tools'"'"' exposure from the shell, RPC and a project\n'
 
 # ---- the codemode exposure ---------------------------------------------------------------------

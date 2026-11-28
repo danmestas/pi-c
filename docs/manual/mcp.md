@@ -57,8 +57,9 @@ as a header; the message says so.
 
 Each server's tools are offered as `mcp__SERVER__TOOL`, as Pi and Claude Code name them, so hooks
 written for Claude Code and `--tools 'mcp__docs__*'` match them. Characters other than letters,
-digits and `_` become `_`, and a name that would be longer than 64 characters, or that two of a
-server's tools would share, ends in a short hash. They are on by default and the tool flags and
+digits and `_` become `_`, and a name that would be longer than 64 characters, or that two tools
+would share (of one server, or of two of yours), ends in a short hash; a project's tool never takes
+a name one of your tools has, and is left out instead. They are on by default and the tool flags and
 `defaultTools` choose among them as among any tools. pic uses the tool list the server gave when it
 was added or last listed, so starting a request connects to nothing; a call connects to its server.
 `--no-mcp` leaves every server out of one run: no MCP tools and no resources.
@@ -158,16 +159,18 @@ In a [trusted](prompts-and-skills.md#trust) workspace pic also reads the project
 `.mcp.json` (Claude Code's file) and `.pic/mcp.json`, in the `mcpServers` shape; a server in
 `.pic/mcp.json` wins over one of the same name in `.mcp.json`. A project cannot define a server
 under the name of one of yours (names alike once `-` is `_` count as one): that entry is ignored,
-and `pic mcp get` names the file and the server. An entry with no `command`, `url` or `type`
-changes only your server of its name: `"enabled": false` turns it off in this project (it cannot
-turn on one you turned off), and `exposure` and `toolExposure` narrow how its tools are offered
-([exposure](#exposure)); when both files have such an entry, each narrows. `readOnlyTools` covers
-your own servers only, never a project's. A file that is not valid JSON, or a `toolExposure` that
-is not an object (which leaves that server's tools out), gets a warning from `pic mcp list` and
-`pic mcp get`, which also says when a project narrowed a tool and in which file. pic
-never writes these files, and its own commands cannot remove or turn off a project's server: change
-the file. Their headers and environment are the file's, so keep secrets out of them with `${NAME}`
-references, read when the server is called. In a workspace that is not trusted they are ignored.
+and `pic mcp get` names the file and the server. An entry with no `command`, `url` or `type` changes
+only your server of its name: `"enabled": false` turns it off in this project (it cannot turn on one
+you turned off), and `exposure` and `toolExposure` narrow how its tools are offered
+([exposure](#exposure)); when both files have such an entry, each narrows. An entry of that kind
+naming no server of yours changes nothing, and a third one for the same server is dropped; both get
+a warning. `readOnlyTools` covers your own servers only, never a project's. A file that is not valid
+JSON, or a `toolExposure` that is not an object (which leaves that server's tools out), gets a
+warning from `pic mcp list` and `pic mcp get`, which also says when a project narrowed a tool and in
+which file. pic never writes these files, and its own commands cannot remove or turn off a project's
+server: change the file. Their headers and environment are the file's, so keep secrets out of them
+with `${NAME}` references, read when the server is called. In a workspace that is not trusted they
+are ignored.
 
 A project's server is listed, and its tools saved for that workspace, by `pic mcp list` or `r` in
 `/mcp`; until then, and again after its entry changes, its tools are not offered.
