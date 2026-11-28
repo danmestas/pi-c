@@ -54,6 +54,7 @@ static const struct {
     {"cacheRetention", PIC_APPLY_NEXT_REQUEST},
     {"autoUpdate", PIC_APPLY_NEXT_USE},
     {"autoUpdate.source", PIC_APPLY_NEXT_USE},
+    {"webSearch", PIC_APPLY_NEXT_REQUEST},
     {"offline", PIC_APPLY_NOW},
     {"permissionMode", PIC_APPLY_NEW_CONVERSATION},
     {"readOnlyTools", PIC_APPLY_NEXT_REQUEST},

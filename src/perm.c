@@ -455,17 +455,12 @@ static long long perm_expires(void) {
     return 0;
 }
 
-/* Whether TOOL counts as read-only: its registration says so (pic's own tools), or, for an MCP
- * tool, the person's readOnlyTools names it (a name, or a prefix before *, never * alone), read
- * at each call; never a server's word alone. */
-static int perm_read_only(const pic_tool_def *def, const char *tool) {
-    char *list = NULL;
+/* Whether the MCP tool TOOL is named in LIST, the person's readOnlyTools (a name, or a whole
+ * server's prefix before *, never * alone); "mcp__SERVER__" only by its server's entry. */
+static int perm_listed(const char *list, const char *tool) {
     const char *p;
     int yes = 0;
-    if (def && def->read_only) {
-        return 1;
-    }
-    if (strncmp(tool, "mcp__", 5) != 0 || !pic_userdb(NULL, 0) || !(list = pic_setting("readOnlyTools"))) {
+    if (strncmp(tool, "mcp__", 5) != 0) {
         return 0;
     }
     p = list;
@@ -484,9 +479,38 @@ static int perm_read_only(const pic_tool_def *def, const char *tool) {
             yes = n >= 3 && strncmp(p + n - 3, "__", 2) == 0 && n - 1 > 7 && strncmp(tool, p, n - 1) == 0 &&
                   !strstr(tool + n - 1, "__");
         } else if (n && p[n - 1] != '*') {
-            yes = strlen(tool) == n && strncmp(tool, p, n) == 0;
+            size_t len = strlen(tool);
+            yes = len == n && strncmp(tool, p, n) == 0 && strcmp(tool + len - 2, "__") != 0;
         }
         p = end ? end + 1 : NULL;
+    }
+    return yes;
+}
+
+/* Whether TOOL counts as read-only: its registration says so (pic's own tools), or the person's
+ * readOnlyTools names it, or names every server a call standing for servers reaches (the resource
+ * tools, pic_tool_stands_for), read at each call; never a server's word alone. */
+static int perm_read_only(const pic_tool_def *def, const char *tool, const char *input) {
+    char *list = NULL, *names;
+    int yes = 0;
+    if (def && def->read_only) {
+        return 1;
+    }
+    if (!pic_userdb(NULL, 0) || !(list = pic_setting("readOnlyTools"))) {
+        return 0;
+    }
+    if ((names = pic_tool_stands_for(def, input))) {
+        yes = *names != '\0';
+        for (char *line = names, *next; yes && line && *line; line = next) {
+            next = strchr(line, '\n');
+            if (next) {
+                *next++ = '\0';
+            }
+            yes = *line && perm_listed(list, line);
+        }
+        free(names);
+    } else {
+        yes = perm_listed(list, tool);
     }
     free(list);
     return yes;
@@ -520,7 +544,7 @@ int pic_perm_gate(pic_store *s, const pic_perm_call *c, char **reason) {
         if (!def || !pic_toolset_on(c->tool)) {
             return 0; /* it answers "Tool X not found" */
         }
-        read_only = perm_read_only(def, c->tool);
+        read_only = perm_read_only(def, c->tool, c->input);
         if ((rc = perm_refused(s, c, read_only, reason)) != 0) {
             return rc;
         }
@@ -568,7 +592,7 @@ int pic_perm_gate(pic_store *s, const pic_perm_call *c, char **reason) {
     }
     pic_fault("perm_ask");
     if (found) { /* a replay: the tool's kind was not read above */
-        read_only = perm_read_only(def, c->tool);
+        read_only = perm_read_only(def, c->tool, c->input);
     }
     if (strcmp(state, "answered") == 0 && value && strncmp(value, "\"Allow", 6) == 0 &&
         (rc = perm_refused(s, c, read_only, reason)) != 0) { /* the mode became read-only meanwhile */

@@ -33,6 +33,7 @@ struct pic_mcp_conn {
     int cached; /* the era is T's, not learnt on this connection */
     char session[256];
     char *instructions;
+    char *capabilities; /* the server's, when this connection asked for them; NULL otherwise */
     long long next_id;
 };
 
@@ -147,28 +148,35 @@ static int mw_http_body(void *ctx, const char *bytes, size_t n) {
     return 0;
 }
 
-/* A header value safe to send: printable ASCII without leading or trailing spaces as it is,
- * otherwise the current revision's =?base64?...?= form. */
-static void mw_header_value(const char *v, char *out, size_t cap) {
-    size_t n = strlen(v);
+/* The header "PREFIXvalue" for V (malloc'd, whole however long): printable ASCII without leading
+ * or trailing spaces as it is, otherwise the current revision's =?base64?...?= form; NULL out of
+ * memory. */
+static char *mw_header(const char *prefix, const char *v) {
+    size_t n = strlen(v), pn = strlen(prefix), cap = pn + 4 * ((n + 2) / 3) + n + 16;
     int plain = n > 0 && v[0] != ' ' && v[n - 1] != ' ';
+    char *out = malloc(cap);
     for (size_t i = 0; plain && i < n; i++) {
         plain = (unsigned char)v[i] >= 0x20 && (unsigned char)v[i] < 0x7f;
     }
-    if (plain || 4 * ((n + 2) / 3) + 12 > cap) {
-        (void)snprintf(out, cap, "%s", plain ? v : "");
-        return;
+    if (!out) {
+        return NULL;
     }
-    memcpy(out, "=?base64?", 9);
-    n = pic_base64_encode((const unsigned char *)v, n, out + 9);
-    (void)snprintf(out + 9 + n, cap - 9 - n, "?=");
+    if (plain) {
+        (void)snprintf(out, cap, "%s%s", prefix, v);
+        return out;
+    }
+    memcpy(out, prefix, pn);
+    memcpy(out + pn, "=?base64?", 9);
+    n = pic_base64_encode((const unsigned char *)v, n, out + pn + 9);
+    (void)snprintf(out + pn + 9 + n, cap - pn - 9 - n, "?=");
+    return out;
 }
 
 static int mw_http_exchange(pic_mcp_conn *c, const char *method, const char *name, const char *body, long long id,
                          int notify, mcp_reply *rep, char *err, size_t errcap) {
     const pic_mcp_target *t = c->t;
     const char **h = calloc(t->nheaders + 8, sizeof *h);
-    char version[64], mmethod[160], mname[400], sess[300], nbuf[360];
+    char version[64], mmethod[160], *mname = NULL, sess[300];
     size_t nh = 0;
     pic_http_resp r;
     mw_http_ctx ctx;
@@ -188,8 +196,11 @@ static int mw_http_exchange(pic_mcp_conn *c, const char *method, const char *nam
         (void)snprintf(mmethod, sizeof mmethod, "Mcp-Method: %s", method);
         h[nh++] = mmethod;
         if (name) {
-            mw_header_value(name, nbuf, sizeof nbuf);
-            (void)snprintf(mname, sizeof mname, "Mcp-Name: %s", nbuf);
+            if (!(mname = mw_header("Mcp-Name: ", name))) {
+                free(h);
+                (void)snprintf(err, errcap, "out of memory");
+                return -1;
+            }
             h[nh++] = mname;
         }
     } else if (c->session[0]) {
@@ -209,6 +220,7 @@ static int mw_http_exchange(pic_mcp_conn *c, const char *method, const char *nam
     rc = pic_http_post(c->net, t->url, h, nh, body, strlen(body), &r, t->timeout,
                        t->timeout > 60 ? t->timeout * 10 : 600, err, errcap);
     free(h);
+    free(mname);
     if (ctx.sse_on) {
         pic_sse_free(&ctx.sse);
     }
@@ -422,6 +434,8 @@ static int mw_handshake(pic_mcp_conn *c, char *err, size_t errcap) {
     free(era);
     free(c->instructions);
     c->instructions = mw_text(c->db, "SELECT json_extract(?1, '$.result.instructions')", rep.msg, NULL);
+    free(c->capabilities);
+    c->capabilities = mw_text(c->db, "SELECT coalesce(json(json_extract(?1, '$.result.capabilities')), '{}')", rep.msg, NULL);
     if (rep.session[0]) {
         for (const char *s = rep.session; *s; s++) {
             if ((unsigned char)*s < 0x21 || (unsigned char)*s > 0x7e) {
@@ -457,6 +471,9 @@ static int mw_discover(pic_mcp_conn *c, char *err, size_t errcap) {
     if (rep.msg && mw_error_code(c, &rep) == 0) {
         free(c->instructions);
         c->instructions = mw_text(c->db, "SELECT json_extract(?1, '$.result.instructions')", rep.msg, NULL);
+        free(c->capabilities);
+        c->capabilities =
+            mw_text(c->db, "SELECT coalesce(json(json_extract(?1, '$.result.capabilities')), '{}')", rep.msg, NULL);
         mw_reply_free(&rep);
         return 0;
     }
@@ -609,6 +626,7 @@ char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap) {
 
 const char *pic_mcp_era(const pic_mcp_conn *c) { return c->era; }
 const char *pic_mcp_instructions(const pic_mcp_conn *c) { return c->instructions; }
+const char *pic_mcp_capabilities(const pic_mcp_conn *c) { return c->capabilities; }
 
 void pic_mcp_close(pic_mcp_conn *c) {
     if (!c) {
@@ -638,5 +656,6 @@ void pic_mcp_close(pic_mcp_conn *c) {
     pic_net_free(c->net);
     sqlite3_close(c->db);
     free(c->instructions);
+    free(c->capabilities);
     free(c);
 }

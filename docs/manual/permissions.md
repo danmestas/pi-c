@@ -12,13 +12,19 @@ conversation: it survives a restart, and every terminal and phone sees the same 
 | `read-only` | nothing | every call that can change something | `plan` |
 
 Reading, searching and listing (`read`, `grep`, `find`, `ls` and `tool_search`) never ask. `web_fetch` and `web_search` count as changes, since their requests leave the
-machine: `ask-all` asks before them and `read-only` refuses them. An MCP
+machine: `ask-all` asks before them and `read-only` refuses them. A provider's own search cannot be
+asked about, so in those two modes `web_search` is Brave's, which can, and needs a Brave key: without one there
+is no search in `ask-all` or `read-only` ([web search](tools.md#web-search)). An MCP
 tool counts as changing things, even when its server says it only reads, unless you name it in the
 setting `readOnlyTools`: a comma list of MCP tool names, or whole servers as `mcp__SERVER__*`,
 such as `pic settings readOnlyTools 'mcp__docs__*'`. A tool named there is treated as read-only in
 every mode from its next call. It names MCP tools only: pic's own tools keep their kind, and any
 other `*` (`*` alone, `mcp__do*`, `mcp____*`) names nothing. The wildcard stops at the first `__`,
-so a server whose name contains `__` is listed by its own full `mcp__NAME__*`.
+so a server whose name contains `__` is listed by its own full `mcp__NAME__*`. The resource tools
+(`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`) count as changes too:
+one is read-only only when `readOnlyTools` names, as `mcp__SERVER__*`, the server it reads, or for
+a listing of every server, each server with resources. It covers your own servers only: a
+[project's server](mcp.md#a-projects-servers) counts as changing things whatever its name.
 
 ## Choosing a mode
 

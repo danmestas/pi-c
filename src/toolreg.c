@@ -30,7 +30,44 @@ static const pic_tool_def *tr_tools[TR_MAX] = {&tr_read, &tr_bash, &tr_edit, &tr
 static size_t tr_n = 4;
 static unsigned long tr_gen = 1; /* bumped by every change to the registry or the selection */
 static const pic_tool_def *tr_deferred[TR_MAX]; /* the registered tools marked deferred */
+static pic_defer_reach tr_reach[TR_MAX];         /* what each of them waits for */
 static size_t tr_ndeferred;
+static const pic_tool_def *tr_standers[TR_MAX]; /* tools that stand for MCP servers, and how */
+static char *(*tr_stand_fn[TR_MAX])(const pic_tool_def *def, const char *input);
+static size_t tr_nstanders;
+
+static void tr_unstand(const pic_tool_def *d) {
+    for (size_t i = 0; i < tr_nstanders; i++) {
+        if (tr_standers[i] == d) {
+            memmove(tr_standers + i, tr_standers + i + 1, (tr_nstanders - i - 1) * sizeof tr_standers[0]);
+            memmove(tr_stand_fn + i, tr_stand_fn + i + 1, (tr_nstanders - i - 1) * sizeof tr_stand_fn[0]);
+            tr_nstanders--;
+            return;
+        }
+    }
+}
+
+int pic_tool_stand_for(const pic_tool_def *def, char *(*fn)(const pic_tool_def *def, const char *input)) {
+    size_t i;
+    for (i = 0; i < tr_n && tr_tools[i] != def; i++) {
+    }
+    if (i == tr_n || !fn || tr_nstanders == TR_MAX) {
+        return -1;
+    }
+    tr_unstand(def);
+    tr_standers[tr_nstanders] = def;
+    tr_stand_fn[tr_nstanders++] = fn;
+    return 0;
+}
+
+char *pic_tool_stands_for(const pic_tool_def *def, const char *input) {
+    for (size_t i = 0; def && i < tr_nstanders; i++) {
+        if (tr_standers[i] == def) {
+            return tr_stand_fn[i](def, input ? input : "{}");
+        }
+    }
+    return NULL;
+}
 
 static int tr_is_deferred(const pic_tool_def *d) {
     for (size_t i = 0; i < tr_ndeferred; i++) {
@@ -45,6 +82,7 @@ static void tr_undefer(const pic_tool_def *d) {
     for (size_t i = 0; i < tr_ndeferred; i++) {
         if (tr_deferred[i] == d) {
             memmove(tr_deferred + i, tr_deferred + i + 1, (tr_ndeferred - i - 1) * sizeof tr_deferred[0]);
+            memmove(tr_reach + i, tr_reach + i + 1, (tr_ndeferred - i - 1) * sizeof tr_reach[0]);
             tr_ndeferred--;
             return;
         }
@@ -58,6 +96,7 @@ int pic_tool_register(const pic_tool_def *def) {
     for (size_t i = 0; i < tr_n; i++) {
         if (strcmp(tr_tools[i]->name, def->name) == 0) {
             tr_undefer(tr_tools[i]);
+            tr_unstand(tr_tools[i]);
             tr_tools[i] = def;
             tr_gen++;
             return 0;
@@ -71,10 +110,20 @@ int pic_tool_register(const pic_tool_def *def) {
     return 0;
 }
 
+int pic_tool_register_new(const pic_tool_def *def) {
+    for (size_t i = 0; def && def->name && i < tr_n; i++) {
+        if (tr_tools[i] != def && strcmp(tr_tools[i]->name, def->name) == 0) {
+            return -1;
+        }
+    }
+    return pic_tool_register(def);
+}
+
 int pic_tool_unregister(const char *name) {
     for (size_t i = 0; name && i < tr_n; i++) {
         if (strcmp(tr_tools[i]->name, name) == 0) {
             tr_undefer(tr_tools[i]);
+            tr_unstand(tr_tools[i]);
             memmove(tr_tools + i, tr_tools + i + 1, (tr_n - i - 1) * sizeof tr_tools[0]);
             tr_n--;
             tr_gen++;
@@ -84,21 +133,39 @@ int pic_tool_unregister(const char *name) {
     return -1;
 }
 
-int pic_tool_defer(const pic_tool_def *def) {
+int pic_tool_defer(const pic_tool_def *def, pic_defer_reach reach) {
     size_t i;
     for (i = 0; i < tr_n && tr_tools[i] != def; i++) {
     }
     if (i == tr_n || tr_ndeferred == TR_MAX) {
         return -1;
     }
-    if (!tr_is_deferred(def)) {
-        tr_deferred[tr_ndeferred++] = def;
-        tr_gen++;
+    tr_undefer(def);
+    tr_reach[tr_ndeferred] = reach;
+    tr_deferred[tr_ndeferred++] = def;
+    tr_gen++;
+    return 0;
+}
+
+int pic_tool_deferred(const pic_tool_def *def) { return tr_is_deferred(def); }
+
+int pic_tool_codemode_only(const pic_tool_def *def) {
+    for (size_t i = 0; i < tr_ndeferred; i++) {
+        if (tr_deferred[i] == def) {
+            return tr_reach[i] == PIC_DEFER_CODEMODE;
+        }
     }
     return 0;
 }
 
-int pic_tool_has_deferred(void) { return tr_ndeferred > 0; }
+int pic_tool_has_deferred(pic_defer_reach reach) {
+    for (size_t i = 0; i < tr_ndeferred; i++) {
+        if (tr_reach[i] == reach) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static int tr_index(const char *name) {
     for (size_t i = 0; name && i < tr_n; i++) {
@@ -381,6 +448,17 @@ int pic_toolset_configure(const char *tools, const char *exclude, int no_tools, 
     return 0;
 }
 
+static char tr_model[160];
+
+void pic_toolset_model(const char *model) {
+    if (strcmp(tr_model, model ? model : "") != 0) {
+        (void)snprintf(tr_model, sizeof tr_model, "%s", model ? model : "");
+        tr_gen++;
+    }
+}
+
+const char *pic_toolset_current_model(void) { return tr_model; }
+
 int pic_toolset_on(const char *name) {
     tr_select();
     for (size_t i = 0; i < tr_nactive; i++) {
@@ -395,7 +473,7 @@ size_t pic_toolset_deferred(const pic_tool_def **out, size_t cap) {
     size_t n = 0;
     tr_select();
     for (size_t i = 0; i < tr_nactive && n < cap; i++) {
-        if (tr_is_deferred(tr_active[i])) {
+        if (tr_is_deferred(tr_active[i]) && !pic_tool_codemode_only(tr_active[i])) {
             out[n++] = tr_active[i];
         }
     }
@@ -449,7 +527,7 @@ char *pic_toolset_run(const char *workspace, const char *tool, const pic_tool_ar
                       int *is_error) {
     const pic_tool_def *d;
     *is_error = 0;
-    if (!pic_toolset_on(tool) || !(d = pic_tool_named(tool))) {
+    if (!pic_toolset_on(tool) || !(d = pic_tool_named(tool)) || (pic_tool_codemode_only(d) && !hooks->nested)) {
         const char *fmt = "Tool %s not found";
         int n;
         char *out;
