@@ -1310,6 +1310,40 @@ static int host_key_command(const char *command, char *out, size_t cap, char *er
         (void)dup2(ep[1], 2);
         close(op[0]);
         close(ep[0]);
+        { /* started at login (launchd, systemd), PATH is the system's bare one: a secret manager
+           * installed in the usual places is still found, after anything PATH already names */
+            const char *path = getenv("PATH"), *home = getenv("HOME");
+            const char *more[] = {"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", NULL};
+            char np[4096], hb[1100];
+            size_t n = (size_t)snprintf(np, sizeof np, "%s", path && *path ? path : "");
+            if (home && *home) {
+                (void)snprintf(hb, sizeof hb, "%s/.local/bin", home);
+            } else {
+                hb[0] = '\0';
+            }
+            for (int i = 0; i < 5 && n < sizeof np; i++) {
+                const char *d = i == 4 ? hb : more[i];
+                if (!d || !*d) {
+                    continue;
+                }
+                size_t dl = strlen(d);
+                const char *f = np;
+                int have = 0;
+                while ((f = strstr(f, d)) != NULL) {
+                    if ((f == np || f[-1] == ':') && (f[dl] == ':' || f[dl] == '\0')) {
+                        have = 1;
+                        break;
+                    }
+                    f += dl;
+                }
+                if (!have) {
+                    n += (size_t)snprintf(np + n, sizeof np - n, "%s%s", n ? ":" : "", d);
+                }
+            }
+            if (n < sizeof np) {
+                (void)setenv("PATH", np, 1);
+            }
+        }
         execl("/bin/sh", "sh", "-c", command, (char *)NULL);
         _exit(127);
     }

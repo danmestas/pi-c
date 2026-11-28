@@ -107,14 +107,17 @@ if command -v plutil > /dev/null 2>&1; then plutil -lint "$PL" > /dev/null || fa
 U=$(id -u)
 grep -qxF "launchctl bootstrap gui/$U $PL" "$T/calls" || fail "launchd: calls: $(cat "$T/calls")"
 grep -qF 'whenever you log in' "$T/ld1.out" || fail "launchd: says: $(cat "$T/ld1.out")"
-SHELLONLY='OPENROUTER_API_KEY (openrouter) is set in this shell only: pic remote started at login will not see it. pic auth import OPENROUTER_API_KEY stores it for pic remote.'
+SHELLONLY='OPENROUTER_API_KEY (openrouter) is set in this shell only: pic remote started at login will not see it. Store the command that'
 grep -qxF "$SHELLONLY" "$T/ld1.out" || fail "launchd: the shell-only key: $(cat "$T/ld1.out")"
+grep -qF "pic auth login openrouter --command '...'" "$T/ld1.out" || fail "launchd: no command-key advice: $(cat "$T/ld1.out")"
+grep -qF 'auth import' "$T/ld1.out" && fail "launchd: it suggests copying the variable: $(cat "$T/ld1.out")"
 run st1 remote status
 grep -qF 'starts at login (launchd)' "$T/st1.out" || fail "launchd: status: $(cat "$T/st1.out")"
 grep -qxF "$SHELLONLY" "$T/st1.out" || fail "launchd: status: the shell-only key: $(cat "$T/st1.out")"
-"$PIC" auth import OPENROUTER_API_KEY > /dev/null 2> "$T/import.err" < /dev/null || fail "import: $(cat "$T/import.err")"
+"$PIC" auth login openrouter --command 'printf sk-or-from-a-command' > /dev/null 2> "$T/import.err" < /dev/null ||
+    fail "command key: $(cat "$T/import.err")"
 run st1b remote status
-grep -qF 'OPENROUTER_API_KEY' "$T/st1b.out" && fail "launchd: status after import: $(cat "$T/st1b.out")"
+grep -qF 'OPENROUTER_API_KEY' "$T/st1b.out" && fail "launchd: status after a command key: $(cat "$T/st1b.out")"
 run st1j remote status --json
 grep -qF '"loginAgent":"launchd"' "$T/st1j.out" || fail "launchd: status --json: $(cat "$T/st1j.out")"
 run ld2 remote install

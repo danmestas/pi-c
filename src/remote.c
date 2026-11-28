@@ -2917,6 +2917,35 @@ static int rmt_home_or_above(const char *dir) {
     return strncmp(home, dir, n) == 0 && (home[n] == '\0' || home[n] == '/');
 }
 
+/* Whether DIR, as a default root, is better left out: under /Volumes (a mount that may hang),
+ * or one of the home folder's private folders, where reading raises the system's privacy prompts
+ * and the names are not projects (Desktop, Documents, Downloads, Library, Movies, Music, Pictures,
+ * iCloud). The setting remote.folders can still name any of them. */
+static int rmt_private_root(const char *dir) {
+    static const char *const mine[] = {"Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", NULL};
+    const char *home = getenv("HOME");
+    char rh[PATH_MAX];
+    size_t hn;
+    if (strncmp(dir, "/Volumes", 8) == 0 && (dir[8] == '\0' || dir[8] == '/')) {
+        return 1;
+    }
+    if (!home || !*home) {
+        return 0;
+    }
+    home = realpath(home, rh) ? rh : home;
+    hn = strlen(home);
+    if (strncmp(dir, home, hn) != 0 || dir[hn] != '/') {
+        return 0;
+    }
+    for (int i = 0; mine[i]; i++) {
+        size_t mn = strlen(mine[i]);
+        if (strncmp(dir + hn + 1, mine[i], mn) == 0 && (dir[hn + 1 + mn] == '\0' || dir[hn + 1 + mn] == '/')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* A folder a phone may start a conversation in. */
 typedef struct {
     char *id, *name, *root;
@@ -2931,6 +2960,7 @@ static int rmt_folder_cmp(const void *a, const void *b) {
 #define RMT_FOLDER_ROOTS 32
 #define RMT_FOLDERS_MS 10000
 #define RMT_FOLDERS_MOST 500
+#define RMT_FOLDERS_READ 2000 /* entries read per root each scan: a huge folder costs a bounded time */
 
 /* ROOT (a real path) as a root, unless it is under a temporary directory or already one. */
 static void rmt_root_add(char roots[][PATH_MAX], int *n, const char *root) {
@@ -3007,7 +3037,7 @@ static char *rmt_folders_scan(void) {
                 continue;
             }
             *(slash == real ? slash + 1 : slash) = '\0'; /* its parent */
-            if (!rmt_home_or_above(real)) {
+            if (!rmt_home_or_above(real) && !rmt_private_root(real)) {
                 rmt_root_add(roots, &nroots, real);
             }
         }
@@ -3016,8 +3046,9 @@ static char *rmt_folders_scan(void) {
     for (int r = 0; r < nroots; r++) {
         DIR *d = opendir(roots[r]);
         struct dirent *de;
-        size_t rn = strlen(roots[r]);
-        while (d && (de = readdir(d)) != NULL) {
+        size_t rn = strcmp(roots[r], "/") == 0 ? 0 : strlen(roots[r]); /* "/" names its subfolders as "/x" */
+        int read = 0;
+        while (d && read++ < RMT_FOLDERS_READ && (de = readdir(d)) != NULL) {
             char path[PATH_MAX];
             struct stat sb;
             int seen = 0;
@@ -3692,7 +3723,8 @@ static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_h
                 rmt_buf held = {NULL, 0, 0};
                 (void)rmt_buf_add(&held, "[", 1);
                 for (int i = 0; i < st->njs; i++) {
-                    char *one = rmt_q("SELECT json_quote(?1)", 1, st->js[i]->workspace);
+                    /* a hidden journal (one whose making failed, say) leaves its folder offered */
+                    char *one = st->js[i]->hidden ? NULL : rmt_q("SELECT json_quote(?1)", 1, st->js[i]->workspace);
                     if (one) {
                         if (held.len > 1) {
                             (void)rmt_buf_add(&held, ",", 1);
@@ -4776,7 +4808,10 @@ static int rmt_missing_one(void *ctx, const char *provider) {
         return 0;
     }
     {
-        char *one = rmt_q("SELECT json_object('provider', ?1, 'env', ?2, 'fix', json_array('pic auth import ' || ?2,"
+        /* never a copy of the variable's value: a key kept in a secret manager is stored as the
+         * command that prints it, run at each request; or a key is typed in */
+        char *one = rmt_q("SELECT json_object('provider', ?1, 'env', ?2, 'fix', json_array("
+                          "'pic auth login ' || ?1 || ' --command ' || char(39) || 'COMMAND THAT PRINTS THE KEY' || char(39),"
                           " 'pic auth login ' || ?1 || ' --api-key'))",
                           2, provider, m.key_env);
         if (one) {
@@ -10102,9 +10137,10 @@ static int rmt_shell_only_one(void *ctx, const char *provider) {
         !(v = getenv(m.key_env)) || !*v || pic_cred_source_of(provider, m.key_env, m.key_literal) != PIC_CRED_ENV) {
         return 0;
     }
-    printf("%s (%s) is set in this shell only: pic remote started at login will not see it. pic auth import %s stores it "
-           "for pic remote.\n",
-           m.key_env, provider, m.key_env);
+    printf("%s (%s) is set in this shell only: pic remote started at login will not see it. Store the command that\n"
+           "prints it (pic auth login %s --command '...', run at each request, so a rotated key is picked up),\n"
+           "or the key itself (pic auth login %s --api-key).\n",
+           m.key_env, provider, provider, provider);
     return 0;
 }
 

@@ -1471,7 +1471,7 @@ expect "text":"turn 1"
 expect "payload":{"running":false}}
 cmd k-ctl-models-00001 {"type":"command","session":"$SESSC","key":"k-ctl-models-00001","payload":{"type":"get_available_models","id":"am"}}
 expect "id":"m2"
-seen {"provider":"openrouter","env":"OPENROUTER_API_KEY","fix":["pic auth import OPENROUTER_API_KEY","pic auth login openrouter --api-key"]}
+seen {"provider":"openrouter","env":"OPENROUTER_API_KEY","fix":["pic auth login openrouter --command 'COMMAND THAT PRINTS THE KEY'","pic auth login openrouter --api-key"]}
 cmd k-ctl-levels-00001 {"type":"command","session":"$SESSC","key":"k-ctl-levels-00001","payload":{"type":"get_available_thinking_levels"}}
 expect "command":"get_available_thinking_levels","success":true,"data":{"levels":[
 cmd k-ctl-setmod-00001 {"type":"command","session":"$SESSC","key":"k-ctl-setmod-00001","payload":{"type":"set_model","provider":"fake","modelId":"m2"}}

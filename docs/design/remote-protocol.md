@@ -1327,22 +1327,29 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
   `not_available`. Marks still carry `earlier`, and a `sync` from it still works, for pages from
   before. pic posts to the relay off its loop now, on two connections of its own, the second only
   for small posts, so a pong or an answer never waits behind a large page on its way to any phone.
-  Tier: client. Clock: none. Record: none. Default: on.- Keys pic remote lacks (2026-11-28): the responses to `get_available_models` and
+  Tier: client. Clock: none. Record: none. Default: on.
+- Keys pic remote lacks (2026-11-28): the responses to `get_available_models` and
   `get_credentials` carry `data.missing`, the providers that need a key and have none `pic remote`
   can use (none stored, and its variable not set in `pic remote`'s own environment, which for one
   the system started at login is not a terminal's), in pic's order:
-  `[{"provider":P,"env":VAR,"fix":["pic auth import VAR","pic auth login P --api-key"]}]`. `fix`
-  holds commands to run at the computer, each a line to show as it is: the first stores the value
-  a terminal has in `VAR`, the second a key the person pastes. An empty list is `[]`; an older pic sends no `missing`, and a page then shows nothing
-  for it. A page shows the list below the models and the keys, as "No key for pic remote", with
-  the commands. Tier: client. Clock: none. Record: none. Default: on.
+  `[{"provider":P,"env":VAR,"fix":["pic auth login P --command 'COMMAND THAT PRINTS THE KEY'",
+  "pic auth login P --api-key"]}]`. `fix` holds commands to run at the computer, each a line to
+  show as it is: the first stores the command that prints the key (a secret manager's), run at
+  each request, so nothing secret is written and a rotated key is picked up; the second stores a
+  key the person pastes. pic never suggests copying the variable's value. An empty list is `[]`;
+  an older pic sends no `missing`, and a page then shows nothing for it. A page shows the list
+  below the models and the keys, as "No key for pic remote", with the commands. Tier: client.
+  Clock: none. Record: none. Default: on.
 - Folders (2026-11-28): a phone may start a conversation in a folder pic has not run in yet.
   Down `sessions` (the list, not a workspace's) carries `folders`, `[{"id":F,"name":N,"root":R}]`:
   each immediate subfolder of a root that is no workspace yet, the most recently changed first, at
   most 500. `F` is the folder's real path (every link resolved), `N` its last part, and `R` its
   root's real path, for a page to group them by. The roots are the setting `remote.folders`
-  (folders separated by `:`, `~` the home folder), or, unset, the folders holding the workspaces
-  pic knows, but never the home folder or a folder above it. A folder whose name starts with `.`,
+  (folders separated by `:`, `~` the home folder; any folder, `/` included, lists its
+  subfolders), or, unset, the folders holding the workspaces pic knows, except the home folder and
+  the folders above it, anything under `/Volumes`, and the home folder's private folders (Desktop,
+  Documents, Downloads, Library, Movies, Music, Pictures). pic reads at most 2000 entries of a
+  root each time. A folder whose name starts with `.`,
   one a link takes out of its root, one under a temporary directory and one that is a workspace
   already (that is in `workspaces` or `unavailable`) is not listed. pic reads them again when its
   registry or settings change and every 10 seconds. An empty list is `[]`; an older pic sends no
@@ -1351,7 +1358,8 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     `+W` does (`prompt` only). pic makes the folder's `.pic` (which ignores itself, and is named in
     a fossil or zit checkout's ignore rules) and its journal `F/.pic/journal.sqlite` unless it has
     one; the `ack` and `response` carry `session` `F/.pic/journal.sqlite/C`, and the next
-    `sessions` lists the folder in `workspaces` with that `id`, and no longer in `folders`.
+    `sessions` lists it in `workspaces` with `id` `F/.pic/journal.sqlite`, and no longer in `folders`.
+    A folder whose journal could not be made stays in `folders`.
   - Anything else is `error` `no_session` "no such workspace", and nothing is made: a path that is
     not one of `folders` (another spelling of it, a `..`, a link, a hidden folder, a folder
     elsewhere). A folder that is gone or is no longer that real path when the command runs is the

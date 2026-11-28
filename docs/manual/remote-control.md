@@ -251,10 +251,14 @@ to type a passphrase: `pic auth rekey keychain` (or `file`) moves it there.
 
 The system starts it with an environment of its own, not your shell's, so a key you keep only in
 an environment variable (set in `~/.zshenv`, or by a secrets manager) does not reach it. `pic
-remote install` and `pic remote status` name each such key with the command that stores it, `pic
-auth import VAR` ([named keys](named-keys.md)); `pic auth login PROVIDER --api-key` stores one you
-paste. The phone's model and key lists name the providers `pic remote` has no key for, with the
-same two commands. Installed before the
+remote install` and `pic remote status` name each such key and two ways to give it one: store the
+command that prints it, `pic auth login PROVIDER --command 'doppler secrets get NAME --plain'`
+([keys from a command](named-keys.md#keys-from-a-command)), which runs at each request, so nothing
+secret is written and a rotated key is picked up; or `pic auth login PROVIDER --api-key` to store
+one you paste. The command runs with the usual install folders (`/opt/homebrew/bin`,
+`/usr/local/bin`, `~/.local/bin`) added to the system's bare `PATH`. The phone's model and key
+lists name the providers `pic remote` has no key for, with the same two commands. Installed before
+the
 first phone is paired, it waits for one. Over ssh with no one logged in at the screen, macOS starts
 it at the next login.
 
@@ -285,7 +289,8 @@ same way.
   back to any earlier one. The folders offered are the subfolders of `remote.folders` (folders
   separated by `:`, `~` for your home folder, as `pic settings remote.folders ~/projects:~/work`);
   unset, they are the subfolders of the folders that hold your workspaces, but never of your home
-  folder itself or a temporary folder. Hidden folders are left out, and so is a link to a folder
+  folder itself, a temporary folder, anything under `/Volumes`, or your Desktop, Documents,
+  Downloads, Library, Movies, Music and Pictures folders (name one in the setting to offer it). Hidden folders are left out, and so is a link to a folder
   elsewhere. The first conversation in such a folder makes its `.pic` folder and journal, as
   running pic there would, and from then on it is a workspace like the others. Files go up to a
   folder once it is a workspace, so send the first message on its own.
