@@ -334,3 +334,21 @@ send \x04\x04
 EOF2
 plain "$T/launchfull.tx" | grep -aq -- '--model good/m' && fail "launch: a listed name was reported as matched"
 printf 'PASS: --model resolves a word as the picker does: one match used and named, several open the picker, none says so\n'
+
+# An ambiguous word: equal matches go newest version first, and a model with a key above one without.
+cat > "$T/models2.json" <<EOM
+{"providers":{
+ "good":{"baseUrl":"http://127.0.0.1:$port","api":"anthropic-messages","apiKey":"\$GOOD_API_KEY","models":[
+  {"id":"base","contextWindow":200000},{"id":"tide-1","contextWindow":200000},{"id":"tide-9","contextWindow":200000},{"id":"tide-10","contextWindow":200000}]},
+ "fake":{"baseUrl":"http://127.0.0.1:$port","api":"anthropic-messages","apiKey":"\$FAKE_API_KEY","models":[
+  {"id":"tide-11","contextWindow":200000}]}}}
+EOM
+PIC_MODELS_FILE="$T/models2.json" GOOD_API_KEY=pic-tui-good drive newest --model good/base <<'EOF2'
+expect pic good/base
+send /model tide\r
+expect > tide
+send \r
+expect model good/tide-10
+send \x04\x04
+EOF2
+printf 'PASS: an ambiguous word picks the newest version with a key first\n'

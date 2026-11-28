@@ -4060,8 +4060,46 @@ static void load_recent(app *a) {
     free(data);
 }
 
+/* Negative when model A is the newer version of B: the names are the same but for their numbers
+ * (claude-sonnet-4-5, claude-sonnet-5), and A's numbers are the greater, read left to right as
+ * numbers (tide-10 is newer than tide-9). 0 for any other pair, so the order they came in stands. */
+static int newer_first(const char *a, const char *b) {
+    int cmp = 0;
+    while (*a && *b) {
+        if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
+            const char *ea, *eb;
+            while (*a == '0') {
+                a++;
+            }
+            while (*b == '0') {
+                b++;
+            }
+            ea = a;
+            eb = b;
+            while (isdigit((unsigned char)*ea)) {
+                ea++;
+            }
+            while (isdigit((unsigned char)*eb)) {
+                eb++;
+            }
+            if (!cmp) {
+                cmp = (ea - a) != (eb - b) ? ((ea - a) > (eb - b) ? -1 : 1) : strncmp(a, b, (size_t)(ea - a)) > 0 ? -1
+                      : strncmp(a, b, (size_t)(ea - a)) < 0 ? 1 : 0;
+            }
+            a = ea;
+            b = eb;
+        } else if (*a == *b) {
+            a++;
+            b++;
+        } else {
+            return 0;
+        }
+    }
+    return *a || *b ? 0 : cmp;
+}
+
 /* The picker's rows: with something typed, Pi's fuzzy order over every model, then exact and prefix
- * matches first and models with no key last. With nothing typed, the suggested models
+ * matches first, models with no key last, and within a rank the newer version of a name first. With nothing typed, the suggested models
  * (tui_models_suggest), the current one selected, then the picker's own rows. */
 static void filter_models(app *a) {
     a->mp_sel = 0;
@@ -4086,7 +4124,9 @@ static void filter_models(app *a) {
         size_t at = a->mp_order[i];
         int r = filter_rank(a, at, a->mp_filter);
         size_t j = i;
-        while (j > 0 && filter_rank(a, a->mp_order[j - 1], a->mp_filter) > r) {
+        while (j > 0 && (filter_rank(a, a->mp_order[j - 1], a->mp_filter) > r ||
+                         (filter_rank(a, a->mp_order[j - 1], a->mp_filter) == r &&
+                          newer_first(a->mp_models[at], a->mp_models[a->mp_order[j - 1]]) < 0))) {
             a->mp_order[j] = a->mp_order[j - 1];
             j--;
         }

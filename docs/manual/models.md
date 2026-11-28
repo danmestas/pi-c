@@ -86,7 +86,8 @@ and selected, and ends with "type to search all N models". Each row has the mode
 its price per million tokens (input/output) and a mark: default, no key, key refused, out of credit,
 rate-limited, ChatGPT plan, or the endpoint it came from. Under the list are the selected model's
 context size and what Enter will do. Typing searches every model, those with no key too, after the
-ones you can use; exact and prefix matches come first. When nothing matches the picker says so and
+ones you can use; exact and prefix matches come first, and of models that differ only in their version numbers the
+newest comes first. When nothing matches the picker says so and
 stays open. Enter uses the selected model; choosing one with no key opens its login when you send.
 If the new model does not offer the thinking level you had, the line names the level it uses
 instead. `pic models --json` carries the same mark as `key`.
