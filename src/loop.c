@@ -4609,7 +4609,7 @@ static char *with_revealed(pic_store *s, int64_t submission, char *tools) {
     while (sqlite3_step(q) == SQLITE_ROW) {
         const pic_tool_def *d = pic_tool_named((const char *)sqlite3_column_text(q, 0));
         sqlite3_stmt *m = NULL;
-        if (d && sqlite3_prepare_v2(s->db,
+        if (d && !pic_tool_codemode_only(d) && sqlite3_prepare_v2(s->db,
                                     "SELECT json_insert(?1, '$[#]', json(?2)) WHERE NOT EXISTS"
                                     " (SELECT 1 FROM json_each(?1) WHERE json_extract(value, '$.name') = ?3)",
                                     -1, &m, NULL) == SQLITE_OK) {

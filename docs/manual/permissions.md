@@ -20,7 +20,11 @@ setting `readOnlyTools`: a comma list of MCP tool names, or whole servers as `mc
 such as `pic settings readOnlyTools 'mcp__docs__*'`. A tool named there is treated as read-only in
 every mode from its next call. It names MCP tools only: pic's own tools keep their kind, and any
 other `*` (`*` alone, `mcp__do*`, `mcp____*`) names nothing. The wildcard stops at the first `__`,
-so a server whose name contains `__` is listed by its own full `mcp__NAME__*`.
+so a server whose name contains `__` is listed by its own full `mcp__NAME__*`. The resource tools
+(`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`) count as changes too:
+one is read-only only when `readOnlyTools` names, as `mcp__SERVER__*`, the server it reads, or for
+a listing of every server, each server with resources. It covers your own servers only: a
+[project's server](mcp.md#a-projects-servers) counts as changing things whatever its name.
 
 ## Choosing a mode
 

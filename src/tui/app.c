@@ -315,13 +315,13 @@ typedef struct {
     } au;
     /* /mcp: the MCP servers in the same frame, rows from get_mcp_servers; while busy, a `pic mcp list`
      * child connects each one and the rows are read again as it goes. confirm: the row d asked to
-     * remove. */
+     * remove; server: the server whose tools the rows are (Enter on it), "" for the servers. */
     struct {
         int on, busy;
         tui_panel p;
         tui_settings l;
         long at;
-        char head[300], confirm[200];
+        char head[300], confirm[200], server[200];
         app_child c;
     } mc;
     /* an overlay: /scoped-models, /thinking, /tree, /trust, /share, the theme picker */
@@ -1540,6 +1540,9 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
     }
     if (a->o->no_builtin_tools) {
         argv[n++] = "--no-builtin-tools";
+    }
+    if (a->o->no_mcp) {
+        argv[n++] = "--no-mcp";
     }
     if (a->key_run[0]) { /* --key, or what replaced it: for requests to its provider only */
         pic_model km;
@@ -9202,6 +9205,75 @@ static void mc_note(app *a, int err, const char *fmt, const char *x, const char 
     a->mc.p.note_err = err;
 }
 
+/* The rows of the server a->mc.server's tools, from DATA (get_mcp_servers'): each with its
+ * exposure, those left out last. */
+static void mc_build_tools(app *a, const char *data) {
+    sqlite3_stmt *q = NULL;
+    size_t cap = 0;
+    int shown = 0, hidden = 0;
+    if (data && cl_db && sqlite3_prepare_v2(cl_db,
+                                            "SELECT json_extract(t.value, '$.tool'), json_extract(t.value, '$.name'),"
+                                            " json_extract(t.value, '$.readOnly'), json_extract(t.value, '$.exposure'),"
+                                            " json_extract(s.value, '$.source')"
+                                            " FROM json_each(?1, '$.servers') s, json_each(s.value, '$.tools') t"
+                                            " WHERE json_extract(s.value, '$.name') = ?2"
+                                            " ORDER BY json_extract(t.value, '$.exposure') = 'hidden', t.key",
+                                            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, a->mc.server, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *tool = (const char *)sqlite3_column_text(q, 0), *name = (const char *)sqlite3_column_text(q, 1),
+                       *x = (const char *)sqlite3_column_text(q, 3), *source = (const char *)sqlite3_column_text(q, 4);
+            int ro = sqlite3_column_int(q, 2), off = x && strcmp(x, "hidden") == 0,
+                project = source && strcmp(source, "user") != 0;
+            char buf[400];
+            tui_setting *row;
+            if (!tool || !name) {
+                continue;
+            }
+            if (a->mc.l.n == cap) {
+                size_t more = cap ? 2 * cap : 8;
+                tui_setting *grown = realloc(a->mc.l.s, more * sizeof *grown);
+                if (!grown) {
+                    break;
+                }
+                a->mc.l.s = grown;
+                cap = more;
+            }
+            row = &a->mc.l.s[a->mc.l.n++];
+            memset(row, 0, sizeof *row);
+            row->id = strdup(tool);
+            row->key = strdup("");
+            row->kind = strdup("info");
+            row->def = strdup("");
+            row->def_label = strdup(x ? x : "");
+            row->group = strdup(off ? "Left out" : "Offered");
+            row->name = strdup(tool);
+            (void)snprintf(buf, sizeof buf, "%s%s", x ? x : "direct", ro ? " \xc2\xb7 read-only" : "");
+            row->value = strdup(buf);
+            row->valid = 1;
+            (void)snprintf(buf, sizeof buf, "%s: %s", name,
+                           x && strcmp(x, "deferred") == 0   ? "declared once tool_search finds it"
+                           : x && strcmp(x, "codemode") == 0 ? "called from codemode scripts"
+                           : off                             ? "not offered"
+                                                             : "declared in every request");
+            row->description = strdup(buf);
+            row->applies = strdup(project ? "esc: the servers (the project's file sets its tools' exposure)"
+                                  : off   ? "e: offer it \xc2\xb7 esc: the servers"
+                                          : "e: leave it out \xc2\xb7 esc: the servers");
+            if (off) {
+                hidden++;
+            } else {
+                shown++;
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    (void)snprintf(a->mc.head, sizeof a->mc.head, "%s \xc2\xb7 %d tool%s offered \xc2\xb7 %d left out", a->mc.server, shown,
+                   shown == 1 ? "" : "s", hidden);
+    a->mc.at = now_ms();
+}
+
 /* The rows again from get_mcp_servers; the selected row stays. */
 static void mc_build(app *a) {
     char *data = cl_ask("get_mcp_servers", "", NULL, 0);
@@ -9209,6 +9281,11 @@ static void mc_build(app *a) {
     size_t cap = 0;
     int servers = 0, tools = 0, bad = 0;
     tui_settings_free(&a->mc.l);
+    if (a->mc.server[0]) {
+        mc_build_tools(a, data);
+        free(data);
+        return;
+    }
     if (data && cl_db && sqlite3_prepare_v2(cl_db,
                                             "SELECT json_extract(value, '$.name'), json_extract(value, '$.source'),"
                                             " json_extract(value, '$.transport'),"
@@ -9322,15 +9399,31 @@ static void mc_refresh(app *a) {
 static void mc_close(app *a) {
     a->mc.on = 0;
     a->mc.confirm[0] = '\0';
+    a->mc.server[0] = '\0';
     tui_settings_free(&a->mc.l);
+}
+
+static const char mc_hint[] = "enter: tools \xc2\xb7 r: reconnect \xc2\xb7 e: on/off \xc2\xb7 d: remove \xc2\xb7 a: add";
+
+/* Into a server's tools (NAME), or back to the servers (NULL) with that server selected. */
+static void mc_view(app *a, const char *name) {
+    char back[sizeof a->mc.server];
+    (void)snprintf(back, sizeof back, "%s", a->mc.server);
+    (void)snprintf(a->mc.server, sizeof a->mc.server, "%s", name ? name : "");
+    (void)snprintf(a->mc.p.sel, sizeof a->mc.p.sel, "%s", name ? "" : back);
+    a->mc.p.top = 0;
+    a->mc.p.title = name ? "MCP tools" : "MCP servers";
+    a->mc.p.hint = name ? "e: leave out or offer \xc2\xb7 esc: the servers" : mc_hint;
+    mc_build(a);
 }
 
 static void mc_open(app *a) {
     memset(&a->mc.p, 0, sizeof a->mc.p);
     a->mc.p.title = "MCP servers";
     a->mc.p.head = a->mc.head;
-    a->mc.p.hint = "enter: tools \xc2\xb7 r: reconnect \xc2\xb7 e: on/off \xc2\xb7 d: remove \xc2\xb7 a: add";
+    a->mc.p.hint = mc_hint;
     a->mc.confirm[0] = '\0';
+    a->mc.server[0] = '\0';
     a->mc.on = 1;
     mc_refresh(a);
 }
@@ -9489,11 +9582,127 @@ static void mc_toggle(app *a) {
     mc_build(a);
 }
 
+/* The selected server's tool TOOL as the user's own settings give it (userExposure), and the
+ * server's own exposure as the user set it, from get_mcp_servers (malloc'd; NULL when none). */
+static void mc_tool_own(app *a, const char *tool, char **own, char **server_x) {
+    char *all = cl_ask("get_mcp_servers", "", NULL, 0), *key = NULL;
+    sqlite3_str *k = sqlite3_str_new(NULL);
+    *own = *server_x = NULL;
+    sqlite3_str_appendall(k, "[");
+    cl_quote_to(k, a->mc.server);
+    sqlite3_str_appendall(k, ",");
+    cl_quote_to(k, tool);
+    sqlite3_str_appendall(k, "]");
+    key = sqlite3_str_finish(k);
+    if (all && key) {
+        *own = cl_sql("SELECT json_extract(t.value, '$.userExposure') FROM json_each(?1, '$.servers') s,"
+                      " json_each(s.value, '$.tools') t WHERE json_extract(s.value, '$.name') = json_extract(?2, '$[0]')"
+                      " AND json_extract(t.value, '$.tool') = json_extract(?2, '$[1]')",
+                      all, key);
+        *server_x = cl_sql("SELECT json_extract(value, '$.exposure') FROM json_each(?1, '$.servers')"
+                           " WHERE json_extract(value, '$.name') = json_extract(?2, '$[0]')",
+                           all, key);
+    }
+    sqlite3_free(key);
+    free(all);
+}
+
+/* Whether the selected server's TOOL is still left out of requests (its exposure, every layer's). */
+static int mc_tool_hidden(app *a, const char *tool) {
+    char *all = cl_ask("get_mcp_servers", "", NULL, 0), *x = NULL, *key;
+    sqlite3_str *k = sqlite3_str_new(NULL);
+    int hidden;
+    sqlite3_str_appendall(k, "[");
+    cl_quote_to(k, a->mc.server);
+    sqlite3_str_appendall(k, ",");
+    cl_quote_to(k, tool);
+    sqlite3_str_appendall(k, "]");
+    key = sqlite3_str_finish(k);
+    if (all && key) {
+        x = cl_sql("SELECT json_extract(t.value, '$.exposure') FROM json_each(?1, '$.servers') s,"
+                   " json_each(s.value, '$.tools') t WHERE json_extract(s.value, '$.name') = json_extract(?2, '$[0]')"
+                   " AND json_extract(t.value, '$.tool') = json_extract(?2, '$[1]')",
+                   all, key);
+    }
+    hidden = x && strcmp(x, "hidden") == 0;
+    sqlite3_free(key);
+    free(all);
+    free(x);
+    return hidden;
+}
+
+/* set_mcp_tool_exposure for the selected server's TOOL: X, or null (NULL). 0, or -1 with err. */
+static int mc_tool_set(app *a, const char *tool, const char *x, char *err, size_t errcap) {
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *m, *data = NULL;
+    sqlite3_str_appendall(t, "\"name\":");
+    cl_quote_to(t, a->mc.server);
+    sqlite3_str_appendall(t, ",\"tool\":");
+    cl_quote_to(t, tool);
+    sqlite3_str_appendall(t, ",\"exposure\":");
+    if (x) {
+        cl_quote_to(t, x);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
+    m = sqlite3_str_finish(t);
+    int ok;
+    data = m ? cl_ask("set_mcp_tool_exposure", m, err, errcap) : NULL;
+    ok = data != NULL;
+    sqlite3_free(m);
+    free(data);
+    return ok ? 0 : -1;
+}
+
+/* e among a server's tools: the selected one left out (an entry of the user's own, hidden), or
+ * offered again in the user's own settings: its own entry removed, and only when a pattern of the
+ * user's still leaves it out, an entry with the server's exposure (direct when that is hidden). A
+ * tool a project's file leaves out stays out: the file decides. */
+static void mc_tool_toggle(app *a) {
+    const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
+    char err[PIC_ERR_CAP] = "", *own = NULL, *server_x = NULL, tool[200];
+    int rc;
+    if (!row) {
+        return;
+    }
+    (void)snprintf(tool, sizeof tool, "%s", row->id);
+    if (strcmp(row->group, "Left out") != 0) {
+        rc = mc_tool_set(a, tool, "hidden", err, sizeof err);
+    } else {
+        mc_tool_own(a, tool, &own, &server_x);
+        if (own && strcmp(own, "hidden") != 0) {
+            mc_note(a, 1, "%s is left out by the project's file; change it there.%s", tool, "");
+            free(own);
+            free(server_x);
+            return;
+        }
+        rc = mc_tool_set(a, tool, NULL, err, sizeof err);
+        free(own);
+        mc_tool_own(a, tool, &own, &server_x);
+        if (rc == 0 && own && strcmp(own, "hidden") == 0) {
+            int hidden_server = !server_x || strcmp(server_x, "hidden") == 0;
+            rc = mc_tool_set(a, tool, hidden_server ? "direct" : strcmp(server_x, "codemode-deferred") == 0 ? "codemode" : server_x,
+                             err, sizeof err);
+        }
+    }
+    if (rc == 0 && strcmp(row->group, "Left out") == 0 && mc_tool_hidden(a, tool)) {
+        mc_note(a, 0, "%s: offered by you; the project's file still leaves it out.%s", tool, "");
+    } else if (rc == 0) {
+        mc_note(a, 0, strcmp(row->group, "Left out") != 0 ? "%s is left out from the next request.%s"
+                                                          : "%s is offered from the next request.%s",
+                tool, "");
+    } else {
+        mc_note(a, 1, "%s%s", err[0] ? err : "pic could not answer", "");
+    }
+    free(own);
+    free(server_x);
+    mc_build(a);
+}
+
 /* Enter: the selected server's tools, or the add step. */
 static void mc_enter(app *a) {
     const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
-    char *data, *names = NULL;
-    if (!row) {
+    if (!row || a->mc.server[0]) {
         return;
     }
     if (strcmp(row->id, "+") == 0) {
@@ -9501,16 +9710,7 @@ static void mc_enter(app *a) {
         tui_editor_set(a->ed, "/mcp add ");
         return;
     }
-    if ((data = cl_ask("get_mcp_servers", "", NULL, 0))) {
-        names = cl_sql("SELECT group_concat(json_extract(t.value, '$.tool') ||"
-                       " CASE WHEN json_extract(t.value, '$.readOnly') THEN ' (read-only)' ELSE '' END, ', ')"
-                       " FROM json_each(?1, '$.servers') s, json_each(s.value, '$.tools') t"
-                       " WHERE json_extract(s.value, '$.name') = ?2",
-                       data, row->id);
-    }
-    mc_note(a, 0, "%s: %s", row->id, names ? names : "no tools saved; r lists them");
-    free(names);
-    free(data);
+    mc_view(a, row->id);
 }
 
 /* Every key while /mcp is open: none reaches the editor or the running request. */
@@ -9552,9 +9752,21 @@ static void mc_key(app *a, const tui_key *k) {
     case TUI_KEY_CTRL_HOME:
     case TUI_KEY_CTRL_END: (void)tui_panel_key(&a->mc.p, &a->mc.l, k, &act); return;
     case TUI_KEY_ESC:
+        if (a->mc.server[0]) {
+            mc_view(a, NULL);
+        } else {
+            mc_close(a);
+        }
+        return;
     case TUI_KEY_CTRL_C: mc_close(a); return;
     case TUI_KEY_ENTER: mc_enter(a); return;
     default: break;
+    }
+    if (a->mc.server[0]) { /* a server's tools: e alone */
+        if (c == 'e') {
+            mc_tool_toggle(a);
+        }
+        return;
     }
     if (c == 'a') {
         mc_close(a);

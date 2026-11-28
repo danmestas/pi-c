@@ -114,16 +114,19 @@ static const char schema_more[] =
      * its headers and environment variables, their values sealed whole under the credential
      * store's key (sealed, the AAD mcp-server:NAME, bound to the server's origin inside), and the
      * tool list its last tools/list gave (tools, a JSON array), the MCP revision it spoke (era),
-     * when (listed_ms) and why the last listing failed (error, NULL when it worked). */
+     * when (listed_ms) and why the last listing failed (error, NULL when it worked); whether its
+     * capabilities named resources then (resources), and the exposure of single tools (tool_exposure,
+     * a JSON object of tool name or pattern to exposure, NULL: none). */
     "CREATE TABLE IF NOT EXISTS picu_mcp_server(name TEXT PRIMARY KEY, transport TEXT NOT NULL"
     " CHECK(transport IN ('http', 'stdio')), url TEXT, command TEXT, cwd TEXT, header_names TEXT NOT NULL DEFAULT '[]',"
     " env_names TEXT NOT NULL DEFAULT '[]', sealed BLOB, description TEXT, exposure TEXT,"
     " timeout INTEGER NOT NULL DEFAULT 60, enabled INTEGER NOT NULL DEFAULT 1, era TEXT, tools TEXT NOT NULL DEFAULT '[]',"
-    " added_ms INTEGER NOT NULL, listed_ms INTEGER, error TEXT);"
+    " added_ms INTEGER NOT NULL, listed_ms INTEGER, error TEXT, resources INTEGER NOT NULL DEFAULT 0, tool_exposure TEXT);"
     /* A trusted project's MCP servers (mcp.c): the tool list its entry (as the project file has it)
-     * last gave, per workspace; listed again when the entry changes. */
+     * last gave, per workspace, and whether it has resources; listed again when the entry changes. */
     "CREATE TABLE IF NOT EXISTS picu_mcp_project(workspace TEXT NOT NULL, name TEXT NOT NULL, entry TEXT NOT NULL,"
-    " era TEXT, tools TEXT NOT NULL DEFAULT '[]', listed_ms INTEGER, error TEXT, PRIMARY KEY(workspace, name));"
+    " era TEXT, tools TEXT NOT NULL DEFAULT '[]', listed_ms INTEGER, error TEXT, resources INTEGER NOT NULL DEFAULT 0,"
+    " PRIMARY KEY(workspace, name));"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {
@@ -235,6 +238,38 @@ static int endpoint_columns(sqlite3 *db) {
         return -1;
     }
     return 0;
+}
+
+/* The columns a table made by an older pic lacks, added: TABLE's COLS, {name, type} each. */
+static int add_columns(sqlite3 *db, const char *table, const char *const (*cols)[2], size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        sqlite3_stmt *q = NULL;
+        int have = 0;
+        if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2", -1, &q, NULL) != SQLITE_OK) {
+            return -1;
+        }
+        sqlite3_bind_text(q, 1, table, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, cols[i][0], -1, SQLITE_STATIC);
+        have = sqlite3_step(q) == SQLITE_ROW;
+        sqlite3_finalize(q);
+        if (!have) {
+            char sql[192];
+            (void)snprintf(sql, sizeof sql, "ALTER TABLE %s ADD COLUMN %s %s", table, cols[i][0], cols[i][1]);
+            /* two openers may both get here: the loser's "duplicate column" is no failure */
+            if (sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK && sqlite3_errcode(db) != SQLITE_ERROR) {
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* MCP tables made before resources and single tools' exposure. */
+static int mcp_columns(sqlite3 *db) {
+    static const char *const server[][2] = {{"resources", "INTEGER NOT NULL DEFAULT 0"}, {"tool_exposure", "TEXT"}};
+    static const char *const project[][2] = {{"resources", "INTEGER NOT NULL DEFAULT 0"}};
+    return add_columns(db, "picu_mcp_server", server, 2) == 0 && add_columns(db, "picu_mcp_project", project, 1) == 0 ? 0
+                                                                                                                   : -1;
 }
 
 /* A picu_credential_health made before free checks has no unit (what
@@ -404,7 +439,7 @@ sqlite3 *pic_userdb(char *err, size_t errcap) {
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, pic_platform_get()->vfs) != SQLITE_OK ||
         pic_userdb_settings(db) != 0 || sqlite3_exec(db, "PRAGMA journal_mode=WAL", NULL, NULL, NULL) != SQLITE_OK ||
         pic_sqlar_register(db) != 0 || sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK ||
-        sqlite3_exec(db, schema_more, NULL, NULL, NULL) != SQLITE_OK || credential_kinds(db) != 0 || health_columns(db) != 0 || endpoint_columns(db) != 0 || migrate(db) != 0) {
+        sqlite3_exec(db, schema_more, NULL, NULL, NULL) != SQLITE_OK || credential_kinds(db) != 0 || health_columns(db) != 0 || endpoint_columns(db) != 0 || mcp_columns(db) != 0 || migrate(db) != 0) {
         if (err) {
             (void)snprintf(err, errcap, "%s: %s", path, db ? sqlite3_errmsg(db) : "cannot open");
         }
