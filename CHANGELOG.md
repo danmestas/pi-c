@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- `pic --model WORD` in the terminal interface matches a loose word as `/model` does: one clear match is used and named, several open the picker filtered by the word, and none says so, instead of failing at the first message.
 - Ctrl+P and Ctrl+N change the model for this conversation only: they no longer save it as the model later conversations start on, and the notice names the key that goes back.
 - A paired phone can start a conversation in a folder pic has not run in yet: it offers the subfolders of the folders that hold your workspaces, or of the folders `pic settings remote.folders` names, and the first conversation there makes its journal.
 - A paired phone now names the providers `pic remote` has no key for and how to give it one, and `pic remote install` and `pic remote status` name each key you keep only in your shell's environment, which `pic remote` started at login cannot see, with `pic auth import VAR` to store it.

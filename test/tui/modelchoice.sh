@@ -306,3 +306,31 @@ first=$(plain "$T/suggest.tx" | awk '/type to search all/ { print; exit } { prin
 printf '%s' "$first" | grep -aq 'acme/widget' && fail "suggest: a model of another lab was suggested before it was used"
 plain "$T/suggest.tx" | grep -aq 'acme/widget-2  ' && fail "suggest: an unused model of another lab was suggested"
 printf 'PASS: with nothing typed the picker suggests a short list, models used lately first, and says how to search all\n'
+
+# --model with a word the picker's matcher knows: one clear match is used and named; several open
+# the picker filtered by the word; none says so. A full name that is listed starts as given, saved nowhere.
+GOOD_API_KEY=pic-tui-good drive launchone --model glm <<'EOF2'
+expect --model glm: using good/glm-flash-latest
+expect pic good/glm-flash-latest
+send \x04\x04
+EOF2
+GOOD_API_KEY=pic-tui-good drive launchmany --model flash <<'EOF2'
+expect --model flash matches several models
+expect > flash
+send \e
+wait 200
+send \x04\x04
+EOF2
+GOOD_API_KEY=pic-tui-good drive launchnone --model qqqj <<'EOF2'
+expect --model qqqj matches no model
+expect No model matches "qqqj".
+send \e
+wait 200
+send \x04\x04
+EOF2
+GOOD_API_KEY=pic-tui-good drive launchfull --model good/m <<'EOF2'
+expect pic good/m
+send \x04\x04
+EOF2
+plain "$T/launchfull.tx" | grep -aq -- '--model good/m' && fail "launch: a listed name was reported as matched"
+printf 'PASS: --model resolves a word as the picker does: one match used and named, several open the picker, none says so\n'

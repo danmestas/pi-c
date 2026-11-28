@@ -4110,6 +4110,7 @@ static int remember_model(void) {
 #define USE_SAVE 1
 #define USE_CYCLE 2
 #define USE_CYCLE_BACK 3
+#define USE_LAUNCH 4 /* --model's word matched one model: used for this run, saved nowhere */
 static void use_model(app *a, int i, int explicit_save) {
     char before[16], was[sizeof a->model];
     int offered = 0, remember = remember_model();
@@ -4118,7 +4119,9 @@ static void use_model(app *a, int i, int explicit_save) {
     (void)snprintf(was, sizeof was, "%s", a->model);
     (void)snprintf(a->model, sizeof a->model, "%s", a->mp_models[i]);
     a->window = a->mp_window[i];
-    if (explicit_save >= USE_CYCLE) {
+    if (explicit_save == USE_LAUNCH) {
+        notice(a, DIM, "--model %s: using %s", a->mp_filter, a->model);
+    } else if (explicit_save >= USE_CYCLE) {
         notice(a, DIM, "model %s, this conversation only; %s goes back to %s", a->model, explicit_save == USE_CYCLE ? "Ctrl+N" : "Ctrl+P", was);
     } else if (remember || explicit_save) {
         const char *args[] = {"models", remember ? "--last" : "--default", a->model, NULL};
@@ -4581,15 +4584,11 @@ static int model_profile(app *a, const char *name) {
     return found;
 }
 
-static void model_command(app *a, const char *arg) {
-    int pick = -1, keyed = 0, any = 0, models = 0, keyed_at = -1, any_at = -1, only = -1, usable = 0, usable_at = -1;
-    if (!*arg) {
-        open_models(a, NULL);
-        return;
-    }
-    if (model_profile(a, arg)) {
-        return;
-    }
+/* The picker's matcher over ARG: the one model it names (an index, or -1), with the filter left
+ * set to ARG and the rows ranked, so opening the picker shows what ARG matched. *COUNT is how many
+ * models matched. A keyed model beats the rest, then any one match, then one usable. */
+static int model_match(app *a, const char *arg, int *count) {
+    int keyed = 0, any = 0, models = 0, keyed_at = -1, any_at = -1, only = -1, usable = 0, usable_at = -1;
     load_models_in(a, 1, 1);
     load_recent(a);
     picker_extras(a);
@@ -4616,17 +4615,65 @@ static void model_command(app *a, const char *arg) {
             any_at = (int)i;
         }
     }
-    pick = keyed == 1 ? keyed_at : keyed == 0 && any == 1 ? any_at : keyed + any == 0 && usable == 1 ? usable_at
+    *count = models;
+    return keyed == 1 ? keyed_at : keyed == 0 && any == 1 ? any_at : keyed + any == 0 && usable == 1 ? usable_at
                                                                    : models == 1 ? only : -1;
+}
+
+static void open_picker_filtered(app *a) {
+    memset(&a->mpv, 0, sizeof a->mpv);
+    a->mp_remember = remember_model();
+    a->mp_open = 1;
+    (void)refresh_catalog(a);
+}
+
+static void model_command(app *a, const char *arg) {
+    int models, pick;
+    if (!*arg) {
+        open_models(a, NULL);
+        return;
+    }
+    if (model_profile(a, arg)) {
+        return;
+    }
+    pick = model_match(a, arg, &models);
     if (pick >= 0) {
         a->mp_filter[0] = '\0';
         use_model(a, pick, 0);
         return;
     }
-    memset(&a->mpv, 0, sizeof a->mpv);
-    a->mp_remember = remember_model();
-    a->mp_open = 1;
-    (void)refresh_catalog(a);
+    open_picker_filtered(a);
+}
+
+/* --model WORD that no listed model is named exactly: the picker's matcher decides, so a word that
+ * would have failed at the first message is settled now. One clear match is used for this run
+ * (nothing saved); several open the picker filtered by the word; none says so and opens it too. */
+static void launch_model(app *a) {
+    int models, pick, listed = 0;
+    if (!a->o->model_named || !a->model[0]) {
+        return;
+    }
+    load_models_in(a, 1, 1);
+    for (int i = 0; i < a->nmodels; i++) {
+        listed |= strcmp(a->mp_models[i], a->model) == 0;
+    }
+    if (listed) {
+        return;
+    }
+    {
+        char word[sizeof a->model];
+        (void)snprintf(word, sizeof word, "%s", a->model);
+        pick = model_match(a, word, &models);
+        if (pick >= 0) {
+            a->told_model = 1; /* main's note was about the word, not the model it matched */
+            use_model(a, pick, USE_LAUNCH);
+            a->mp_filter[0] = '\0';
+            return;
+        }
+        notice(a, YELLOW, models ? "--model %s matches several models: pick one (Esc keeps %s)"
+                                 : "--model %s matches no model: pick one (Esc keeps %s)", word, word);
+        open_picker_filtered(a);
+    }
 }
 
 /* ---- /model's "Add an endpoint": a name, a URL and an optional key ---------------
@@ -12075,7 +12122,7 @@ static void startup_header(app *a) {
     char *ctx = cl_ask("get_context_files", "", NULL, 0);
     size_t n = 0, cap;
     notice(a, BOLD, "pic %s", a->model);
-    if (a->o->model_note && !(a->o->resume && !a->o->model_named)) { /* resume says why, from the conversation */
+    if (a->o->model_note && !a->told_model && !(a->o->resume && !a->o->model_named)) { /* resume says why, from the conversation */
         a->told_model = 1;
         notice(a, strncmp(a->o->model_note, "No key", 6) == 0 ? YELLOW : DIM, "%s", a->o->model_note);
     }
@@ -12368,6 +12415,7 @@ int pic_tui_main(const pic_tui_options *o) {
         free(mode);
     }
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
+    launch_model(&a);
     startup_header(&a);
     warn_flush(&a);
     char *told = full && mouse_left ? cl_setting("mouseNoticeShown") : NULL;

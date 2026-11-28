@@ -13,8 +13,9 @@ signed in to with a subscription ([sign-in](sign-in.md)). Other providers go in 
 
 ## Choosing a model
 
-`--model provider/id` picks the model for one command and saves nothing. In the terminal interface,
-`/model` opens the picker and `/model NAME` switches; whichever you choose, the next new
+`--model provider/id` picks the model for one command and saves nothing. In the terminal interface
+a word that names no listed model (`--model sonnet`) is matched as `/model` matches it: one clear
+match is used and named, several open the picker filtered by the word, and none says so. `/model` opens the picker and `/model NAME` switches; whichever you choose, the next new
 conversation, `pic ask` and `pic -p` start on it, and the first line says so (`your last choice`).
 Ctrl+P and Ctrl+N cycle models for this conversation only and save nothing, so a stray key never
 changes where later conversations start; the notice names the key that goes back. A model
