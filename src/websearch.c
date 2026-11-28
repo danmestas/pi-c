@@ -3,6 +3,9 @@
  * The reply is capped (2 MB, 20 s); each result is cut to a title, a URL and a snippet, HTML
  * markup and entities in them are turned to plain text, and control characters are dropped, since
  * these words come from the open web and go to the model and to every screen that shows the call. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1 /* strdup and the rest of POSIX under -std=c11 on glibc */
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

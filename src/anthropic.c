@@ -3,6 +3,9 @@
  * with ping allowed anywhere and an error event ending the stream. Each block
  * is rebuilt from its content_block_start object with the streamed fields set,
  * so block types and fields pic does not interpret are kept for replay. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1 /* strdup and the rest of POSIX under -std=c11 on glibc */
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

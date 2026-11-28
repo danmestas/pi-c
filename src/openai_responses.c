@@ -4,6 +4,9 @@
  * authoritative and fills in anything the per-item events lacked; status
  * completed is stop (toolUse with function calls), incomplete for
  * max_output_tokens is length, anything else fails the stream. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1 /* strdup and the rest of POSIX under -std=c11 on glibc */
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

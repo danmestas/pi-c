@@ -1,4 +1,7 @@
 /* The provider's own web search: see websearch_native.h. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1 /* strdup and the rest of POSIX under -std=c11 on glibc */
+#endif
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
