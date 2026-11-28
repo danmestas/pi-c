@@ -4997,6 +4997,38 @@ static void rmt_fresh_ask(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
     rmt_fresh_model(j, c, model, sizeof model, thinking, sizeof thinking);
     if (strcmp(t, "get_available_thinking_levels") == 0) {
         char levels[192], data[224];
+        /* for the model the payload names, as a prompt there would: the new-conversation screen's */
+        if (rmt_q_bool("SELECT json_type(?1, '$.provider') IS NOT NULL OR json_type(?1, '$.modelId') IS NOT NULL", e->payload)) {
+            char *name = rmt_q("SELECT CASE WHEN json_type(?1, '$.provider') = 'text' AND json_type(?1, '$.modelId') = 'text' THEN"
+                               " json_extract(?1, '$.provider') || '/' || json_extract(?1, '$.modelId') END",
+                               1, e->payload);
+            char *obj = NULL;
+            if (!name) {
+                rmt_out_error(jb, e->key, "bad_command", "provider and modelId must be strings");
+                return;
+            }
+            if (c->o->ask) { /* one of the available models, provider and id compared apart */
+                char *all = c->o->ask(j->workspace, name, "{\"type\":\"get_available_models\"}");
+                obj = all ? rmt_q("SELECT value FROM json_each(?1, '$.data.models') WHERE json_extract(value, '$.provider') ="
+                                  " json_extract(?2, '$.provider') AND json_extract(value, '$.id') = json_extract(?2, '$.modelId')",
+                                  2, all, e->payload)
+                          : NULL;
+                free(all);
+            }
+            if (!obj || strlen(name) >= sizeof model) {
+                char msg[320];
+                (void)snprintf(msg, sizeof msg, "Model not found: %.290s", name);
+                line = rmt_pi_response(e->payload, t, 0, NULL, msg);
+                rmt_out_response(jb, e->key, line);
+                free(line);
+                free(obj);
+                free(name);
+                return;
+            }
+            (void)snprintf(model, sizeof model, "%s", name);
+            free(obj);
+            free(name);
+        }
         (void)pic_rpc_levels(model, levels, sizeof levels);
         (void)snprintf(data, sizeof data, "{\"levels\":%s}", levels);
         line = rmt_pi_response(e->payload, t, 1, data, NULL);

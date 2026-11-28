@@ -1224,7 +1224,13 @@ expect "key":"k-choice-models-01","payload":{"type":"response","command":"get_av
 seen "model":{"id":"m","name":"m","api":"anthropic-messages","provider":"fake"
 seen "thinkingLevel":null,"missing":[
 cmd k-choice-levels-01 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-levels-01","payload":{"type":"get_available_thinking_levels"}}
-expect "command":"get_available_thinking_levels","success":true,"data":{"levels":[
+expect "command":"get_available_thinking_levels","success":true,"data":{"levels":["off"]}
+cmd k-choice-levels-02 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-levels-02","payload":{"type":"get_available_thinking_levels","provider":"fake","modelId":"m2"}}
+expect "key":"k-choice-levels-02","payload":{"type":"response","command":"get_available_thinking_levels","success":true,"data":{"levels":["off",
+cmd k-choice-levels-03 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-levels-03","payload":{"type":"get_available_thinking_levels","provider":"fake","modelId":"nope"}}
+expect "key":"k-choice-levels-03","payload":{"type":"response","command":"get_available_thinking_levels","success":false,"error":"Model not found: fake/nope"}
+cmd k-choice-levels-04 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-levels-04","payload":{"type":"get_available_thinking_levels","provider":"fake"}}
+expect {"type":"error","key":"k-choice-levels-04","payload":{"code":"bad_command","message":"provider and modelId must be strings"}}
 cmd k-choice-creds-001 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-creds-001","payload":{"type":"get_credentials"}}
 expect "command":"get_credentials","success":true,"data":{"credentials":[
 cmd k-choice-stats-001 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-stats-001","payload":{"type":"get_session_stats"}}
@@ -1243,6 +1249,7 @@ cmd k-choice-bad-00005 {"type":"command","session":"+$RT/proj/beta","key":"k-cho
 expect {"type":"error","key":"k-choice-bad-00005","payload":{"code":"bad_command","message":"provider and modelId must be strings"}}
 EOS
 done_ok $PR "choices for a folder"
+grep -F '"key":"k-choice-levels-02"' "$T/ph1.run" | grep -qF '"high"' || fail "choices: m2's levels: $(grep -F k-choice-levels-02 "$T/ph1.run" | cut -c1-300)"
 [ -e "$RT/proj/beta/.pic" ] && fail "choices: a refused choice made beta's journal"
 script "$T/ph1" <<EOS
 send {"type":"command","session":"+$RT/proj/../outside","key":"k-folder-00000001","payload":{"type":"prompt","message":"x"}}

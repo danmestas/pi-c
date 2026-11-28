@@ -1425,6 +1425,14 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     `get_credentials` carry `missing` as for a conversation. A page shows those as the
     new-conversation screen's defaults. Any other question to `+W` or `+F` is `error` `bad_command`,
     as before.
+  - `get_available_thinking_levels` to `+W` or `+F` (2026-11-28) may carry `provider` and
+    `modelId`, as the prompt does, and then answers the levels of that model, so a page can offer
+    the levels of the model chosen on its new-conversation screen: `{"levels":[...]}`. A model that
+    is not one of the workspace's `get_available_models` is the response's `success: false` with
+    `error` `Model not found: P/M`; `provider` without `modelId`, or either not a string, is `error`
+    `bad_command` "provider and modelId must be strings". Without them it answers for the model a
+    new conversation there starts on, as before. An older pic ignores them and answers for that
+    model.
   - Checked before anything is made, a folder's journal included: `provider` without `modelId` (or
     either not a string) is `error` `bad_command` "provider and modelId must be strings" (the two
     are matched apart, so an id may hold a `/` and a provider that does is no model's); a
