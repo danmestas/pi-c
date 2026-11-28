@@ -116,15 +116,15 @@ byte on a pipe in the loop's `select`.
 - **Restart.** A newer pic waits for no job in hand, and no new tick, keeping or user job starts
   meanwhile.
 
-`pic remote` takes no lease and writes no journal rows except inbox rows, keyed admissions and a
-conversation's name (`set_session_name`). One per user: `~/.pic/remote.lock`. It writes
-`~/.pic/remote.status` (JSON: pid, state, relay, devices, attempts, the next try, the last error,
-`exe`, `exeStamp`, `startedMs`, `streamOpenedAt` (UTC, null while not connected), `recycles`, and
-`phones`, each phone in a session now with the `W/C` it follows
-or null and whether its page is showing; replaced by a rename) when the stream's state or the phones
-change and every 5 s; the interface's footer reads `phones` through `pic remote status --json`;
-`pic remote status` trusts it only while the lock is held, and `pic remote stop` sends SIGTERM to
-its pid.
+`pic remote` takes no lease and writes no journal rows except inbox rows, keyed admissions, a
+conversation's name (`set_session_name`) and the commands' own rows in the table above. One per
+user: `~/.pic/remote.lock`. It writes `~/.pic/remote.status` (JSON: pid, state, relay, devices,
+attempts, the next try, the last error, `exe`, `exeStamp`, `startedMs`, `streamOpenedAt` (UTC, null
+while not connected), `recycles`, and `phones`, each phone in a session now with the `W/C` it
+follows or null and whether its page is showing; replaced by a rename) when the stream's state or
+the phones change and every 5 s; the interface's footer reads `phones` through
+`pic remote status --json`; `pic remote status` trusts it only while the lock is held, and
+`pic remote stop` sends SIGTERM to its pid.
 
 ## A newer pic installed
 
@@ -253,6 +253,7 @@ interface shows as `from NAME:` using `pic remote devices --json`.
 | `get_available_models` | the root's registry through `pic_remote_options.ask`, journal-free; no row |
 | `set_model`, `set_thinking_level` | no row: a choice per conversation in memory (`rmt_choice`, 32 at most), passed as `--model` and `--thinking` to the next `pic submit` and `pic run` there and dropped when that starts; `pic submit` with `--model` records both on the submission, as ask does |
 | `set_session_name` | `pic_session_name`, as RPC mode |
+| `fork_session` | `pic_fork_point` and `pic_fork` (the source's permission mode copied), the new conversation's origin `phone` and a `pic_fork_key` row (`rc:DEVICE:KEY`, the source, the `at` asked, the fork and its `at`), in one transaction on the job's connection; a resend reads the row |
 | `compact` | `pic compact --now ID` in a `setsid` child holding the key, refused while a request runs; its answer is kept with the key (`CMD_DONE`) so a retry gets it again |
 
 Images are checked in `pic remote` first (`pic_image_prepare`), so a bad one is `bad_command`
