@@ -898,7 +898,7 @@ static int mcp_project_merge(const char *workspace, const char *only, mcp_row **
                 if (at == *n && !only) { /* narrows nothing: no server of the name */
                     size_t len = strlen(mcp_file_warnings);
                     (void)snprintf(mcp_file_warnings + len, sizeof mcp_file_warnings - len,
-                                   "%s%s names %s, which is no server of yours: the entry changes nothing", len ? "\n" : "",
+                                   "%s%s names %s, which is none of your servers nor one defined above it: the entry changes nothing", len ? "\n" : "",
                                    path, name);
                 } else if (at < *n && (*rows)[at].nlayers == MCP_LAYERS) {
                     char note[PATH_MAX + MCP_NAME_CAP + 120];
@@ -1764,6 +1764,7 @@ typedef struct {
     size_t server;
 } mcp_tool;
 
+static const char *mcp_user_tool_server(const mcp_row *rows, size_t n, const char *name);
 static mcp_row *mcp_reg_rows;
 static size_t mcp_reg_nrows;
 static mcp_tool *mcp_reg_tools;
@@ -2326,6 +2327,9 @@ int pic_mcp_register(const char *workspace) {
         t->def.by_default = mcp_on;
         t->def.run = mcp_run;
         t->def.state = t;
+        if (mcp_reg_rows[t->server].source && mcp_user_tool_server(mcp_reg_rows, mcp_reg_nrows, t->def.name)) {
+            continue; /* one of the user's tools has the name, enabled or not: the project's is left out */
+        }
         if (pic_tool_register_new(&t->def) != 0) {
             /* a name another server's tool has: a project's tool never takes the user's (it is left
              * out, and pic mcp get says so); else this one gets the hash, as within one server */
@@ -2346,6 +2350,8 @@ int pic_mcp_register(const char *workspace) {
             t->def.name = t->name;
             t->def.schema = t->schema;
             if (!t->name || pic_tool_register_new(&t->def) != 0) {
+                (void)fprintf(stderr, "pic: MCP tool %s from %s is left out: its name is taken\n", t->tool,
+                              mcp_reg_rows[t->server].name);
                 continue;
             }
         }
@@ -2540,7 +2546,6 @@ static int mcp_cmd_list(int argc, char **argv) {
     return rc;
 }
 
-static const char *mcp_user_tool_server(const mcp_row *rows, size_t n, const char *name);
 
 static int mcp_cmd_get(int argc, char **argv) {
     sqlite3 *db = mcp_jdb();

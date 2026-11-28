@@ -290,13 +290,19 @@ printf '{"mcpServers":{"a_-b":{"enabled":true}}}\n' > "$T/ws/.pic/mcp.json"
 pic trust yes > /dev/null
 pic mcp list > "$T/l" 2>&1 || :
 grep -q '^a  *http  .*project  *7 tools' "$T/l" || fail "the project's server a was not listed: $(cat "$T/l")"
-grep -q 'warning: .*/\.mcp\.json names ghost, which is no server' "$T/l" || fail "no warning for ghost: $(cat "$T/l")"
+grep -q 'warning: .*/\.mcp\.json names ghost, which is none of your servers' "$T/l" || fail "no warning for ghost: $(cat "$T/l")"
 go 'mcp__a__b__echo {"text":"whose"}'
 grep -l '"method":"tools/call"' "$T/ab"/*.req > /dev/null 2>&1 || fail "your a__b's echo did not run"
 grep -l '"method":"tools/call"' "$T/pa"/*.req > /dev/null 2>&1 && fail "the project's a ran as mcp__a__b__echo"
 pic mcp get a | grep -q 'warning: .*mcp__a__b__echo is one of your tools (a__b); pic leaves this one out' ||
     fail "get a: no collision warning: $(pic mcp get a)"
 pic mcp get a__b | grep -q 'warning: .*a_-b.* dropped' || fail "get a__b: a third narrowing entry: $(pic mcp get a__b)"
+# your tool hidden: the project's tool of the same name still stays out
+pic mcp exposure a__b echo hidden > /dev/null || fail "hide a__b echo"
+go 'mcp__a__b__echo {"text":"whose"}'
+declared | tr ' ' '\n' | grep -q '^mcp__a__b__echo$' && fail "the project's tool took your hidden tool's name: $(declared)"
+grep -l '"method":"tools/call"' "$T/pa"/*.req > /dev/null 2>&1 && fail "the project's a ran in place of your hidden tool"
+pic mcp exposure --unset a__b echo > /dev/null || fail "unhide a__b echo"
 pic trust no > /dev/null
 rm "$T/ws/.mcp.json" "$T/ws/.pic/mcp.json"
 # two servers of yours whose tool names meet: the later one's gets the hash, and both are offered

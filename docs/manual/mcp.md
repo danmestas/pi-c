@@ -163,7 +163,7 @@ and `pic mcp get` names the file and the server. An entry with no `command`, `ur
 only your server of its name: `"enabled": false` turns it off in this project (it cannot turn on one
 you turned off), and `exposure` and `toolExposure` narrow how its tools are offered
 ([exposure](#exposure)); when both files have such an entry, each narrows. An entry of that kind
-naming no server of yours changes nothing, and a third one for the same server is dropped; both get
+naming none of your servers (nor one defined above it) changes nothing, and a third one for the same server is dropped; both get
 a warning. `readOnlyTools` covers your own servers only, never a project's. A file that is not valid
 JSON, or a `toolExposure` that is not an object (which leaves that server's tools out), gets a
 warning from `pic mcp list` and `pic mcp get`, which also says when a project narrowed a tool and in
