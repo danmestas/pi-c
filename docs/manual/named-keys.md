@@ -104,7 +104,7 @@ The key "default" is out of credit. Nothing was lost.
   request failed, so with none left `s` is not offered.
 - `m` stops the request and opens the model picker; send a message to go on.
 - `w`, for a limit, waits until it lifts and goes on.
-- `l`, for a refused key, opens the login for it; then Enter retries.
+- `l`, for a refused key, opens the login for it; then Enter retries. A refused key offers `m` too.
 - Esc stops the request; its message stays in the conversation. Enter tries the same key again.
 
 A choice applies from the next reply request, never to one already sent. Print mode and RPC mode

@@ -764,7 +764,7 @@ expect Follow-up: !echo nope
 send \x15
 send queued one\r
 expect Steering: queued one
-expect alt+up to edit all queued messages
+expect up to edit queued messages
 send \e[1;3A
 expect Restored 2 queued messages to editor
 expect > queued one
@@ -918,7 +918,7 @@ send go\r
 expect $ touch started
 send steer this\r
 expect Steering: steer this
-expect alt+up to edit all queued messages
+expect up to edit queued messages
 expect All done.
 send \x04\x04
 EOF2

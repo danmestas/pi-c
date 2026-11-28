@@ -96,7 +96,8 @@ static void test_words(void) {
     assert(strncmp(out, "Limited until ", 14) == 0 && strstr(out, " (38 min).") != NULL);
     assert(strcmp(pic_keyhealth_offers(PIC_KEY_CREDIT, 1), "sm") == 0);
     assert(strcmp(pic_keyhealth_offers(PIC_KEY_CREDIT, 0), "m") == 0);
-    assert(strcmp(pic_keyhealth_offers(PIC_KEY_INVALID, 1), "sl") == 0);
+    assert(strcmp(pic_keyhealth_offers(PIC_KEY_INVALID, 1), "slm") == 0);
+    assert(strcmp(pic_keyhealth_offers(PIC_KEY_INVALID, 0), "lm") == 0);
     assert(strcmp(pic_keyhealth_offers(PIC_KEY_LIMITED, 1), "wsm") == 0);
     pic_keyhealth_alert(&h, NOW, out, sizeof out);
     assert(strncmp(out, "! limited until ", 16) == 0);

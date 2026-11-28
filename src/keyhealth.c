@@ -251,7 +251,7 @@ void pic_keyhealth_headline(const char *provider, const char *label, const pic_k
 const char *pic_keyhealth_offers(pic_key_state state, int have_other) {
     switch (state) {
     case PIC_KEY_INVALID:
-        return have_other ? "sl" : "l";
+        return have_other ? "slm" : "lm";
     case PIC_KEY_LIMITED:
         return have_other ? "wsm" : "wm";
     default:

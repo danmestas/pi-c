@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- The hint under a queued message now says "up to edit queued messages" (plain Up, not Alt+Up), and a prompt for a refused key offers `m` for another model, as the out-of-credit one does.
 - `/resume` now searches (`/`), shows each conversation's date, lists other folders with Tab, and `/resume WORD` or `pic tui --session WORD` with no such conversation shows the list searched for WORD instead of opening a conversation that does not exist; `pic sessions --all --json` is new.
 - A mistyped slash command (`/hlep`, `/clear`) now says "did you mean /help?" and puts the corrected line in the editor for Enter; `/login opnrouter` opens the provider list filtered by what you typed.
 - Ctrl-C and Esc Esc keep what they clear: Up brings the draft back; and a new conversation's Up and Ctrl+R start with the prompts typed in this folder before.

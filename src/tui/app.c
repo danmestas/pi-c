@@ -1338,7 +1338,7 @@ static void draw(app *a) {
                 (void)snprintf(line, sizeof line, " Follow-up: %s", a->queue[i]);
                 add_fit(&tail, DIM, line, a->cols);
             }
-            add_fit(&tail, DIM, " \xe2\x86\xb3 alt+up to edit all queued messages", a->cols);
+            add_fit(&tail, DIM, " \xe2\x86\xb3 up to edit queued messages", a->cols);
         }
         {
             size_t before, cols = a->cols > 2 ? (size_t)a->cols : 2;
