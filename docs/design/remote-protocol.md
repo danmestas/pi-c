@@ -1394,8 +1394,10 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     without `provider` and `modelId` is `bad_command` "a credential is chosen with its model: send
     provider and modelId with it". These are the response's `success: false` with `error`: a model
     not available, `Model not found: P/M`; a level that is not one, `Invalid thinking level: L (off,
-    minimal, low, medium, high, xhigh, max)`; a label the provider has no key by, `P has no key
-    named "L"`.
+    minimal, low, medium, high, xhigh, max)`; a level the model (the chosen one, else the one a new
+    conversation there starts on) does not think at, `thinking level L is not supported by P/M
+    (supported: off)` with its levels; a label the provider has no key by, `P has no key named
+    "L"`.
   - Once per key, as any prompt: a resend of a prompt already admitted under its key reports the
     first (its `session` the conversation made then) without checking the choice again. `busy` as
     for any command, and then nothing was made. An older pic ignores the four members (the request
