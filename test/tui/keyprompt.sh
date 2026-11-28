@@ -91,6 +91,7 @@ expect interrupted request dropped
 send third\r
 expect fake refused the key "second" (HTTP 401).
 expect l  log in again
+expect m  another model
 send l
 expect API key "second" for fake:
 send \e

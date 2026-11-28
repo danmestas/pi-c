@@ -228,6 +228,8 @@ send /rc\r
 expect ● Remote control is on
 expect close
 send z
+expect > z
+send \x15
 wait 300
 send \x04\x04
 EOF2
@@ -242,6 +244,8 @@ send /rc\r
 expect ● Remote control is on
 expect close
 send z
+expect > z
+send \x15
 wait 300
 send \x04\x04
 EOF2
@@ -305,6 +309,12 @@ expect pic fake/m
 send /rc\r
 expect ● Remote control is on
 send s
+expect Turn remote control off? [y/N]
+send n
+wait 300
+send s
+expect Turn remote control off? [y/N]
+send y
 expect ○ Remote control is off
 expect s turn on
 send \e
@@ -313,7 +323,19 @@ send \x04\x04
 EOF2
 "$PIC" remote status > "$T/status2.out"
 grep -qF 'not running' "$T/status2.out" || fail "s: $(cat "$T/status2.out")"
-printf 'PASS: s on /rc turns remote control off\n'
+printf 'PASS: s on /rc asks, and y turns remote control off\n'
+# A key the page does not take closes it and is typed: no first letter lost, no letter that acts.
+drive typing 120 50 -c <<'EOF2'
+expect pic fake/m
+send /rc\r
+expect ● Remote control is on
+send xyz
+expect > xyz
+send \x15
+wait 300
+send \x04\x04
+EOF2
+printf 'PASS: a key /rc does not take closes it and reaches the editor\n'
 drive offword 120 50 -c <<'EOF2'
 expect pic fake/m
 send /rc\r

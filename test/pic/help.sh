@@ -66,7 +66,7 @@ expect Rebind any action
 send /help nope\r
 expect no help topic nope; the topics: start,
 send /help\r
-expect /help TOPIC shows a topic of the manual: start
+expect /help keys: every key
 send \x04\x04
 EOF2
     fail "/help: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/help.tx" | grep -v '^\s*$' | tail -8)"

@@ -71,7 +71,7 @@ GOOD_API_KEY=pic-tui-good FAKE_API_KEY=pic-tui-fake drive refused --model fake/m
 expect pic fake/m
 send hello there\r
 expect fake refused the key "env"
-expect or /model to pick another model
+expect m  another model
 send /model\r
 expect Select a model
 expect $3/$15 · key refused

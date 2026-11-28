@@ -1228,7 +1228,9 @@ printf 'PASS: a phone prompt naming a skill or a template reaches the model expa
 # and never made; a folder that becomes a workspace is listed as one.
 W5_DB=$DB W5_WS=$WS W5_LOG=$LOG W5_MODELS=$PIC_MODELS_FILE W5_SPID=$spid
 spid=
-serve "sse:$S/text.sse"
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+sed 's/"models":\[{"id":"m"}\]/"models":[{"id":"m"},{"id":"m2","reasoning":true}]/' "$PIC_MODELS_FILE" > "$T/models-f.json"
+export PIC_MODELS_FILE="$T/models-f.json"
 cp "$T/models1.json" "$T/models1.keep" # the file pic remote's runs read: this server, for now
 cp "$PIC_MODELS_FILE" "$T/models1.json"
 RT=$(cd "$T" && pwd -P)
@@ -1253,6 +1255,35 @@ grep -qxF "$RT/proj/beta beta $RT/proj" "$T/fl1.ids" || fail "folders: beta not 
 [ "$(grep -c "^$RT/proj/" "$T/fl1.ids")" = 1 ] || fail "folders: more than beta under proj: $(cat "$T/fl1.ids")"
 grep -qF "$RT/outside" "$T/fl1.ids" && fail "folders: a link out offered: $(cat "$T/fl1.ids")"
 grep -q "^$RT/[^/ ]* " "$T/fl1.ids" && fail "folders: the home folder's own folder offered: $(cat "$T/fl1.ids")"
+# Before anything is made there (#123): a folder's models, levels and keys, with the model a new
+# conversation there starts on (the saved default: the folder has no request to take one from); a
+# choice that is not one is refused, and no journal is made.
+script "$T/ph1" <<EOS
+cmd k-choice-models-01 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-models-01","payload":{"type":"get_available_models"}}
+expect "key":"k-choice-models-01","payload":{"type":"response","command":"get_available_models","success":true,"data":{"models":[
+seen "model":{"id":"m","name":"m","api":"anthropic-messages","provider":"fake"
+seen "thinkingLevel":null,"missing":[
+cmd k-choice-levels-01 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-levels-01","payload":{"type":"get_available_thinking_levels"}}
+expect "command":"get_available_thinking_levels","success":true,"data":{"levels":[
+cmd k-choice-creds-001 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-creds-001","payload":{"type":"get_credentials"}}
+expect "command":"get_credentials","success":true,"data":{"credentials":[
+cmd k-choice-stats-001 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-stats-001","payload":{"type":"get_session_stats"}}
+expect {"type":"error","key":"k-choice-stats-001","payload":{"code":"bad_command"
+cmd k-choice-bad-00001 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-bad-00001","payload":{"type":"prompt","message":"x","provider":"fake","modelId":"nope"}}
+expect "key":"k-choice-bad-00001","payload":{"type":"response","command":"prompt","success":false,"error":"Model not found: fake/nope"}
+cmd k-choice-bad-00002 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-bad-00002","payload":{"type":"prompt","message":"x","thinkingLevel":"loud"}}
+expect "error":"Invalid thinking level: loud
+cmd k-choice-bad-00006 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-bad-00006","payload":{"type":"prompt","message":"x","thinkingLevel":"low"}}
+expect "error":"thinking level low is not supported by fake/m (supported: off)"
+cmd k-choice-bad-00003 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-bad-00003","payload":{"type":"prompt","message":"x","provider":"fake","modelId":"m","credential":"nosuch"}}
+expect "error":"fake has no key named \"nosuch\""
+cmd k-choice-bad-00004 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-bad-00004","payload":{"type":"prompt","message":"x","credential":"env"}}
+expect {"type":"error","key":"k-choice-bad-00004","payload":{"code":"bad_command","message":"a credential is chosen with its model: send provider and modelId with it"}}
+cmd k-choice-bad-00005 {"type":"command","session":"+$RT/proj/beta","key":"k-choice-bad-00005","payload":{"type":"prompt","message":"x","provider":"fake"}}
+expect {"type":"error","key":"k-choice-bad-00005","payload":{"code":"bad_command","message":"provider and modelId must be strings"}}
+EOS
+done_ok $PR "choices for a folder"
+[ -e "$RT/proj/beta/.pic" ] && fail "choices: a refused choice made beta's journal"
 script "$T/ph1" <<EOS
 send {"type":"command","session":"+$RT/proj/../outside","key":"k-folder-00000001","payload":{"type":"prompt","message":"x"}}
 expect {"type":"error","key":"k-folder-00000001","payload":{"code":"no_session"
@@ -1287,6 +1318,68 @@ grep -F '"folders":[' "$T/ph1.run" | tail -1 | grep -qF "\"id\":\"$BJ\",\"worksp
     fail "folders: beta is not a workspace now: $(grep -F '"folders":[' "$T/ph1.run" | tail -1)"
 folders fl2
 grep -qF "$RT/proj/beta" "$T/fl2.ids" && fail "folders: beta is still a folder: $(cat "$T/fl2.ids")"
+# A new conversation in a workspace on the phone's choice (#123): the workspace's models say what one
+# starts on (its last request's model); the prompt's model, level and key are its first request's,
+# and its key again, even with another choice, starts nothing more. The key is an extra one of the
+# provider's while the provider's own key is the one a request goes with by default, so the next
+# request, with nothing chosen, going on with it is the conversation keeping its key. A model chosen
+# without a level gets one it thinks at, not the workspace's last; a key of another provider is not
+# the model's.
+printf '%s\n' "$ANTHROPIC_API_KEY" | "$PIC" auth login fake --api-key > /dev/null 2> "$T/second.err" || fail "choices: fake's own key: $(cat "$T/second.err")"
+printf '%s\n' "$ANTHROPIC_API_KEY" | "$PIC" auth login fake --api-key --as second > /dev/null 2> "$T/second.err" || fail "choices: a second key: $(cat "$T/second.err")"
+printf '%s\n' "$ANTHROPIC_API_KEY" | "$PIC" auth login anthropic --api-key --as other > /dev/null 2> "$T/second.err" || fail "choices: another provider's key: $(cat "$T/second.err")"
+script "$T/ph1" <<EOS
+cmd k-choice-models-02 {"type":"command","session":"+$BJ","key":"k-choice-models-02","payload":{"type":"get_available_models"}}
+expect "key":"k-choice-models-02","payload":{"type":"response","command":"get_available_models","success":true
+seen "model":{"id":"m","name":"m","api":"anthropic-messages","provider":"fake"
+cmd k-choice-bad-00007 {"type":"command","session":"+$BJ","key":"k-choice-bad-00007","payload":{"type":"prompt","message":"x","provider":"fake","modelId":"m","credential":"other"}}
+expect "error":"fake has no key named \"other\""
+cmd k-choice-bad-00008 {"type":"command","session":"+$BJ","key":"k-choice-bad-00008","payload":{"type":"prompt","message":"x","provider":"fake/m","modelId":"m2"}}
+expect "error":"Model not found: fake/m/m2"
+cmd k-choice-new-00001 {"type":"command","session":"+$BJ","key":"k-choice-new-00001","payload":{"type":"prompt","message":"on my choice","provider":"fake","modelId":"m2","thinkingLevel":"high","credential":"second"}}
+expect "key":"k-choice-new-00001","session":"$BJ/
+send {"type":"command","session":"+$BJ","key":"k-choice-new-00001","payload":{"type":"prompt","message":"on my choice","provider":"fake","modelId":"m","thinkingLevel":"off"}}
+waitcount "key":"k-choice-new-00001","session":"$BJ/ 2
+EOS
+done_ok $PR "a choice for a new conversation"
+bq() { "$SQLITE3" -cmd ".timeout 10000" "$BJ" "$1"; }
+answered() { # KEY: wait for the phone's request under KEY to be answered
+    i=0
+    until [ "$(bq "SELECT status FROM pic_submission WHERE request_key LIKE 'rc:%:$1'" 2> /dev/null)" = answered ]; do
+        i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "choices: $1: $(bq 'SELECT request_key, status, error FROM pic_submission' 2>&1)"; sleep 0.05
+    done
+}
+ran_on() { # KEY: the model, level and key its request went with
+    bq "SELECT u.model || ' ' || coalesce(u.thinking, '') || ' ' || coalesce((SELECT group_concat(DISTINCT g.credential) FROM pic_generation g
+        WHERE g.submission_id = u.id), '') FROM pic_submission u WHERE u.request_key LIKE 'rc:%:$1'"
+}
+answered k-choice-new-00001
+[ "$(bq "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%:k-choice-new-00001'")" = 1 ] || fail "choices: requests: $(bq 'SELECT request_key FROM pic_submission')"
+[ "$(ran_on k-choice-new-00001)" = 'fake/m2 high fake:second' ] || fail "choices: the first request: $(ran_on k-choice-new-00001)"
+[ "$(bq "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%:k-choice-bad-%'")" = 0 ] || fail "choices: a refused prompt was admitted"
+NEWC=$(bq "SELECT session_id FROM pic_submission WHERE request_key LIKE 'rc:%:k-choice-new-00001'")
+script "$T/ph1" <<EOS
+cmd k-choice-next-0001 {"type":"command","session":"$BJ/$NEWC","key":"k-choice-next-0001","payload":{"type":"prompt","message":"and then"}}
+expect "key":"k-choice-next-0001","session":"$BJ/$NEWC","payload":{"type":"response","command":"prompt","success":true
+cmd k-choice-clamp-001 {"type":"command","session":"+$BJ","key":"k-choice-clamp-001","payload":{"type":"prompt","message":"plain","provider":"fake","modelId":"m"}}
+expect "key":"k-choice-clamp-001","session":"$BJ/
+EOS
+done_ok $PR "a choice carries on"
+answered k-choice-next-0001
+[ "$(ran_on k-choice-next-0001)" = 'fake/m2 high fake:second' ] || fail "choices: the next request: $(ran_on k-choice-next-0001)"
+answered k-choice-clamp-001
+[ "$(ran_on k-choice-clamp-001)" = 'fake/m off fake' ] || fail "choices: a model chosen without a level: $(ran_on k-choice-clamp-001)"
+"$PIC" auth logout fake:second > /dev/null 2>&1 || fail "choices: removing the second key"
+# the conversation's key gone: its next prompt is refused, never sent on another key, nothing admitted
+script "$T/ph1" <<EOS
+cmd k-choice-gone-0001 {"type":"command","session":"$BJ/$NEWC","key":"k-choice-gone-0001","payload":{"type":"prompt","message":"once more"}}
+expect "key":"k-choice-gone-0001","payload":{"type":"response","command":"prompt","success":false,"error":"The key \"second\" this conversation went with is gone from fake: choose another with set_credential."}}
+EOS
+done_ok $PR "a conversation's key gone"
+[ "$(bq "SELECT count(*) FROM pic_submission WHERE request_key LIKE 'rc:%:k-choice-gone-0001'")" = 0 ] || fail "choices: a prompt was admitted without its conversation's key"
+"$PIC" auth logout fake > /dev/null 2>&1 || fail "choices: removing fake's own key"
+"$PIC" auth logout anthropic:other > /dev/null 2>&1 || fail "choices: removing anthropic's key"
+printf 'PASS: a phone chooses the model, level and key of a new conversation, which keeps them; models and keys answer for a workspace or folder; a bad choice makes nothing\n'
 "$PIC" settings remote.folders "$T/other" > /dev/null || fail "folders: the setting"
 sleep 1.5
 script "$T/ph1" <<EOS
@@ -3016,7 +3109,7 @@ if [ -n "${DRIVE:-}" ]; then
     grep -qx paired "$T/pht.out" || fail "tui pair: phone: $(cat "$T/pht.out")"
     [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "tui pair: rows"
     say 'send d' 'expect 1 then y: unpair' 'expect Phone TUI, ' 'send \e' 'expect d devices'
-    say 'send s' 'expect ○ Remote control is off'
+    say 'send s' 'expect Turn remote control off? [y/N]' 'send y' 'expect ○ Remote control is off'
     tx '○ Remote control is off'
     "$PIC" remote status > "$T/tuistatus.out"
     grep -qF 'pic remote is not running' "$T/tuistatus.out" || fail "tui s: $(cat "$T/tuistatus.out")"

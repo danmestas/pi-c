@@ -15,6 +15,6 @@ pic follows Pi, but where Pi's habits clash with Claude Code's on a Mac, pic tak
 ## Keys that work as in Claude Code
 
 Also as in Claude Code: Enter while a reply runs steers it, Ctrl+C interrupts a running reply
-(again: exit) or clears the input, Esc Esc clears a draft (on an empty editor it opens `/tree`), and
+(again: exit) or clears the input, Esc Esc clears a draft (on an empty editor it opens `/rewind`), and
 sending a message scrolls to the end. Not done: Ctrl+Enter send-now, chords such as Ctrl+X Ctrl+F,
 and Claude Code's `{"bindings":[{"context":...}]}` file shape (only Pi's format is read).

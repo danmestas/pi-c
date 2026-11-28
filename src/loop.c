@@ -5114,6 +5114,27 @@ int pic_sessions_json(pic_store *s, int archived, FILE *out) {
     return 0;
 }
 
+/* pic sessions prompts --json: what was typed in this workspace's conversations (not a "!" command,
+ * not a phone's or another agent's), the last 200 of them, oldest first, one {"text"} per line:
+ * the terminal's Up and Ctrl+R in a new conversation. */
+int pic_prompts_json(pic_store *s, FILE *out) {
+    sqlite3_stmt *q = NULL;
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT json_object('text', t) FROM (SELECT e.body AS t, e.seq AS q FROM pic_entry e"
+                           " JOIN pic_submission u ON u.id = e.submission_id JOIN pic_session s ON s.id = u.session_id"
+                           " LEFT JOIN pic_bash b ON b.entry_seq = e.seq"
+                           " WHERE e.kind = 'user' AND b.entry_seq IS NULL AND " PIC_LISTED_SQL("s") " AND NOT (" PIC_ARCHIVED_SQL("s") ") AND (" PIC_ORIGIN_SQL ") IS NULL"
+                           " AND trim(e.body, ' ' || char(9, 10, 13)) != '' ORDER BY e.seq DESC LIMIT 200) ORDER BY q",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return sql_fail(s);
+    }
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        fprintf(out, "%s\n", (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    return 0;
+}
+
 /* pic log --json: the conversation's path, one object per entry, for a
  * client to show a resumed conversation: a reply's content blocks in order
  * (thinking, text, tool calls) and the usage of the request that made it. */
