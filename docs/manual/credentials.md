@@ -12,6 +12,14 @@ pic keys                     # stored keys: names and dates, never values
 pic logout anthropic         # remove it
 ```
 
+A key's leading and trailing spaces and line breaks are dropped before it is stored; one with a
+space or line break in the middle is refused, and so is a value that is plainly a web address or a
+file path (`pic login --force`, or Enter again in `/login`, saves it anyway; a key that merely begins
+with a `/` is fine). A saved key is checked with its provider at once, free of charge (nothing of a
+conversation is sent): a refusal is said in words with the command that forgets the key, and the key
+stays saved. `offline` turns the check off. Typing a whole API key as a message at the prompt holds
+it: Enter again sends it.
+
 `/login [PROVIDER]` and `/logout [PROVIDER]` do the same in the terminal interface. A provider with
 a subscription sign-in can use that instead of a key: see [subscription sign-in](sign-in.md).
 
@@ -29,7 +37,8 @@ As in Pi, a stored credential owns its provider. A request uses the first of the
 If none exists the request fails with an error naming `pic login`. A stored credential that cannot
 be used (a damaged row, a sign-in whose refresh failed) is an error; pic does not quietly fall
 back to the variable. So an exported variable that is out of credit or stale never hides a key you
-stored; `pic logout PROVIDER` returns the provider to its variable.
+stored; `pic logout PROVIDER` returns the provider to its variable. When a stored key is refused
+while its variable is set, the error says the variable was not the one used.
 
 `pic auth status` lists every key, marks the one in use, and says of a variable a stored key hides
 `not used: a stored key wins`; the provider list in `/login` says the same.

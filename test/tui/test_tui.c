@@ -749,6 +749,21 @@ static void test_editor(void)
         press(e, TUI_KEY_UP);
     text_is("history capped at 200", e, "m10");
     tui_editor_clear(e);
+    {
+        /* A message held back (it looked like a key) is dropped from the history again, full or not. */
+        for (int round = 0; round < 2; round++) {
+            size_t n = tui_editor_history_count(e);
+            type(e, "held-back-text");
+            take_is("take the held text", e, "held-back-text");
+            check_int("it is the newest entry", strcmp(tui_editor_history_at(e, tui_editor_history_count(e) - 1), "held-back-text") == 0, 1);
+            check_int("a full history evicts one as it adds", round > 0 || tui_editor_history_count(e) == n, 1);
+            tui_editor_history_drop_last(e);
+            check_int("the newest entry is not it", strcmp(tui_editor_history_at(e, tui_editor_history_count(e) - 1), "held-back-text") != 0, 1);
+            press(e, TUI_KEY_UP);
+            text_is("Up does not bring it back", e, "m209");
+            tui_editor_clear(e);
+        }
+    }
     pass("editor history");
 
     type(e, "foo bar  baz");

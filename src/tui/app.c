@@ -257,6 +257,12 @@ typedef struct {
     int refreshing;
     app_child keychk; /* the background free check of keys: pic auth status --refresh */
     int keychk_on, keychk_more; /* running; an all-keys check wanted when it ends */
+    char *key_held;             /* a message that looked like an API key, held once for a second Enter */
+    struct {
+        char provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP];
+    } sv[16];                   /* keys just saved, to be checked in turn */
+    int nsv, sv_run;            /* how many wait (the first runs now when sv_run) */
+    unsigned lg_shape_hash;     /* the pasted key a shape warning was given for (0: none) */
     long keychk_at, keychk_limit_ms; /* when it started; when to stop waiting for it */
     tui_commands skl; /* skills (names without "skill:"): /skill:name ARGS goes to the request as typed */
     tui_commands tpl; /* prompt templates: /name ARGS goes to the request as typed */
@@ -703,21 +709,29 @@ static int cl_trust_set(const char *path, int trusted) {
 }
 
 /* Calls FN for each string of the array at PATH in the answer of TYPE (no fields), until it returns nonzero. */
-static int cl_each(const char *type, const char *path, int (*fn)(void *ctx, const char *s), void *ctx) {
+/* TYPE's reply, then SQL over it (?1 is the reply, ?2 PATH when given): fn gets each text in
+ * the first column, until it returns nonzero. */
+static int cl_each_sql(const char *type, const char *sql, const char *path, int (*fn)(void *ctx, const char *s), void *ctx) {
     char *data = cl_ask(type, "", NULL, 0);
     sqlite3_stmt *q = NULL;
     if (!data) {
         return -1;
     }
-    if (cl_db && sqlite3_prepare_v2(cl_db, "SELECT value FROM json_each(?1, ?2) WHERE type = 'text'", -1, &q, NULL) == SQLITE_OK) {
+    if (cl_db && sqlite3_prepare_v2(cl_db, sql, -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
-        while (sqlite3_step(q) == SQLITE_ROW && !fn(ctx, (const char *)sqlite3_column_text(q, 0))) {
+        if (path) {
+            sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+        }
+        while (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0) && !fn(ctx, (const char *)sqlite3_column_text(q, 0))) {
         }
     }
     sqlite3_finalize(q);
     free(data);
     return 0;
+}
+
+static int cl_each(const char *type, const char *path, int (*fn)(void *ctx, const char *s), void *ctx) {
+    return cl_each_sql(type, "SELECT value FROM json_each(?1, ?2) WHERE type = 'text'", path, fn, ctx);
 }
 
 /* Ctrl+P's scope, in cycling order. */
@@ -4846,6 +4860,7 @@ static void ep_submit(app *a) {
         ep_clear(a);
         a->ep = EP_KEY;
     } else if (a->ep == EP_KEY) {
+        a->ep_len = pic_cred_trim(a->ep_field, a->ep_field, sizeof a->ep_field);
         if (a->ep_len && pic_cred_check("the key", a->ep_field, err, sizeof err) != 0) {
             (void)snprintf(a->ep_err, sizeof a->ep_err, "%s", err);
             return;
@@ -8735,6 +8750,54 @@ static int keychk_start(app *a, const char *const *args, long limit_ms) {
     return 0;
 }
 
+/* FNV-1a of TEXT, never 0 (0: none). */
+static unsigned long long text_hash(const char *text) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (; *text; text++) {
+        h = (h ^ (unsigned char)*text) * 1099511628211ULL;
+    }
+    return h ? h : 1;
+}
+
+/* Keys just saved: each one's free check goes out in turn (after the running one, if any), and
+ * when it answers a refusal is said in words with the way to forget the key. */
+static void saved_next(app *a) {
+    char id[PIC_CRED_PROVIDER_CAP + PIC_CRED_LABEL_CAP + 2];
+    const char *args[] = {"auth", "status", "--check", id, NULL};
+    if (a->sv_run || a->nsv == 0 || a->keychk_on) {
+        return;
+    }
+    (void)snprintf(id, sizeof id, "%s:%s", a->sv[0].provider, a->sv[0].label);
+    (void)keychk_start(a, args, 12000);
+    a->sv_run = a->keychk_on;
+    if (!a->sv_run) { /* checks are off: none of them goes out */
+        a->nsv = 0;
+    }
+}
+
+static void saved_check(app *a, const char *provider, const char *label) {
+    if (a->nsv < (int)(sizeof a->sv / sizeof a->sv[0])) {
+        (void)snprintf(a->sv[a->nsv].provider, sizeof a->sv[0].provider, "%s", provider);
+        (void)snprintf(a->sv[a->nsv].label, sizeof a->sv[0].label, "%s", label && *label ? label : "default");
+        a->nsv++;
+    }
+    saved_next(a);
+}
+
+static void saved_report(app *a) {
+    char words[400], row[PIC_CRED_PROVIDER_CAP + PIC_CRED_LABEL_CAP + 2];
+    int v = pic_cred_verdict(a->sv[0].provider, a->sv[0].label, words, sizeof words);
+    (void)snprintf(row, sizeof row, strcmp(a->sv[0].label, "default") == 0 ? "%s" : "%s:%s", a->sv[0].provider, a->sv[0].label);
+    if (v == 1) {
+        notice(a, RED, "pic: %s It is saved all the same; /logout %s forgets it.", words, row);
+    } else if (v == 2) {
+        notice(a, DIM, "%s It is saved.", words);
+    }
+    a->sv_run = 0;
+    a->nsv--;
+    memmove(a->sv, a->sv + 1, (size_t)a->nsv * sizeof a->sv[0]);
+}
+
 /* The active key of the model's provider, once, as the interface starts. */
 static void keychk_startup(app *a) {
     char provider[PIC_CRED_PROVIDER_CAP];
@@ -8775,7 +8838,11 @@ static void pump_keychk(app *a) {
     if (a->au.on) {
         au_build(a);
     }
-    if (a->keychk_more) {
+    if (a->sv_run) {
+        saved_report(a);
+    }
+    saved_next(a);
+    if (a->keychk_more && !a->keychk_on) {
         const char *args[] = {"auth", "status", "--refresh", NULL};
         a->keychk_more = 0;
         (void)keychk_start(a, args, 12000);
@@ -8977,6 +9044,10 @@ static void au_build(app *a) {
         }
     }
     (void)cl_each("get_providers", "$.providers", au_provider, &r);
+    /* a saved endpoint's key is the store's row under its name, and listed with the rest */
+    (void)cl_each_sql("get_endpoints", "SELECT json_extract(value, '$.name') FROM json_each(?1, '$.endpoints')"
+                                       " WHERE json_extract(value, '$.hasKey')",
+                      NULL, au_provider, &r);
     if ((row = au_row(&r)) != NULL) {
         row->id = strdup("+");
         row->group = strdup("");
@@ -10175,8 +10246,9 @@ static void login_save_key(app *a) {
     char err[256] = "";
     int ok = login_provider(a, a->lg_provider, &m) == 0,
         rc = ok ? pic_cred_login_as(a->lg_provider, a->lg_label[0] ? a->lg_label : NULL, a->lg_key, err, sizeof err) : -1;
-    char provider[64];
+    char provider[64], label[PIC_CRED_LABEL_CAP];
     (void)snprintf(provider, sizeof provider, "%s", a->lg_provider);
+    (void)snprintf(label, sizeof label, "%s", a->lg_label);
     login_end(a);
     draw(a); /* the panel goes before the notice is added, so no frame repaints it */
     if (ok && rc != 0) {
@@ -10186,6 +10258,9 @@ static void login_save_key(app *a) {
                provider, m.key_env);
     } else if (ok) {
         notice(a, DIM, "Saved the API key for %s, sealed, in ~/.pic/pic.sqlite.", provider);
+    }
+    if (ok && rc == 0) {
+        saved_check(a, provider, label);
     }
 }
 
@@ -10299,10 +10374,26 @@ static void login_submit(app *a) {
     a->lg_err[0] = '\0';
     switch (a->lg) {
     case LG_KEY:
+        a->lg_len = pic_cred_trim(a->lg_field, a->lg_field, sizeof a->lg_field);
         if (pic_cred_check("the key", a->lg_field, err, sizeof err) != 0) {
             (void)snprintf(a->lg_err, sizeof a->lg_err, "%s", err);
             return;
         }
+        if (pic_cred_shape("the key", a->lg_field, err, sizeof err) != 0) {
+            unsigned h = 5381;
+            for (const char *c = a->lg_field; *c; c++) {
+                h = h * 33 + (unsigned char)*c;
+            }
+            if (!h) {
+                h = 1;
+            }
+            if (a->lg_shape_hash != h) { /* once: Enter again saves it anyway */
+                a->lg_shape_hash = h;
+                (void)snprintf(a->lg_err, sizeof a->lg_err, "%s; Enter again saves it anyway", err);
+                return;
+            }
+        }
+        a->lg_shape_hash = 0;
         memcpy(a->lg_key, a->lg_field, a->lg_len + 1);
         login_clear_field(a);
         login_store_then(a, 1);
@@ -12095,6 +12186,11 @@ static void on_key(app *a, tui_key *k) {
         follow_next = 1;
         k = &enter;
     }
+    /* the newest history entry before this key: a submit that adds the same text is told by it, even
+     * when a full history evicts one entry as it adds */
+    size_t hist_n = tui_editor_history_count(a->ed);
+    unsigned long long hist_prev = hist_n && (k->kind == TUI_KEY_ENTER || k->kind == TUI_KEY_ALT_ENTER) ?
+                                       text_hash(tui_editor_history_at(a->ed, hist_n - 1)) : 0;
     if (tui_editor_key(a->ed, k) == TUI_EDIT_SUBMIT) {
         tui_attachment *images = NULL;
         size_t nimages = 0;
@@ -12108,6 +12204,28 @@ static void on_key(app *a, tui_key *k) {
             return;
         }
         msg = tui_editor_take_attached(a->ed, &images, &nimages);
+        if (msg && nimages == 0 && pic_cred_keyshaped(msg)) {
+            int again = a->key_held && strcmp(a->key_held, msg) == 0;
+            if (a->key_held) {
+                pic_cred_wipe(a->key_held, strlen(a->key_held));
+                free(a->key_held);
+                a->key_held = NULL;
+            }
+            if (!again) { /* a key sent as a message goes to the provider and into the journal and the title */
+                a->key_held = strdup(msg);
+                { /* Up must not bring the key back: it was added if the newest entry is it and was not before */
+                    size_t n = tui_editor_history_count(a->ed);
+                    if (n && strcmp(tui_editor_history_at(a->ed, n - 1), msg) == 0 && hist_prev != text_hash(msg)) {
+                        tui_editor_history_drop_last(a->ed);
+                    }
+                }
+                tui_editor_set(a->ed, msg);
+                notice(a, DIM, "This looks like an API key: /login stores it; Enter again sends it as a message.");
+                pic_cred_wipe(msg, strlen(msg));
+                free(msg);
+                msg = NULL;
+            }
+        }
         if (msg) {
             if (a->status[0] && !a->working) {
                 a->status[0] = '\0';
@@ -12795,6 +12913,10 @@ done:
     tui_themeset_free(&a.themes);
     free(a.startup_warn);
     if (a.ed) {
+        if (a.key_held) {
+            pic_cred_wipe(a.key_held, strlen(a.key_held));
+            free(a.key_held);
+        }
         tui_editor_free(a.ed);
     }
     if (a.r) {

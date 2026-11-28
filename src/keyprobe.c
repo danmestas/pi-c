@@ -34,6 +34,7 @@ typedef struct {
     int status;
     char *body;
     size_t len;
+    char *body_more; /* a second GET's 200 reply, when the adapter asked for one */
     char ratelimit[1024], retry_after[32];
     int done;
     pthread_t thread;
@@ -64,6 +65,34 @@ static int kp_body(void *ctx, const char *bytes, size_t n) {
     return 0;
 }
 
+/* The adapter may want one more GET after a 200 (OpenRouter's account balance, for a key with no
+ * limit of its own); its reply is kept apart, and only a 200 is kept. */
+static void kp_more(kp_job *j, pic_net *net) {
+    pic_probe_request req;
+    char url[512], err[160];
+    char *first = j->body;
+    size_t first_len = j->len;
+    pic_http_resp resp;
+    memset(&req, 0, sizeof req);
+    if (j->status != 200 || !j->ops->next || !j->ops->next(&j->model, j->body ? j->body : "", &req)) {
+        return;
+    }
+    (void)snprintf(url, sizeof url, "%s%s", j->model.base_url, req.path);
+    j->body = NULL;
+    j->len = 0;
+    pic_http_resp_init(&resp, kp_body, j);
+    if (pic_http_get(net, url, j->headers, j->nheaders, &resp, j->deadline, j->deadline, err, sizeof err) == 0 && resp.status == 200) {
+        j->body_more = j->body;
+        if (j->body_more && strrchr(j->auth_line, ' ')) {
+            pic_cred_scrub(j->body_more, strrchr(j->auth_line, ' ') + 1);
+        }
+    } else {
+        free(j->body);
+    }
+    j->body = first;
+    j->len = first_len;
+}
+
 static void *kp_worker(void *arg) {
     kp_job *j = arg;
     char err[160] = "", neterr[160];
@@ -80,6 +109,7 @@ static void *kp_worker(void *arg) {
             if (j->body && strrchr(j->auth_line, ' ')) { /* a refusal may quote the key */
                 pic_cred_scrub(j->body, strrchr(j->auth_line, ' ') + 1);
             }
+            kp_more(j, net);
         }
         pic_net_free(net);
     }
@@ -137,6 +167,9 @@ static void kp_apply(kp_job *j) {
         if (j->ops->read) {
             j->ops->read(&j->model, j->body ? j->body : "", &h);
         }
+        if (j->body_more && j->ops->read_more) {
+            j->ops->read_more(&j->model, j->body_more, &h);
+        }
         /* A models list cannot say that credit came back or a limit lifted: what a real
          * failure taught stays until a reply, or a check that reports a balance, says otherwise. */
         if (!h.has_remaining && (before.state == PIC_KEY_CREDIT || (before.state == PIC_KEY_LIMITED && before.until_ms > now))) {
@@ -187,6 +220,9 @@ static int kp_entry(void *ctx, const pic_cred_entry *e) {
     size_t nh = 0;
     kp_job *j;
     int got;
+    if (g->o->label && strcmp(e->label, g->o->label) != 0) {
+        return 0;
+    }
     if (g->n >= KP_MAX_JOBS || strcmp(e->kind, "oauth") == 0 || (g->o->active_only && !e->active)) {
         return 0; /* a subscription's token goes only where its sign-in was granted */
     }
@@ -307,6 +343,7 @@ int pic_keyprobe(const pic_keyprobe_opts *o) {
             (void)pthread_join(j->thread, NULL);
             kp_apply(j);
             free(j->body);
+            free(j->body_more);
             taken[ready[r]] = 2;
             applied++;
         }
@@ -314,4 +351,21 @@ int pic_keyprobe(const pic_keyprobe_opts *o) {
     free(taken);
     free(g.jobs);
     return (int)started;
+}
+
+int pic_keyprobe_saved(const char *provider, const char *label, char *words, size_t cap) {
+    const char *off = getenv("PIC_NO_KEY_CHECKS");
+    pic_keyprobe_opts o;
+    words[0] = '\0';
+    if (off && *off) { /* a test seam: no check goes out on its own */
+        return 0;
+    }
+    memset(&o, 0, sizeof o);
+    o.force = 1;
+    o.provider = provider;
+    o.label = label && *label ? label : "default";
+    if (pic_keyprobe(&o) <= 0) {
+        return 0;
+    }
+    return pic_cred_verdict(provider, label, words, cap);
 }

@@ -396,7 +396,7 @@ static void responses_probe_request(const pic_model *m, pic_probe_request *req) 
     req->auth = PIC_AUTH_BEARER;
 }
 
-static const pic_provider_probe responses_probe = {responses_probe_request, NULL};
+static const pic_provider_probe responses_probe = {responses_probe_request, NULL, NULL, NULL};
 
 const pic_provider_adapter pic_responses_adapter = {
     "openai-responses", responses_open, responses_cache_long, responses_norm_id,

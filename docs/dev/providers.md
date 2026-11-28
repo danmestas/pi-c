@@ -53,11 +53,13 @@ adds its version header. `src/keyprobe.c` does the rest, for every probe alike:
   (`pic_cred_health_note`); no answer, a 404 or a 5xx only stamps `probed_ms` with
   `pic_cred_health_probed` (a key with no row gets state `other`, shown `check failed`). A 200
   without a balance leaves a recorded out-of-credit or unexpired limit alone.
-- Callers: `pic auth status --check|--refresh` (`src/main.c`) and the terminal interface, which
+- Callers: `pic auth status --check|--refresh` (`src/main.c`), a key just saved (`pic_keyprobe_saved`:
+  `pic login`, `pic auth login|import`, and `/login` through `pic auth status --check PROVIDER:LABEL`),
+  and the terminal interface, which
   runs `pic auth status --refresh` in a child (`src/tui/app.c`: `keychk_*`) so a slow provider
   cannot stall it. Print, JSON and RPC never call it. Tests set `PIC_PROBE_DEADLINE` (seconds) and
-  `PIC_NO_KEY_CHECKS` (the interface starts no check; `pty_drive` sets it unless the test says
-  otherwise).
+  `PIC_NO_KEY_CHECKS` (no check starts on its own, after a login or in the interface; the Makefile
+  and `pty_drive` set it unless the test says otherwise).
 
 ## Adding one
 

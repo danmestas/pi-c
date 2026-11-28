@@ -193,3 +193,26 @@ for f in "$T"/*.tx; do
     ! grep -aqF -e "$K1" -e "$K2" "$f" || fail "$(basename "$f"): a key reached the screen"
 done
 printf 'PASS: no Alt or F-key and no key text on any screen\n'
+
+# A saved endpoint's key is listed with the rest, under the endpoint's name.
+mkdir "$T/elog"
+printf '{"object":"list","data":[{"id":"gpt-x","object":"model"}]}' > "$T/elist.json"
+"$SERVER" "$T/eport" "$T/elog" 60 "status:200:$T/elist.json" &
+epid=$!
+i=0
+while [ ! -s "$T/eport" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "endpoint server"; sleep 0.05; done
+printf 'pic-tui-auth-proxy-%s\n' "$$" | "$PIC" --db "$T/j" --workspace "$T/ws" endpoints add proxy "http://127.0.0.1:$(cat "$T/eport")/v1" --key > /dev/null 2> "$T/ep.err" ||
+    fail "endpoints add: $(cat "$T/ep.err")"
+kill "$epid" 2> /dev/null || :
+drive endpoint regular --model fake/m <<'EOF2'
+expect pic fake/m
+send /auth\r
+expect Auth
+expect proxy
+expect default*
+send \e
+wait 200
+send \x04\x04
+EOF2
+grep -aq 'pic-tui-auth-proxy' "$T/endpoint.tx" && fail "endpoint: the endpoint's key reached the screen"
+printf 'PASS: /auth lists a saved endpoint'"'"'s key under its name\n'

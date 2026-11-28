@@ -67,6 +67,8 @@ void tui_editor_history_add(tui_editor *e, const char *text);
  * the newest entry at or before FROM (-1: the newest) that contains Q, ASCII
  * case-insensitively (an empty Q matches every entry); its index, or -1. */
 size_t tui_editor_history_count(const tui_editor *e);
+/* Forgets the newest entry (wiped first): a message that was held back, not sent. */
+void tui_editor_history_drop_last(tui_editor *e);
 const char *tui_editor_history_at(const tui_editor *e, size_t i);
 long tui_editor_history_find(const tui_editor *e, const char *q, long from);
 int tui_editor_empty(const tui_editor *e);

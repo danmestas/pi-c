@@ -410,7 +410,7 @@ static void gemini_probe_request(const pic_model *m, pic_probe_request *req) {
     req->auth = PIC_AUTH_X_GOOG_API_KEY;
 }
 
-static const pic_provider_probe gemini_probe = {gemini_probe_request, NULL};
+static const pic_provider_probe gemini_probe = {gemini_probe_request, NULL, NULL, NULL};
 
 /* Tool-call ids take the default rule, and no images are sent. */
 const pic_provider_adapter pic_gemini_adapter = {

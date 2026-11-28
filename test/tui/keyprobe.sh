@@ -91,3 +91,56 @@ EOF
 t1=$(date +%s)
 [ $((t1 - t0)) -lt 12 ] || fail "hang: the interface waited $((t1 - t0)) s on a check"
 printf 'PASS: a check that gets no answer holds nothing up\n'
+
+# A key saved with /login is checked at once: a padded paste is trimmed, a refusal is said in words with
+# the way to forget the key, and the key stays saved. A key typed at the prompt as a message is held until
+# a second Enter.
+S=$(cd "$(dirname "$0")/../pic/streams" && pwd)
+printf '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}' > "$T/auth.json"
+KS="sk-keyprobe-saved-$$-abcdef"
+KM="sk-keyprobe-message-$$-abcdef"
+serve "at:/v1/models=status:401:$T/auth.json" "sse:$S/text.sse"
+drive saved <<EOF2
+expect pic fake/m
+send /login fake\r
+expect API key for fake:
+send \e[200~   $KS   \e[201~
+send \r
+expect Saved the API key for fake
+expect fake refused the key "default" (HTTP 401
+expect fake forgets it.
+send $KM\r
+expect This looks like an API key
+wait 500
+send \r
+expect Hello, "world"
+send \x04\x04
+EOF2
+tr -d '\r' < "$(grep -l "x-api-key: $KS" "$T/log"/*.req | head -1)" | grep -qx "x-api-key: $KS" || fail "saved: the check did not send the trimmed key"
+[ "$(grep -l '^POST ' "$T/log"/*.req | wc -l | tr -d ' ')" = 1 ] || fail "saved: a key-shaped message was sent more than once, or not after the second Enter"
+[ "$(grep -l "$KM" "$T/log"/*.req | wc -l | tr -d ' ')" = 1 ] || fail "saved: the message did not go once"
+"$PIC" --db "$T/j" --workspace "$T/ws" auth status 2> /dev/null | grep -q '^fake  *default.*API key' || fail "saved: the refused key was not kept"
+! grep -aqF -- "$KS" "$T/saved.tx" || fail "saved: the key reached the screen"
+printf 'PASS: /login checks the key it saves and says how to forget a refused one; a key typed as a message waits for a second Enter\n'
+
+# A pasted web address is not taken for a key at once: Enter again saves it anyway. A key that begins with a
+# slash is saved without a word.
+serve "at:/v1/models=status:200:$T/models.body"
+drive shape <<EOF2
+expect pic fake/m
+send /login fake\r
+expect API key for fake:
+send \e[200~https://example.com/k\e[201~
+send \r
+expect looks like a web address
+expect Enter again saves it anyway
+send \r
+expect Saved the API key for fake
+send /login fake\r
+expect API key for fake:
+send \e[200~/Zm9vYmFy-slash-key\e[201~
+send \r
+expect Saved the API key for fake
+send \x04\x04
+EOF2
+printf 'PASS: a web address needs a second Enter to be saved as a key; a key beginning with a slash does not\n'
