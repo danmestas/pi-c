@@ -46,3 +46,28 @@ wait 100
 send \x03
 EOT
 printf 'PASS: a second Ctrl-C quits only within the window\n'
+
+# A "!" command is this interface's own: every one after the first shows its
+# output once, and no "request from elsewhere" notice.
+drive bang <<'EOT'
+expect pic fake/m
+send !echo out-one\r
+expect out-one
+wait 600
+send !echo out-two\r
+expect out-two
+wait 1500
+send !echo out-three\r
+expect out-three
+wait 1500
+send \x03
+wait 100
+send \x03
+EOT
+perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/bang.tx" > "$T/bang.txt"
+! grep -q 'from elsewhere' "$T/bang.txt" || fail "bang: a false notice of a request from elsewhere"
+n1=$(grep -c '^\$ echo out-one$' "$T/bang.txt")
+for w in two three; do
+    [ "$(grep -c "^\$ echo out-$w\$" "$T/bang.txt")" = "$n1" ] || fail "bang: out-$w drawn more often than the first command's output"
+done
+printf 'PASS: a ! command after the first shows no notice and prints once\n'

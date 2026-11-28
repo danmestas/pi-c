@@ -6546,7 +6546,7 @@ static const char *rc_origin_name(app *a, const char *origin) {
  * pic attach --from end in a child while no request of this interface runs: a request started
  * elsewhere (a phone's prompt, another terminal's) shows here as it is committed, and a message
  * typed meanwhile goes to it through the inbox (pic send). It stops before a request starts
- * here, and starts again after, from the end, so nothing is shown twice. */
+ * here (a reply or a ! command), and starts again after, from the end, so nothing is shown twice. */
 
 static void fw_stop(app *a) {
     if (!a->fw_on) {
@@ -6645,10 +6645,10 @@ static void fw_event(app *a, const char *ev) {
 
 static void fw_tick(app *a) {
     long now = now_ms();
-    if (a->fw_on && (a->working || strcmp(a->fw_conv, a->conversation) != 0)) {
+    if (a->fw_on && (a->working || a->bash.running || strcmp(a->fw_conv, a->conversation) != 0)) {
         fw_stop(a);
     }
-    if (!a->fw_on && !a->working && !a->quit && a->conversation[0] && now >= a->fw_retry_at) {
+    if (!a->fw_on && !a->working && !a->bash.running && !a->quit && a->conversation[0] && now >= a->fw_retry_at) {
         const char *args[] = {"attach", "--session", a->conversation, "--from", "end", "--format", "json", NULL};
         if (spawn_in(a, &a->fw, args, 1) == 0) { /* its stdin is its lifeline: it ends when this does */
             a->fw_on = 1;
