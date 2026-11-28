@@ -490,12 +490,16 @@ int pic_branch_summarize(pic_store *s, pic_provider *provider, const char *from,
  * pic_line(TEXT, MAX). */
 char *pic_one_line(const char *text, size_t max);
 /* A conversation's title, in SQL, for pic_session row S: its name, else the first line of its first
- * prompt, else of the first prompt of the one it was forked from; at most 60 characters; NULL when
- * none. Every list of conversations shows this one. */
+ * prompt, else of the first prompt on its path: that of the furthest conversation it was forked from,
+ * through forks of forks, that has one; at most 60 characters; NULL when none. Every list of
+ * conversations shows this one. */
 #define PIC_TITLE_SQL(S)                                                                                                    \
     "coalesce(nullif(pic_line(" S ".name, 60), ''), nullif(pic_line((SELECT t_u.content FROM pic_submission t_u"            \
-    " WHERE t_u.session_id = " S ".id ORDER BY t_u.id LIMIT 1), 60), ''), nullif(pic_line((SELECT t_u.content"             \
-    " FROM pic_submission t_u WHERE t_u.session_id = " S ".forked_from ORDER BY t_u.id LIMIT 1), 60), ''))"
+    " WHERE t_u.session_id = " S ".id ORDER BY t_u.id LIMIT 1), 60), ''), nullif(pic_line((WITH RECURSIVE t_c(id, n) AS"   \
+    " (SELECT " S ".forked_from, 1 WHERE " S ".forked_from IS NOT NULL UNION ALL SELECT t_s.forked_from, t_c.n + 1"         \
+    " FROM pic_session t_s JOIN t_c ON t_s.id = t_c.id WHERE t_s.forked_from IS NOT NULL AND t_c.n < 32)"                  \
+    " SELECT t_u.content FROM t_c JOIN pic_submission t_u ON t_u.session_id = t_c.id ORDER BY t_c.n DESC, t_u.id"          \
+    " LIMIT 1), 60), ''))"
 /* The first line of SESSION's last message along its path (a reply's text, else a prompt), cut to
  * MAX characters; malloc'd, NULL when it has none. */
 char *pic_session_last_line(pic_store *s, const char *session, size_t max);
