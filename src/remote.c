@@ -4315,9 +4315,7 @@ static void rmt_next_model(pic_store *s, const char *conv, int fresh, const rmt_
     { /* along the conversation and the ones it was forked from, as pic ask goes on: a fork has no
        * request of its own until its first */
         char label[PIC_CRED_LABEL_CAP];
-        if (pic_session_choice(s, conv, model, mcap, thinking, tcap, label, sizeof label) < 0) {
-            model[0] = thinking[0] = '\0';
-        }
+        (void)pic_session_choice(s, conv, model, mcap, thinking, tcap, label, sizeof label);
     }
     if (c && c->model[0]) {
         (void)snprintf(model, mcap, "%s", c->model);
