@@ -3,6 +3,12 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-28
+
+- A paired phone can start a conversation in a folder pic has not run in yet: it offers the subfolders of the folders that hold your workspaces, or of the folders `pic settings remote.folders` names, and the first conversation there makes its journal.
+- A paired phone now names the providers `pic remote` has no key for and how to give it one, and `pic remote install` and `pic remote status` name each key you keep only in your shell's environment, which `pic remote` started at login cannot see, with `pic auth import VAR` to store it.
+- A prompt from a paired phone that names a skill (`/skill:NAME`) or a prompt template (`/NAME`) is expanded as at the terminal, instead of reaching the model as typed.
+
 ## 2026-11-27
 
 - MCP servers can share resources with the model: while a server offers them, `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource` list and read them (text as text, images as images). You can now leave out or offer single tools of a server with `pic mcp exposure`, `--tool-exposure`, a project's `toolExposure` or `e` in `/mcp`'s tool list (a project's file can only narrow what you set); exposure `codemode` keeps a server's tools for codemode scripts and turns codemode on; and `--no-mcp` runs without any server. Codemode scripts now see MCP servers' tools at all.

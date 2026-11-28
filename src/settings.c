@@ -208,6 +208,10 @@ static const pic_setting_def pst_rows[] = {
      {NULL}, 0, 0, NULL, NULL,
      "Which finished requests notify paired phones: all, those a phone started or steered, or none.",
      PIC_APPLY_REPLY_END},
+    /* remote.c rmt_folders_scan: folders separated by ':'; unset, the folders holding the workspaces */
+    {"remote.folders", "", "remote.folders", NULL, G_PHONES, "Phone folders", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0, T_LINE,
+     "the folders holding your workspaces",
+     "Folders, separated by :, whose subfolders a phone may start a conversation in.", PIC_APPLY_NEXT_USE},
 
     /* main.c expiry_notice, app.c: how many days ahead a key's expiry is warned of */
     {"keyExpiryWarnDays", "7", "keyExpiryWarnDays", NULL, G_SIGNIN, "Warn of expiry", PIC_SET_NUMBER, {NULL}, {NULL}, 0, 3650,

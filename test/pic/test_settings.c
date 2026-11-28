@@ -74,6 +74,7 @@ static const struct {
     {"remote.invite", PIC_APPLY_NEXT_USE},
     {"remote.phonePairing", PIC_APPLY_NEXT_USE},
     {"remote.notify", PIC_APPLY_REPLY_END},
+    {"remote.folders", PIC_APPLY_NEXT_USE},
     {"keyExpiryWarnDays", PIC_APPLY_NEXT_USE},
     {"passphraseCommand", PIC_APPLY_NEXT_USE},
 };

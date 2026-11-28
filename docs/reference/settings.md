@@ -67,3 +67,4 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `grapevine.maxWakes` | number | 0 | requests messages may start in a conversation since a person last prompted there; more are refused; 0, unset or a huge number: no limit |
 | `remote.phonePairing` | on, off | on | whether a paired phone may add a device (Add a device, approved on that phone); off: pairing at the computer only |
 | `remote.notify` | all, remote, off | all | which finished requests notify paired phones: every one, only those a phone started or steered, or none |
+| `remote.folders` | folders, separated by `:` | unset | the folders whose subfolders a phone may start a conversation in ([remote control](../manual/remote-control.md#what-a-phone-can-do)); unset: those holding your workspaces, except the home folder, anything under `/Volumes`, and the home folder's private folders (Desktop, Documents and the like) |
