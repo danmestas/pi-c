@@ -1,6 +1,8 @@
 # Slash commands
 
 Typed in the terminal interface's editor. `/` opens the command menu: Tab completes, Enter runs.
+A slip (`/hlep`) or Claude Code's name for one (`/clear`) puts the nearest command in the editor,
+and Enter runs it; `/login opnrouter` opens the provider list filtered by the word.
 
 | Command | Arguments | What it does |
 |---|---|---|

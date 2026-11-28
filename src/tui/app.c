@@ -10532,8 +10532,20 @@ static void login_lines(app *a, tui_lines *tail) {
 /* /login [PROVIDER]: the provider picker, or PROVIDER's method. */
 static void login(app *a, const char *arg) {
     pic_model m;
+    char name[128], err[256];
     if (!*arg) {
         login_picker(a);
+        return;
+    }
+    (void)snprintf(name, sizeof name, "%s/x", arg);
+    if (!pic_model_keyname(arg, &m) && (pic_model_resolve(name, &m, err, sizeof err) != 0 || strcmp(m.provider, arg) != 0)) {
+        login_picker(a); /* a slip: the providers it could be, as /model does for a model name */
+        (void)snprintf(a->ov_filter, sizeof a->ov_filter, "%s", arg);
+        ov_refilter(a);
+        if (a->ov_m == 0) { /* nothing like it: all of them */
+            a->ov_filter[0] = '\0';
+            ov_refilter(a);
+        }
         return;
     }
     if (login_provider(a, arg, &m) != 0) {
@@ -10627,6 +10639,42 @@ static void help_topic(app *a, const char *name) {
         char *keys = a->km ? tui_keymap_hotkeys(a->km) : NULL;
         notice(a, DIM, "In effect now:\n%s%s", keys ? keys : "", hotkeys_extra);
         free(keys);
+    }
+}
+
+/* The command nearest to the unknown LINE ("/name"), when it is a slip of a letter or two or another
+ * program's name for one of ours; NULL when nothing is close. */
+static const char *command_nearest(const app *a, const char *line) {
+    static const char *const alias[][2] = {{"clear", "new"}, {"checkpoint", "rewind"}};
+    const char *word = line + 1, *best = NULL;
+    size_t len = strlen(word);
+    int best_d = 3;
+    for (size_t i = 0; i < sizeof alias / sizeof alias[0]; i++) {
+        if (strcmp(word, alias[i][0]) == 0) {
+            return alias[i][1];
+        }
+    }
+    for (size_t i = 0; i < NCOMMANDS + a->tpl.n + 1; i++) {
+        const char *name = i < NCOMMANDS ? commands[i].name : i - NCOMMANDS < a->tpl.n ? a->tpl.v[i - NCOMMANDS].name : "rc";
+        int d = tui_edit_distance(word, name);
+        if (d < best_d) {
+            best_d = d;
+            best = name;
+        }
+    }
+    return best && best_d <= (len >= 5 ? 2 : 1) ? best : NULL;
+}
+
+/* An unknown command: the nearest one is put back in the editor, so Enter runs it. */
+static void command_unknown(app *a, const char *line, const char *arg) {
+    const char *near = command_nearest(a, line);
+    if (near) {
+        char fix[512];
+        (void)snprintf(fix, sizeof fix, "/%s%s%s", near, *arg ? " " : "", arg);
+        notice(a, RED, "unknown command %s: did you mean /%s? Enter runs it", line, near);
+        tui_editor_set(a->ed, fix);
+    } else {
+        notice(a, RED, "unknown command %s (/help lists them)", line);
     }
 }
 
@@ -10852,7 +10900,7 @@ static void app_command(app *a, char *line) {
             strcmp(line, "/tree") == 0 || strcmp(line, "/share") == 0 || strcmp(line, "/rewind") == 0) {
             notice(a, RED, "%s needs a conversation: send a message first", line);
         } else {
-            notice(a, RED, "unknown command %s (/help lists them)", line);
+            command_unknown(a, line, arg);
         }
     } else if (strcmp(line, "/name") == 0 && *arg) {
         const char *args[] = {"name", a->conversation, arg, NULL};
@@ -10918,7 +10966,7 @@ static void app_command(app *a, char *line) {
     } else if (strcmp(line, "/name") == 0) {
         notice(a, RED, "/name needs a NAME");
     } else {
-        notice(a, RED, "unknown command %s (/help lists them)", line);
+        command_unknown(a, line, arg);
     }
     free(out);
 }

@@ -16,4 +16,8 @@ int tui_fuzzy_match(const char *query, const char *text, double *score);
  * order. */
 size_t tui_fuzzy_filter(const char *query, const char *const *texts, size_t n, size_t *order);
 
+/* The edit distance between A and B, case folded: insertions, deletions, substitutions and a swap
+ * of two neighbours each cost 1 (optimal string alignment). For "did you mean". */
+int tui_edit_distance(const char *a, const char *b);
+
 #endif

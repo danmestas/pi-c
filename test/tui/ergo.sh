@@ -66,9 +66,10 @@ send \x03
 EOT
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/bang.tx" > "$T/bang.txt"
 ! grep -q 'from elsewhere' "$T/bang.txt" || fail "bang: a false notice of a request from elsewhere"
-n1=$(grep -c '^\$ echo out-one$' "$T/bang.txt")
+n1=$(grep -cFx '$ echo out-one' "$T/bang.txt")
+[ "$n1" -ge 1 ] || fail "bang: the first command's block was not seen"
 for w in two three; do
-    [ "$(grep -c "^\$ echo out-$w\$" "$T/bang.txt")" = "$n1" ] || fail "bang: out-$w drawn more often than the first command's output"
+    [ "$(grep -cFx "\$ echo out-$w" "$T/bang.txt")" = "$n1" ] || fail "bang: out-$w drawn more often than the first command's output"
 done
 printf 'PASS: a ! command after the first shows no notice and prints once\n'
 
@@ -99,4 +100,27 @@ expect > second draft
 send \x15
 send \x04\x04
 EOT
-printf 'PASS: Ctrl-C and Esc Esc keep the cleared draft one Up away; a new conversation has the folder's prompts\n'
+printf 'PASS: Ctrl-C and Esc Esc keep the cleared draft one Up away; a new conversation has the prompts of its folder\n'
+
+# A slip in a command or its argument suggests instead of dead-ending.
+drive typo <<'EOT'
+expect pic fake/m
+send /hlep\r
+expect unknown command /hlep: did you mean /help? Enter runs it
+expect > /help
+send \x15
+send /clear\r
+expect did you mean /new? Enter runs it
+expect > /new
+send \r
+expect new conversation
+send /zzzzzz\r
+expect unknown command /zzzzzz (/help lists them)
+send /login opnrouter\r
+expect Log in
+expect openrouter
+send \e
+wait 200
+send \x04\x04
+EOT
+printf 'PASS: an unknown command suggests the nearest, and /login WORD opens the picker on it\n'
