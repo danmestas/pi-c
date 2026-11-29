@@ -139,7 +139,7 @@ static const pic_setting_def pst_rows[] = {
      PIC_APPLY_NOW},
     /* share.c share_base */
     {"artifactsUrl", "", "artifactsUrl", NULL, G_BEHAVIOUR, "Publisher address", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0, T_URL, "none",
-     "The artifact publisher /share uses, an https:// address (http:// only to this machine); add its token with pic login artifacts. HTML_PUBLISHER_URL is used when this is unset.",
+     "The artifact publisher /share uses: https:// (http:// only to this machine). Unset, HTML_PUBLISHER_URL is used.",
      PIC_APPLY_NOW},
     /* userdb.c pic_offline (catalog_fetch.c, keyprobe.c), app.c: only true is on */
     {"offline", "false", "offline", NULL, G_BEHAVIOUR, "Offline", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
