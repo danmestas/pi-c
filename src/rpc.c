@@ -782,9 +782,55 @@ char *pic_rpc_session_stats(pic_store *s, const char *session, const char *model
     return pic_rpc_session_stats_recent(s, session, model, 0);
 }
 
+/* Pi's tokens and cost over SESSION's path, as get_session_stats has them, from the totals kept as
+ * replies are written (pic_path_usage, store.c): a row, not the conversation. A journal no pic of
+ * this version has opened yet has neither the table nor its view; this connection's own stand in,
+ * an empty table, so the entries' own usage is summed. Malloc'd JSON {"tokens":{...},"cost":N}, or NULL. */
+static char *path_totals(pic_store *s, const char *session) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    int has = 1;
+    if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'pic_path_usage'", -1, &q,
+                           NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW) {
+        has = sqlite3_column_int(q, 0) > 0;
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (!has) {
+        (void)sqlite3_exec(s->db,
+                           "CREATE TEMP TABLE IF NOT EXISTS pic_path_usage(seq INTEGER PRIMARY KEY, input, output, cache_read,"
+                           " cache_write, cost);"
+                           "CREATE TEMP VIEW IF NOT EXISTS pic_reply_usage AS " PIC_REPLY_USAGE_SELECT,
+                           NULL, NULL, NULL);
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT json_object('tokens', json_object('input', input, 'output', output, 'cacheRead', cache_read,"
+                           " 'cacheWrite', cache_write, 'total', input + output + cache_read + cache_write), 'cost', cost) FROM ("
+                           PIC_PATH_TOTALS_SQL("(SELECT head_seq FROM pic_session WHERE id = ?1)") ")",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            out = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
 char *pic_rpc_session_stats_recent(pic_store *s, const char *session, const char *model, int most) {
-    char *e = pic_pi_entries(s, session, most);
-    return e ? stats_of(s, e, session, model) : NULL;
+    char *e = pic_pi_entries(s, session, most), *data = e ? stats_of(s, e, session, model) : NULL, *sum, *both;
+    /* the newest MOST entries count the messages; the tokens and cost are the whole path's */
+    if (data && most > 0 && (sum = path_totals(s, session)) != NULL) {
+        both = sqlv_on(s->db, "SELECT json_set(?1, '$.tokens', json_extract(?2, '$.tokens'), '$.cost', json_extract(?2, '$.cost'))",
+                       data, sum);
+        free(sum);
+        if (both) {
+            free(data);
+            data = both;
+        }
+    }
+    return data;
 }
 
 static void session_stats(pic_store *s, const char *line) {

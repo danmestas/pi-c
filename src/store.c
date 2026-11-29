@@ -401,6 +401,65 @@ static const char index_sql[] =
     /* a reply's generation, by its entry: without it a join to it copies the whole table */
     "CREATE INDEX IF NOT EXISTS pic_generation_entry ON pic_generation(entry_seq);";
 
+/* Usage kept small and summed as it is written, by triggers, so every pic that writes the journal
+ * keeps them, an older one included. Additive, so no schema version (docs/dev/durability.md); made
+ * after the migrations, and a migration that rebuilds pic_generation or pic_entry drops these
+ * triggers first, as it does pic_entry_link.
+ *
+ * pic_usage_trim: a usage is cut to what pic reads, numbers one or two levels deep: an array at
+ * the top and anything nested inside a top-level object goes (a provider's attribution.items, a
+ * breakdown per output item, can be most of a reply's usage).
+ *
+ * pic_path_usage(seq, ...): Pi's token and cost totals over the path ending at reply entry seq
+ * (get_session_stats' tokens and cost for a conversation whose head is there), so a phone's
+ * stats read one row instead of the conversation (PIC_PATH_TOTALS_SQL). A done generation's row is
+ * its own usage on top of its parent's totals. Replies are written in order, each with its
+ * generation in one transaction; a generation finished after later entries (an import) drops the
+ * rows after it, which the next reply after them makes again from the entries' own usage
+ * (pic_reply_usage, a view of each reply's own). */
+#define PATH_USAGE_ROW                                                                                                    \
+    "DELETE FROM pic_path_usage WHERE seq > NEW.entry_seq;"                                                              \
+    "INSERT OR REPLACE INTO pic_path_usage(seq, input, output, cache_read, cache_write, cost)"                         \
+    " SELECT NEW.entry_seq, t.input + coalesce(o.input, 0), t.output + coalesce(o.output, 0),"                          \
+    "  t.cache_read + coalesce(o.cache_read, 0), t.cache_write + coalesce(o.cache_write, 0), t.cost + coalesce(o.cost, 0)" \
+    " FROM (" PIC_PATH_TOTALS_SQL("(SELECT parent_seq FROM pic_entry WHERE seq = NEW.entry_seq)") ") t"                 \
+    " LEFT JOIN pic_reply_usage o ON o.seq = NEW.entry_seq;"
+#define USAGE_TRIMMED(U)                                                                                                  \
+    "(WITH RECURSIVE k(n, path) AS (SELECT row_number() OVER (), path FROM"                                              \
+    "  (SELECT a.fullkey AS path FROM json_each(" U ") a WHERE a.type = 'array' UNION ALL"                               \
+    "   SELECT b.fullkey FROM json_each(" U ") a, json_each(" U ", a.fullkey) b WHERE a.type = 'object'"                 \
+    "   AND b.type IN ('object', 'array'))),"                                                                            \
+    " f(n, j) AS (SELECT 0, " U " UNION ALL SELECT f.n + 1, json_remove(f.j, k.path) FROM f JOIN k ON k.n = f.n + 1)"   \
+    " SELECT j FROM f ORDER BY n DESC LIMIT 1)"
+#define USAGE_TRIM_WHEN(U)                                                                                                \
+    U " IS NOT NULL AND json_valid(" U ") AND json_type(" U ") = 'object' AND (EXISTS (SELECT 1 FROM json_each(" U ")"  \
+    " WHERE type = 'array') OR EXISTS (SELECT 1 FROM json_each(" U ") a, json_each(" U ", a.fullkey) b"                \
+    " WHERE a.type = 'object' AND b.type IN ('object', 'array')))"
+static const char usage_sql[] =
+    "CREATE TABLE IF NOT EXISTS pic_path_usage(seq INTEGER PRIMARY KEY, input INTEGER NOT NULL, output INTEGER NOT NULL,"
+    "  cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, cost REAL NOT NULL);"
+    "CREATE VIEW IF NOT EXISTS pic_reply_usage AS " PIC_REPLY_USAGE_SELECT ";";
+static const char usage_trim_sql[] =
+    "CREATE TRIGGER IF NOT EXISTS pic_usage_trim AFTER UPDATE OF usage ON pic_generation WHEN " USAGE_TRIM_WHEN("NEW.usage")
+    " BEGIN UPDATE pic_generation SET usage = " USAGE_TRIMMED("NEW.usage") " WHERE id = NEW.id; END;";
+static const char usage_trim_new_sql[] =
+    "CREATE TRIGGER IF NOT EXISTS pic_usage_trim_new AFTER INSERT ON pic_generation WHEN " USAGE_TRIM_WHEN("NEW.usage")
+    " BEGIN UPDATE pic_generation SET usage = " USAGE_TRIMMED("NEW.usage") " WHERE id = NEW.id; END;";
+static const char path_usage_sql[] =
+    "CREATE TRIGGER IF NOT EXISTS pic_path_usage_done AFTER UPDATE OF state, entry_seq, usage ON pic_generation"
+    " WHEN NEW.state = 'done' AND NEW.entry_seq IS NOT NULL BEGIN " PATH_USAGE_ROW " END;";
+/* Before any migration step: what names the tables a step may rebuild (pic_open makes them again
+ * after the steps). A view or trigger naming a table that a step drops makes its rename fail. */
+static const char usage_drop_sql[] = "DROP TRIGGER IF EXISTS pic_usage_trim; DROP TRIGGER IF EXISTS pic_usage_trim_new;"
+                                     " DROP TRIGGER IF EXISTS pic_path_usage_done; DROP TRIGGER IF EXISTS pic_path_usage_new;"
+                                     " DROP VIEW IF EXISTS pic_reply_usage;";
+static const char path_usage_new_sql[] =
+    "CREATE TRIGGER IF NOT EXISTS pic_path_usage_new AFTER INSERT ON pic_generation"
+    " WHEN NEW.state = 'done' AND NEW.entry_seq IS NOT NULL BEGIN " PATH_USAGE_ROW " END;";
+#undef PATH_USAGE_ROW
+#undef USAGE_TRIMMED
+#undef USAGE_TRIM_WHEN
+
 /* A tool's own tool calls (a tool calling a tool, pic_tool_hooks.call; codemode's script): one row
  * per inner call, keyed by the calling effect (parent_id) and the order it made them (position,
  * from 1), with pic_effect's columns and states. Journaled as an intent, then started and done
@@ -1533,6 +1592,19 @@ static int migrate_from_20(pic_store *s) { return pic_exec(s, "UPDATE pic_meta S
 
 /* Steps an older journal up to the current version, one version at a time. */
 static int st_migrate(pic_store *s) {
+    {
+        sqlite3_stmt *q = NULL;
+        int old = 0;
+        if (sqlite3_prepare_v2(s->db, "SELECT value != '" PIC_SCHEMA_VERSION "' FROM pic_meta WHERE key='schema_version'", -1, &q,
+                               NULL) == SQLITE_OK &&
+            sqlite3_step(q) == SQLITE_ROW) {
+            old = sqlite3_column_int(q, 0);
+        }
+        sqlite3_finalize(q);
+        if (old && pic_exec(s, usage_drop_sql) != 0) {
+            return -1;
+        }
+    }
     for (;;) {
         sqlite3_stmt *q = NULL;
         char version[16] = "";
@@ -1754,7 +1826,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, reveal_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 || pic_exec(s, nested_sql) != 0 || pic_exec(s, ask_sql) != 0 || pic_exec(s, pic_perm_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, reveal_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 || pic_exec(s, usage_sql) != 0 || pic_exec(s, usage_trim_sql) != 0 || pic_exec(s, usage_trim_new_sql) != 0 || pic_exec(s, path_usage_sql) != 0 || pic_exec(s, path_usage_new_sql) != 0 || pic_exec(s, nested_sql) != 0 || pic_exec(s, ask_sql) != 0 || pic_exec(s, pic_perm_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         /* the journal's identity, for a peer's sender and keys (docs/design/grapevine.md): random,
          * so a copied file is told apart only by where it is, and never changed */

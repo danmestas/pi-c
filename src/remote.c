@@ -1034,8 +1034,8 @@ typedef struct {
     unsigned epoch; /* raised when the front is taken another way: an older post's answer is not applied */
 } rmt_lane;
 
-static int rmt_lane_add(rmt_lane *l, const unsigned char *rec, size_t n) {
-    long long now = rmt_mono_ms();
+/* REC at the queue's end, stamped NOW (mono ms): when it was meant to go, for the 30 s rule. */
+static int rmt_lane_add_at(rmt_lane *l, const unsigned char *rec, size_t n, long long now) {
     if (l->qlen + n + 10 > l->qcap) {
         size_t cap = l->qcap ? l->qcap : 65536;
         unsigned char *grown;
@@ -1057,6 +1057,8 @@ static int rmt_lane_add(rmt_lane *l, const unsigned char *rec, size_t n) {
     l->qlen += n + 10;
     return 0;
 }
+
+static int rmt_lane_add(rmt_lane *l, const unsigned char *rec, size_t n) { return rmt_lane_add_at(l, rec, n, rmt_mono_ms()); }
 
 /* After a sleep or a stop: what waits was queued before it, not 30 s ago in waking time; it is
  * posted now rather than dropped, and the next post is not held back. */
@@ -1370,20 +1372,23 @@ static long long rmt_rekey_ms(void) {
     return RMT_REKEY_MS;
 }
 
-/* An envelope message to a session: records of 16383 bytes at most, the last flagged 0x01. */
-static int rmt_sess_send(rmt_sess *s, rmt_lane *l, const char *json) {
+/* An envelope message to a session: records of 16383 bytes at most, the last flagged 0x01, queued
+ * as of MS (mono). */
+static int rmt_sess_send_at(rmt_sess *s, rmt_lane *l, const char *json, long long ms) {
     size_t n = strlen(json), at = 0;
     unsigned char rec[PIC_NOISE_RECORD_CAP];
     do {
         size_t part = n - at > PIC_NOISE_CHUNK ? PIC_NOISE_CHUNK : n - at;
         size_t rn = pic_noise_record(&s->t, at + part == n, json + at, part, rec);
-        if (rmt_lane_add(l, rec, rn) != 0) {
+        if (rmt_lane_add_at(l, rec, rn, ms) != 0) {
             return -1;
         }
         at += part;
     } while (at < n);
     return 0;
 }
+
+static int rmt_sess_send(rmt_sess *s, rmt_lane *l, const char *json) { return rmt_sess_send_at(s, l, json, rmt_mono_ms()); }
 
 /* Feeds a transport record's plaintext to S: 1 with a whole message in S->msg, 0 when more
  * follows, -1 when it was too long. A gap inside a message discards the part received. */
@@ -1833,6 +1838,14 @@ typedef struct {
     rmt_device d;
     char idb[32];  /* b64u(id) */
     rmt_lane lane;
+    /* History waiting to be sealed (a follow's pages, a fetch, an image), whole messages in order
+     * with when each was queued: it goes into the lane only while the lane holds less than a post,
+     * so a pong or an answer sealed meanwhile waits behind one post of it, not all of it. */
+    struct {
+        char **v;
+        long long *ms;
+        size_t head, n, cap, bytes;
+    } bulk;
     int sess;      /* its confirmed session, or -1 */
     int alive;     /* still in the table */
     /* following one conversation */
@@ -2005,6 +2018,7 @@ struct rmt_job {
     atomic_int fate; /* RMT_FATE_*: whether its journal work committed, or the loop gave up on it first */
     int slow_said, overran;
     long long steps;
+    int bulk;        /* its lines are history (rmt_send_bulk): they go after the answers waiting */
     rmt_lines out;   /* for the device */
 };
 
@@ -2120,6 +2134,79 @@ static int rmt_send(rmt_state *st, rmt_dev *d, const char *json) {
         return -1;
     }
     return rmt_sess_send(&st->sess[d->sess], &d->lane, json);
+}
+
+#define RMT_BULK_CAP (64u << 20) /* history waiting unsealed past this is sealed at once, as before */
+
+static void rmt_bulk_clear(rmt_dev *d) {
+    for (size_t i = d->bulk.head; i < d->bulk.n; i++) {
+        free(d->bulk.v[i]);
+    }
+    d->bulk.head = d->bulk.n = d->bulk.bytes = 0;
+}
+
+/* What history waits, into D's lane while it holds less than a post (ALL: every one): in order,
+ * each stamped when it was queued, so one that waited 30 s is dropped unsent as before (the phone
+ * sees the gap). */
+static void rmt_bulk_drain(rmt_state *st, rmt_dev *d, int all) {
+    if (d->sess < 0) {
+        rmt_bulk_clear(d); /* sealed for no session: a new one syncs again */
+        return;
+    }
+    while (d->bulk.head < d->bulk.n && (all || d->lane.qlen < RMT_POST_BYTES || d->bulk.bytes > RMT_BULK_CAP)) {
+        char *json = d->bulk.v[d->bulk.head];
+        (void)rmt_sess_send_at(&st->sess[d->sess], &d->lane, json, d->bulk.ms[d->bulk.head]);
+        d->bulk.bytes -= strlen(json);
+        free(json);
+        d->bulk.head++;
+    }
+    if (d->bulk.head == d->bulk.n) {
+        d->bulk.head = d->bulk.n = 0;
+    }
+}
+
+/* History to D (a follow's events and marks, a page of earlier entries, an image): after what is
+ * sealed for it already, and behind any answer sealed before it reaches the lane. */
+static int rmt_send_bulk(rmt_state *st, rmt_dev *d, const char *json) {
+    char *copy;
+    if (!json || d->sess < 0) {
+        return -1;
+    }
+    if (d->bulk.head == d->bulk.n && d->lane.qlen < RMT_POST_BYTES) {
+        return rmt_send(st, d, json);
+    }
+    if (d->bulk.n == d->bulk.cap && d->bulk.head) { /* room at the front: moved down */
+        memmove(d->bulk.v, d->bulk.v + d->bulk.head, (d->bulk.n - d->bulk.head) * sizeof *d->bulk.v);
+        memmove(d->bulk.ms, d->bulk.ms + d->bulk.head, (d->bulk.n - d->bulk.head) * sizeof *d->bulk.ms);
+        d->bulk.n -= d->bulk.head;
+        d->bulk.head = 0;
+    }
+    if (d->bulk.n == d->bulk.cap) {
+        size_t cap = d->bulk.cap ? d->bulk.cap * 2 : 64;
+        char **v = realloc(d->bulk.v, cap * sizeof *v);
+        long long *ms = v ? realloc(d->bulk.ms, cap * sizeof *ms) : NULL;
+        if (v) {
+            d->bulk.v = v;
+        }
+        if (ms) {
+            d->bulk.ms = ms;
+        }
+        if (!v || !ms) { /* no room: sealed now, after what waits */
+            rmt_bulk_drain(st, d, 1);
+            return rmt_send(st, d, json);
+        }
+        d->bulk.cap = cap;
+    }
+    if (!(copy = strdup(json))) {
+        return -1;
+    }
+    d->bulk.v[d->bulk.n] = copy;
+    d->bulk.ms[d->bulk.n++] = rmt_mono_ms();
+    d->bulk.bytes += strlen(json);
+    if (d->bulk.bytes > RMT_BULK_CAP) {
+        rmt_bulk_drain(st, d, 0);
+    }
+    return 0;
 }
 
 static void rmt_send_free(rmt_state *st, rmt_dev *d, char *json) {
@@ -2559,10 +2646,12 @@ static void rmt_job_reply(rmt_state *st, rmt_job *jb) {
     }
     for (int i = 0; i < jb->out.n; i++) {
         for (int k = 0; k < jb->nalias; k++) { /* the same answer under each key it took over, in the order asked */
-            rmt_send_free(st, d, rmt_q("SELECT CASE WHEN json_extract(?1, '$.key') = ?2 THEN json_set(?1, '$.key', ?3) END", 3,
-                                       jb->out.v[i], jb->key, jb->alias[k]));
+            char *as = rmt_q("SELECT CASE WHEN json_extract(?1, '$.key') = ?2 THEN json_set(?1, '$.key', ?3) END", 3,
+                             jb->out.v[i], jb->key, jb->alias[k]);
+            (void)(jb->bulk ? rmt_send_bulk(st, d, as) : rmt_send(st, d, as));
+            free(as);
         }
-        (void)rmt_send(st, d, jb->out.v[i]);
+        (void)(jb->bulk ? rmt_send_bulk(st, d, jb->out.v[i]) : rmt_send(st, d, jb->out.v[i]));
     }
 }
 
@@ -4066,7 +4155,7 @@ static void rmt_live(rmt_state *st, rmt_dev *d) {
     struct stat sb;
     long long now = rmt_mono_ms();
     int fd;
-    if (!d->f || d->sess < 0 || !d->frunning || d->lane.qlen || now - d->live_ms < RMT_LIVE_MS || !d->live_path ||
+    if (!d->f || d->sess < 0 || !d->frunning || d->lane.qlen || d->bulk.n > d->bulk.head || now - d->live_ms < RMT_LIVE_MS || !d->live_path ||
         snprintf(path, sizeof path, "%s", d->live_path) >= (int)sizeof path) {
         return;
     }
@@ -6236,6 +6325,7 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
     jb->budget_ms = strcmp(t, "purge_session") == 0 ? RMT_PURGE_MS : RMT_MESSAGE_MS;
     (void)snprintf(jb->key, sizeof jb->key, "%s", c->e.key);
     jb->line = strdup(c->e.payload);
+    jb->bulk = strcmp(t, "get_messages") == 0; /* a page of history */
     (void)snprintf(jb->answering, sizeof jb->answering, "command %s", t);
     if (strcmp(t, "get_state") == 0 || strcmp(t, "get_messages") == 0 || strcmp(t, "get_session_stats") == 0) {
         rmt_coalesce(st, jb);
@@ -7237,6 +7327,7 @@ static void rmt_fetch(rmt_state *st, rmt_dev *d, const rmt_env *e) {
         g->limit = limit <= 0 || limit > RMT_PAGE ? RMT_PAGE : (int)limit;
         if ((jb = rmt_job_new(st, st->js[jx], d, rmt_fetchjob_run, rmt_done_reply, rmt_fetchjob_drop, g, "reading a page of earlier entries"))) {
             jb->budget_ms = RMT_MESSAGE_MS;
+            jb->bulk = 1;
             (void)snprintf(jb->answering, sizeof jb->answering, "fetch");
         }
         rmt_job_add(st, jb);
@@ -7685,6 +7776,7 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
             }
         }
         d->sess = si;
+        rmt_bulk_clear(d); /* history for the session before: this one syncs again */
         d->visible = 0; /* until its presence says */
         rmt_unfollow(st, d); /* the phone sends sync and sessions again in a new session */
         d->want_list = 0;
@@ -7782,6 +7874,7 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
                    : NULL;
             if (jb) {
                 jb->budget_ms = RMT_MESSAGE_MS;
+                jb->bulk = 1; /* its events and mark are the follow's */
                 (void)snprintf(jb->answering, sizeof jb->answering, "sync");
             } else {
                 (void)snprintf(err, sizeof err, "out of memory");
@@ -7802,6 +7895,7 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
             (void)snprintf(m->conv, sizeof m->conv, "%s", conv);
             if ((jb = rmt_job_new(st, st->js[jx], d, rmt_imagejob_run, rmt_done_reply, rmt_imagejob_drop, m, "reading an image"))) {
                 (void)snprintf(jb->answering, sizeof jb->answering, "image");
+                jb->bulk = 1;
             }
             rmt_job_add(st, jb);
         } else { /* no journal to read: answered here */
@@ -8163,6 +8257,7 @@ static void rmt_unpair_device(rmt_state *st, int di, int tell) {
     d->alive = 0;
     rmt_names_changed(st);
     rmt_unfollow(st, d);
+    rmt_bulk_clear(d);
     d->lane.qlen = 0;
     d->lane.inflight = 0;
     d->lane.epoch++;
@@ -9330,7 +9425,7 @@ static void rmt_tick_done(rmt_state *st, rmt_job *jb) {
             continue; /* not that follow any more, or nothing read */
         }
         for (int k = 0; k < fo->out.n; k++) {
-            (void)rmt_send(st, d, fo->out.v[k]);
+            (void)rmt_send_bulk(st, d, fo->out.v[k]);
         }
         if (fo->fev > d->fev) {
             d->fev = fo->fev;
@@ -9434,7 +9529,7 @@ static void rmt_tick_queue(rmt_state *st, int jx) {
         memcpy(fo->dev, d->d.id, 16);
         fo->gen = d->fgen;
         fo->f = d->f;
-        fo->now = d->follow_now && d->lane.qlen < RMT_POST_BYTES; /* a long history's next page once this one is on its way */
+        fo->now = d->follow_now && d->lane.qlen + d->bulk.bytes < RMT_POST_BYTES; /* a long history's next page once this one is on its way */
         fo->fversion = d->fversion;
         fo->earlier = d->earlier;
         fo->wsess = d->wsess ? strdup(d->wsess) : NULL;
@@ -9533,6 +9628,7 @@ static void rmt_serve_tick(rmt_state *st) {
         rmt_commands_poll(st, d);
         rmt_uploads_tick(st, d);
         rmt_doing("posting to the relay for", d->d.name);
+        rmt_bulk_drain(st, d, 0);
         rmt_lane_post(&st->post, &st->r, st->pool.wake[1], &d->lane);
     }
     for (int i = 0; i < st->njs && !st->draining; i++) {
@@ -9598,7 +9694,7 @@ static int rmt_quiet(rmt_state *st) {
         return 0; /* a child not yet waited for would be a stranger to the newer pic */
     }
     for (int i = 0; i < st->ndevs; i++) {
-        if (st->devs[i].alive && (st->devs[i].ncmds > 0 || st->devs[i].lane.qlen > 0)) {
+        if (st->devs[i].alive && (st->devs[i].ncmds > 0 || st->devs[i].lane.qlen > 0 || st->devs[i].bulk.n > st->devs[i].bulk.head)) {
             return 0;
         }
     }
@@ -9970,6 +10066,9 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             atomic_store(&str.kick, 1);
             for (int i = 0; i < st.ndevs; i++) {
                 rmt_lane_restamp(&st.devs[i].lane);
+                for (size_t k = st.devs[i].bulk.head; k < st.devs[i].bulk.n; k++) { /* and what waits unsealed */
+                    st.devs[i].bulk.ms[k] = now;
+                }
             }
         }
         tick_mono = now;

@@ -84,7 +84,7 @@ DB="$T/v10.sqlite"
 sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
 pic check > /dev/null || fail "v10: setup"
 HASH=$(sqlite3 :memory: "SELECT lower(hex(sha3(X'$PNG', 256)))")
-sqlite3 "$DB" "INSERT INTO pic_image VALUES('$HASH', 'image/png', 1, 1, 70, X'$PNG');
+sqlite3 "$DB" "DROP VIEW pic_reply_usage; INSERT INTO pic_image VALUES('$HASH', 'image/png', 1, 1, 70, X'$PNG');
   INSERT INTO pic_attachment(entry_seq, ordinal, image) VALUES(1, 0, '$HASH');
   INSERT INTO pic_queued(session_id, submission_id, kind, text, state, created_ms)
     SELECT session_id, id, 'follow_up', 'later, please', 'cleared', 0 FROM pic_submission WHERE id = 1;
@@ -117,7 +117,7 @@ printf 'PASS: a schema-10 journal with queued messages and images migrates to ho
 DB="$T/v11.sqlite"
 sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
 pic check > /dev/null || fail "v11: setup"
-sqlite3 "$DB" "PRAGMA legacy_alter_table=ON;
+sqlite3 "$DB" "PRAGMA legacy_alter_table=ON; DROP VIEW IF EXISTS pic_reply_usage; DROP TRIGGER IF EXISTS pic_usage_trim; DROP TRIGGER IF EXISTS pic_usage_trim_new; DROP TRIGGER IF EXISTS pic_path_usage_done; DROP TRIGGER IF EXISTS pic_path_usage_new;
   INSERT INTO pic_submission(request_key, content, status, error, session_id)
     SELECT 'job-broke', 'broke', 'failed', 'provider failed', session_id FROM pic_submission WHERE id = 1;
   INSERT INTO pic_entry(submission_id, kind, body) VALUES(last_insert_rowid(), 'user', 'broke');
@@ -152,7 +152,7 @@ printf 'PASS: a schema-11 journal migrates to trials, caps and compaction reason
 DB="$T/v12.sqlite"
 sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
 pic check > /dev/null || fail "v12: setup"
-sqlite3 "$DB" "PRAGMA legacy_alter_table=ON; DROP TRIGGER pic_entry_link;
+sqlite3 "$DB" "PRAGMA legacy_alter_table=ON; DROP TRIGGER pic_entry_link; DROP VIEW IF EXISTS pic_reply_usage; DROP TRIGGER IF EXISTS pic_usage_trim; DROP TRIGGER IF EXISTS pic_usage_trim_new; DROP TRIGGER IF EXISTS pic_path_usage_done; DROP TRIGGER IF EXISTS pic_path_usage_new;
   CREATE TABLE pic_entry_v12(seq INTEGER PRIMARY KEY, submission_id INTEGER NOT NULL,
     kind TEXT NOT NULL CHECK(kind IN ('user','assistant','tool_result','answer','instructions','compaction','hook')),
     body TEXT NOT NULL, effect_id INTEGER, native TEXT, provider TEXT, api TEXT, model TEXT,
@@ -182,6 +182,9 @@ sqlite3 "$DB" "SELECT sql FROM sqlite_master WHERE name = 'pic_generation'" | gr
     fail "v12: no branch_summary purpose"
 sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name = 'pic_entry_link'" | grep -q 1 || fail "v12: link trigger lost"
 sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name = 'pic_entry_effect'" | grep -q 1 || fail "v12: pic_entry rebuilt without its index"
+# the usage totals, their view and the triggers that keep them, made again after the steps
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name IN ('pic_path_usage', 'pic_reply_usage', 'pic_usage_trim',
+    'pic_usage_trim_new', 'pic_path_usage_done', 'pic_path_usage_new')")" = 6 ] || fail "v12: usage totals lost"
 pic submit job-12 'after the migration' > /dev/null
 pic run --script "$T/script" > /dev/null
 pic check > /dev/null || fail "v12: journal broken after new work"

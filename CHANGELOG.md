@@ -5,6 +5,8 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-29
 
+- A paired phone's token and cost totals now cover the whole conversation, however long, without pic remote reading it all: pic keeps running totals as each reply is written. A ping or an answer to a phone is no longer held up behind a long page of history going to the same phone, and an OpenAI reply's usage is stored without its per-item breakdown (about 50 KB a reply), keeping only what pic reads.
+
 - `pic remote` no longer stays deaf after a relay deploy when no phone was open: a connection that has brought nothing for two minutes is opened again quietly, so a phone that opens later is answered, and a message to the relay that gets no answer reconnects at once. `pic remote status` says how long ago it last heard from the relay, and says silent rather than connected when it has heard nothing for longer than the idle timeout.
 
 ## 2026-11-28

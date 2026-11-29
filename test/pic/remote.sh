@@ -1599,6 +1599,7 @@ cmd k-big-state-000001 {"type":"command","session":"$BS","key":"k-big-state-0000
 expect "command":"get_state","success":true
 cmd k-big-stats-000001 {"type":"command","session":"$BS","key":"k-big-stats-000001","payload":{"type":"get_session_stats"}}
 expect "command":"get_session_stats","success":true
+seen "tokens":{"input":24000000,"output":240000,"cacheRead":0,"cacheWrite":0,"total":24240000}
 cmd k-big-msgs-0000001 {"type":"command","session":"$BS","key":"k-big-msgs-0000001","payload":{"type":"get_messages"}}
 expect "command":"get_messages","success":true
 cmd k-big-wakes-000001 {"type":"command","session":"$BS","key":"k-big-wakes-000001","payload":{"type":"get_wakes"}}
@@ -1618,6 +1619,27 @@ done
 [ "$(grep -c "listed $BIG in " "$RO")" -ge 2 ] || fail "big: built once only, though the journal changed: $(grep -F listed "$RO")"
 printf 'PASS: a large journal written all along: each list part a bounded amount of work, built again only on a change; the loop keeps answering (%s parts, at most %s steps)\n' \
     "$(grep -c "listed $BIG in " "$RO")" "$(sed -n "s|^pic remote: listed $BIG in [0-9]* ms, \([0-9]*\) steps\$|\1|p" "$RO" | sort -n | tail -1)"
+# Its stats count the tokens of the whole conversation, not of the newest entries read: totals
+# kept as replies are written. Without them (a journal from before) the entries' own usage is
+# summed, to the same totals; a reply written after starts the totals again.
+"$SQLITE3" "$BIG" "DELETE FROM pic_path_usage" || fail "big: totals not kept: $("$SQLITE3" "$BIG" "SELECT count(*) FROM pic_path_usage")"
+script "$T/ph1" <<EOS
+cmd k-big-stats-000002 {"type":"command","session":"$BS","key":"k-big-stats-000002","payload":{"type":"get_session_stats"}}
+seen "key":"k-big-stats-000002"
+EOS
+done_ok $PR "big: stats without the totals"
+grep -F '"key":"k-big-stats-000002"' "$T/ph1.run" | grep -qF '"tokens":{"input":24000000,"output":240000,' ||
+    fail "big: stats without the totals: $(grep -F '"key":"k-big-stats-000002"' "$T/ph1.run" | cut -c1-400)"
+"$SQLITE3" "$BIG" "BEGIN; INSERT INTO pic_entry(submission_id, kind, body) VALUES(60, 'assistant', '[]');
+  INSERT INTO pic_generation(submission_id, turn, attempt, state, entry_seq, usage)
+    VALUES(60, 999999, 1, 'done', last_insert_rowid(), json_object('input_tokens', 5, 'output_tokens', 1, 'attribution',
+    json_object('items', json_object('fc_1', json_object('input_tokens', 5)))));
+  COMMIT" || fail "big: a new reply"
+[ "$("$SQLITE3" "$BIG" "SELECT input || ' ' || output FROM pic_path_usage ORDER BY seq DESC LIMIT 1")" = "24000005 240001" ] ||
+    fail "big: the new reply's totals: $("$SQLITE3" "$BIG" "SELECT * FROM pic_path_usage")"
+[ "$("$SQLITE3" "$BIG" "SELECT usage FROM pic_generation WHERE turn = 999999")" = '{"input_tokens":5,"output_tokens":1,"attribution":{}}' ] ||
+    fail "big: the usage is not trimmed: $("$SQLITE3" "$BIG" "SELECT usage FROM pic_generation WHERE turn = 999999")"
+printf 'PASS: a phone'"'"'s stats count the whole conversation from totals kept as replies are written, and without them\n'
 # A phone asking get_state of 20 conversations at once (each asked twice, each 150 ms slow): the
 # second asking of a question still queued is answered with the first, and a second phone's ping
 # and get_state on the same journal are each answered within a second, its turn coming between
@@ -2751,6 +2773,23 @@ wbytes=$(grep -F '"key":"k-long-fetch-wide01"' "$T/ph1.run" | wc -c | tr -d ' ')
 [ "$wbytes" -le 2621440 ] || fail "long: a page of 200 KB entries came to $wbytes bytes"
 grep -qF '{"type":"fetch","session":"'"$LW"'","seq":'"$(printf '%s\n' "$wseqs" | head -1)"',"key":"k-long-fetch-wide01"' "$T/ph1.run" ||
     fail "long: the wide page's end does not name its first entry"
+# A pong is not queued behind the page on its way to the same phone: over a slow link (512 KB a
+# second here, the page about 2 MB), a ping sent once the page has begun is answered before it ends.
+ctl "slow?524288"
+script "$T/ph1" <<EOS
+send {"type":"fetch","session":"$LW","key":"k-long-fetch-wide02","payload":{"before":$WEND,"limit":200}}
+expect "key":"k-long-fetch-wide02"
+send {"type":"ping"}
+expect {"type":"pong"}
+expect "key":"k-long-fetch-wide02","payload":{"done":true,"more":true}}
+EOS
+done_ok $PR "long: a ping during a page"
+ctl "slow?0"
+pl=$(grep -n '^<- {"type":"pong"}' "$T/ph1.run" | tail -1 | cut -d: -f1)
+el=$(grep -n '"key":"k-long-fetch-wide02","payload":{"done":true' "$T/ph1.run" | tail -1 | cut -d: -f1)
+[ -n "$pl" ] && [ -n "$el" ] && [ "$pl" -lt "$el" ] || fail "long: the pong waited for the page (pong at line $pl, the page's end at $el)"
+before=$(head -n "$pl" "$T/ph1.run" | grep -cF '"key":"k-long-fetch-wide02"' || true)
+printf 'PASS: a ping during a long page to the same phone is answered before the page ends (after %s of its messages)\n' "$before"
 # No poster thread would start (a dev build's seam): pic remote says so and posts on its loop.
 kill "$RP"
 gone "$RP"

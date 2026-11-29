@@ -102,7 +102,11 @@ and indexes don't bump the schema. A table of its own, or an index, made `IF NOT
 `pic_open` (which runs under the shared lock beside other pics), is invisible to older pics, and
 its readers take a missing table or row as the old behaviour: `pic_session_origin` is one, and the
 indexes readers look up by, `pic_entry_submission`, `pic_submission_session` and
-`pic_generation_entry`, are others. A narrow open never creates them, so a query from one falls
+`pic_generation_entry`, are others, and so are `pic_path_usage`, its view `pic_reply_usage` and
+the triggers that keep it and trim each usage (`pic_usage_trim`, `pic_path_usage_done`; store.c's
+`usage_sql`): being triggers, they run in every pic that writes the journal, an older one too. A
+migration that rebuilds `pic_generation` or `pic_entry` drops them first, as it drops
+`pic_entry_link`. A narrow open never creates them, so a query from one falls
 back, is slower, or (`pic remote`'s Pi entries, which without `pic_generation_entry` copy all of
 `pic_generation`) is refused when they are absent.
 

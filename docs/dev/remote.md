@@ -55,7 +55,15 @@ taken another way (a post made on the loop, an unpair) raises its `epoch`, and a
 not applied; a record that goes twice is a replay the phone drops. The stream's acknowledgement on
 its own (`GET /v1/m/M/c`) is a poster's post too, one at a time; each post carries `Pic-Ack`, and
 `acked` is the highest id the relay took. A follow's next page waits until less than a post's
-worth waits on its lane, so a long history does not pile up past the 30 s a record may wait. When
+worth waits on its lane, so a long history does not pile up past the 30 s a record may wait.
+
+History waits unsealed (`rmt_send_bulk`, the device's `bulk`): a follow's events and marks, a
+`sync`'s, a `fetch` page, `get_messages` and an image go into the lane, in order, only while it
+holds less than a post (`rmt_bulk_drain`, before each post), while everything else is sealed at
+once. So a pong or an answer to the phone that is reading a 2 MiB page waits behind one post of it,
+not the whole page; records are sealed in the order they go, so the counter rule holds. Each waits
+with the time it was queued, and one 30 s old is dropped unsent as the lane drops one; past 64 MiB
+(`RMT_BULK_CAP`) it is sealed at once, and a new session or an unpair drops what waits. When
 no poster thread will start, `pic remote` says so once and posts on the loop, as before
 (`PIC_TEST_RC_NO_POSTER` forces that in dev builds).
 
@@ -261,7 +269,7 @@ interface shows as `from NAME:` using `pic remote devices --json`.
 | any `prompt` that starts a request | the level clamped to the model (`pic_model_thinking_clamp`); with no key or model held, the run's `--key` is the conversation's own (`pic_session_choice`, as `resume_choice` gives `pic ask` its key), refused when that key is gone |
 | `get_available_models` and the other journal-free questions to `+W` or `+F` | answered for the model a new conversation there starts on (`rmt_fresh_model`: the workspace's last request's, else the root's `initial_model`); nothing is made |
 | `prompt`, request running | the inbox, as a steer would |
-| `get_state`, `get_messages`, `get_session_stats`, `get_available_thinking_levels` | answered from the journal (the stats' context estimate by the policy the root hands over); no row |
+| `get_state`, `get_messages`, `get_session_stats`, `get_available_thinking_levels` | answered from the journal (the stats' context estimate by the policy the root hands over; their message counts over the newest 300 entries, their tokens and cost over the whole path from `pic_path_usage`); no row |
 | `get_available_models`, `get_commands` | the root's registry through `pic_remote_options.ask`, journal-free (`get_commands` for the conversation's workspace); no row |
 | `set_model`, `set_thinking_level` | no row: a choice per conversation in memory (`rmt_choice`, 32 at most), passed as `--model` and `--thinking` to the next `pic submit` and `pic run` there and dropped when that starts; `pic submit` with `--model` records both on the submission, as ask does |
 | `set_session_name` | `pic_session_name`, as RPC mode |
