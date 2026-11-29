@@ -81,7 +81,7 @@ static void answer(void) {
             }
             scanned += sizeof decrqm - 1;
         } else if (left >= sizeof decrqm2027 - 1 && memcmp(at, decrqm2027, sizeof decrqm2027 - 1) == 0) {
-            if (answering && answer_cluster) {
+            if (answering && answer_cluster == 1) { /* 2 ("clusterlate"): held until "answer2027" */
                 reply("\x1b[?2027;2$y");
             }
             scanned += sizeof decrqm2027 - 1;
@@ -351,6 +351,10 @@ int main(int argc, char **argv) {
             answering = 0;
         } else if (strcmp(line, "cluster") == 0) {
             answer_cluster = 1;
+        } else if (strcmp(line, "clusterlate") == 0) {
+            answer_cluster = 2;
+        } else if (strcmp(line, "answer2027") == 0) {
+            reply("\x1b[?2027;2$y");
         } else if (strcmp(line, "kitty") == 0) {
             answer_kitty = 1;
         } else if (strncmp(line, "bg ", 3) == 0) {

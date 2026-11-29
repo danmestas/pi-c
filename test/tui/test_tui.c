@@ -1367,6 +1367,9 @@ static void test_keys2(void)
         {"\x1b[3;3~", TUI_KEY_DELETE_WORD_FWD, "alt+delete"},
         {"\x1f", TUI_KEY_UNDO, "ctrl+- (0x1f)"},
         {"\x1b[45;5u", TUI_KEY_UNDO, "ctrl+- (kitty)"},
+        {"\x1b[45;6u", TUI_KEY_UNDO, "ctrl+_ (kitty, shift+ctrl+-)"},
+        {"\x1b[95;5u", TUI_KEY_UNDO, "ctrl+_ (kitty, by character)"},
+        {"\x1b[47;5u", TUI_KEY_UNDO, "ctrl+/ (kitty)"},
         {"\x1d", TUI_KEY_JUMP, "ctrl+]"},
         {"\x1b\x1d", TUI_KEY_JUMP_BACK, "ctrl+alt+]"},
         {"\x07", TUI_KEY_CTRL_G, "ctrl+g"},
@@ -5036,6 +5039,9 @@ static void test_clusters(void)
     check_int("on: skin tone is one cell of two", (long)tui_width(THUMB TONE, strlen(THUMB TONE)), 2);
     check_int("on: ZWJ family is two", (long)tui_width(FAMILY, strlen(FAMILY)), 2);
     check_int("on: VS16 makes a text symbol wide", (long)tui_width(HEART, strlen(HEART)), 2);
+    check_int("on: a letter keeps one cell under VS16", (long)tui_width("a" VS16, 4), 1);
+    check_int("on: a letter keeps one cell under a skin tone", (long)tui_width("a" TONE, 5), 1);
+    check_int("on: a digit under a skin tone is one cell", (long)tui_width("1" TONE, 5), 1);
     check_int("on: keycap is two", (long)tui_width(KEYCAP, strlen(KEYCAP)), 2);
     check_int("on: flag is two", (long)tui_width(FLAG, strlen(FLAG)), 2);
     check_int("on: combining mark joins its letter", (long)tui_width("e\xCC\x81x", 4), 2);
@@ -5066,6 +5072,16 @@ static void test_clusters(void)
     }
     tui_width_clusters(0);
     pass("clusters: ZWJ, skin tone, VS16, keycap and flag are one cell; the editor moves by cluster; off measures code points");
+}
+
+static void test_search_clusters(void)
+{
+    const char *l[] = {"x " FAMILY " y", "a" FLAG "b"};
+    tui_width_clusters(1);
+    find_is("search: a ZWJ family matches whole", l, 2, FAMILY, "0:2-4");
+    find_is("search: a flag matches whole", l, 2, FLAG, "1:1-3");
+    tui_width_clusters(0);
+    pass("search: a cluster is indexed whole");
 }
 
 static void test_kitty(void)
@@ -5142,6 +5158,7 @@ int main(void)
     test_key_ids();
     test_replies();
     test_clusters();
+    test_search_clusters();
     test_kitty();
     test_remote_qr();
     test_panel();

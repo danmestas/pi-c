@@ -139,12 +139,13 @@ size_t tui_cluster_at(const char *s, size_t len, int *cols)
 {
     uint32_t c0, c, last;
     size_t n = tui_utf8_decode(s, len, &c0), used = n;
-    int w = tui_cp_width(c0), emoji = 0, ri = c0 >= 0x1F1E6 && c0 <= 0x1F1FF;
+    int w = tui_cp_width(c0), emoji = 0, pictbase = 0, ri = c0 >= 0x1F1E6 && c0 <= 0x1F1FF;
     if (!clusters_on || n >= len || (unsigned char)s[n] < 0xCC || c0 < 0x20) {
         *cols = w;
         return n;
     }
     last = c0;
+    pictbase = w == 2 || is_pict(c0);
     while (used < len) {
         size_t m = tui_utf8_decode(s + used, len - used, &c);
         if (c == 0x200D) { /* ZWJ: joins the next pictograph to this one */
@@ -159,7 +160,11 @@ size_t tui_cluster_at(const char *s, size_t len, int *cols)
             last = nx;
             emoji = 1;
         } else if (is_extend(c) || c == 0x20E3) {
-            emoji |= c == 0xFE0F || c == 0x20E3 || (c >= 0x1F3FB && c <= 0x1F3FF);
+            /* Only an emoji base widens: a letter keeps its width under VS16 or a skin tone. */
+            if (c == 0x20E3 || c == 0xFE0F)
+                emoji |= pictbase || (c0 >= '0' && c0 <= '9') || c0 == '#' || c0 == '*';
+            else if (c >= 0x1F3FB && c <= 0x1F3FF)
+                emoji |= pictbase;
             used += m;
         } else if (ri && c >= 0x1F1E6 && c <= 0x1F1FF && used == n) { /* a flag: two regional indicators */
             used += m;

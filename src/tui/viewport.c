@@ -542,11 +542,11 @@ static int corpus_build(corpus *c, size_t nlines, const char *(*line_at)(void *,
             w = cp == '\t' ? 4 : tui_cp_width(cp);
             if (cp != '\t') {
                 int cw;
-                used = tui_cluster_at(line + i, n - i, &cw); /* the corpus holds a cluster's first code point over all its columns */
+                used = tui_cluster_at(line + i, n - i, &cw); /* a cluster's code points all hold its columns */
                 w = cw;
             }
-            i += used;
             if (vp_is_space(cp)) {
+                i += used;
                 if (c->n > 0)
                     pending = 1;
                 col += (size_t)w;
@@ -555,8 +555,13 @@ static int corpus_build(corpus *c, size_t nlines, const char *(*line_at)(void *,
             if (pending && corpus_add(c, ' ', SEP_ROW, 0, 0) != 0)
                 return -1;
             pending = 0;
-            if (corpus_add(c, fold(cp), (uint32_t)row, (uint32_t)col, (uint32_t)(col + (size_t)(w > 0 ? w : 0))) != 0)
-                return -1;
+            for (size_t j = 0; j < used;) {
+                uint32_t q;
+                j += tui_utf8_decode(line + i + j, used - j, &q);
+                if (corpus_add(c, fold(q), (uint32_t)row, (uint32_t)col, (uint32_t)(col + (size_t)(w > 0 ? w : 0))) != 0)
+                    return -1;
+            }
+            i += used;
             col += (size_t)(w > 0 ? w : 0);
         }
         if (c->n > 0)

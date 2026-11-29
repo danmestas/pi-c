@@ -5393,7 +5393,14 @@ static void replies_apply(app *a) {
     }
     a->reply_seq = r->seq;
     tui_term_alt_scroll_was(r->alt_scroll);
-    modes_apply(r);
+    {
+        int was = tui_width_clusters_on();
+        modes_apply(r);
+        if (was != tui_width_clusters_on()) { /* a late 2027 answer: every width measured so far is stale */
+            redraw_transcript(a);
+            tui_render_invalidate(a->r);
+        }
+    }
     if (r->focus_in != a->focus_in) { /* back from the terminal's menu, a browser, another split */
         a->focus_in = r->focus_in;
         mouse_take_back(a);

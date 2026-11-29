@@ -343,7 +343,7 @@ static void on_code_key(tui_keys *k, long code, long m)
         return;
     if (code == 13)
         kind = mods && alt ? TUI_KEY_ALT_ENTER : mods ? TUI_KEY_NEWLINE : TUI_KEY_ENTER;
-    else if (code == 45 && m == 5)
+    else if ((code == 45 && (m == 5 || m == 6)) || ((code == 95 || code == 47) && m == 5))
         kind = TUI_KEY_UNDO;
     else if ((code == 118 || code == 86) && m == 5)
         kind = TUI_KEY_CTRL_V;
