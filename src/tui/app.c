@@ -530,7 +530,8 @@ static void quit_reaper(pid_t pid, int life, int err, long grace_ms) {
             (void)dup2(null, STDOUT_FILENO);
             (void)dup2(null, STDERR_FILENO);
         }
-        /* Hold nothing else of the terminal's: the request's stdin among them, so it sees end of file. */
+        /* Hold nothing else of the terminal's: the request's stdin among them, so it sees end of file.
+         * The terminal opens few files; 1024 covers them. */
         for (int fd = 3; fd < 1024; fd++) {
             if (fd != life && fd != err) {
                 (void)close(fd);
@@ -549,17 +550,21 @@ static void quit_reaper(pid_t pid, int life, int err, long grace_ms) {
                         _exit(0); /* end of file: the request has exited */
                     }
                 }
-                if (p[1].revents && read(err, sink, sizeof sink) <= 0) {
-                    (void)close(err);
-                    err = -1;
+                if (p[1].revents) {
+                    ssize_t n = read(err, sink, sizeof sink);
+                    if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+                        (void)close(err);
+                        err = -1;
+                    }
                 }
             }
             /* The request leads its own group (it called setsid): signal the group, as pic ps --kill
              * does, so its tools go with it. kill with a negative pid is async-signal-safe. */
             now = qr_now() - start;
-            if (now >= 2 * grace_ms) {
-                (void)kill(-pid, SIGKILL);
-            } else if (now >= grace_ms && !termed) {
+            if (now >= 2 * grace_ms && termed < 2) {
+                (void)kill(-pid, SIGKILL); /* once: the group is gone after it */
+                termed = 2;
+            } else if (now >= grace_ms && termed < 1) {
                 (void)kill(-pid, SIGTERM);
                 termed = 1;
             }

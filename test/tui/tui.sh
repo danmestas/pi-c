@@ -229,7 +229,7 @@ SH
         sleep 0.1
     done
     # A request that does not let go on SIGINT is stopped by a detached watcher, not left holding the conversation.
-    PIC_TEST_QUIT_GRACE_MS=1000 quit_slow quitign 20
+    PIC_TEST_QUIT_GRACE_MS=1030 quit_slow quitign 20
     i=0
     while pgrep -f -- "--db $T/jquitign " > /dev/null 2>&1; do
         i=$((i + 1))
