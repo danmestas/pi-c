@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-29
+
+- `pic remote` no longer stays deaf after a relay deploy when no phone was open: a connection that has brought nothing for two minutes is opened again quietly, so a phone that opens later is answered, and a message to the relay that gets no answer reconnects at once. `pic remote status` says how long ago it last heard from the relay, and says silent rather than connected when it has heard nothing for longer than the idle timeout.
+
 ## 2026-11-28
 
 - A fork with no prompt of its own is titled by the first prompt along the conversations it was forked from (the earliest that has one), instead of showing as Untitled; a fork of a fork takes the original's first prompt, not the middle fork's.

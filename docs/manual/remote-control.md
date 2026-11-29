@@ -266,9 +266,12 @@ next login.
 `pic remote` keeps its connection to the relay on its own. A connection that has carried nothing
 for 45 seconds (the relay sends something every 15) is taken for dead and made again, after 1
 second, then 2, doubling to at most 60, each wait varied a little. When the Mac wakes from sleep,
-or the network comes back, it reconnects at once and sends what was waiting. It takes up where it
-left off: nothing the phone was sent is lost or shown twice, and a command the phone repeats is
-carried out once.
+or the network comes back, it reconnects at once and sends what was waiting. A connection that
+still carries the relay's keepalive but no messages for two minutes (as one can after the relay is
+updated) is made again quietly too, and so is one after a message to the relay gets no answer.
+`pic remote status` says how long ago it last heard from the relay. It takes up where it left off:
+nothing the phone was sent is lost or shown twice, and a command the phone repeats is carried out
+once.
 
 ### Both at once
 

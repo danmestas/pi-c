@@ -933,7 +933,7 @@ printf 'PASS: pic remote killed before or after a command'"'"'s commit: the phon
 
 # pic remote status: running, connected, the phones counted without the passphrase.
 env -u PIC_TEST_PASSPHRASE "$PIC" remote status > "$T/status.out" 2>&1 || fail "status: $(cat "$T/status.out")"
-grep -qE "pic remote is running \(pid $RP\): connected to $BASE, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, 0 recycles; 2 phones paired" "$T/status.out" ||
+grep -qE "pic remote is running \(pid $RP\): connected to $BASE, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, 0 recycles, last heard from it [0-9]+ s ago; 2 phones paired" "$T/status.out" ||
     fail "status: $(cat "$T/status.out")"
 env -u PIC_TEST_PASSPHRASE "$PIC" remote status --json > "$T/status.json"
 grep -qF '"running":true' "$T/status.json" && grep -qF '"state":"connected"' "$T/status.json" && grep -qF '"devices":2' "$T/status.json" ||
@@ -1081,7 +1081,7 @@ grep -qF 'the stream ended' "$RO" && fail "recycle: logged: $(grep -F 'the strea
 [ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/recycle.json'), '\$.attempts')")" = 0 ] || fail "recycle: attempts: $(cat "$T/recycle.json")"
 await "$HOME/.pic/remote.status" '"state":"connected"'
 "$PIC" remote status --json | grep -qE '"streamOpenedAt":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"' || fail "recycle: opened: $("$PIC" remote status --json)"
-"$PIC" remote status | grep -qE 'connected to .*, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, [0-9]+ recycles;' || fail "recycle: status: $("$PIC" remote status)"
+"$PIC" remote status | grep -qE 'connected to .*, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, [0-9]+ recycles, last heard from it [0-9]+ s ago;' || fail "recycle: status: $("$PIC" remote status)"
 script "$T/ph1" <<EOS
 send {"type":"sessions"}
 expect "session":"$SESS"
@@ -1095,6 +1095,32 @@ kill "$RP"
 gone "$RP"
 remote
 printf 'PASS: a stream the relay ends after it lasted is reconnected quietly and counted; a slow way back is logged\n'
+
+# A stream the relay keeps open (keepalives) but no longer writes records to, with no phone on
+# screen to notice (as after a relay deploy): once it has brought no record for PIC_TEST_RC_QUIET_MS
+# pic remote opens it again quietly, so a phone that comes to it afterwards is heard; it is counted
+# as a recycle and not logged. pic remote status says when it last heard from the relay.
+kill "$RP"
+gone "$RP"
+export PIC_TEST_RC_QUIET_MS=1500
+remote
+unset PIC_TEST_RC_QUIET_MS
+i=0
+until "$PIC" remote status > "$T/heard.out" && grep -qE 'connected to .*, last heard from it [0-9]+ s ago;' "$T/heard.out"; do
+    i=$((i + 1)); [ "$i" -lt 300 ] || fail "heard: status: $(cat "$T/heard.out")"; sleep 0.1
+done
+"$PIC" remote status --json | grep -qE '"heardAt":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"' || fail "heard: json: $("$PIC" remote status --json)"
+ctl deaf
+script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "deaf, no phone on screen"
+grep -qF 'the stream ended' "$RO" && fail "deaf, no phone: logged: $(grep -F 'the stream ended' "$RO")"
+kill "$RP"
+gone "$RP"
+remote
+printf 'PASS: a stream that brings no records is reopened quietly with no phone on screen; status says when the relay was last heard\n'
 
 # A workspace an older pic last used and no pic has open: pic remote updates its journal itself when
 # it starts, and serves it, with nothing for the phone to press.

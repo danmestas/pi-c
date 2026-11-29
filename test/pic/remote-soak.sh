@@ -310,6 +310,22 @@ done
 [ "$(grep -c '^r[1-6] alpha' "$T/push.bodies")" = "$np" ] || fail "push: bodies: $(cat "$T/push.bodies")"
 [ "$(sort -u "$T/push.bodies" | wc -l | tr -d ' ')" = "$np" ] || fail "push: a reply announced twice: $(cat "$T/push.bodies")"
 printf 'PASS: %d of %d phone requests announced by a sealed push naming the conversation, none twice\n' "$np" "$N"
+
+# The relay stops answering with no word (stopped, its connections left open): within the idle
+# timeout (4 s here) and the status file's 5 s, pic remote status no longer says connected; once the
+# relay answers again pic remote is back on its own, and the phone is answered.
+sst() { "$PIC" remote status --json | sed -n 's/.*"state":"\([^"]*\)".*/\1/p'; }
+i=0; until [ "$(sst)" = connected ]; do i=$((i + 1)); [ "$i" -lt 300 ] || fail "silent: not connected first: $("$PIC" remote status)"; sleep 0.1; done
+kill -STOP "$RLP"
+t0=$(date +%s)
+i=0; while [ "$(sst)" = connected ]; do i=$((i + 1)); [ "$i" -lt 300 ] || { kill -CONT "$RLP"; fail "silent: still connected after 30 s: $("$PIC" remote status)"; }; sleep 0.1; done
+t1=$(date +%s)
+"$PIC" remote status > "$T/silent.out"
+kill -CONT "$RLP"
+i=0; until [ "$(sst)" = connected ]; do i=$((i + 1)); [ "$i" -lt 900 ] || fail "silent: not back: $("$PIC" remote status)"; sleep 0.1; done
+printf 'send {"type":"ping"}\nexpect {"type":"pong"}\n' | "$PHONE" "$T/ph" run > "$T/silent.run" 2>&1 || fail "silent: the phone after: $(cat "$T/silent.run")"
+printf 'PASS: a relay that goes silent is reported within %d s (%s) and pic remote is back when it answers\n' "$((t1 - t0))" \
+    "$(sed 's/^pic remote is running (pid [0-9]*): //; s/;.*//' "$T/silent.out")"
 kill "$RP"
 gone "$RP"
 [ "$rc" = 0 ] || fail "stop: exit $rc"

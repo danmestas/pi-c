@@ -120,7 +120,8 @@ byte on a pipe in the loop's `select`.
 conversation's name (`set_session_name`) and the commands' own rows in the table above. One per
 user: `~/.pic/remote.lock`. It writes `~/.pic/remote.status` (JSON: pid, state, relay, devices,
 attempts, the next try, the last error, `exe`, `exeStamp`, `startedMs`, `streamOpenedAt` (UTC, null
-while not connected), `recycles`, and `phones`, each phone in a session now with the `W/C` it
+while not connected), `recycles`, `heardMs` (wall ms of the relay's last byte on the stream, a
+comment included), and `phones`, each phone in a session now with the `W/C` it
 follows or null and whether its page is showing; replaced by a rename) when the stream's state or
 the phones change and every 5 s; the interface's footer reads `phones` through
 `pic remote status --json`; `pic remote status` trusts it only while the lock is held, and
@@ -154,7 +155,8 @@ interface exits.
 | Constant | Value | Why |
 |---|---|---|
 | `RMT_IDLE_S` | 45 | no byte for this long: the stream is dead (the relay comments every 15 s) |
-| `RMT_QUIET_MS` | 120000 | no record for this long while a phone is on screen (it pings each minute): reconnect |
+| `RMT_QUIET_MS` | 120000 | no record for this long: reconnect, logged while a phone is on screen (it pings each minute), else a quiet probe |
+| `RMT_LOST_MS` | 30000 | a post with no answer at all reopens the stream at once, at most this often |
 | `RMT_OPEN_FAILS` | 3 | records in a row that do not open on a confirmed session: it is reset |
 | `RMT_BACKOFF_MAX_MS` | 60000 | the reconnect wait doubles from 1 s to this, a fifth either way |
 | `RMT_RECYCLE_MS` | 30000 | a stream that lasted this long and the relay ended cleanly is a recycle: reopened at once, the wait reset, no line, no attempt counted, `recycles` raised (`PIC_TEST_RC_RECYCLE_MS` in dev builds) |
@@ -168,9 +170,16 @@ as 30 s stale. A relay that does not answer at the start is waited for on the sa
 refusal (an HTTP status) ends `pic remote`.
 
 Comments keep the stream within `RMT_IDLE_S` but say only that the connection is open: a relay
-can keep commenting on a reader it no longer writes records to. So the loop also kicks the stream
-when it has brought no record for `RMT_QUIET_MS` while a device with a confirmed session says it is
-visible (`presence`), since that phone pings each minute. A record that does not open is dropped;
+can keep commenting on a reader it no longer writes records to (a Worker deploy can leave the old
+stream open). So the loop also drops the stream when it has brought no record for `RMT_QUIET_MS`.
+While a device with a confirmed session says it is visible (`presence`) that is news, since the
+phone pings each minute: it kicks the stream, with a line. Otherwise it sets the stream's `probe`:
+the thread drops the connection at its next byte and opens a new one at once, counted as a recycle
+and not logged, so a phone that opens after a deploy is heard within `RMT_QUIET_MS` rather than at
+the 15-minute reopen. The relay holds what was posted meanwhile, and the new stream resumes from
+`Last-Event-ID`. A post that gets no answer at all (not an HTTP status) kicks the stream too, at
+most once every `RMT_LOST_MS`. `pic remote status` reports `heardMs`, the last byte from the relay,
+rather than the thread's state alone: past `RMT_IDLE_S` and 10 s more it says `silent`. A record that does not open is dropped;
 one whose counter was used already (a replay or a duplicate) says nothing against its session, but
 `RMT_OPEN_FAILS` others in a row on a confirmed session drop the session and answer a reset, as for
 a session pic does not have, so the phone makes a new one.
