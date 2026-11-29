@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-28
 
+- A terminal sitting idle on a conversation now counts as open there: a message sent with wake off says "open in a terminal", and the marker goes when the terminal exits or crashes; a message that wakes the conversation is drawn in that terminal.
 - Quitting the terminal while a request is stopping no longer waits for a slow disk: pic leaves after a couple of seconds and the request finishes recording its cancel on its own.
 - A fork with no prompt of its own is titled by the first prompt along the conversations it was forked from (the earliest that has one), instead of showing as Untitled; a fork of a fork takes the original's first prompt, not the middle fork's.
 - `pic remote` lists your skills and prompt templates to a paired phone, for its `/` menu. That list, and `get_commands` in `pic --mode rpc`, now leaves out control characters and cuts a name, description or hint at 200 bytes, so a project's file cannot flood or garble the screen.

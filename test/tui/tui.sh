@@ -2248,3 +2248,71 @@ perl -0777 -ne 'my $t = $_; $t =~ s/\e\[[0-9;?]*[A-Za-z]//g; $t = substr($t, rin
     my $b = index($t, "echo hi-there"); my $r = index($t, "done-elsewhere"); exit(!($b >= 0 && $r > $b))' "$T/x.tx" ||
     fail "elsewhere: the tool block was drawn after the reply"
 printf 'PASS: a request from elsewhere is drawn in order, its tool block before its reply, and Esc stops it\n'
+
+# An idle terminal on a conversation holds its presence marker (a sender with wake off is told it
+# is open in a terminal), draws the request a peer's message wakes there, and lets the marker go
+# when it exits (#96).
+mkdir -p "$T/wsw" "$T/logw"
+"$SERVER" "$T/portw" "$T/logw" 60 "sse:$S/text.sse" "sse:$S/text.sse" &
+wpid=$!
+i=0
+while [ ! -s "$T/portw" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server w"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
+    "$(cat "$T/portw")" > "$T/modelsw.json"
+export PIC_MODELS_FILE="$T/modelsw.json"
+pw() { "$PIC" --db "$T/jw" --workspace "$T/wsw" "$@"; }
+pw --model fake/m ask 'first' > /dev/null 2>&1 || fail "idle tui: setup"
+wsid=$(pw sessions | awk 'NR == 1 { print $1 }')
+mkfifo "$T/w.in"
+"$DRIVE" "$T/w.tx" 80 24 "$PIC" --tui-mode regular --db "$T/jw" --workspace "$T/wsw" --model fake/m tui -c < "$T/w.in" > "$T/w.drv" 2>&1 &
+wdp=$!
+exec 4> "$T/w.in"
+printf '%s\n' 'expect Hello' 'wait 1500' >&4
+i=0
+until pw settings grapevine.wake false > /dev/null 2>&1 && pw send --session "$wsid" prompt 'probe' 2> "$T/w.probe" > /dev/null &&
+    grep -q 'open in a terminal' "$T/w.probe"; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || fail "idle tui: a sender with wake off was not told it is open in a terminal: $(cat "$T/w.probe")"
+    sleep 0.25
+done
+pw settings grapevine.wake true > /dev/null
+pw send --session "$wsid" prompt 'ping from afar' > /dev/null 2>&1 || fail "idle tui: send"
+printf '%s\n' 'expect ping from afar' 'wait 300' 'send \x04\x04' 'expect pic: conversation' >&4
+exec 4>&-
+wait "$wdp" || fail "idle tui: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/w.tx" | grep -v '^\s*$' | tail -12)"
+pw settings grapevine.wake false > /dev/null
+i=0
+while :; do
+    pw send --session "$wsid" prompt 'after' 2> "$T/w.after" > /dev/null || :
+    ! grep -q 'open in a terminal' "$T/w.after" && break
+    i=$((i + 1))
+    [ "$i" -lt 40 ] || fail "idle tui: the presence marker outlived the terminal"
+    sleep 0.25
+done
+# A crash lets it go too: the follower's lifeline closes with the terminal.
+mkfifo "$T/w2.in"
+"$DRIVE" "$T/w2.tx" 80 24 "$PIC" --tui-mode regular --db "$T/jw" --workspace "$T/wsw" --model fake/m tui -c < "$T/w2.in" > "$T/w2.drv" 2>&1 &
+wdp=$!
+exec 4> "$T/w2.in"
+printf '%s\n' 'expect Hello' 'wait 60000' >&4
+i=0
+until pw send --session "$wsid" prompt 'probe' 2> "$T/w.probe" > /dev/null && grep -q 'open in a terminal' "$T/w.probe"; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || fail "idle tui: the second terminal holds no marker: $(cat "$T/w.probe")"
+    sleep 0.25
+done
+tpid=$(pgrep -f "^$PIC --tui-mode regular --db $T/jw " | head -1)
+[ -n "$tpid" ] || fail "idle tui: the terminal's pid"
+kill -9 "$tpid"
+i=0
+while :; do
+    pw send --session "$wsid" prompt 'after the crash' 2> "$T/w.after" > /dev/null || :
+    ! grep -q 'open in a terminal' "$T/w.after" && break
+    i=$((i + 1))
+    [ "$i" -lt 40 ] || fail "idle tui: the presence marker outlived a crashed terminal"
+    sleep 0.25
+done
+exec 4>&-
+kill "$wdp" 2> /dev/null || :
+kill "$wpid" 2> /dev/null || :
+printf 'PASS: an idle terminal holds the presence marker, draws a request a peer wakes, and lets the marker go on exit or crash\n'
