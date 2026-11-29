@@ -8,8 +8,10 @@ wrote the request, because that decides who you can hold to it.
 
 ## pic's own code
 
-These are requests pic makes by itself, with its own HTTP and TLS code. The only hosts that are
-not a model provider's are pi.dev, the relay, the update source, the artifact publisher and GitHub.
+These are requests pic makes by itself, with its own HTTP and TLS code, except the two noted
+below that go through the `gh` command. Besides a model provider's own host, they reach pi.dev,
+the relay, the update source, a sign-in host, an endpoint you added, and the artifact publisher you
+named; the hosts are in the table.
 
 | What | Host | When | Turn it off |
 |---|---|---|---|
@@ -19,14 +21,36 @@ not a model provider's are pi.dev, the relay, the update source, the artifact pu
 | Remote control | the relay (`remote.relay`, remote.zeitforge.app by default) and, for a notification, the push service your phone named | only while `pic remote` runs; what crosses is end to end encrypted ([remote control](remote-control.md)) | do not run `pic remote` |
 | Sign-in to a subscription | the provider's sign-in host (auth.openai.com, openrouter.ai) | `pic login` or `/login` for that provider, and renewing its token when it is used | do not sign in |
 | A list of models from an endpoint you added | that endpoint | `pic endpoints add` and its refresh | do not add one |
-| `/share` | the artifact publisher you named, or gist.github.com through `gh` | only after you answer yes, once; the whole conversation as one web page ([sharing](tui.md#sharing)) | answer no |
+| `/share` | the artifact publisher you named (`artifactsUrl`, else `HTML_PUBLISHER_URL`), or a gist through `gh`, which talks to api.github.com | only after you answer yes, once; the whole conversation as one web page ([sharing](tui.md#sharing)) | answer no |
 
 `offline` is one setting for everything pic starts by itself: the catalog, key checks, updating
 and the web tools. It does not stop what you asked for outright: requests to the model, `/share`
 after its yes, sign-in and `pic remote`. `PIC_MODEL_CATALOG=offline` stops only the catalog.
 
-pic opens a port on this machine only for a sign-in's redirect, and `/rc ssh` looks at port 22 of
-this machine, nowhere else, to tell whether Remote Login is on.
+pic opens a port on this machine only for a sign-in's redirect: a listener on 127.0.0.1 that
+lives until the provider's redirect arrives or you cancel, and `/rc ssh` looks at port 22 of this
+machine, nowhere else, to tell whether Remote Login is on.
+
+### Programs pic starts
+
+pic itself starts a few programs, which reach the network or the network's settings on their own:
+
+| Program | Where | What it does |
+|---|---|---|
+| `tailscale status --json` | remote control's pages (`/rc`, `pic remote status`) | asks the local Tailscale daemon for this machine's name and address; nothing is sent out by pic |
+| `scutil --get LocalHostName` | macOS, the same pages | reads this machine's `.local` name from the system configuration |
+| the system's URL opener (`open`, `xdg-open`) | opening a link you chose: a sign-in page, a shared page, a link in the transcript | hands an https://, http://, file:// or mailto: address to your browser or mail program |
+| `gh gist create` | `/share` with the gist destination, after the yes | the whole page goes to GitHub through your `gh` login |
+| `git`, `ssh` and the like | only when a command, hook or tool you started runs them | not pic's request; see "Third-party code" |
+
+### What `pic share` is
+
+`pic share` is the command `/share` runs after the yes. It sends the page on its standard input to
+the publisher, so a command the model runs with `bash` could pipe a conversation to it. It
+therefore sends nothing unless you answer `y` at a prompt on the terminal, or the call carries
+`--yes`. `--yes` is what a model's `bash` call would need to send anything, so the
+[permission mode](permissions.md) is what governs it: in `ask-edits`, `ask-all` and `read-only`
+you are asked before that command runs.
 
 ## The conversation
 

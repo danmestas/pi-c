@@ -16,6 +16,7 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/home" "$T/bin"
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-share-test-key PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline
 export T PIC_NO_NATIVE_CLIPBOARD=1
+# a developer's own publisher token and address must never reach a test
 unset PIC_TEST_PASSPHRASE HTML_PUBLISHER_TOKEN HTML_PUBLISHER_URL
 TOKEN="pubtok-$$-7c1e9"
 cat > "$T/bin/gh" <<'GH'
@@ -130,6 +131,11 @@ head -1 "$T/log/2.req" | grep -q '^POST /api/artifacts HTTP' || fail "blob: seco
 body "$T/log/2.req" | grep -q '^artifact-blob 1' || fail "blob: no pointer"
 sha=$(head -1 "$T/log/1.req" | sed 's/.*blobs\/\([0-9a-f]*\) .*/\1/')
 body "$T/log/2.req" | grep -q "^sha256 $sha" || fail "blob: the pointer names another blob"
+# the hash is the page's, by the system's tool and not pic's own
+perl -0777 -pe 's/\A.*?\r\n\r\n//s' "$T/log/1.req" > "$T/page.bin"
+if command -v shasum > /dev/null; then want=$(shasum -a 256 "$T/page.bin" | cut -d' ' -f1); else want=$(sha256sum "$T/page.bin" | cut -d' ' -f1); fi
+[ "$sha" = "$want" ] || fail "blob: the blob is named $sha, the page hashes to $want"
+body "$T/log/2.req" | grep -q "^size $(wc -c < "$T/page.bin" | tr -d ' ')\$" || fail "blob: the pointer's size is not the page's"
 printf 'PASS: a page over 256 KB goes up as a blob and the artifact holds its pointer\n'
 
 # 4. A refused token is explained, without the token.
@@ -201,10 +207,103 @@ pic settings artifactsUrl "http://127.0.0.1:$PORT" > /dev/null
 [ "$(pic share --where)" = "gist" ] || fail "share --where: $(pic share --where)"
 printf '%s\n' "$TOKEN" | "$PIC" login artifacts > /dev/null 2>&1
 [ "$(pic share --where)" = "artifacts http://127.0.0.1:$PORT" ] || fail "share --where with a token: $(pic share --where)"
-[ "$(printf '<!doctype html><p>cli page</p>' | pic share)" = "https://pub.example/v/abc123" ] || fail "share: no link"
+[ "$(printf '<!doctype html><p>cli page</p>' | pic share --yes)" = "https://pub.example/v/abc123" ] || fail "share: no link"
 body "$T/log/1.req" | grep -q 'cli page' || fail "share: the page was not sent"
 pic settings artifactsUrl "http://127.0.0.1:1" > /dev/null
-if printf '<!doctype html>' | pic share > "$T/out" 2> "$T/err"; then fail "share: an unreachable publisher succeeded"; fi
+if printf '<!doctype html>' | pic share --yes > "$T/out" 2> "$T/err"; then fail "share: an unreachable publisher succeeded"; fi
 grep -q 'could not reach the publisher' "$T/err" || fail "share: $(cat "$T/err")"
 ! grep -qF "$TOKEN" "$T/err" || fail "share: the token reached stderr"
 printf 'PASS: pic share says where /share goes, publishes stdin and reports a publisher it cannot reach\n'
+
+# 8. Nothing is sent without a yes: stdin is the page, so a prompt on the terminal is the only other way.
+serve "status:201:$T/pub.json"
+pic settings artifactsUrl "http://127.0.0.1:$PORT" > /dev/null
+if printf '<!doctype html><p>piped</p>' | pic share > "$T/out" 2> "$T/err"; then fail "consent: a piped share went out with no yes"; fi
+grep -q 'pass --yes' "$T/err" || fail "consent: $(cat "$T/err")"
+[ ! -e "$T/log/1.req" ] || fail "consent: a request went out with no yes"
+printf '<!doctype html><p>on a terminal</p>' > "$T/page.html"
+cat > "$T/shareit.sh" <<'SH'
+#!/bin/sh
+exec "$PIC" --db "$T/jshare" --workspace "$T/ws" share < "$T/page.html"
+SH
+chmod +x "$T/shareit.sh"
+export PIC
+if "$DRIVE" "$T/ttyno.tx" 100 24 "$T/shareit.sh" > /dev/null 2>&1 << 'EOS'; then fail "consent: an n sent the page"; fi
+expect (y/N)
+send n\r
+EOS
+grep -q 'not sent' "$T/ttyno.tx" || fail "consent: n was not answered with not sent"
+[ ! -e "$T/log/1.req" ] || fail "consent: a request went out after n"
+"$DRIVE" "$T/ttyyes.tx" 100 24 "$T/shareit.sh" << EOS || fail "consent: y did not share: $(tail -c 300 "$T/ttyyes.tx")"
+expect Send this 1 KB page to http://127.0.0.1:$PORT
+send y\r
+expect https://pub.example/v/abc123
+EOS
+body "$T/log/1.req" | grep -q 'on a terminal' || fail "consent: the page was not sent after y"
+serve "status:201:$T/pub.json"
+pic settings artifactsUrl "http://127.0.0.1:$PORT" > /dev/null
+[ "$(printf '<p>x</p>' | pic share --yes)" = "https://pub.example/v/abc123" ] || fail "consent: --yes"
+[ -s "$T/log/1.req" ] || fail "consent: --yes sent nothing"
+printf 'PASS: pic share sends nothing without a prompt answered y on the terminal or --yes\n'
+
+# 9. The overlay's destination is the one used, even if the setting changes while it is open.
+serve "status:201:$T/pub.json"
+pic settings artifactsUrl "http://127.0.0.1:$PORT" > /dev/null
+rm -f "$T/shown" "$T/changed"
+(
+    i=0
+    while [ ! -e "$T/shown" ] && [ "$i" -lt 600 ]; do i=$((i + 1)); sleep 0.05; done
+    pic settings artifactsUrl "http://127.0.0.1:1" > /dev/null
+    : > "$T/changed"
+) &
+cpid=$!
+drive pinned <<EOS
+expect pic fake/m
+send /import $T/pi.jsonl\r
+expect imported
+send /share\r
+expect Share this conversation to the artifact publisher
+touch $T/shown
+waitfile $T/changed
+send y
+expect shared to the artifact publisher
+send \x04\x04
+EOS
+wait "$cpid" || :
+[ -s "$T/log/1.req" ] || fail "pinned: the page did not go to the address the overlay named"
+pic settings artifactsUrl 2>&1 | grep -q '127.0.0.1:1$' || fail "pinned: the setting did not change"
+printf 'PASS: the confirmed destination is passed to the upload, not read again\n'
+
+# 10. The viewer link is shown only when it is https (or this machine) and holds no control character.
+for bad in 'https://pub.example/v/a\u009bb' 'https://pub.example/v/a\u001b[2Jb' 'http://pub.example/v/a' 'https://pub.example/v/a b' 'javascript:alert(1)'; do
+    printf '{"viewerUrl":"%s"}' "$bad" > "$T/badlink.json"
+    serve "status:201:$T/badlink.json"
+    pic settings artifactsUrl "http://127.0.0.1:$PORT" > /dev/null
+    if printf '<p>x</p>' | pic share --yes > "$T/out" 2> "$T/err"; then fail "link: shown for $bad: $(cat "$T/out")"; fi
+    [ ! -s "$T/out" ] || fail "link: output for $bad"
+    grep -q 'had no link' "$T/err" || fail "link $bad: $(cat "$T/err")"
+done
+printf '{"viewerUrl":"http://127.0.0.1:9/v/ok"}' > "$T/badlink.json"
+serve "status:201:$T/badlink.json"
+pic settings artifactsUrl "http://127.0.0.1:$PORT" > /dev/null
+[ "$(printf '<p>x</p>' | pic share --yes)" = "http://127.0.0.1:9/v/ok" ] || fail "link: a loopback http link was refused"
+printf 'PASS: a viewer link with a control character, a space or a plain http host is not shown\n'
+
+# 11. artifactsUrl is https, or http to this machine only; the setting and the upload agree.
+for bad in http://example.com "https://x y" ftp://host http://127.0.0.1.evil.com; do
+    if pic settings artifactsUrl "$bad" > "$T/out" 2>&1; then fail "setting: accepted $bad"; fi
+done
+pic settings artifactsUrl https://pub.example > /dev/null || fail "setting: refused https"
+pic settings artifactsUrl "http://localhost:8080" > /dev/null || fail "setting: refused loopback http"
+printf 'PASS: artifactsUrl takes https:// or loopback http:// and nothing else\n'
+
+# 12. HTML_PUBLISHER_URL is the address when artifactsUrl is unset, as the variable is the token's fallback.
+serve "status:201:$T/pub.json"
+pic settings --unset artifactsUrl > /dev/null
+[ "$(pic share --where)" = "gist" ] || fail "env url: $(pic share --where)"
+[ "$(HTML_PUBLISHER_URL="http://127.0.0.1:$PORT/" pic share --where)" = "artifacts http://127.0.0.1:$PORT" ] || fail "env url: --where"
+[ "$(printf '<p>env</p>' | HTML_PUBLISHER_URL="http://127.0.0.1:$PORT" pic share --yes)" = "https://pub.example/v/abc123" ] || fail "env url: share"
+body "$T/log/1.req" | grep -q '<p>env</p>' || fail "env url: the page did not reach the variable's address"
+pic settings artifactsUrl "http://127.0.0.1:1" > /dev/null
+[ "$(HTML_PUBLISHER_URL="http://127.0.0.1:$PORT" pic share --where)" = "artifacts http://127.0.0.1:1" ] || fail "env url: the setting must win"
+printf 'PASS: HTML_PUBLISHER_URL is the publisher address when artifactsUrl is unset\n'

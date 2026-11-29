@@ -19,3 +19,11 @@ The token is a credential named `artifacts`, a key that serves no model: `pic_mo
 (`src/model.c`) accepts it, as it does `brave-search`, so `pic login artifacts` and `/login` take
 it and routing rules and imports refuse it. `test/tui/share.sh` runs the whole path against
 `fake_server`; it never uses the real publisher or a real token.
+
+`pic share` (the child `/share` runs) takes the page on stdin and sends nothing without a yes: a
+prompt on `/dev/tty`, or `--yes`. The overlay shows the address from `pic share --where` and hands
+that same address to the child as `--to URL --yes`, so a setting changed while it is open cannot
+redirect the page. The child is given 30 seconds (`run_piped` in `src/tui/app.c` ends it after
+that); the overlay's notice says it is sharing. `pic_share_url_ok` is the one check for an address
+and for the viewer link: https://, or http:// to 127.0.0.1, localhost or [::1], printable ASCII
+only. `artifactsUrl` falls back to `HTML_PUBLISHER_URL`.

@@ -11,13 +11,14 @@
 #include "http.h"
 #include "net.h"
 #include "noise.h"
+#include "settings.h"
 #include "share.h"
 #include "userdb.h"
 #include "webfetch.h"
 
 #define SHARE_BLOB_OVER (256 * 1024) /* the publisher keeps a larger text file as a blob */
 #define SHARE_REPLY_MAX (1024 * 1024)
-#define SHARE_DEADLINE 60
+#define SHARE_DEADLINE 25
 
 typedef struct {
     char *p;
@@ -39,10 +40,16 @@ static int share_on_body(void *ctx, const char *bytes, size_t n) {
     return 0;
 }
 
-/* The address with no trailing slashes (malloc'd), NULL when artifactsUrl is unset. */
+/* The address with no trailing slashes (malloc'd): artifactsUrl, else HTML_PUBLISHER_URL; NULL
+ * when neither is set. */
 static char *share_base(void) {
     char *v = pic_setting("artifactsUrl");
+    const char *e;
     size_t n;
+    if ((!v || !*v) && (e = getenv("HTML_PUBLISHER_URL")) && *e) {
+        free(v);
+        v = strdup(e);
+    }
     if (!v || !*v) {
         free(v);
         return NULL;
@@ -53,6 +60,8 @@ static char *share_base(void) {
     }
     return v;
 }
+
+char *pic_share_address(void) { return share_base(); }
 
 int pic_share_artifacts(void) {
     char *how = pic_setting("sessionShareDestination"), *base;
@@ -122,14 +131,22 @@ static int share_call(pic_net *net, const char *method, const char *url, const c
     return -1;
 }
 
-int pic_share_publish(const char *html, size_t n, char *url, size_t urlcap, char *err, size_t errcap) {
-    char token[PIC_CRED_TOKEN_CAP], neterr[160], *base = share_base(), *u = NULL, *file = NULL, *json = NULL, *link = NULL;
+int pic_share_publish(const char *to, const char *html, size_t n, char *url, size_t urlcap, char *err, size_t errcap) {
+    char token[PIC_CRED_TOKEN_CAP], neterr[160], *base = to && *to ? strdup(to) : share_base(), *u = NULL, *file = NULL, *json = NULL, *link = NULL;
     pic_net *net = NULL;
     share_body b = {NULL, 0, 0};
     int got, rc = -1;
     token[0] = '\0';
     if (!base) {
         (void)snprintf(err, errcap, "no publisher address is set: pic settings artifactsUrl https://YOUR-PUBLISHER");
+        return -1;
+    }
+    for (size_t m = strlen(base); m > 0 && base[m - 1] == '/'; ) {
+        base[--m] = '\0';
+    }
+    if (!pic_secure_url(base)) {
+        (void)snprintf(err, errcap, "the publisher address must be https:// (http:// only to this machine)");
+        free(base);
         return -1;
     }
     got = pic_cred_get(PIC_SHARE_CRED, "HTML_PUBLISHER_TOKEN", "", token, sizeof token, err, errcap);
@@ -184,7 +201,7 @@ int pic_share_publish(const char *html, size_t n, char *url, size_t urlcap, char
         goto out;
     }
     link = b.p ? pic_web_json("SELECT json_extract(?1, '$.viewerUrl')", b.p) : NULL;
-    if (!link || strncmp(link, "http", 4) != 0 || strpbrk(link, " \r\n\t\033")) {
+    if (!link || !pic_secure_url(link)) {
         (void)snprintf(err, errcap, "publish: the publisher's reply had no link");
         goto out;
     }

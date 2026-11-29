@@ -77,6 +77,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--clear` | | `scoped-models`, `auth use --for` | cycle every model again; remove the rule |
 | `--set` | PATTERN... | `scoped-models` | the models Ctrl+P cycles |
 | `--where` | | `share` | where `/share` goes now: `gist`, or `artifacts` and the publisher's address |
+| `--to` | URL | `share` | the publisher's address to use, instead of the setting |
+| `--yes` | | `share` | send without the y/N prompt |
 | `--list` | | `bug`, `rewind` | the bug reports kept; a conversation's messages to rewind to |
 | `--by-trial` | | `usage` | requests, tokens and cost by trial label, and verdicts passed and failed once there are any |
 | `--by-tool` | | `usage` | each tool's calls and failures, and the tokens and cost of the requests that called it |
@@ -321,9 +323,11 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic settings [KEY [VALUE] | --unset KEY]`: the settings kept in `~/.pic/pic.sqlite`; see
   [settings](settings.md).
 - `pic trust [yes | no]`: the workspace's trust.
-- `pic share [--where]`: publishes the HTML page on stdin to the artifact publisher and prints its link
-  (what `/share` runs after the yes; [sharing](../manual/tui.md#sharing)); `--where` prints where `/share` goes now,
-  `gist` or `artifacts` and the publisher's address.
+- `pic share [--to URL] [--yes]`: publishes the HTML page on stdin to the artifact publisher (`--to`, else
+  `artifactsUrl`, else `HTML_PUBLISHER_URL`) and prints its link. It asks `Send this page to ...? (y/N)` on
+  the terminal and sends nothing unless you answer y; `--yes` skips the prompt (what `/share` passes after
+  its own yes; [sharing](../manual/tui.md#sharing)). `pic share --where` prints where `/share` goes now, `gist`
+  or `artifacts` and the publisher's address.
 - `pic projects`: the projects kept in `~/.pic/pic.sqlite`: name, kind, state, remote.
 
 ### Prompts, skills, hooks and processes

@@ -17,7 +17,7 @@ conversation. The page goes to one of two places, chosen by `sessionShareDestina
 - a secret GitHub gist, through the `gh` command (it must be installed and logged in);
 - the HTML artifact publisher, a private link with a version history. Add its token with
   `pic login artifacts` (or set `HTML_PUBLISHER_TOKEN`) and name its address with
-  `pic settings artifactsUrl https://YOUR-PUBLISHER`.
+  `pic settings artifactsUrl https://YOUR-PUBLISHER` (or set `HTML_PUBLISHER_URL`).
 
 With the default, `auto`, the publisher is used once a token is stored (or the variable is set) and an address is set;
 otherwise the gist. `gist` and `artifacts` choose one; `artifacts` without a token or an address

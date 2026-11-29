@@ -2230,11 +2230,24 @@ static int user_command(int argc, char **argv, const char *workspace) {
         }
         return 0;
     }
-    if (strcmp(argv[0], "share") == 0 && argc <= 2) {
-        char url[1024], err[512], *html = NULL;
+    if (strcmp(argv[0], "share") == 0 && argc <= 5) {
+        char url[1024], err[512], *html = NULL, *dest;
+        const char *to = NULL;
+        int yes = 0, where = 0;
         size_t n = 0;
-        if (argc == 2 && strcmp(argv[1], "--where") == 0) { /* where /share goes now */
-            char *base = pic_setting("artifactsUrl");
+        for (int k = 1; k < argc; k++) {
+            if (strcmp(argv[k], "--where") == 0) {
+                where = 1;
+            } else if (strcmp(argv[k], "--yes") == 0) {
+                yes = 1;
+            } else if (strcmp(argv[k], "--to") == 0 && k + 1 < argc) {
+                to = argv[++k];
+            } else {
+                return usage();
+            }
+        }
+        if (where) { /* where /share goes now */
+            char *base = pic_share_address();
             if (pic_share_artifacts()) {
                 printf("artifacts %s\n", base && *base ? base : "");
             } else {
@@ -2242,9 +2255,6 @@ static int user_command(int argc, char **argv, const char *workspace) {
             }
             free(base);
             return 0;
-        }
-        if (argc == 2) {
-            return usage();
         }
         for (;;) { /* the page, on stdin */
             char *g = n + 65536 + 1 <= (size_t)256 << 20 ? realloc(html, n + 65536 + 1) : NULL;
@@ -2262,11 +2272,37 @@ static int user_command(int argc, char **argv, const char *workspace) {
             }
         }
         html[n] = '\0';
-        if (n == 0 || pic_share_publish(html, n, url, sizeof url, err, sizeof err) != 0) {
-            fprintf(stderr, "pic: share: %s\n", n == 0 ? "no page on stdin" : err);
+        if (n == 0) {
+            fputs("pic: share: no page on stdin\n", stderr);
             free(html);
             return 1;
         }
+        dest = to && *to ? strdup(to) : pic_share_address();
+        if (!yes) { /* the person's yes: a prompt on the terminal, never on stdin (that is the page) */
+            FILE *tty = isatty(STDERR_FILENO) ? fopen("/dev/tty", "r+") : NULL;
+            char line[16] = "";
+            if (tty) {
+                (void)fprintf(tty, "Send this %zu KB page to %s? (y/N) ", (n + 1023) / 1024, dest ? dest : "(no address set)");
+                (void)fflush(tty);
+                if (!fgets(line, sizeof line, tty)) {
+                    line[0] = '\0';
+                }
+                (void)fclose(tty);
+            }
+            if (line[0] != 'y' && line[0] != 'Y') {
+                fputs(tty ? "pic: share: not sent\n" : "pic: share: nothing is sent without a yes: answer the prompt on a terminal, or pass --yes\n", stderr);
+                free(dest);
+                free(html);
+                return 1;
+            }
+        }
+        if (pic_share_publish(dest, html, n, url, sizeof url, err, sizeof err) != 0) {
+            fprintf(stderr, "pic: share: %s\n", err);
+            free(dest);
+            free(html);
+            return 1;
+        }
+        free(dest);
         free(html);
         puts(url);
         return 0;

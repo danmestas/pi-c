@@ -16,8 +16,12 @@
  * artifactsUrl is set. */
 int pic_share_artifacts(void);
 
-/* Publishes HTML (N bytes) and puts the viewer link in URL. 0, or -1 with the cause in ERR (never
- * the token). */
-int pic_share_publish(const char *html, size_t n, char *url, size_t urlcap, char *err, size_t errcap);
+/* The publisher's address (malloc'd, no trailing slash): the setting artifactsUrl, else the
+ * variable HTML_PUBLISHER_URL; NULL when neither is set. */
+char *pic_share_address(void);
+
+/* Publishes HTML (N bytes) to the publisher at TO (NULL or "": pic_share_address) and puts the
+ * viewer link in URL. 0, or -1 with the cause in ERR (never the token). */
+int pic_share_publish(const char *to, const char *html, size_t n, char *url, size_t urlcap, char *err, size_t errcap);
 
 #endif

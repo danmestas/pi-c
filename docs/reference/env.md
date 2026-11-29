@@ -31,6 +31,7 @@ Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 
 | Variable | Values | What it does |
 |---|---|---|
+| `HTML_PUBLISHER_URL` | address | the artifact publisher `/share` uses when the setting `artifactsUrl` is unset, an `https://` address (`http://` only to this machine) |
 | `PIC_LAPSE` | on, off | lapse compaction, as `--lapse` (setting `lapseCompaction`) |
 | `PIC_LAPSE_SECONDS` | seconds | the cache lifetime lapse compaction assumes, as `--lapse-seconds` |
 | `PIC_LAPSE_FLOOR` | tokens | the context floor for lapse compaction, as `--lapse-floor` |

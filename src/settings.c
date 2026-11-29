@@ -139,7 +139,7 @@ static const pic_setting_def pst_rows[] = {
      PIC_APPLY_NOW},
     /* share.c share_base */
     {"artifactsUrl", "", "artifactsUrl", NULL, G_BEHAVIOUR, "Publisher address", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0, T_URL, "none",
-     "The artifact publisher /share uses, an https:// address; add its token with pic login artifacts.",
+     "The artifact publisher /share uses, an https:// address (http:// only to this machine); add its token with pic login artifacts. HTML_PUBLISHER_URL is used when this is unset.",
      PIC_APPLY_NOW},
     /* userdb.c pic_offline (catalog_fetch.c, keyprobe.c), app.c: only true is on */
     {"offline", "false", "offline", NULL, G_BEHAVIOUR, "Offline", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
@@ -293,6 +293,33 @@ static int pst_number(const char *v, long long min, long long max) {
 }
 
 /* Printable text of at most CAP bytes: no control characters. */
+/* Bytes of the host part of an http:// address that name this machine. */
+static int url_loopback(const char *host) {
+    static const char *const names[] = {"127.0.0.1", "localhost", "[::1]"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        size_t n = strlen(names[i]);
+        if (strncmp(host, names[i], n) == 0 && (host[n] == '\0' || host[n] == ':' || host[n] == '/')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int pic_secure_url(const char *url) {
+    if (!url) {
+        return 0;
+    }
+    for (const unsigned char *c = (const unsigned char *)url; *c; c++) {
+        if (*c <= 0x20 || *c >= 0x7f) { /* controls (C1 included, as UTF-8 or raw), spaces, non-ASCII */
+            return 0;
+        }
+    }
+    if (strncmp(url, "https://", 8) == 0) {
+        return url[8] != '\0';
+    }
+    return strncmp(url, "http://", 7) == 0 && url_loopback(url + 7);
+}
+
 static int pst_line(const char *v, size_t cap) {
     size_t n = strlen(v);
     for (size_t i = 0; i < n; i++) {
@@ -371,6 +398,10 @@ int pic_settings_check(const pic_setting_def *d, const char *value, char *err, s
         } else if (strcmp(d->unit, T_TOOLS) == 0) {
             if (!pst_tools(value)) {
                 why = "a comma list of tool names (read,bash or +grep,-write)";
+            }
+        } else if (strcmp(d->unit, T_URL) == 0 && strcmp(d->id, "artifactsUrl") == 0) {
+            if (!pic_secure_url(value) || !pst_line(value, 255)) {
+                why = "an https:// address (http:// only to this machine)";
             }
         } else if (strcmp(d->unit, T_URL) == 0) {
             if ((strncmp(value, "https://", 8) != 0 && strncmp(value, "http://", 7) != 0) || strpbrk(value, " \t") ||

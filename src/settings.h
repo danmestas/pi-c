@@ -76,4 +76,9 @@ int pic_settings_write(const pic_setting_def *d, const char *value, char *err, s
  * own writes through pic_settings_write. -1 without a database. */
 long long pic_settings_version(void);
 
+/* 1 when URL is one pic may send to or show: https://, or http:// to this machine only
+ * (127.0.0.1, localhost, [::1]), and only printable ASCII (no control character, C1 included, no
+ * space). The setting artifactsUrl and /share's viewer link both pass through it. */
+int pic_secure_url(const char *url);
+
 #endif

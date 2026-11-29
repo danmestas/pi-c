@@ -345,6 +345,7 @@ typedef struct {
     int ov_n, ov_sel;
     int rw_undone; /* the messages the chosen rewind undoes (this one and the newer ones) */
     int ov_artifacts; /* /share: the page goes to the artifact publisher, not a gist */
+    char *ov_dest; /* /share: the publisher's address the overlay named */
     char *ov_data; /* /share: the page waiting for a yes; the login choice: its provider */
     /* /login in place: the step, its provider and method, the masked field, and the sign-in child */
     int lg, lg_oauth;
@@ -5284,6 +5285,8 @@ static void ov_free(app *a) {
     free(a->ov_on);
     free(a->ov_order);
     free(a->ov_data);
+    free(a->ov_dest);
+    a->ov_dest = NULL;
     a->ov_label = a->ov_id = NULL;
     a->ov_on = NULL;
     a->ov_order = NULL;
@@ -6136,12 +6139,13 @@ static void trust_save(app *a, int trusted) {
 
 /* Pipes INPUT to the command ARGV (found on PATH); its stdout in *out. 0 when
  * it ran and exited 0. */
-static int run_piped(const char *const *argv, const char *input, char **out, int err_too) {
+static int run_piped(const char *const *argv, const char *input, char **out, int err_too, int limit) {
     int in[2], o[2];
     pid_t pid;
     app_text got = {NULL, 0, 0};
     size_t sent = 0, total = strlen(input);
-    int status = 0;
+    int status = 0, timed_out = 0;
+    time_t stop = limit > 0 ? time(NULL) + limit : 0;
     *out = NULL;
     if (pipe(in) != 0) {
         return -1;
@@ -6177,9 +6181,15 @@ static int run_piped(const char *const *argv, const char *input, char **out, int
         return -1;
     }
     (void)fcntl(in[1], F_SETFL, fcntl(in[1], F_GETFL) | O_NONBLOCK);
-    for (int in_open = 1, out_open = 1; in_open || out_open;) {
+    int in_open = 1, out_open = 1;
+    for (; in_open || out_open;) {
         struct pollfd p[2] = {{in_open ? in[1] : -1, POLLOUT, 0}, {out_open ? o[0] : -1, POLLIN, 0}};
         (void)poll(p, 2, 200);
+        if (stop && time(NULL) >= stop) { /* too long: end the child, and what it said is the cause */
+            (void)kill(pid, SIGTERM);
+            timed_out = 1;
+            break;
+        }
         if (in_open && (p[0].revents & (POLLOUT | POLLERR | POLLHUP))) {
             ssize_t w = sent < total ? write(in[1], input + sent, total - sent) : 0;
             if (w > 0) {
@@ -6201,9 +6211,20 @@ static int run_piped(const char *const *argv, const char *input, char **out, int
             }
         }
     }
+    if (in_open) {
+        close(in[1]);
+    }
+    if (out_open) {
+        close(o[0]);
+    }
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     *out = got.buf ? got.buf : strdup("");
+    if (timed_out) {
+        free(*out);
+        *out = strdup("pic: share: the publisher took more than 30 seconds; nothing is known to have been shared");
+        return -1;
+    }
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
@@ -7819,7 +7840,7 @@ static void share_confirm(app *a) {
     } else {
         (void)snprintf(what, sizeof what, "%zu KB", (n + 1023) / 1024);
     }
-    char msg[640], *where = NULL;
+    char msg[640], *where = NULL, *dest = NULL;
     const char *where_args[] = {"share", "--where", NULL};
     int artifacts = 0;
     if (run_sync(a, where_args, &where) == 0 && where && strncmp(where, "artifacts", 9) == 0) {
@@ -7827,9 +7848,12 @@ static void share_confirm(app *a) {
     }
     if (artifacts) {
         where[strcspn(where, "\n")] = '\0';
+        if (where[9] == ' ' && where[10]) {
+            dest = strdup(where + 10);
+        }
         (void)snprintf(msg, sizeof msg,
                        "The whole conversation, %s as one HTML page, leaves this machine for the artifact publisher at %s. Nothing is sent unless you say yes.",
-                       what, where[9] == ' ' && where[10] ? where + 10 : "(no address set: pic settings artifactsUrl)");
+                       what, dest ? dest : "(no address set: pic settings artifactsUrl)");
     } else {
         (void)snprintf(msg, sizeof msg,
                        "The whole conversation, %s as one HTML page, leaves this machine for gist.github.com through the gh command. Nothing is sent unless you say yes.",
@@ -7842,17 +7866,22 @@ static void share_confirm(app *a) {
     ov_refilter(a);
     a->ov_data = html;
     a->ov_artifacts = artifacts;
+    free(a->ov_dest); /* what the overlay named is what the upload uses */
+    a->ov_dest = dest;
 }
 
 static void share_run(app *a) {
     const char *argv[] = {"gh", "gist", "create", "-", NULL};
-    char *html = a->ov_data, *out = NULL;
+    char *html = a->ov_data, *out = NULL, *dest = a->ov_dest;
     int artifacts = a->ov_artifacts;
     a->ov_data = NULL;
+    a->ov_dest = NULL;
     ov_free(a);
     if (artifacts) {
-        const char *share[] = {a->o->self, "share", NULL};
-        if (run_piped(share, html, &out, 1) == 0 && out && *out) {
+        const char *share[] = {a->o->self, "share", "--to", dest ? dest : "", "--yes", NULL};
+        notice(a, DIM, "Sharing to %s ... (gives up after 30 seconds)", dest ? dest : "the artifact publisher");
+        draw(a);
+        if (run_piped(share, html, &out, 1, 30) == 0 && out && *out) {
             out[strcspn(out, "\n")] = '\0';
             notice(a, DIM, "shared to the artifact publisher: %s", out);
         } else {
@@ -7862,9 +7891,11 @@ static void share_run(app *a) {
         }
         free(out);
         free(html);
+        free(dest);
         return;
     }
-    if (run_piped(argv, html, &out, 0) == 0 && out && *out) {
+    free(dest);
+    if (run_piped(argv, html, &out, 0, 0) == 0 && out && *out) {
         out[strcspn(out, "\n")] = '\0';
         notice(a, DIM, "shared as a secret gist (only people with the link can open it): %s", out);
     } else {
