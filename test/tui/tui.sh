@@ -25,7 +25,7 @@ export T # pty_drive scripts name files as $T/...
 export PIC_NO_NATIVE_CLIPBOARD=1 # never the real clipboard
 unset PIC_TEST_PASSPHRASE OPENAI_API_KEY GROQ_API_KEY
 # 1 text, 2 tool call, 3 text, 4 hang (cancelled), 5 hang (quit), then text
-"$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "hang:$S/text.sse:200" \
+"$SERVER" "$T/port" "$T/log" 300 "sse:$S/text.sse" "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "hang:$S/text.sse:200" \
     "hang:$S/text.sse:200" "sse:$S/text.sse" &
 spid=$!
 i=0

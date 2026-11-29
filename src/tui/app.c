@@ -494,9 +494,11 @@ static pic_host_exec quit_exec;
 
 /* A detached watcher for a request the terminal left running on quit: it gets SIGTERM after GRACE and
  * SIGKILL after twice that if it has not let go, so a request that ignores SIGINT cannot hold the
- * conversation for good. It outlives the terminal and needs no tty. Only async-signal-safe calls
+ * conversation for good. It outlives the terminal and needs no tty. LIFE is the read end of the
+ * request's output pipe: the watcher drains it, and its end of file says the request has exited, so a
+ * pid the system has since given to another process is never signalled. Only async-signal-safe calls
  * after the fork. */
-static void quit_reaper(pid_t pid, long grace_ms) {
+static void quit_reaper(pid_t pid, int life, long grace_ms) {
     pid_t w;
     sigset_t all, saved;
     sigfillset(&all);
@@ -509,6 +511,7 @@ static void quit_reaper(pid_t pid, long grace_ms) {
     {
         sigset_t none;
         int null = open("/dev/null", O_RDWR);
+        char sink[4096];
         (void)signal(SIGHUP, SIG_IGN);
         (void)setsid();
         sigemptyset(&none);
@@ -518,13 +521,26 @@ static void quit_reaper(pid_t pid, long grace_ms) {
             (void)dup2(null, STDOUT_FILENO);
             (void)dup2(null, STDERR_FILENO);
         }
-        for (long ms = 0; ms < 2 * grace_ms + 1000 && kill(pid, 0) == 0; ms += 50) {
-            struct timespec pause = {0, 50000000};
-            (void)nanosleep(&pause, NULL);
+        for (long ms = 0; ms < 2 * grace_ms + 1000; ms += 50) {
+            struct pollfd p = {life, POLLIN, 0};
+            long t0 = 0;
+            if (life < 0 && kill(pid, 0) != 0) {
+                _exit(0); /* no pipe to watch: the pid alone, as before */
+            }
+            /* Wait out this tick on the pipe; anything the request writes is drained. */
+            while (t0 < 50 && poll(&p, 1, (int)(50 - t0)) > 0) {
+                ssize_t n = read(life, sink, sizeof sink);
+                if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+                    _exit(0); /* end of file: the request has exited */
+                }
+                t0 += 5;
+            }
+            /* The request leads its own group (it called setsid): signal the group, as pic ps --kill
+             * does, so its tools go with it. */
             if (ms == grace_ms) {
-                (void)kill(pid, SIGTERM);
+                (void)killpg(pid, SIGTERM);
             } else if (ms >= 2 * grace_ms) {
-                (void)kill(pid, SIGKILL);
+                (void)killpg(pid, SIGKILL);
             }
         }
         _exit(0);
@@ -13207,7 +13223,7 @@ int pic_tui_main(const pic_tui_options *o) {
                 grace = atol(getenv("PIC_TEST_QUIT_GRACE_MS"));
             }
 #endif
-            quit_reaper(left_pid, grace);
+            quit_reaper(left_pid, a.run.out, grace);
         }
         child_pid = 0;
         free(a.run.outbuf.buf);
