@@ -2676,6 +2676,102 @@ static int mcp_cmd_add_json(int argc, char **argv) {
     return rc;
 }
 
+/* Whether one of the user's servers has NAME, or a name alike once '-' is '_'. */
+static int mcp_name_taken(const char *name) {
+    mcp_row *rows = NULL;
+    size_t n = 0;
+    int taken = 0;
+    if (mcp_rows_load(NULL, NULL, &rows, &n) == 0) {
+        for (size_t i = 0; i < n && !taken; i++) {
+            taken = mcp_same_name(rows[i].name, name);
+        }
+    }
+    mcp_rows_free(rows, n);
+    return taken;
+}
+
+/* Claude Desktop's configuration file: macOS's, else the one under ~/.config (Linux, WSL). */
+static char *mcp_desktop_config(char *path, size_t cap) {
+    static const char *const where[] = {"Library/Application Support/Claude", ".config/Claude"};
+    const char *home = getenv("HOME");
+    for (size_t i = 0; home && i < sizeof where / sizeof where[0]; i++) {
+        char *text;
+        (void)snprintf(path, cap, "%s/%s/claude_desktop_config.json", home, where[i]);
+        if ((text = mcp_slurp(path))) {
+            return text;
+        }
+    }
+    return NULL;
+}
+
+/* pic mcp add-from-claude-desktop [-s user|local] [NAME...], as Claude Code's: Claude Desktop's
+ * servers (the NAMEs, or every one) added as pic mcp add-json adds them; a name one of yours has
+ * gets _1, _2, ... */
+static int mcp_cmd_add_desktop(int argc, char **argv) {
+    char path[PATH_MAX + 64], *text;
+    sqlite3 *db = mcp_jdb();
+    sqlite3_stmt *q = NULL;
+    int rc = 0, added = 0, k = 0;
+    for (; k < argc && argv[k][0] == '-'; k += 2) {
+        if ((strcmp(argv[k], "-s") != 0 && strcmp(argv[k], "--scope") != 0) || k + 1 >= argc ||
+            (strcmp(argv[k + 1], "user") != 0 && strcmp(argv[k + 1], "local") != 0)) {
+            fputs("pic: pic mcp add-from-claude-desktop [-s user|local] [NAME...]\n", stderr);
+            return 2;
+        }
+    }
+    if (!(text = mcp_desktop_config(path, sizeof path))) {
+        fprintf(stderr, "pic: no Claude Desktop configuration at %s\n", path);
+        return 1;
+    }
+    if (!db || mcp_jint("SELECT json_valid(?1) AND json_type(?1, '$.mcpServers') = 'object'", text, NULL, 0) != 1) {
+        fprintf(stderr, "pic: %s has no mcpServers object\n", path);
+        free(text);
+        return 1;
+    }
+    for (int i = k; i < argc; i++) {
+        if (mcp_jint("SELECT json_type(?1, '$.mcpServers.\"' || replace(?2, '\"', '') || '\"') = 'object'", text, argv[i], 0) != 1) {
+            fprintf(stderr, "pic: Claude Desktop has no MCP server %s (%s)\n", argv[i], path);
+            rc = 1;
+        }
+    }
+    if (sqlite3_prepare_v2(db, "SELECT key, json(value) FROM json_each(?1, '$.mcpServers') WHERE type = 'object'", -1, &q,
+                           NULL) != SQLITE_OK) {
+        free(text);
+        return 1;
+    }
+    sqlite3_bind_text(q, 1, text, -1, SQLITE_STATIC);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *name = (const char *)sqlite3_column_text(q, 0), *entry = (const char *)sqlite3_column_text(q, 1);
+        char err[PIC_ERR_CAP] = "", as[MCP_NAME_CAP + 8];
+        int wanted = k == argc;
+        mcp_spec spec;
+        for (int i = k; i < argc && !wanted; i++) {
+            wanted = strcmp(argv[i], name) == 0;
+        }
+        if (!wanted) {
+            continue;
+        }
+        (void)snprintf(as, sizeof as, "%s", name);
+        for (int n = 1; mcp_name_taken(as) && n < 100; n++) {
+            (void)snprintf(as, sizeof as, "%.56s_%d", name, n);
+        }
+        if (mcp_spec_json(as, entry, &spec, err, sizeof err) != 0) {
+            fprintf(stderr, "pic: %s: %s\n", name, err);
+            rc = 1;
+        } else {
+            rc |= mcp_add_spec(&spec);
+            added++;
+        }
+        mcp_spec_free(&spec);
+    }
+    sqlite3_finalize(q);
+    free(text);
+    if (!added && !rc) {
+        printf("Claude Desktop has no MCP servers (%s).\n", path);
+    }
+    return rc;
+}
+
 /* The last merge's file warnings on stderr, one "pic: warning:" line each. */
 static void mcp_say_file_warnings(void) {
     for (const char *w = mcp_file_warnings, *e; *w; w = *e ? e + 1 : e) {
@@ -3357,6 +3453,9 @@ int pic_mcp_command(int argc, char **argv, const char *workspace) {
     if (strcmp(verb, "add-json") == 0) {
         return mcp_cmd_add_json(argc - 1, argv + 1);
     }
+    if (strcmp(verb, "add-from-claude-desktop") == 0) {
+        return mcp_cmd_add_desktop(argc - 1, argv + 1);
+    }
     if (strcmp(verb, "list") == 0) {
         return mcp_cmd_list(argc > 0 ? argc - 1 : 0, argv + 1);
     }
@@ -3372,7 +3471,7 @@ int pic_mcp_command(int argc, char **argv, const char *workspace) {
     if (strcmp(verb, "exposure") == 0) {
         return mcp_cmd_exposure(argc - 1, argv + 1);
     }
-    fputs("pic: pic mcp add | add-json | list | get NAME | remove NAME | exposure SERVER [TOOL] X | call SERVER TOOL [JSON]"
+    fputs("pic: pic mcp add | add-json | add-from-claude-desktop | list | get NAME | remove NAME | exposure SERVER [TOOL] X | call SERVER TOOL [JSON]"
           " (pic help mcp)\n",
           stderr);
     return 2;

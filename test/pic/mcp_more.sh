@@ -107,3 +107,26 @@ pic mcp add sbang --env 'FAKE_MCP_TOKEN=!printf tok-from-cmd' -- "$MCP" --stdio 
 grep -qx tok-from-cmd "$T/sb/env" || fail "the !command environment value: $(cat "$T/sb/env" 2>/dev/null)"
 for s in hh bang bad sbang; do pic mcp remove "$s" > /dev/null; done
 printf 'PASS: headersHelper adds and replaces headers; a !command value is the command'"'"'s output\n'
+
+# ---- pic mcp add-from-claude-desktop -----------------------------------------------------------
+serve desk modern
+mkdir "$T/sdk" "$T/sdk2"
+for dir in "$HOME/Library/Application Support/Claude" "$HOME/.config/Claude"; do
+    mkdir -p "$dir"
+    printf '{"mcpServers":{"files":{"command":"%s","args":["--stdio","%s","120","modern"],"env":{"FAKE_MCP_TOKEN":"desk-secret-1"}},"web":{"url":"%s"},"other":{"command":"%s","args":["--stdio","%s","120","legacy"]}},"globalShortcut":"x"}\n' \
+        "$MCP" "$T/sdk" "$url" "$MCP" "$T/sdk2" > "$dir/claude_desktop_config.json"
+done
+pic mcp add web --url "$url" > /dev/null 2>&1 || fail "add web"
+pic mcp add-from-claude-desktop files web > "$T/o" 2> "$T/e" || fail "add-from-claude-desktop: $(cat "$T/e")"
+grep -q "Added files (stdio): 7 tools" "$T/o" || fail "files: $(cat "$T/o")"
+grep -q "Added web_1 (" "$T/o" || fail "web was not added as web_1: $(cat "$T/o")"
+pic mcp get other > /dev/null 2>&1 && fail "a server not named was imported"
+grep -qx desk-secret-1 "$T/sdk/env" || fail "the desktop server's environment"
+pic mcp get files | grep -q "FAKE_MCP_TOKEN (values sealed)" || fail "the environment was not sealed"
+cat "$HOME/.pic/pic.sqlite"* | grep -c desk-secret-1 > /dev/null && fail "the desktop secret is in pic.sqlite in plain text"
+pic mcp add-from-claude-desktop nosuch 2> "$T/e" && fail "a missing name was imported"
+grep -q "nosuch" "$T/e" || fail "the missing name: $(cat "$T/e")"
+pic mcp add-from-claude-desktop > "$T/o" 2>&1 || fail "import all: $(cat "$T/o")"
+grep -q "Added other " "$T/o" || fail "import all: $(cat "$T/o")"
+for s in files web web_1 files_1 web_2 other; do pic mcp remove "$s" > /dev/null 2>&1 || :; done
+printf 'PASS: pic mcp add-from-claude-desktop imports the named servers, or all, a taken name with _1\n'

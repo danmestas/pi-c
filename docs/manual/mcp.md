@@ -39,6 +39,12 @@ set, has 10 seconds, and a header it prints replaces a fixed one of the same nam
 an answer, and `--description` keeps a line about the server. A program's arguments are kept as
 given, not sealed: give its secrets with `--env`.
 
+`pic mcp add-from-claude-desktop` adds the servers in Claude Desktop's configuration
+(`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, else
+`~/.config/Claude/claude_desktop_config.json`), as `add-json` would, sealing their environment:
+the names given, or every one. A name one of yours already has gets `_1` (then `_2`), as Claude
+Code does it.
+
 pic keeps servers for you, not per project: `-s user` and `-s local` are accepted, and `-s project`
 and Pi's `-l` are refused, since pic does not write a project's files.
 

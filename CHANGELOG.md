@@ -7,6 +7,7 @@ here with each landing; `/changelog` shows this file.
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
 ## 2026-11-29
 
+- `pic mcp add-from-claude-desktop [NAME...]` adds the MCP servers from Claude Desktop's configuration, as Claude Code's command does; a name you already use gets `_1`.
 - An MCP server's header or environment value that starts with `!` is now a shell command whose output is the value, as in Pi, and Claude Code's `headersHelper` adds headers from a command's output each time pic connects.
 - `MAX_MCP_OUTPUT_TOKENS` and `MCP_TOOL_TIMEOUT` work as in Claude Code: how long an MCP tool's result may be before its middle is cut, and how long its call may take.
 - The instructions an MCP server gives now reach the system prompt, under "MCP Server Instructions", as in Claude Code; a hidden server's do not, nor any with `--no-mcp`.
