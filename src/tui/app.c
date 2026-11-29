@@ -344,6 +344,7 @@ typedef struct {
     size_t *ov_order, ov_m;
     int ov_n, ov_sel;
     int rw_undone; /* the messages the chosen rewind undoes (this one and the newer ones) */
+    int ov_artifacts; /* /share: the page goes to the artifact publisher, not a gist */
     char *ov_data; /* /share: the page waiting for a yes; the login choice: its provider */
     /* /login in place: the step, its provider and method, the masked field, and the sign-in child */
     int lg, lg_oauth;
@@ -6135,7 +6136,7 @@ static void trust_save(app *a, int trusted) {
 
 /* Pipes INPUT to the command ARGV (found on PATH); its stdout in *out. 0 when
  * it ran and exited 0. */
-static int run_piped(const char *const *argv, const char *input, char **out) {
+static int run_piped(const char *const *argv, const char *input, char **out, int err_too) {
     int in[2], o[2];
     pid_t pid;
     app_text got = {NULL, 0, 0};
@@ -6155,7 +6156,9 @@ static int run_piped(const char *const *argv, const char *input, char **out) {
         int null = open("/dev/null", O_WRONLY);
         (void)dup2(in[0], STDIN_FILENO);
         (void)dup2(o[1], STDOUT_FILENO);
-        if (null >= 0) {
+        if (err_too) {
+            (void)dup2(o[1], STDERR_FILENO);
+        } else if (null >= 0) {
             (void)dup2(null, STDERR_FILENO);
         }
         close(in[0]);
@@ -7800,7 +7803,7 @@ static void rc_pair_key(app *a, char c) {
     }
 }
 
-/* /share: the page goes to a secret gist, after a yes. */
+/* /share: the page goes to the artifact publisher or a secret gist (share.h), after a yes. */
 static void share_confirm(app *a) {
     const char *args[] = {"export", "--html", a->conversation, "-", NULL};
     char *html = NULL;
@@ -7816,23 +7819,52 @@ static void share_confirm(app *a) {
     } else {
         (void)snprintf(what, sizeof what, "%zu KB", (n + 1023) / 1024);
     }
-    char msg[512];
-    (void)snprintf(msg, sizeof msg,
-                   "The whole conversation, %s as one HTML page, leaves this machine for gist.github.com through the gh command. Nothing is sent unless you say yes.",
-                   what);
-    ov_open(a, OV_SHARE, "Share this conversation as a secret GitHub gist?  (y/N)", msg);
+    char msg[640], *where = NULL;
+    const char *where_args[] = {"share", "--where", NULL};
+    int artifacts = 0;
+    if (run_sync(a, where_args, &where) == 0 && where && strncmp(where, "artifacts", 9) == 0) {
+        artifacts = 1;
+    }
+    if (artifacts) {
+        where[strcspn(where, "\n")] = '\0';
+        (void)snprintf(msg, sizeof msg,
+                       "The whole conversation, %s as one HTML page, leaves this machine for the artifact publisher at %s. Nothing is sent unless you say yes.",
+                       what, where[9] == ' ' && where[10] ? where + 10 : "(no address set: pic settings artifactsUrl)");
+    } else {
+        (void)snprintf(msg, sizeof msg,
+                       "The whole conversation, %s as one HTML page, leaves this machine for gist.github.com through the gh command. Nothing is sent unless you say yes.",
+                       what);
+    }
+    free(where);
+    ov_open(a, OV_SHARE, artifacts ? "Share this conversation to the artifact publisher?  (y/N)" : "Share this conversation as a secret GitHub gist?  (y/N)", msg);
     ov_add(a, "No, keep it here", "no", 0);
-    ov_add(a, "Yes, create the gist", "yes", 0);
+    ov_add(a, artifacts ? "Yes, publish it" : "Yes, create the gist", "yes", 0);
     ov_refilter(a);
     a->ov_data = html;
+    a->ov_artifacts = artifacts;
 }
 
 static void share_run(app *a) {
     const char *argv[] = {"gh", "gist", "create", "-", NULL};
     char *html = a->ov_data, *out = NULL;
+    int artifacts = a->ov_artifacts;
     a->ov_data = NULL;
     ov_free(a);
-    if (run_piped(argv, html, &out) == 0 && out && *out) {
+    if (artifacts) {
+        const char *share[] = {a->o->self, "share", NULL};
+        if (run_piped(share, html, &out, 1) == 0 && out && *out) {
+            out[strcspn(out, "\n")] = '\0';
+            notice(a, DIM, "shared to the artifact publisher: %s", out);
+        } else {
+            out = out ? out : strdup("");
+            out[strcspn(out, "\n")] = '\0';
+            notice(a, RED, "could not share: %s", out && *out ? out + (strncmp(out, "pic: share: ", 12) == 0 ? 12 : 0) : "pic share failed");
+        }
+        free(out);
+        free(html);
+        return;
+    }
+    if (run_piped(argv, html, &out, 0) == 0 && out && *out) {
         out[strcspn(out, "\n")] = '\0';
         notice(a, DIM, "shared as a secret gist (only people with the link can open it): %s", out);
     } else {
@@ -8328,7 +8360,7 @@ static const struct {
     {"copy", "", "copy the last reply"},
     {"export", "[FILE.html | DIR]", "write this conversation as a web page (or Pi session files into DIR)"},
     {"import", "FILE", "import a Pi session file as a conversation"},
-    {"share", "", "share this conversation as a secret gist"},
+    {"share", "", "share this conversation as a secret gist or an artifact"},
     {"loop", "[EVERY] PROMPT", "send PROMPT now and every 5m, 1h, ... (10m when not given); alone: the list"},
     {"monitor", "[--done] COMMAND", "each new line of COMMAND's output wakes this conversation (--done: once, when it exits)"},
     {"goal", "CONDITION [--check CMD]", "work in rounds until CONDITION is true (CMD exits 0, or the model says so); pause, resume, clear"},

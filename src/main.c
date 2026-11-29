@@ -54,6 +54,7 @@
 #include "webfetch.h"
 #include "websearch.h"
 #include "settings.h"
+#include "share.h"
 #include "skills.h"
 #include "platform.h"
 #include "tui/remote.h"
@@ -2227,6 +2228,47 @@ static int user_command(int argc, char **argv, const char *workspace) {
             int t = pic_trust_get(ws);
             puts(t < 0 ? "undecided" : t ? "trusted" : "untrusted");
         }
+        return 0;
+    }
+    if (strcmp(argv[0], "share") == 0 && argc <= 2) {
+        char url[1024], err[512], *html = NULL;
+        size_t n = 0;
+        if (argc == 2 && strcmp(argv[1], "--where") == 0) { /* where /share goes now */
+            char *base = pic_setting("artifactsUrl");
+            if (pic_share_artifacts()) {
+                printf("artifacts %s\n", base && *base ? base : "");
+            } else {
+                puts("gist");
+            }
+            free(base);
+            return 0;
+        }
+        if (argc == 2) {
+            return usage();
+        }
+        for (;;) { /* the page, on stdin */
+            char *g = n + 65536 + 1 <= (size_t)256 << 20 ? realloc(html, n + 65536 + 1) : NULL;
+            size_t got;
+            if (!g) {
+                free(html);
+                fputs("pic: share: the page is too large or memory ran out\n", stderr);
+                return 1;
+            }
+            html = g;
+            got = fread(html + n, 1, 65536, stdin);
+            n += got;
+            if (got == 0) {
+                break;
+            }
+        }
+        html[n] = '\0';
+        if (n == 0 || pic_share_publish(html, n, url, sizeof url, err, sizeof err) != 0) {
+            fprintf(stderr, "pic: share: %s\n", n == 0 ? "no page on stdin" : err);
+            free(html);
+            return 1;
+        }
+        free(html);
+        puts(url);
         return 0;
     }
     if (strcmp(argv[0], "scoped-models") == 0) {
@@ -5359,7 +5401,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "pic: workspace is not a directory: %s\n", workspace);
         return 1;
     }
-    if (i < argc && (strcmp(argv[i], "trust") == 0 || strcmp(argv[i], "scoped-models") == 0 || strcmp(argv[i], "bug") == 0 ||
+    if (i < argc && (strcmp(argv[i], "trust") == 0 || strcmp(argv[i], "share") == 0 || strcmp(argv[i], "scoped-models") == 0 || strcmp(argv[i], "bug") == 0 ||
                        strcmp(argv[i], "prompts") == 0 || strcmp(argv[i], "skills") == 0 || strcmp(argv[i], "login") == 0 ||
                        strcmp(argv[i], "logout") == 0 || strcmp(argv[i], "keys") == 0 || strcmp(argv[i], "auth") == 0)) {
         return user_command(argc - i, argv + i, workspace);

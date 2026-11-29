@@ -8,9 +8,21 @@ In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/
 model (Ctrl+L redraws the screen), Ctrl+P cycles models, Shift+Tab cycles thinking levels, Esc stops
 a reply. `/help` shows a short card of the keys and commands, `/help keys` every key, and `/help TOPIC` a topic of this manual. A long answer such as `/hotkeys` or `/help keys` is shown from its first line in fullscreen.
 
-`/share` builds the whole conversation as one web page, tells you its size and that it goes to
-gist.github.com through the `gh` command as a secret gist, and uploads only after you answer yes.
-It exists only here: `print` and RPC modes never upload a conversation.
+## Sharing
+
+`/share` builds the whole conversation as one web page, tells you its size and where it goes, and
+sends it only after you answer yes. It exists only here: `print` and RPC modes never upload a
+conversation. The page goes to one of two places, chosen by `sessionShareDestination`:
+
+- a secret GitHub gist, through the `gh` command (it must be installed and logged in);
+- the HTML artifact publisher, a private link with a version history. Add its token with
+  `pic login artifacts` (or set `HTML_PUBLISHER_TOKEN`) and name its address with
+  `pic settings artifactsUrl https://YOUR-PUBLISHER`.
+
+With the default, `auto`, the publisher is used once a token is stored (or the variable is set) and an address is set;
+otherwise the gist. `gist` and `artifacts` choose one; `artifacts` without a token or an address
+says what is missing instead of falling back. A page over 256 KB is uploaded to the publisher as a
+file of its own first, as the publisher's own tools do.
 
 When the conversation `pic tui -c` (or `/resume`) continues has a request a crash cut off, it says
 so: Enter finishes it there, Esc drops it (journaled as a cancel; its prompt stays in the context,

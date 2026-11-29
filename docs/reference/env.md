@@ -12,6 +12,7 @@ Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 |---|---|
 | `ANTHROPIC_API_KEY` | anthropic |
 | `BRAVE_API_KEY` | brave-search (the key `web_search` uses, [web search](../manual/tools.md#web-search)) |
+| `HTML_PUBLISHER_TOKEN` | artifacts (the publisher token `/share` uses, [sharing](../manual/tui.md#sharing)) |
 | `OPENAI_API_KEY` | openai |
 | `OPENROUTER_API_KEY` | openrouter |
 | `XAI_API_KEY` | xai |

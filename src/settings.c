@@ -132,6 +132,15 @@ static const pic_setting_def pst_rows[] = {
     {"webSearch", "auto", "webSearch", NULL, G_BEHAVIOUR, "Web search", PIC_SET_CHOICE, {"auto", "brave"}, {NULL}, 0, 0, NULL, NULL,
      "Where web_search searches: the model provider's own search (billed by it), or always Brave.",
      PIC_APPLY_NEXT_REQUEST},
+    /* share.c pic_share_artifacts: gist or artifacts; auto is artifacts once a token is stored and artifactsUrl set */
+    {"sessionShareDestination", "auto", "sessionShareDestination", NULL, G_BEHAVIOUR, "Share destination", PIC_SET_CHOICE,
+     {"auto", "gist", "artifacts"}, {NULL}, 0, 0, NULL, NULL,
+     "Where /share puts the page: a secret gist or the artifact publisher; auto picks the publisher once a token is stored.",
+     PIC_APPLY_NOW},
+    /* share.c share_base */
+    {"artifactsUrl", "", "artifactsUrl", NULL, G_BEHAVIOUR, "Publisher address", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0, T_URL, "none",
+     "The artifact publisher /share uses, an https:// address; add its token with pic login artifacts.",
+     PIC_APPLY_NOW},
     /* userdb.c pic_offline (catalog_fetch.c, keyprobe.c), app.c: only true is on */
     {"offline", "false", "offline", NULL, G_BEHAVIOUR, "Offline", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
      "Send nothing but requests to the model: no model catalog fetch from pi.dev, no free check of a key.",
