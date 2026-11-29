@@ -166,6 +166,33 @@ EOF
 ! grep -aq 'retry with "default"' "$T/order.tx" && ! grep -aq 'retry with "fresh"' "$T/order.tx" || fail "order: offered the wrong key"
 printf 'PASS: the prompt offers the key that answered last, never one whose last request failed\n'
 
+# A limit that lifts days away: no w; the prompt says when the key is back. (default is limited
+# for nine days in j2's table from the run above.)
+kill "$spid" 2>/dev/null || :
+wait "$spid" 2>/dev/null || :
+rm -rf "$T/log" "$T/port"
+mkdir "$T/log"
+"$SERVER" "$T/port" "$T/log" 120 "status:400:$T/usage.json" &
+spid=$!
+i=0
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
+printf '{"providers":{"spare":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$SPARE_API_KEY","models":[{"id":"m","contextWindow":200000,"cost":{"input":3,"output":15}}]}}}' \
+    "$(cat "$T/port")" > "$T/models.json"
+PIC_TEST_PASSPHRASE="$PASS" "$PIC" --db "$T/j2" --workspace "$T/ws" auth use spare default > /dev/null || fail "auth use default"
+"$DRIVE" "$T/far.tx" 100 30 "$PIC" --tui-mode regular --db "$T/j2" --workspace "$T/ws" --model spare/m <<EOF ||
+expect pic spare/m
+send hello\r
+expect Passphrase for pic's credential store:
+send $PASS\r
+expect Limited until
+expect this key is back 20
+send \x04\x04
+expect pic: conversation
+EOF
+    fail "far: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/far.tx" | grep -v '^\s*$' | tail -12)"
+! grep -aq 'wait and continue' "$T/far.tx" || fail "far: offered w for a limit days away"
+printf 'PASS: a limit days away offers no w and says when the key is back\n'
+
 # A model named by its bare claude- id: the footer and /key find its provider (anthropic).
 "$DRIVE" "$T/bare.tx" 100 30 "$PIC" --tui-mode regular --db "$T/j" --workspace "$T/ws" --model claude-sonnet-4-5 <<EOF ||
 expect claude-sonnet-4-5

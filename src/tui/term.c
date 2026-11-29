@@ -33,7 +33,7 @@ tui_keys *tui_keys_new(void)
 {
     tui_keys *k = calloc(1, sizeof(tui_keys));
     if (k)
-        k->rep.light = k->rep.focus = k->rep.alt_scroll = -1;
+        k->rep.light = k->rep.focus = k->rep.alt_scroll = k->rep.cluster = k->rep.kitty = -1;
     return k;
 }
 
@@ -211,6 +211,28 @@ static int alt_letter(const tui_keys *k, unsigned char c)
     return c < 128 && (k->alt[c >> 3] & (1u << (c & 7)));
 }
 
+/* Alt held with the key D (ESC D on the wire, or kitty's CSI code;3u): the key it is, or 0 when
+ * pic has no meaning for it. */
+static int alt_key(tui_keys *k, unsigned char d)
+{
+    switch (d) {
+    case 'b': key(k, TUI_KEY_WORD_LEFT, TUI_MOD_ALT, "b"); return 1;
+    case 'f': key(k, TUI_KEY_WORD_RIGHT, TUI_MOD_ALT, "f"); return 1;
+    case 'd': key(k, TUI_KEY_DELETE_WORD_FWD, TUI_MOD_ALT, "d"); return 1;
+    case 'y': key(k, TUI_KEY_YANK_POP, TUI_MOD_ALT, "y"); return 1;
+    case 0x1d: key(k, TUI_KEY_JUMP_BACK, TUI_MOD_CTRL | TUI_MOD_ALT, "]"); return 1;
+    case 0x7f: key(k, TUI_KEY_DELETE_WORD, TUI_MOD_ALT, "backspace"); return 1;
+    case '\r': key(k, TUI_KEY_ALT_ENTER, TUI_MOD_ALT, "enter"); return 1;
+    default:
+        if (alt_letter(k, d)) {
+            char base[2] = {(char)d, 0};
+            key(k, TUI_KEY_OTHER, TUI_MOD_ALT, base);
+            return 1;
+        }
+        return 0;
+    }
+}
+
 /* Up to three numeric parameters of a CSI, split on ';' (a ':' sub-parameter
  * and anything after it is ignored). Missing ones are 0. */
 static void csi_params(const char *p, size_t n, long v[3])
@@ -285,7 +307,11 @@ static void on_mouse(tui_keys *k, long v[3], char fin)
     }
 }
 
-/* A code-point key (Kitty CSI code;mod u, xterm CSI 27;mod;code ~). */
+static void on_ctrl(tui_keys *k, unsigned char c);
+
+/* A code-point key (Kitty CSI code;mod u, xterm CSI 27;mod;code ~). With the kitty protocol on (flag 1)
+ * Escape, Ctrl+letter and Alt+key all arrive this way; those a terminal sends as bytes without it are
+ * turned back into the same keys here. */
 static void on_code_key(tui_keys *k, long code, long m)
 {
     char buf[2];
@@ -295,9 +321,29 @@ static void on_code_key(tui_keys *k, long code, long m)
     tui_key_kind kind = TUI_KEY_OTHER;
     if (!*base)
         return;
+    if (mods == 0 && code == 27) {
+        key(k, TUI_KEY_ESC, 0, "escape");
+        return;
+    }
+    if (mods == TUI_MOD_SHIFT && code == 9) {
+        key(k, TUI_KEY_BACKTAB, TUI_MOD_SHIFT, "tab");
+        return;
+    }
+    if (mods == 0 && (code == 9 || code == 127)) {
+        key(k, code == 9 ? TUI_KEY_TAB : TUI_KEY_BACKSPACE, 0, code == 9 ? "tab" : "backspace");
+        return;
+    }
+    if (mods == TUI_MOD_CTRL && ((code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z') || code == '\\')) {
+        on_ctrl(k, (unsigned char)(code == '\\' ? 0x1c : (code & 0x1f))); /* Ctrl+letter: its control byte */
+        return;
+    }
+    if (mods == TUI_MOD_ALT && code != 13 && code < 127 && code > 32 && alt_key(k, (unsigned char)code))
+        return;
+    if (mods == TUI_MOD_ALT && code == 127 && alt_key(k, 0x7f))
+        return;
     if (code == 13)
         kind = mods && alt ? TUI_KEY_ALT_ENTER : mods ? TUI_KEY_NEWLINE : TUI_KEY_ENTER;
-    else if (code == 45 && m == 5)
+    else if ((code == 45 && (m == 5 || m == 6)) || ((code == 95 || code == 47) && m == 5))
         kind = TUI_KEY_UNDO;
     else if ((code == 118 || code == 86) && m == 5)
         kind = TUI_KEY_CTRL_V;
@@ -329,6 +375,12 @@ static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
             k->expect = 0;
         } else if (p[0] == '?' && fin == 'y' && v[0] == 1007) { /* DECRPM: 1 set, 2 reset, 3 and 4 permanently */
             k->rep.alt_scroll = v[1] == 1 || v[1] == 3 ? 1 : v[1] == 2 || v[1] == 4 ? 0 : -1;
+            k->rep.seq++;
+        } else if (p[0] == '?' && fin == 'y' && v[0] == 2027) { /* grapheme clustering: 1 set, 2 reset, 3 always on; 0 and 4 no */
+            k->rep.cluster = v[1] >= 1 && v[1] <= 3 ? (int)v[1] : 0;
+            k->rep.seq++;
+        } else if (p[0] == '?' && fin == 'u') { /* the kitty keyboard flags in force: the terminal speaks the protocol */
+            k->rep.kitty = (int)v[0];
             k->rep.seq++;
         }
         return;
@@ -545,24 +597,11 @@ static void decode(tui_keys *k)
                  * that key: on a slow link, or a busy machine, Escape and what
                  * is typed next arrive in one read, and dropping them as an
                  * unknown Alt+key loses both. */
-                switch (d) {
-                case 'b': key(k, TUI_KEY_WORD_LEFT, TUI_MOD_ALT, "b"); pos += 2; break;
-                case 'f': key(k, TUI_KEY_WORD_RIGHT, TUI_MOD_ALT, "f"); pos += 2; break;
-                case 'd': key(k, TUI_KEY_DELETE_WORD_FWD, TUI_MOD_ALT, "d"); pos += 2; break;
-                case 'y': key(k, TUI_KEY_YANK_POP, TUI_MOD_ALT, "y"); pos += 2; break;
-                case 0x1d: key(k, TUI_KEY_JUMP_BACK, TUI_MOD_CTRL | TUI_MOD_ALT, "]"); pos += 2; break;
-                case 0x7f: key(k, TUI_KEY_DELETE_WORD, TUI_MOD_ALT, "backspace"); pos += 2; break;
-                case '\r': key(k, TUI_KEY_ALT_ENTER, TUI_MOD_ALT, "enter"); pos += 2; break;
-                default:
-                    if (alt_letter(k, d)) {
-                        char base[2] = {(char)d, 0};
-                        key(k, TUI_KEY_OTHER, TUI_MOD_ALT, base);
-                        pos += 2;
-                    } else {
-                        key(k, TUI_KEY_ESC, 0, "escape");
-                        pos += 1;
-                    }
-                    break;
+                if (alt_key(k, d)) {
+                    pos += 2;
+                } else {
+                    key(k, TUI_KEY_ESC, 0, "escape");
+                    pos += 1;
                 }
             }
         } else if (c < 0x20 || c == 0x7f) {
@@ -742,6 +781,41 @@ char *tui_term_osc52(const char *t, size_t n, int tmux, size_t *len)
     return out;
 }
 
+/* The modes the probe found the terminal to have, written on entering raw mode and taken back on leaving it
+ * (async-signal-safe: a crash restores them too). */
+static volatile sig_atomic_t kitty_want;     /* push the keyboard flags while raw */
+static volatile sig_atomic_t cluster_set;    /* mode 2027 was off and pic turned it on */
+
+static void mode_write(int fd, int on)
+{
+    static const char kitty_on[] = "\x1b[>1u", kitty_off[] = "\x1b[<u", cl_on[] = "\x1b[?2027h", cl_off[] = "\x1b[?2027l";
+    if (kitty_want)
+        term_write(fd, on ? kitty_on : kitty_off, on ? sizeof kitty_on - 1 : sizeof kitty_off - 1);
+    if (cluster_set)
+        term_write(fd, on ? cl_on : cl_off, sizeof cl_on - 1);
+}
+
+void tui_term_clusters(int state)
+{
+    int fd = saved_fd;
+    tui_width_clusters(state >= 1 && state <= 3);
+    if (state == 2 && !cluster_set) {
+        cluster_set = 1;
+        if (fd >= 0)
+            term_write(fd, "\x1b[?2027h", 8);
+    }
+}
+
+void tui_term_kitty(int answered)
+{
+    int fd = saved_fd;
+    if (answered && !kitty_want) {
+        kitty_want = 1;
+        if (fd >= 0)
+            term_write(fd, "\x1b[>1u", 5);
+    }
+}
+
 int tui_term_raw(int fd)
 {
     struct termios t;
@@ -762,6 +836,7 @@ int tui_term_raw(int fd)
     static const char on[] = "\x1b[?2004h\x1b[?1004h";
     if (write(fd, on, sizeof on - 1) < 0)
         return 0; /* raw mode is on; bracketed paste is optional */
+    mode_write(fd, 1);
     return 0;
 }
 
@@ -774,6 +849,7 @@ void tui_term_restore(void)
         return;
     saved_fd = -1;
     static const char off[] = "\x1b[?1004l\x1b[?2004l";
+    mode_write(fd, 0);
     if (write(fd, off, sizeof off - 1) < 0) {
         /* nothing to do: restoring the mode below matters more */
     }

@@ -83,3 +83,33 @@ say 'send \e[O' | drive disabled
 has disabled "$signal" && fail "notifyWhenDone false: the done signal was still sent"
 has disabled ']9;' && fail "notifyWhenDone false: an OSC 9 was still sent"
 printf 'PASS: the done signal goes out when unfocused, not when focused or turned off\n'
+
+# Grapheme clusters (mode 2027) and the kitty keyboard protocol: asked in the probe, switched on only when the
+# terminal answers, switched off on exit. Without answers neither is written. With the protocol on, Ctrl+D
+# arrives as CSI 100;5u and still quits.
+printf 'cluster\nkitty\nexpect pic fake/m\nsend hello\\r\nexpect Hello, "world"\nsend \\e[100;5u\nsend \\e[100;5u\nexpect pic: conversation\n' | drive modes
+has modes "$(printf '\033[?2027$p')" || fail "the probe did not ask for mode 2027"
+has modes "$(printf '\033[?u')" || fail "the probe did not ask for the kitty keyboard flags"
+has modes "$(printf '\033[?2027h')" || fail "mode 2027 was not set after the terminal reported it reset"
+has modes "$(printf '\033[>1u')" || fail "the kitty keyboard flags were not pushed after the terminal answered"
+has modes "$(printf '\033[?2027l')" || fail "mode 2027 was not put back on exit"
+has modes "$(printf '\033[<u')" || fail "the kitty keyboard flags were not popped on exit"
+say | drive nomodes
+has nomodes "$(printf '\033[?2027h')" && fail "mode 2027 was set though the terminal did not answer"
+has nomodes "$(printf '\033[>1u')" && fail "the kitty keyboard flags were pushed though the terminal did not answer"
+printf 'PASS: mode 2027 and kitty flag 1 are asked for, set only when answered, put back on exit; Ctrl+D as CSI u quits\n'
+
+# The kitty flags are pushed again when Ctrl+Z hands the terminal back, and popped on a crash.
+count() { perl -0777 -ne 'BEGIN { $s = shift; $s =~ s/\\e/\e/g } $n = () = /\Q$s\E/g; print $n, "\n"' "$2" "$1"; }
+printf 'kitty\nexpect pic fake/m\nsend hello\\r\nexpect Hello, "world"\nsend \\x1a\nwait 800\nsend \\e[100;5u\nsend \\e[100;5u\nexpect pic: conversation\n' | drive suspend
+[ "$(count "$T/suspend.tx" '\e[>1u')" = 2 ] || fail "Ctrl+Z and fg: the kitty flags were not pushed again ($(count "$T/suspend.tx" '\e[>1u') pushes)"
+[ "$(count "$T/suspend.tx" '\e[<u')" = 2 ] || fail "Ctrl+Z and fg: the kitty flags were not popped for the shell and on exit"
+printf 'kitty\nexpect pic fake/m\nsignal 11\n' | drive crash || :
+has crash "$(printf '\033[>1u')" || fail "crash: the kitty flags were never pushed"
+has crash "$(printf '\033[<u')" || fail "crash: the kitty flags were not popped"
+printf 'PASS: kitty flag 1 is pushed again after Ctrl+Z and fg, and popped on a crash\n'
+
+# A mode 2027 answer that comes after the first frame re-wraps and redraws what is on screen.
+printf 'clusterlate\nexpect pic fake/m\nsend hello\\r\nexpect Hello, "world"\nsend /name x\\r\nexpect named x\nsend zqzq\nexpect zqzq\nanswer2027\nexpect zqzq\nsend \\x15\\x04\\x04\nexpect pic: conversation\n' | drive late
+has late "$(printf '\033[?2027h')" || fail "late answer: mode 2027 was not set"
+printf 'PASS: a late mode 2027 answer redraws the screen\n'

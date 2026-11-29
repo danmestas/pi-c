@@ -98,6 +98,8 @@ typedef struct {
     int focus; /* 1 focused, 0 not, -1 never reported */
     unsigned focus_in; /* focus-in reports so far */
     int alt_scroll; /* the alternate scroll mode (DECRQM 1007): 1 on, 0 off, -1 not reported */
+    int cluster;    /* grapheme clustering (DECRQM 2027): 1 set, 2 reset, 3 always on, 0 not supported, -1 no answer */
+    int kitty;      /* the kitty keyboard flags in force (CSI ? u): >= 0 when the terminal speaks the protocol, -1 no answer */
 } tui_term_replies;
 const tui_term_replies *tui_keys_replies(const tui_keys *k);
 /* While on, ESC ] (OSC) and ESC P, _, ^, X (DCS, APC, PM, SOS) open a terminal reply that is consumed up
@@ -111,7 +113,7 @@ int tui_color_spec_light(const char *spec, size_t n);
 
 /* Asked once raw mode is on: the alternate scroll mode (put back on exit), the background colour, then DA1, which every terminal answers, in order, so
  * its reply means nothing more is coming. */
-#define TUI_TERM_PROBE "\x1b[?1007$p\x1b]11;?\x1b\\\x1b[c"
+#define TUI_TERM_PROBE "\x1b[?1007$p\x1b[?2027$p\x1b[?u\x1b]11;?\x1b\\\x1b[c"
 /* A turn shorter than this, with focus never reported, gets no done signal: the user is likely watching. */
 #define TUI_DONE_UNKNOWN_FOCUS_MS 10000
 /* The bytes that tell the terminal a turn is over and pic waits for the user, "what" the notification
@@ -140,6 +142,13 @@ void tui_term_alt(int fd, int on);
 void tui_term_mouse(int on);
 int tui_term_mouse_wanted(void);
 void tui_term_alt_scroll_was(int on);
+/* What the probe found out. Clusters: the DECRPM state of mode 2027; a terminal that has it (1, 2, 3) gets it set
+ * (put back to reset on restore when it was 2), and tui_width_clusters follows, so widths agree with where the
+ * terminal puts the cursor; any other answer leaves code points measured alone. Kitty: whether the terminal
+ * answered the keyboard flags query; if so flag 1 (disambiguate escape codes) is pushed and popped on restore.
+ * Both are written again when raw mode is entered after a suspend. */
+void tui_term_clusters(int state);
+void tui_term_kitty(int answered);
 /* Text over this many bytes is not sent as OSC 52: terminals and tmux drop
  * or cut long ones. */
 #define TUI_OSC52_MAX 75000

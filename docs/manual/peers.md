@@ -36,7 +36,7 @@ and key it prints on stdout.
 |---------------|---------------|-----------|
 | `Delivered into the request running in conversation ID` | the request there takes it as a follow-up | may follow, as a message from there |
 | `Woke conversation ID` | nothing ran there, so a request started for it | may follow, as a message from there |
-| `Waiting: conversation ID is open in a terminal` | wake is off; the terminal sees it on its next turn (not yet said for an idle terminal) | not before then |
+| `Waiting: conversation ID is open in a terminal` | wake is off; the terminal sees it on its next turn | not before then |
 | `Waiting: nothing is running in conversation ID` | wake is off, so it waits for a request there | not before then |
 | `Refused, not delivered` | `grapevine.maxWakes` is set and reached; the line names the conversation, and a person must prompt there | none |
 | `Not delivered to conversation ID` | the receiver refused it (a hook, its expiry) | none |
