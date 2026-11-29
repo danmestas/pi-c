@@ -84,7 +84,7 @@ DB="$T/v10.sqlite"
 sqlite3 "$DB" < "$(dirname "$0")/journal-v3.sql"
 pic check > /dev/null || fail "v10: setup"
 HASH=$(sqlite3 :memory: "SELECT lower(hex(sha3(X'$PNG', 256)))")
-sqlite3 "$DB" "DROP VIEW pic_reply_usage; INSERT INTO pic_image VALUES('$HASH', 'image/png', 1, 1, 70, X'$PNG');
+sqlite3 "$DB" "DROP VIEW IF EXISTS pic_reply_usage; DROP TRIGGER IF EXISTS pic_usage_trim; DROP TRIGGER IF EXISTS pic_usage_trim_new; DROP TRIGGER IF EXISTS pic_path_usage_done; DROP TRIGGER IF EXISTS pic_path_usage_new; INSERT INTO pic_image VALUES('$HASH', 'image/png', 1, 1, 70, X'$PNG');
   INSERT INTO pic_attachment(entry_seq, ordinal, image) VALUES(1, 0, '$HASH');
   INSERT INTO pic_queued(session_id, submission_id, kind, text, state, created_ms)
     SELECT session_id, id, 'follow_up', 'later, please', 'cleared', 0 FROM pic_submission WHERE id = 1;
