@@ -55,6 +55,8 @@ static const struct {
     {"autoUpdate", PIC_APPLY_NEXT_USE},
     {"autoUpdate.source", PIC_APPLY_NEXT_USE},
     {"webSearch", PIC_APPLY_NEXT_REQUEST},
+    {"sessionShareDestination", PIC_APPLY_NOW},
+    {"artifactsUrl", PIC_APPLY_NOW},
     {"offline", PIC_APPLY_NOW},
     {"permissionMode", PIC_APPLY_NEW_CONVERSATION},
     {"readOnlyTools", PIC_APPLY_NEXT_REQUEST},

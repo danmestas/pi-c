@@ -12,12 +12,16 @@ static const pic_model_source *registered;
 void pic_model_source_register(const pic_model_source *s) { registered = s; }
 
 int pic_model_keyname(const char *provider, pic_model *m) {
-    if (!provider || strcmp(provider, "brave-search") != 0) {
+    const char *env = !provider ? NULL
+                      : strcmp(provider, "brave-search") == 0 ? "BRAVE_API_KEY"
+                      : strcmp(provider, "artifacts") == 0   ? "HTML_PUBLISHER_TOKEN" /* /share's publisher */
+                                                             : NULL;
+    if (!env) {
         return 0;
     }
     memset(m, 0, sizeof *m);
     (void)snprintf(m->provider, sizeof m->provider, "%s", provider);
-    (void)snprintf(m->key_env, sizeof m->key_env, "BRAVE_API_KEY");
+    (void)snprintf(m->key_env, sizeof m->key_env, "%s", env);
     return 1;
 }
 
