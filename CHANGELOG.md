@@ -7,6 +7,9 @@ here with each landing; `/changelog` shows this file.
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
 ## 2026-11-29
 
+- `pic endpoints add` no longer reads past the end of a URL that is only `https://`; it says the URL has no host.
+- The remote-control, Web Push, event-stream, HTTP, image, archive, credential, URL, theme and terminal-UI parsers are now tested against buffers of exactly their documented size under the sanitizers (`make test-capacity`); none was found to write past it.
+- `pic usage --lapse --all` adds up what lapse compaction saved across every workspace pic has opened, with no `--db`; a workspace whose journal is missing or locked is skipped and counted.
 - In terminals that group emoji into clusters (Ghostty, kitty, WezTerm, iTerm2, foot), skin tones, families, flags, keycaps and emoji-selector symbols now measure as the two columns the terminal draws, so wrapping and the cursor stay right and the arrow keys and Backspace move over a whole emoji. In terminals with the kitty keyboard protocol pic turns on its first level, so Escape and Ctrl and Alt keys arrive unambiguously. A letter followed by an emoji selector or skin tone keeps its width, a mode answer that arrives late redraws the screen, search finds a whole emoji, and Ctrl+_ and Ctrl+/ still undo.
 - A test now guards that your email, login name, real name and hostname never reach the model.
 - `/share` now says how big the page is and that it goes to gist.github.com through `gh` before it asks for your yes. Nothing else in pic uploads a conversation, so there is no flag to give in `print` or RPC mode.
