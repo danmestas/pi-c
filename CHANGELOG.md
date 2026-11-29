@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-29
 
+- In terminals that group emoji into clusters (Ghostty, kitty, WezTerm, iTerm2, foot), skin tones, families, flags, keycaps and emoji-selector symbols now measure as the two columns the terminal draws, so wrapping and the cursor stay right and the arrow keys and Backspace move over a whole emoji. In terminals with the kitty keyboard protocol pic turns on its first level, so Escape and Ctrl and Alt keys arrive unambiguously.
 - A test now guards that your email, login name, real name and hostname never reach the model.
 - `/share` now says how big the page is and that it goes to gist.github.com through `gh` before it asks for your yes. Nothing else in pic uploads a conversation, so there is no flag to give in `print` or RPC mode.
 

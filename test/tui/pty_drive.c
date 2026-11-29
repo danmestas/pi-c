@@ -15,6 +15,8 @@
  *   size COLS ROWS  resize the terminal (SIGWINCH reaches the program)
  *   signal NUM      send the program signal NUM; it is then expected to die of it
  *   answer off      stop answering queries: a terminal that answers nothing
+ *   cluster         answer the grapheme clustering query (DECRQM 2027) as a terminal that has it, reset
+ *   kitty           answer the kitty keyboard flags query (CSI ? u) with no flags set
  *   bg SPEC         answer the background colour query (OSC 11) with SPEC
  *                   ("rgb:ffff/ffff/ffff"); unanswered by default
  * Like every terminal, it answers DA1 (ESC [ c) with ESC [ ?62;22c, in order
@@ -44,6 +46,7 @@ static char *seen;
 static size_t seen_len, seen_cap, mark;
 static size_t scanned;  /* the output searched for queries so far */
 static int answering = 1;
+static int answer_cluster, answer_kitty; /* unanswered by default, as in terminals that lack them */
 static char bg_spec[128]; /* "": OSC 11 goes unanswered */
 
 static void reply(const char *s) {
@@ -55,7 +58,8 @@ static void reply(const char *s) {
 
 /* Answers the queries that arrived in the output, in order. */
 static void answer(void) {
-    static const char da1[] = "\x1b[c", osc11[] = "\x1b]11;?", decrqm[] = "\x1b[?1007$p";
+    static const char da1[] = "\x1b[c", osc11[] = "\x1b]11;?", decrqm[] = "\x1b[?1007$p", decrqm2027[] = "\x1b[?2027$p",
+                      kitty_q[] = "\x1b[?u";
     while (scanned < seen_len) {
         size_t left = seen_len - scanned;
         const char *at = seen + scanned;
@@ -76,6 +80,16 @@ static void answer(void) {
                 reply("\x1b[?1007;1$y"); /* alternate scroll on, as Ghostty and others start */
             }
             scanned += sizeof decrqm - 1;
+        } else if (left >= sizeof decrqm2027 - 1 && memcmp(at, decrqm2027, sizeof decrqm2027 - 1) == 0) {
+            if (answering && answer_cluster) {
+                reply("\x1b[?2027;2$y");
+            }
+            scanned += sizeof decrqm2027 - 1;
+        } else if (left >= sizeof kitty_q - 1 && memcmp(at, kitty_q, sizeof kitty_q - 1) == 0) {
+            if (answering && answer_kitty) {
+                reply("\x1b[?0u");
+            }
+            scanned += sizeof kitty_q - 1;
         } else if (*at == '\x1b' && left < sizeof decrqm - 1) {
             break; /* perhaps the start of a query; wait for the rest */
         } else {
@@ -335,6 +349,10 @@ int main(int argc, char **argv) {
             (void)ioctl(master, TIOCSWINSZ, &ws);
         } else if (strcmp(line, "answer off") == 0) {
             answering = 0;
+        } else if (strcmp(line, "cluster") == 0) {
+            answer_cluster = 1;
+        } else if (strcmp(line, "kitty") == 0) {
+            answer_kitty = 1;
         } else if (strncmp(line, "bg ", 3) == 0) {
             (void)snprintf(bg_spec, sizeof bg_spec, "%.*s", (int)sizeof bg_spec - 1, line + 3);
         } else if (strncmp(line, "signal ", 7) == 0) {

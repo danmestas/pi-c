@@ -83,3 +83,18 @@ say 'send \e[O' | drive disabled
 has disabled "$signal" && fail "notifyWhenDone false: the done signal was still sent"
 has disabled ']9;' && fail "notifyWhenDone false: an OSC 9 was still sent"
 printf 'PASS: the done signal goes out when unfocused, not when focused or turned off\n'
+
+# Grapheme clusters (mode 2027) and the kitty keyboard protocol: asked in the probe, switched on only when the
+# terminal answers, switched off on exit. Without answers neither is written. With the protocol on, Ctrl+D
+# arrives as CSI 100;5u and still quits.
+printf 'cluster\nkitty\nexpect pic fake/m\nsend hello\\r\nexpect Hello, "world"\nsend \\e[100;5u\nsend \\e[100;5u\nexpect pic: conversation\n' | drive modes
+has modes "$(printf '\033[?2027$p')" || fail "the probe did not ask for mode 2027"
+has modes "$(printf '\033[?u')" || fail "the probe did not ask for the kitty keyboard flags"
+has modes "$(printf '\033[?2027h')" || fail "mode 2027 was not set after the terminal reported it reset"
+has modes "$(printf '\033[>1u')" || fail "the kitty keyboard flags were not pushed after the terminal answered"
+has modes "$(printf '\033[?2027l')" || fail "mode 2027 was not put back on exit"
+has modes "$(printf '\033[<u')" || fail "the kitty keyboard flags were not popped on exit"
+say | drive nomodes
+has nomodes "$(printf '\033[?2027h')" && fail "mode 2027 was set though the terminal did not answer"
+has nomodes "$(printf '\033[>1u')" && fail "the kitty keyboard flags were pushed though the terminal did not answer"
+printf 'PASS: mode 2027 and kitty flag 1 are asked for, set only when answered, put back on exit; Ctrl+D as CSI u quits\n'

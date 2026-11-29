@@ -130,6 +130,19 @@ Nothing is sent after Esc stops a reply. Ghostty, iTerm2, kitty and WezTerm show
 foot and VTE terminals get theirs in the form they understand; Terminal.app and others ring the bell
 only. `pic settings notifyWhenDone false` turns it off.
 
+## Emoji and keys in capable terminals
+
+At start pic asks the terminal what it supports and uses what it finds, with nothing to set. When the
+terminal groups characters into clusters (mode 2027: Ghostty, kitty, WezTerm, iTerm2, foot), pic
+measures an emoji with a skin tone, a family or other joined sequence, a flag, a keycap and a symbol
+followed by the emoji selector as one two-column character, as the terminal draws it, so wrapped
+lines and the cursor stay in place, and the arrow keys and Backspace move over the whole cluster.
+Terminals that do not group them keep the older, character by character measure.
+
+When the terminal speaks the kitty keyboard protocol, pic turns on its first level (Escape, Ctrl and
+Alt keys are sent as unambiguous codes), so a lone Esc no longer waits to see whether more bytes
+follow. Both are put back when pic exits.
+
 ## When a newer pic is installed
 
 New builds of pic arrive often. The terminal interface looks at its own file every half minute

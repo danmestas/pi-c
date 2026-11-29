@@ -137,22 +137,35 @@ static void del(tui_editor *e, size_t from, size_t to)
         e->cur = from;
 }
 
+static size_t line_start(const tui_editor *e, size_t pos);
+
+/* The start of the character (a whole cluster, when the terminal clusters) before pos. */
 static size_t prev_char(const tui_editor *e, size_t pos)
 {
+    size_t at, back;
     if (pos == 0)
         return 0;
-    pos--;
-    while (pos > 0 && ((unsigned char)e->buf[pos] & 0xC0) == 0x80)
-        pos--;
-    return pos;
+    back = pos - 1;
+    while (back > 0 && ((unsigned char)e->buf[back] & 0xC0) == 0x80)
+        back--;
+    if (!tui_width_clusters_on() || e->buf[back] == '\n')
+        return back;
+    for (at = line_start(e, pos); at < pos;) { /* a cluster is found from its start */
+        int cw;
+        size_t n = tui_cluster_at(e->buf + at, pos - at, &cw);
+        if (at + n >= pos)
+            return at;
+        at += n;
+    }
+    return back;
 }
 
 static size_t next_char(const tui_editor *e, size_t pos)
 {
+    int cw;
     if (pos >= e->len)
         return e->len;
-    uint32_t cp;
-    return pos + tui_utf8_decode(e->buf + pos, e->len - pos, &cp);
+    return pos + tui_cluster_at(e->buf + pos, e->len - pos, &cw);
 }
 
 static size_t line_start(const tui_editor *e, size_t pos)
