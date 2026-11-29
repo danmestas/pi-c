@@ -1954,6 +1954,7 @@ void pic_live_text(pic_store *s, const char *text, size_t len) {
     }
     if (s->live_fd == -1) {
         char head[64];
+        pic_fault("live-first");
         int fd = open(s->live_path, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
         int n = snprintf(head, sizeof head, "pic-live 1 %lld\n", s->live_seq);
         if (fd < 0 || live_write(fd, head, (size_t)n) != 0) {

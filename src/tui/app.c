@@ -5413,6 +5413,16 @@ static void themes_load(app *a) {
 /* The probe (TUI_TERM_PROBE), once raw mode is on, and a short wait for its answers before anything is
  * drawn, so the first frame already has the terminal's light or dark theme. A terminal that answers
  * nothing costs PROBE_WAIT_MS; answers that come later, within PROBE_WINDOW_MS, still apply. */
+/* What the terminal said about grapheme clustering and the kitty keyboard protocol is acted on at once. */
+static void modes_apply(const tui_term_replies *r) {
+    if (r->cluster >= 0) {
+        tui_term_clusters(r->cluster);
+    }
+    if (r->kitty >= 0) {
+        tui_term_kitty(1);
+    }
+}
+
 #define PROBE_WAIT_MS 150
 #define PROBE_WINDOW_MS 1000
 static void probe_start(app *a) {
@@ -5451,6 +5461,7 @@ static void probe_start(app *a) {
     a->reply_seq = r->seq;
     a->focus_in = r->focus_in;
     tui_term_alt_scroll_was(r->alt_scroll);
+    modes_apply(r);
 }
 
 /* After the decoder took in replies: a background answer that turns light into dark or back re-picks a
@@ -5467,6 +5478,14 @@ static void replies_apply(app *a) {
     }
     a->reply_seq = r->seq;
     tui_term_alt_scroll_was(r->alt_scroll);
+    {
+        int was = tui_width_clusters_on();
+        modes_apply(r);
+        if (was != tui_width_clusters_on()) { /* a late 2027 answer: every width measured so far is stale */
+            redraw_transcript(a);
+            tui_render_invalidate(a->r);
+        }
+    }
     if (r->focus_in != a->focus_in) { /* back from the terminal's menu, a browser, another split */
         a->focus_in = r->focus_in;
         mouse_take_back(a);

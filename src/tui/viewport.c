@@ -201,8 +201,11 @@ static size_t char_at(const char *s, size_t n, int *cols)
 {
     uint32_t cp;
     size_t used = tui_utf8_decode(s, n, &cp);
-    *cols = cp == '\t' ? 4 : tui_cp_width(cp);
-    return used;
+    if (cp == '\t') {
+        *cols = 4;
+        return used;
+    }
+    return tui_cluster_at(s, n, cols);
 }
 
 typedef struct {
@@ -532,11 +535,18 @@ static int corpus_build(corpus *c, size_t nlines, const char *(*line_at)(void *,
                 continue;
             }
             used = tui_utf8_decode(line + i, n - i, &cp);
-            i += used;
-            if (cp != '\t' && cp < 0x20)
+            if (cp != '\t' && cp < 0x20) {
+                i += used;
                 continue;
+            }
             w = cp == '\t' ? 4 : tui_cp_width(cp);
+            if (cp != '\t') {
+                int cw;
+                used = tui_cluster_at(line + i, n - i, &cw); /* a cluster's code points all hold its columns */
+                w = cw;
+            }
             if (vp_is_space(cp)) {
+                i += used;
                 if (c->n > 0)
                     pending = 1;
                 col += (size_t)w;
@@ -545,8 +555,13 @@ static int corpus_build(corpus *c, size_t nlines, const char *(*line_at)(void *,
             if (pending && corpus_add(c, ' ', SEP_ROW, 0, 0) != 0)
                 return -1;
             pending = 0;
-            if (corpus_add(c, fold(cp), (uint32_t)row, (uint32_t)col, (uint32_t)(col + (size_t)(w > 0 ? w : 0))) != 0)
-                return -1;
+            for (size_t j = 0; j < used;) {
+                uint32_t q;
+                j += tui_utf8_decode(line + i + j, used - j, &q);
+                if (corpus_add(c, fold(q), (uint32_t)row, (uint32_t)col, (uint32_t)(col + (size_t)(w > 0 ? w : 0))) != 0)
+                    return -1;
+            }
+            i += used;
             col += (size_t)(w > 0 ? w : 0);
         }
         if (c->n > 0)

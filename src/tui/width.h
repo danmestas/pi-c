@@ -1,5 +1,5 @@
 /* UTF-8 text measurement and wrapping for the terminal (width.c).
- * Pure functions: no I/O, no globals. Text may contain ANSI escape
+ * No I/O; the cluster flag below is its only state. Text may contain ANSI escape
  * sequences (CSI "ESC [ ... final" and OSC "ESC ] ... BEL or ESC \"); they
  * take no columns and are never split. */
 #ifndef PIC_TUI_WIDTH_H
@@ -17,6 +17,17 @@ size_t tui_utf8_decode(const char *s, size_t len, uint32_t *cp);
  * wide and fullwidth characters and emoji (U+1F300..U+1FAFF and the like);
  * 1 otherwise. */
 int tui_cp_width(uint32_t cp);
+
+/* Grapheme clusters (terminal mode 2027). Off by default: every code point is measured alone. The terminal
+ * interface turns it on when the terminal reports it clusters, and every width, fit and wrap below, and the
+ * editor's cursor, then take a ZWJ sequence, an emoji with a skin tone or VS16, a keycap or a flag as one
+ * two-column cell. This one flag is the module's only state. */
+void tui_width_clusters(int on);
+int tui_width_clusters_on(void);
+
+/* The bytes (1 or more) and columns of the character at s (len > 0): a code point, or with clusters on its whole
+ * cluster. Not for escape sequences or newlines. */
+size_t tui_cluster_at(const char *s, size_t len, int *cols);
 
 /* Display columns of s[0..len), escape sequences excluded. A tab counts 4. */
 size_t tui_width(const char *s, size_t len);

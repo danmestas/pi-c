@@ -7,6 +7,7 @@ here with each landing; `/changelog` shows this file.
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
 ## 2026-11-29
 
+- In terminals that group emoji into clusters (Ghostty, kitty, WezTerm, iTerm2, foot), skin tones, families, flags, keycaps and emoji-selector symbols now measure as the two columns the terminal draws, so wrapping and the cursor stay right and the arrow keys and Backspace move over a whole emoji. In terminals with the kitty keyboard protocol pic turns on its first level, so Escape and Ctrl and Alt keys arrive unambiguously. A letter followed by an emoji selector or skin tone keeps its width, a mode answer that arrives late redraws the screen, search finds a whole emoji, and Ctrl+_ and Ctrl+/ still undo.
 - A test now guards that your email, login name, real name and hostname never reach the model.
 - `/share` now says how big the page is and that it goes to gist.github.com through `gh` before it asks for your yes. Nothing else in pic uploads a conversation, so there is no flag to give in `print` or RPC mode.
 

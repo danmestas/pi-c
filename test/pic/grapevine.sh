@@ -494,6 +494,10 @@ printf 'PASS: a follower from the end sees the running request, its streamed tex
 # typed steers it, the reply streams in before it is committed, and when the owner is killed the
 # terminal offers to resume the request, which Enter does, here.
 if [ -n "${DRIVE:-}" ]; then
+    # The first delta is written a moment after the request reaches the server; a slow machine does
+    # that anyway, and this makes it so (dev build): the owner must not be killed before the
+    # terminal has drawn it.
+    [ "$FAULTS" = 1 ] && export PIC_RUN_AT="live-first:sleep 1"
     serve "sse:$S/bash_hold.sse" "hang:$S/text.sse:$cut" "sse:$S/text.sse"
     hold
     rm -f "$T/tui.in"
@@ -509,6 +513,7 @@ if [ -n "${DRIVE:-}" ]; then
     touch "$WS/release"
     say 'expect Hello'
     await "$LOG/2.req" 'steer from the terminal'
+    await "$T/tui.tx" Hello # the reply is drawn while it streams, before its owner is killed (not when it reaches the server)
     [ "$(q "SELECT count(*) FROM pic_submission")" = 1 ] || fail "tui: the steer started a request of its own"
     kill -9 "$pid"
     finish
@@ -527,6 +532,7 @@ if [ -n "${DRIVE:-}" ]; then
     [ "$(q "SELECT status FROM pic_submission")" = answered ] || fail "tui: not resumed: $(q 'SELECT status FROM pic_submission')"
     [ "$(count "$LOG/3.req" 'steer from the terminal')" = 1 ] || fail "tui: the resumed request lost the steer"
     pic check > /dev/null || fail "tui: integrity"
+    unset PIC_RUN_AT
     printf 'PASS: the terminal on a conversation another pic runs shows it running and streaming, steers it, and resumes it when that pic dies\n'
 fi
 
