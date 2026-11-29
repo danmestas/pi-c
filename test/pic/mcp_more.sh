@@ -81,3 +81,29 @@ MCP_TOOL_TIMEOUT=1500 pic run --script "$T/s6b" > /dev/null 2>&1 || fail "run sl
 result mcp__lim__slow | grep -q 'timed out (no answer within 2 seconds)' || fail "slow: $(result mcp__lim__slow)"
 pic mcp remove lim > /dev/null
 printf 'PASS: MAX_MCP_OUTPUT_TOKENS sets where a result is cut, MCP_TOOL_TIMEOUT how long a call may take\n'
+
+# ---- headersHelper (Claude Code's) and !command values (Pi's) in headers and env ---------------
+serve hh modern
+helper='printf '"'"'{"X-Over":"dynamic","X-Who":"%s","X-At":"%s"}'"'"' "$CLAUDE_CODE_MCP_SERVER_NAME" "$CLAUDE_CODE_MCP_SERVER_URL"'
+json=$("$SQLITE3" :memory: "SELECT json_object('type','http','url','$url','headers',json_object('X-Static','s1','X-Over','static'),'headersHelper','$(printf '%s' "$helper" | sed "s/'/''/g")')")
+pic mcp add-json hh "$json" > "$T/o" 2> "$T/e" || fail "add hh: $(cat "$T/e")"
+grep -q "7 tools" "$T/o" || fail "add hh said: $(cat "$T/o")"
+grep -qi '^X-Over: dynamic' "$T/hh/1.req" || fail "the helper's header did not win: $(cat "$T/hh/1.req")"
+grep -qi '^X-Over: static' "$T/hh/1.req" && fail "the static header was sent beside the helper's"
+grep -qi '^X-Who: hh' "$T/hh/1.req" || fail "the helper did not get the server's name"
+grep -qi "^X-At: $url" "$T/hh/1.req" || fail "the helper did not get the server's URL"
+grep -qi '^X-Static: s1' "$T/hh/1.req" || fail "a static header was lost"
+pic mcp get hh | grep -q "headers helper: printf" || fail "get hh: $(pic mcp get hh)"
+pic mcp add-json hh2 '{"type":"stdio","command":"true","headersHelper":"echo {}"}' 2> "$T/e" && fail "a stdio server took a headersHelper"
+grep -q "headersHelper is for an HTTP server" "$T/e" || fail "stdio helper refusal: $(cat "$T/e")"
+serve bang modern
+pic mcp add bang --url "$url" -H 'X-Cmd: !printf "cmd-%s" ok' > /dev/null 2> "$T/e" || fail "add bang: $(cat "$T/e")"
+grep -qi '^X-Cmd: cmd-ok' "$T/bang/1.req" || fail "the !command header: $(cat "$T/bang/1.req")"
+pic mcp add bad --url "$url" -H 'X-Bad: !exit 3' > /dev/null 2> "$T/e" && fail "a failing !command was reached"
+grep -q "X-Bad.*command failed" "$T/e" || fail "the failing command: $(cat "$T/e")"
+mkdir "$T/sb"
+pic mcp add sbang --env 'FAKE_MCP_TOKEN=!printf tok-from-cmd' -- "$MCP" --stdio "$T/sb" 120 modern > /dev/null 2> "$T/e" ||
+    fail "add sbang: $(cat "$T/e")"
+grep -qx tok-from-cmd "$T/sb/env" || fail "the !command environment value: $(cat "$T/sb/env" 2>/dev/null)"
+for s in hh bang bad sbang; do pic mcp remove "$s" > /dev/null; done
+printf 'PASS: headersHelper adds and replaces headers; a !command value is the command'"'"'s output\n'

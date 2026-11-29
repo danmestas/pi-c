@@ -24,6 +24,14 @@ static const char *const mcp_older[] = {"2025-11-25", "2025-06-18", "2025-03-26"
 static const pic_mcp_pipe_ops *mcp_pipes;
 void pic_mcp_pipe_register(const pic_mcp_pipe_ops *ops) { mcp_pipes = ops; }
 
+char *pic_mcp_run(const char *command, const char *const *env, int timeout, char *err, size_t errcap) {
+    if (!mcp_pipes || !mcp_pipes->run) {
+        (void)snprintf(err, errcap, "this build of pic cannot run commands");
+        return NULL;
+    }
+    return mcp_pipes->run(command, env, timeout, err, errcap);
+}
+
 struct pic_mcp_conn {
     const pic_mcp_target *t;
     sqlite3 *db; /* :memory:, for the JSON functions */

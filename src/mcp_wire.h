@@ -59,14 +59,19 @@ char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap);
  * refuses stdio servers). start runs T's program with pipes on its stdin and stdout; send
  * writes one line; recv reads one line within T->timeout seconds (malloc'd, NULL with err at the
  * end, a timeout or an interrupt); stop closes its stdin, then SIGTERM and SIGKILL to its
- * process group. */
+ * process group. run runs COMMAND through /bin/sh with ENV ("NAME=VALUE", NULL-ended; may be
+ * NULL) added, and gives what it wrote on stdout (malloc'd, at most 64 KB) when it exits 0 within
+ * TIMEOUT seconds, else NULL with err; its stdin is empty and its stderr is dropped. */
 typedef struct pic_mcp_pipe pic_mcp_pipe;
 typedef struct {
     pic_mcp_pipe *(*start)(const pic_mcp_target *t, char *err, size_t errcap);
     int (*send)(pic_mcp_pipe *p, const char *line, size_t n, char *err, size_t errcap);
     char *(*recv)(pic_mcp_pipe *p, int timeout, char *err, size_t errcap);
     void (*stop)(pic_mcp_pipe *p);
+    char *(*run)(const char *command, const char *const *env, int timeout, char *err, size_t errcap);
 } pic_mcp_pipe_ops;
 void pic_mcp_pipe_register(const pic_mcp_pipe_ops *ops);
+/* The registered seam's run, or NULL with err in a build that cannot run programs. */
+char *pic_mcp_run(const char *command, const char *const *env, int timeout, char *err, size_t errcap);
 
 #endif

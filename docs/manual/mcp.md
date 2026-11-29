@@ -27,7 +27,15 @@ Headers (`-H "Name: value"` or `--header Name=value`) and environment values (`-
 are sealed in the [credential store](credentials.md), bound to the server and its address, and are
 never printed: `pic mcp list` and `pic mcp get` name them and say they are sealed. A value may name
 a variable as `${NAME}`, read when the server is called; `--bearer-token-env-var NAME` is
-`Authorization: Bearer ${NAME}`. `--timeout SECONDS` (default 60) is how long a call may go without
+`Authorization: Bearer ${NAME}`. As in Pi, a value that starts with `!` is a shell command, run
+each time the server is reached, and what it prints (trimmed) is the value: `-H 'Authorization:
+!vault read -field=token mcp/docs'`. It has 10 seconds, and one that fails or prints nothing stops
+the call.
+
+Claude Code's `headersHelper`, in a snippet, `add-json` or a project's file, is a command that
+prints a JSON object of headers when pic connects: `{"type": "http", "url": "...", "headersHelper":
+"~/bin/mcp-headers.sh"}`. It runs with `CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL`
+set, has 10 seconds, and a header it prints replaces a fixed one of the same name. `--timeout SECONDS` (default 60) is how long a call may go without
 an answer, and `--description` keeps a line about the server. A program's arguments are kept as
 given, not sealed: give its secrets with `--env`.
 

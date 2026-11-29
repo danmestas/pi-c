@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include "cred.h"
@@ -185,7 +186,8 @@ static int mcp_env_check(const char *e, char *err, size_t errcap) {
 typedef struct {
     char name[MCP_NAME_CAP];
     char *url, *cwd, *description, *exposure;
-    char *tool_exposure; /* {"TOOL or PATTERN": exposure}, JSON; NULL: none */
+    char *tool_exposure;  /* {"TOOL or PATTERN": exposure}, JSON; NULL: none */
+    char *headers_helper; /* Claude Code's: a command printing a JSON object of headers; NULL: none */
     char **argv;         /* stdio: the program, then its arguments */
     size_t argc;
     char **headers; /* "Name: value" */
@@ -211,6 +213,7 @@ static void mcp_spec_free(mcp_spec *s) {
     free(s->description);
     free(s->exposure);
     free(s->tool_exposure);
+    free(s->headers_helper);
     mcp_list_free(s->argv, s->argc, 0);
     mcp_list_free(s->headers, s->nheaders, 1);
     mcp_list_free(s->env, s->nenv, 1);
@@ -315,6 +318,10 @@ static int mcp_spec_check(mcp_spec *s, char *err, size_t errcap) {
     }
     if (s->argc && s->nheaders) {
         (void)snprintf(err, errcap, "headers are for an HTTP server; %s is a stdio server (give secrets with --env)", s->name);
+        return -1;
+    }
+    if (s->argc && s->headers_helper) {
+        (void)snprintf(err, errcap, "headersHelper is for an HTTP server; %s is a stdio server", s->name);
         return -1;
     }
     if (s->exposure && !mcp_exposure_known(s->exposure)) {
@@ -573,6 +580,9 @@ static int mcp_spec_json(const char *name, const char *entry, mcp_spec *s, char 
         s->description = d;
         s->exposure = x;
         s->cwd = c;
+        s->headers_helper = mcp_jtext("SELECT json_extract(?1, '$.headersHelper')"
+                                      " WHERE json_type(?1, '$.headersHelper') = 'text' AND json_extract(?1, '$.headersHelper') <> ''",
+                                      entry, NULL);
         s->timeout = (int)mcp_jint("SELECT json_extract(?1, '$.timeout') WHERE json_type(?1, '$.timeout') = 'integer'", entry,
                                  NULL, 0);
     }
@@ -641,7 +651,7 @@ static char *mcp_layer_warning(const char *path, const char *entry) {
 
 typedef struct {
     char *name, *transport, *url, *command, *cwd, *header_names, *env_names, *description, *exposure, *era, *tools,
-        *error, *tool_exposure, *instructions;
+        *error, *tool_exposure, *instructions, *headers_helper;
     /* A trusted project's overrides of this server, one layer a project file (exposure and
      * toolExposure above stay the server's own): each may only narrow (mcp_exposure_of). A layer's
      * exposure is text ("?" when it is no exposure, or its toolExposure no object), its
@@ -687,6 +697,7 @@ static void mcp_row_free(mcp_row *r) {
     free(r->exposure);
     free(r->tool_exposure);
     free(r->instructions);
+    free(r->headers_helper);
     for (int i = 0; i < r->nlayers; i++) {
         free(r->layer_exposure[i]);
         free(r->layer_tool_exposure[i]);
@@ -720,7 +731,7 @@ static int mcp_rows_load(const char *workspace, const char *name, mcp_row **out,
     if (!db || sqlite3_prepare_v2(db,
                                   "SELECT name, transport, url, command, cwd, header_names, env_names, description, exposure,"
                                   " era, tools, error, sealed, timeout, enabled, added_ms, coalesce(listed_ms, 0),"
-                                  " resources, tool_exposure, instructions FROM picu_mcp_server WHERE ?1 IS NULL OR name = ?1 ORDER BY name",
+                                  " resources, tool_exposure, instructions, headers_helper FROM picu_mcp_server WHERE ?1 IS NULL OR name = ?1 ORDER BY name",
                                   -1, &q, NULL) != SQLITE_OK) {
         sqlite3_finalize(q);
         return -1;
@@ -757,6 +768,7 @@ static int mcp_rows_load(const char *workspace, const char *name, mcp_row **out,
         r->resources = sqlite3_column_int(q, 17);
         r->tool_exposure = mcp_col_dup(q, 18);
         r->instructions = mcp_col_dup(q, 19);
+        r->headers_helper = mcp_col_dup(q, 20);
         (*n)++;
     }
     sqlite3_finalize(q);
@@ -819,6 +831,9 @@ static int mcp_project_row(const char *real, const char *path, const char *name,
     r->exposure = mcp_jtext("SELECT json_extract(?1, '$.exposure') WHERE json_type(?1, '$.exposure') = 'text'", entry, NULL);
     r->tool_exposure = mcp_jtext("SELECT json(json_extract(?1, '$.toolExposure')) WHERE json_type(?1, '$.toolExposure') = 'object'",
                                  entry, NULL);
+    r->headers_helper = mcp_jtext("SELECT json_extract(?1, '$.headersHelper') WHERE json_type(?1, '$.headersHelper') = 'text'"
+                                  " AND json_extract(?1, '$.headersHelper') <> ''",
+                                  entry, NULL);
     r->timeout = (int)mcp_jint("SELECT json_extract(?1, '$.timeout') WHERE json_type(?1, '$.timeout') = 'integer'", entry,
                                NULL, MCP_TIMEOUT);
     r->enabled = mcp_jint("SELECT json_type(?1, '$.enabled') <> 'false'", entry, NULL, 1) != 0;
@@ -1110,8 +1125,8 @@ static int mcp_spec_save(const mcp_spec *s, char *err, size_t errcap) {
     }
     if (sqlite3_prepare_v2(db,
                            "INSERT OR REPLACE INTO picu_mcp_server(name, transport, url, command, cwd, header_names,"
-                           " env_names, sealed, description, exposure, timeout, enabled, added_ms, tool_exposure)"
-                           " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, json(?13))",
+                           " env_names, sealed, description, exposure, timeout, enabled, added_ms, tool_exposure,"
+                           " headers_helper) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, json(?13), ?14)",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, s->name, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 2, s->url ? "http" : "stdio", -1, SQLITE_STATIC);
@@ -1128,6 +1143,7 @@ static int mcp_spec_save(const mcp_spec *s, char *err, size_t errcap) {
         sqlite3_bind_int(q, 11, s->timeout);
         sqlite3_bind_int64(q, 12, mcp_now_ms());
         sqlite3_bind_text(q, 13, s->tool_exposure, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 14, s->headers_helper, -1, SQLITE_STATIC);
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     if (rc != 0) {
@@ -1272,6 +1288,104 @@ static char *mcp_expand(const char *server, const char *what, const char *value,
     return out;
 }
 
+#define MCP_COMMAND_SECONDS 10 /* Pi's and Claude Code's limit on a value's or a helper's command */
+
+/* Pi's !command value: what COMMAND printed, trimmed (malloc'd), or NULL with err. */
+static char *mcp_command_value(const char *server, const char *what, const char *command, char *err, size_t errcap) {
+    char why[256] = "", *out = pic_mcp_run(command, NULL, MCP_COMMAND_SECONDS, why, sizeof why);
+    size_t n;
+    if (!out) {
+        (void)snprintf(err, errcap, "%s's %s: %s", server, what, why);
+        return NULL;
+    }
+    for (n = strlen(out); n > 0 && strchr(" \t\r\n", out[n - 1]); n--) {
+    }
+    out[n] = '\0';
+    if (n == 0) {
+        (void)snprintf(err, errcap, "%s's %s: the command printed nothing", server, what);
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+/* Claude Code's headersHelper: R's command, run with CLAUDE_CODE_MCP_SERVER_NAME and _URL set,
+ * prints a JSON object of headers; each is added to L's, replacing one of the same name. 0, or
+ * -1 with err. */
+static int mcp_helper_headers(const mcp_row *r, mcp_live *l, char *err, size_t errcap) {
+    char why[256] = "", *name_env, *url_env, *out;
+    const char *env[3];
+    sqlite3 *db = mcp_jdb();
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    name_env = malloc(strlen(r->name) + 32);
+    url_env = malloc(strlen(r->url) + 32);
+    if (!name_env || !url_env || !db) {
+        free(name_env);
+        free(url_env);
+        (void)snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    (void)snprintf(name_env, strlen(r->name) + 32, "CLAUDE_CODE_MCP_SERVER_NAME=%s", r->name);
+    (void)snprintf(url_env, strlen(r->url) + 32, "CLAUDE_CODE_MCP_SERVER_URL=%s", r->url);
+    env[0] = name_env;
+    env[1] = url_env;
+    env[2] = NULL;
+    out = pic_mcp_run(r->headers_helper, env, MCP_COMMAND_SECONDS, why, sizeof why);
+    free(name_env);
+    free(url_env);
+    if (!out) {
+        (void)snprintf(err, errcap, "%s's headersHelper: %s", r->name, why);
+        return -1;
+    }
+    if (mcp_jint("SELECT json_valid(?1) AND json_type(?1) = 'object'", out, NULL, 0) != 1 ||
+        mcp_jint("SELECT count(*) FROM json_each(?1) WHERE type <> 'text'", out, NULL, 1) != 0) {
+        (void)snprintf(err, errcap, "%s's headersHelper did not print a JSON object of header names to text values", r->name);
+        goto done;
+    }
+    if (sqlite3_prepare_v2(db, "SELECT key, value FROM json_each(?1)", -1, &q, NULL) != SQLITE_OK) {
+        (void)snprintf(err, errcap, "out of memory");
+        goto done;
+    }
+    sqlite3_bind_text(q, 1, out, -1, SQLITE_STATIC);
+    rc = 0;
+    while (rc == 0 && sqlite3_step(q) == SQLITE_ROW) {
+        const char *k = (const char *)sqlite3_column_text(q, 0), *v = (const char *)sqlite3_column_text(q, 1), *value;
+        char name[128], *line;
+        size_t kn = strlen(k), len = kn + strlen(v) + 3;
+        if (!(line = malloc(len))) {
+            rc = -1;
+            break;
+        }
+        (void)snprintf(line, len, "%s: %s", k, v);
+        if (mcp_header_split(line, name, sizeof name, &value, err, errcap) != 0) {
+            rc = -1;
+        }
+        for (size_t i = 0; rc == 0 && i < l->nheaders; i++) { /* the helper's wins over one of its name */
+            if (strncasecmp(l->headers[i], k, kn) == 0 && l->headers[i][kn] == ':') {
+                pic_cred_wipe(l->headers[i], strlen(l->headers[i]));
+                free(l->headers[i]);
+                memmove(&l->headers[i], &l->headers[i + 1], (l->nheaders - i - 1) * sizeof *l->headers);
+                l->nheaders--;
+                i--;
+            }
+        }
+        if (rc == 0 && mcp_push(&l->headers, &l->nheaders, line) != 0) {
+            rc = -1;
+        }
+        pic_cred_wipe(line, strlen(line));
+        free(line);
+    }
+    if (rc != 0 && !err[0]) {
+        (void)snprintf(err, errcap, "out of memory");
+    }
+done:
+    sqlite3_finalize(q);
+    pic_cred_wipe(out, strlen(out));
+    free(out);
+    return rc;
+}
+
 /* R's target: its URL or command, and its sealed headers and environment opened (QUIET: never
  * asking for a passphrase) and bound to its origin. 0, or -1 with err. */
 static int mcp_live_open(const mcp_row *r, const char *workspace, int quiet, mcp_live *l, char *err, size_t errcap) {
@@ -1380,7 +1494,8 @@ values:
             continue;
         }
         (void)snprintf(what, sizeof what, "%s %s", kind[0] == 'h' ? "header" : "variable", k);
-        if (!(value = mcp_expand(r->name, what, v, err, errcap))) {
+        if (!(value = v[0] == '!' ? mcp_command_value(r->name, what, v + 1, err, errcap)
+                                  : mcp_expand(r->name, what, v, err, errcap))) {
             goto fail;
         }
         if (!(line = malloc(strlen(k) + strlen(value) + 3))) {
@@ -1400,6 +1515,9 @@ values:
     }
     sqlite3_finalize(q);
     q = NULL;
+    if (r->headers_helper && r->url && mcp_helper_headers(r, l, err, errcap) != 0) {
+        goto fail;
+    }
     if (l->nenv && mcp_push(&l->env, &l->nenv, "") == 0) {
         free(l->env[--l->nenv]);
         l->env[l->nenv] = NULL;
@@ -2653,6 +2771,9 @@ static int mcp_cmd_get(int argc, char **argv) {
     }
     free(hn);
     free(en);
+    if (r->headers_helper) {
+        printf("  headers helper: %s\n", r->headers_helper);
+    }
     if (r->description) {
         printf("  description: %s\n", r->description);
     }
@@ -2958,6 +3079,7 @@ static int mcp_get_answer(pic_rpc_call *c) {
         sqlite3_str_appendf(t, ",\"headers\":%s,\"env\":%s", r->header_names ? r->header_names : "[]",
                             r->env_names ? r->env_names : "[]");
         mcp_rpc_text(t, "description", r->description);
+        mcp_rpc_text(t, "headersHelper", r->headers_helper);
         mcp_rpc_text(t, "exposure", r->exposure);
         sqlite3_str_appendf(t, ",\"toolExposure\":%s", r->tool_exposure ? r->tool_exposure : "null");
         {
