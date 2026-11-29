@@ -2,6 +2,9 @@
 CC ?= cc
 PYTHON ?= python3
 export CC
+# A developer's own publisher credentials never reach a test or a build: /share would default to the real
+# publisher (docs/dev/share.md).
+unexport HTML_PUBLISHER_TOKEN HTML_PUBLISHER_URL
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \

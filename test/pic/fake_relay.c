@@ -26,6 +26,10 @@
  *               Worker ends every stream after 60 to 90 s
  *   slow?BPS    a POST to a down lane is taken, and answered, as over a link of BPS bytes a
  *               second: a body of N bytes waits N / BPS seconds (0: at once); others are not held
+ *   beat?MS     the keepalive from now on (FAKE_RELAY_BEAT_MS sets the first)
+ *   lost        pic's mailbox stream brings the next record and then nothing more, not even the
+ *               keepalive, and stays open; the next POST to a down lane is closed unanswered (a
+ *               path that died at once both ways)
  * Environment: FAKE_RELAY_PORT binds that port (to restart a killed relay where it was);
  * FAKE_RELAY_STATE keeps the mailboxes and channels in that file, as the Worker keeps them in
  * storage (held records are memory only, so a restart is a gap); FAKE_RELAY_BEAT_MS is the
@@ -90,6 +94,7 @@ typedef struct {
     unsigned long long sent; /* the last record id this stream sent */
     long long beat_ms;
     int deaf; /* /_test/deaf: keepalives only */
+    int dead; /* /_test/lost: nothing at all */
     long long opened_ms; /* when its stream began */
     int closing;
     long long due_ms; /* /_test/slow: when its POST to a down lane is taken */
@@ -100,7 +105,7 @@ static held hold[MAX_HELD];
 static conn conns[MAX_CONN];
 static unsigned long long next_id = 1, first_id = 1;
 static const char *invite;
-static int drop_down, dup_up;
+static int drop_down, dup_up, lost_armed, lose_post;
 static long long beat_ms = 15000, down_until, mute_until, life_ms, slow_bps;
 static const char *state_file;
 
@@ -191,6 +196,9 @@ static channel *find_ch(int mb, const unsigned char id[16]) {
 }
 
 static void stream_event(conn *c, const char *event, unsigned long long id, const char *data) {
+    if (c->dead) {
+        return; /* /_test/lost */
+    }
     char line[64];
     if (id) {
         (void)snprintf(line, sizeof line, "id: %llu\n", id);
@@ -225,6 +233,9 @@ static int belongs(const conn *c, const held *h) {
 /* The records C has not been sent yet, in the order of their ids (a freed slot is used again, so
  * the slots' order is not the records'). */
 static void send_held(conn *c) {
+    if (c->dead) {
+        return;
+    }
     for (;;) {
         held *h = NULL;
         char *data;
@@ -248,6 +259,12 @@ static void send_held(conn *c) {
         stream_event(c, "frame", h->id, data);
         free(data);
         c->sent = h->id;
+        if (lost_armed && c->stream == ST_MAILBOX_UP) { /* this one, then silence */
+            lost_armed = 0;
+            lose_post = 1;
+            c->dead = 1;
+            break;
+        }
     }
 }
 
@@ -536,6 +553,12 @@ static void handle(conn *c, const char *method, const char *path, const char *he
             reply(c, 204, "No Content", NULL, NULL);
         } else if (strncmp(act, "slow?", 5) == 0) {
             slow_bps = atoll(act + 5);
+            reply(c, 204, "No Content", NULL, NULL);
+        } else if (strncmp(act, "beat?", 5) == 0) {
+            beat_ms = atoll(act + 5);
+            reply(c, 204, "No Content", NULL, NULL);
+        } else if (strcmp(act, "lost") == 0) {
+            lost_armed = 1;
             reply(c, 204, "No Content", NULL, NULL);
         } else if (strncmp(act, "life?", 5) == 0) {
             life_ms = atoll(act + 5);
@@ -844,6 +867,14 @@ static void try_request(conn *c) {
         err_reply(c, 400, "bad_request");
         return;
     }
+    if (lose_post && strcmp(method, "POST") == 0 && strlen(path) > 5 && strcmp(path + strlen(path) - 5, "/down") == 0) {
+        lose_post = 0; /* /_test/lost: closed with no answer */
+        c->closing = 1;
+        c->outlen = 0;
+        c->inlen = 0;
+        free(head);
+        return;
+    }
     if (slow_bps > 0 && strcmp(method, "POST") == 0 && strlen(path) > 5 && strcmp(path + strlen(path) - 5, "/down") == 0) {
         if (!c->due_ms) { /* a slow link: taken once its bytes would have come */
             c->due_ms = now_ms() + (long long)blen * 1000 / slow_bps + 1;
@@ -940,7 +971,7 @@ int main(int argc, char **argv) {
                 c->closing = 1; /* ended, not cut: what is queued goes first */
                 stream_lost(c);
             }
-            if (c->stream != ST_NONE && now >= mute_until) {
+            if (c->stream != ST_NONE && now >= mute_until && !c->dead) {
                 if (!c->deaf) {
                     send_held(c);
                 }

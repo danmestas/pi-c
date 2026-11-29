@@ -35,6 +35,10 @@ typedef struct pic_net pic_net;
  * the TLS random generator and reads the date. NULL with err on failure. */
 pic_net *pic_net_new(char *err, size_t cap);
 void pic_net_free(pic_net *n);
+/* While FD (-1: none) is readable, every wait of N's ends at once with an error ("stopped"), so
+ * another thread can end a read that would otherwise wait out its idle limit by writing to a pipe.
+ * N's owner drains FD before its next connection. */
+void pic_net_stop_fd(pic_net *n, int fd);
 
 /* Connects to host:port within idle_seconds of no progress and
  * deadline_seconds overall (the deadline also covers later reads and
