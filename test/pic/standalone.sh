@@ -44,7 +44,9 @@ rc=0
 for f in "$@"; do
 	# $CC may be a command with words of its own ("zig cc -target ..."): unquoted on purpose.
 	# shellcheck disable=SC2086
-	if ! out=$($CC -std=c11 -pedantic -Wall -Werror -c -o /dev/null $INC "$f" 2>&1); then
+	# -Wno-format-truncation as pic's own build has it (Makefile, PIC_WARN): gcc's warning fires on
+	# snprintf into fixed buffers, where a clipped message is meant; both compilers accept the flag.
+	if ! out=$($CC -std=c11 -pedantic -Wall -Werror -Wno-format-truncation -c -o /dev/null $INC "$f" 2>&1); then
 		echo "standalone: $f does not compile alone:"
 		printf '%s\n' "$out" | grep -E 'error' | head -3 | sed 's/^/  /'
 		rc=1

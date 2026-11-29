@@ -164,7 +164,7 @@ PIC_MUSL_ENV := PIC="$(CURDIR)/$(PIC_MUSL_OUT)/pic" SERVER="$(CURDIR)/build/pic/
 test-pic-musl: build/pic/fake_server build/pic/pty_drive build/pic/sqlite3
 	@if [ "$$(uname -s)" != Linux ]; then echo "skip test-pic-musl: the musl binary runs on Linux only"; \
 	elif [ -z "$(PIC_MUSL_CC)" ]; then echo "skip test-pic-musl: no musl-gcc (apt install musl-tools) and no zig"; \
-	else $(MAKE) pic-musl && file $(PIC_MUSL_OUT)/pic | grep -q 'statically linked' && \
+	else $(MAKE) pic-musl && { ! command -v file > /dev/null || file $(PIC_MUSL_OUT)/pic | grep -q 'statically linked'; } && \
 		for t in $(PIC_AMAL_RUNS); do $(PIC_RUN) musl-$$t $(PIC_MUSL_ENV) sh test/pic/$$t.sh $$( [ $$t = print ] || echo --no-faults) || exit 1; done; fi
 
 PIC_VENDOR := vendor/libfossil
