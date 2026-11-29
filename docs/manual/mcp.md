@@ -198,6 +198,16 @@ are ignored.
 A project's server is listed, and its tools saved for that workspace, by `pic mcp list` or `r` in
 `/mcp`; until then, and again after its entry changes, its tools are not offered.
 
+## For one run
+
+As in Claude Code, `--mcp-config FILE` (or the JSON itself, `--mcp-config '{"mcpServers": {...}}'`)
+adds servers for one run, beside yours; give it again for more. A server there replaces one of
+yours of the same name for that run, its values are used as written and never saved, and it is
+listed the first time a run needs its tools (afterwards as a project's server is). With
+`--strict-mcp-config`, only those servers are used: not yours, and not a project's. `pic
+--mcp-config FILE mcp list` shows them, marked `config`; the terminal interface passes both flags
+to each of its requests.
+
 ## The /mcp screen
 
 `/mcp` in the terminal interface shows the servers in the settings panel's frame: those that need

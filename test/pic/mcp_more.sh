@@ -130,3 +130,33 @@ pic mcp add-from-claude-desktop > "$T/o" 2>&1 || fail "import all: $(cat "$T/o")
 grep -q "Added other " "$T/o" || fail "import all: $(cat "$T/o")"
 for s in files web web_1 files_1 web_2 other; do pic mcp remove "$s" > /dev/null 2>&1 || :; done
 printf 'PASS: pic mcp add-from-claude-desktop imports the named servers, or all, a taken name with _1\n'
+
+# ---- --mcp-config and --strict-mcp-config, as Claude Code's -------------------------------------
+serve cfgsrv modern
+mkdir "$T/sc"
+printf '{"mcpServers":{"cfg":{"type":"http","url":"%s"}}}\n' "$url" > "$T/cfg.json"
+inline=$(printf '{"mcpServers":{"cfg2":{"command":"%s","args":["--stdio","%s","120","modern"]}}}' "$MCP" "$T/sc")
+printf 'tool raw mcp__cfg__echo {"text":"c1"}\traw mcp__cfg2__echo {"text":"c2"}\ntext done\n' > "$T/s5"
+fresh
+pic --mcp-config "$T/cfg.json" --mcp-config "$inline" submit job 'configs' > /dev/null
+pic --mcp-config "$T/cfg.json" --mcp-config "$inline" run --script "$T/s5" > /dev/null 2> "$T/e" || fail "run configs: $(cat "$T/e")"
+declared | grep -q 'mcp__cfg__echo' || fail "--mcp-config's file server was not declared: $(declared)"
+declared | grep -q 'mcp__cfg2__echo' || fail "--mcp-config's inline server was not declared: $(declared)"
+declared | grep -q 'mcp__inst__echo' || fail "without --strict-mcp-config your servers stay: $(declared)"
+result mcp__cfg__echo | grep -q 'echo: {"text":"c1"}' || fail "cfg call: $(result mcp__cfg__echo)"
+result mcp__cfg2__echo | grep -q 'echo: {"text":"c2"}' || fail "cfg2 call: $(result mcp__cfg2__echo)"
+fresh
+pic --strict-mcp-config --mcp-config "$T/cfg.json" submit job 'strict' > /dev/null
+pic --strict-mcp-config --mcp-config "$T/cfg.json" run --script "$T/done" > /dev/null 2> "$T/e" || fail "run strict: $(cat "$T/e")"
+declared | grep -q 'mcp__cfg__echo' || fail "strict: the config's server: $(declared)"
+declared | grep -q 'mcp__inst__' && fail "strict: one of your servers was declared: $(declared)"
+pic --mcp-config "$T/cfg.json" mcp list > "$T/l" 2>&1 || fail "list with a config: $(cat "$T/l")"
+grep -q '^cfg  *http  *2026-07-28  *config  *7 tools  connected' "$T/l" || fail "list cfg: $(cat "$T/l")"
+pic --strict-mcp-config mcp list > "$T/l" 2>&1 || :
+grep -q '^inst ' "$T/l" && fail "strict with no config listed your servers: $(cat "$T/l")"
+pic --mcp-config "$T/nope.json" mcp list 2> "$T/e" && fail "a missing config file was accepted"
+grep -q "nope.json" "$T/e" || fail "the missing config: $(cat "$T/e")"
+pic --mcp-config '{"mcpServers":' mcp list 2> "$T/e" && fail "a broken config was accepted"
+"$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_mcp_server WHERE name LIKE 'cfg%'" | grep -q '^0$' ||
+    fail "a --mcp-config server was saved as one of yours"
+printf 'PASS: --mcp-config adds servers from files and JSON for one run; --strict-mcp-config uses only them\n'

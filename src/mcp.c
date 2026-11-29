@@ -662,8 +662,10 @@ typedef struct {
     int sealed_n, timeout, enabled, resources;
     long long added_ms, listed_ms;
     /* A trusted project's server: the file it is in, its entry there (headers and environment as
-     * written, not sealed) and the workspace's real path; all NULL for one of the user's. */
+     * written, not sealed) and the workspace's real path; all NULL for one of the user's. A
+     * --mcp-config server (config) has them too, its workspace the key its tool list is kept under. */
     char *source, *entry, *workspace;
+    int config;
 } mcp_row;
 
 /* Adds NOTE (malloc'd, taken; NULL: nothing) to R's warning. */
@@ -719,6 +721,13 @@ static char *mcp_col_dup(sqlite3_stmt *q, int i) {
 }
 
 static int mcp_project_merge(const char *workspace, const char *only, mcp_row **rows, size_t *n);
+static int mcp_config_merge(const char *only, mcp_row **rows, size_t *n);
+
+/* --mcp-config's servers, as JSON objects of mcpServers, and --strict-mcp-config. */
+static char **mcp_cfg_texts;
+static size_t mcp_cfg_n;
+static int mcp_cfg_strict;
+#define MCP_CONFIG_KEY "--mcp-config" /* their tool lists' workspace in picu_mcp_project */
 
 /* Every server (or NAME's) into *OUT: the user's, by name, then a trusted WORKSPACE's own (NULL:
  * none). 0, or -1 when the database cannot be read. */
@@ -731,12 +740,14 @@ static int mcp_rows_load(const char *workspace, const char *name, mcp_row **out,
     if (!db || sqlite3_prepare_v2(db,
                                   "SELECT name, transport, url, command, cwd, header_names, env_names, description, exposure,"
                                   " era, tools, error, sealed, timeout, enabled, added_ms, coalesce(listed_ms, 0),"
-                                  " resources, tool_exposure, instructions, headers_helper FROM picu_mcp_server WHERE ?1 IS NULL OR name = ?1 ORDER BY name",
+                                  " resources, tool_exposure, instructions, headers_helper FROM picu_mcp_server"
+                                  " WHERE (?1 IS NULL OR name = ?1) AND NOT ?2 ORDER BY name",
                                   -1, &q, NULL) != SQLITE_OK) {
         sqlite3_finalize(q);
         return -1;
     }
     sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 2, mcp_cfg_strict);
     while (sqlite3_step(q) == SQLITE_ROW) {
         mcp_row *grown = realloc(rows, (*n + 1) * sizeof *rows), *r;
         if (!grown) {
@@ -773,7 +784,10 @@ static int mcp_rows_load(const char *workspace, const char *name, mcp_row **out,
     }
     sqlite3_finalize(q);
     *out = rows;
-    return mcp_project_merge(workspace, name, out, n);
+    if (!mcp_cfg_strict && mcp_project_merge(workspace, name, out, n) != 0) {
+        return -1;
+    }
+    return mcp_config_merge(name, out, n);
 }
 
 /* A small file whole (malloc'd), or NULL. */
@@ -972,6 +986,84 @@ static int mcp_project_merge(const char *workspace, const char *only, mcp_row **
         free(text);
     }
     return 0;
+}
+
+/* --mcp-config's servers (or ONLY's) merged into ROWS, each replacing a server of its name. */
+static int mcp_config_merge(const char *only, mcp_row **rows, size_t *n) {
+    sqlite3 *db = mcp_jdb();
+    for (size_t f = 0; db && f < mcp_cfg_n; f++) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(db,
+                               "SELECT key, json(value) FROM json_each(?1, CASE WHEN json_type(?1, '$.mcpServers') = 'object'"
+                               " THEN '$.mcpServers' ELSE '$' END) WHERE type = 'object'",
+                               -1, &q, NULL) != SQLITE_OK) {
+            return -1;
+        }
+        sqlite3_bind_text(q, 1, mcp_cfg_texts[f], -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *name = (const char *)sqlite3_column_text(q, 0), *entry = (const char *)sqlite3_column_text(q, 1);
+            size_t at = *n;
+            mcp_row r;
+            if (only && !mcp_same_name(name, only)) {
+                continue;
+            }
+            for (size_t i = 0; i < *n; i++) {
+                at = mcp_same_name((*rows)[i].name, name) ? i : at;
+            }
+            if (mcp_project_row(MCP_CONFIG_KEY, MCP_CONFIG_KEY, name, entry, &r) != 0) {
+                mcp_row_free(&r);
+                continue;
+            }
+            r.config = 1;
+            if (at < *n) {
+                mcp_row_free(&(*rows)[at]);
+                (*rows)[at] = r;
+            } else {
+                mcp_row *grown = realloc(*rows, (*n + 1) * sizeof **rows);
+                if (!grown) {
+                    mcp_row_free(&r);
+                    sqlite3_finalize(q);
+                    return -1;
+                }
+                *rows = grown;
+                (*rows)[(*n)++] = r;
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    return 0;
+}
+
+int pic_mcp_configs(const char *const *values, size_t n, int strict, char *err, size_t errcap) {
+    mcp_cfg_strict = strict;
+    for (size_t i = 0; i < n; i++) {
+        const char *v = values[i];
+        char *text = v[0] == '{' ? strdup(v) : mcp_slurp(v), **grown;
+        if (!text) {
+            (void)snprintf(err, errcap, "--mcp-config %.200s: %s", v, v[0] == '{' ? "out of memory" : "cannot read the file");
+            return -1;
+        }
+        if (mcp_jint("SELECT json_valid(?1) AND json_type(?1) = 'object' AND"
+                     " coalesce(json_type(?1, '$.mcpServers'), 'object') = 'object'",
+                     text, NULL, 0) != 1) {
+            (void)snprintf(err, errcap, "--mcp-config %.200s: not a JSON object of mcpServers", v[0] == '{' ? "(JSON)" : v);
+            free(text);
+            return -1;
+        }
+        if (!(grown = realloc(mcp_cfg_texts, (mcp_cfg_n + 1) * sizeof *grown))) {
+            free(text);
+            (void)snprintf(err, errcap, "out of memory");
+            return -1;
+        }
+        mcp_cfg_texts = grown;
+        mcp_cfg_texts[mcp_cfg_n++] = text;
+    }
+    return 0;
+}
+
+const char *const *pic_mcp_config_texts(size_t *n) {
+    *n = mcp_cfg_n;
+    return (const char *const *)mcp_cfg_texts;
 }
 
 static void mcp_rows_free(mcp_row *rows, size_t n) {
@@ -1426,7 +1518,7 @@ static int mcp_live_open(const mcp_row *r, const char *workspace, int quiet, mcp
         l->argv[l->argc] = NULL;
         l->t.argv = (const char *const *)l->argv;
         /* a relative cwd is the workspace's; none is the workspace (or, outside a request, here) */
-        workspace = r->workspace ? r->workspace : workspace;
+        workspace = r->workspace && !r->config ? r->workspace : workspace;
         if (r->cwd && (r->cwd[0] == '/' || r->cwd[0] == '~' || !workspace)) {
             l->cwd = strdup(r->cwd);
         } else if (workspace && (l->cwd = malloc(strlen(workspace) + (r->cwd ? strlen(r->cwd) : 0) + 2))) {
@@ -2263,7 +2355,7 @@ static char *mcp_res_run(void *state, const char *workspace, const char *tool, c
  * a project's server stands for a name no entry can match, so a grant the user wrote for a name
  * never covers a project's server that merely has it. */
 static void mcp_row_grant(const mcp_row *r, char *out, size_t cap) {
-    if (r->source) {
+    if (r->source && !r->config) { /* --mcp-config's servers are the user's, given for this run */
         (void)snprintf(out, cap, "mcp-project:%s", r->name);
     } else {
         mcp_server_prefix(r->name, out, cap);
@@ -2387,6 +2479,23 @@ int pic_mcp_register(const char *workspace) {
     }
     if (mcp_rows_load(workspace, NULL, &mcp_reg_rows, &mcp_reg_nrows) != 0) {
         return -1;
+    }
+    for (size_t i = 0; i < mcp_reg_nrows; i++) { /* a --mcp-config server not listed yet: list it now */
+        mcp_row *r = &mcp_reg_rows[i], again;
+        char err[PIC_ERR_CAP] = "", era[32];
+        if (!r->config || r->listed_ms || !r->enabled || r->error) {
+            continue;
+        }
+        if (mcp_row_refresh(r, era, sizeof era, NULL, err, sizeof err) < 0) {
+            (void)fprintf(stderr, "pic: MCP server %s (--mcp-config) could not be reached: %s\n", r->name, err);
+        }
+        if (mcp_project_row(MCP_CONFIG_KEY, MCP_CONFIG_KEY, r->name, r->entry, &again) == 0) {
+            again.config = 1;
+            mcp_row_free(r);
+            *r = again;
+        } else {
+            mcp_row_free(&again);
+        }
     }
     for (size_t i = 0; i < mcp_reg_nrows; i++) {
         total += mcp_reg_rows[i].enabled && mcp_reg_rows[i].tools
@@ -2811,7 +2920,7 @@ static int mcp_cmd_list(int argc, char **argv) {
         }
         printf("%-*s  %-5s  %-10s  ", (int)width, r->name, r->transport, era[0] ? era : (r->era ? r->era : "-"));
         if (r->source) {
-            printf("project  ");
+            printf(r->config ? "config  " : "project  ");
         }
         if (!r->enabled) {
             printf("%lld tools  disabled\n", mcp_jint("SELECT json_array_length(?1)", r->tools, NULL, 0));
@@ -2843,7 +2952,9 @@ static int mcp_cmd_get(int argc, char **argv) {
     mcp_say_file_warnings();
     r = &rows[0];
     printf("%s\n  transport: %s\n", r->name, r->transport);
-    if (r->source) {
+    if (r->config) {
+        printf("  from: --mcp-config (its values are as given there, not sealed)\n");
+    } else if (r->source) {
         printf("  from: %s (the project's; its values are kept there, not sealed)\n", r->source);
     }
     if (r->url) {

@@ -3866,6 +3866,7 @@ static int tool_switch(const char *a) {
     return strcmp(a, "--no-tools") == 0 || strcmp(a, "-nt") == 0 ? 1
            : strcmp(a, "--no-builtin-tools") == 0 || strcmp(a, "-nbt") == 0 ? 2
            : strcmp(a, "--no-mcp") == 0                                     ? 3
+           : strcmp(a, "--strict-mcp-config") == 0                          ? 4
                                                                              : 0;
 }
 
@@ -4857,7 +4858,9 @@ int main(int argc, char **argv) {
     size_t system_nappend = 0;
     char *print_argv[] = {"ask", NULL};
     const char *tools_opt = NULL, *exclude_opt = NULL;
-    int no_tools_opt = 0, no_builtin_opt = 0, no_mcp_opt = 0;
+    int no_tools_opt = 0, no_builtin_opt = 0, no_mcp_opt = 0, strict_mcp_opt = 0;
+    const char *mcp_config_opt[16]; /* --mcp-config, Claude Code's: files or JSON of mcpServers */
+    size_t mcp_config_n = 0;
     /* A codemode script's worker: no environment, no journal, descriptor 3 its socket (codemode.c). */
     if (argc == 2 && strcmp(argv[1], "__codemode-worker") == 0) {
         return pic_codemode_worker();
@@ -4936,7 +4939,10 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
             *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &main_commands) = 1;
         } else {
-            *(tool_switch(argv[i]) == 1 ? &no_tools_opt : tool_switch(argv[i]) == 2 ? &no_builtin_opt : &no_mcp_opt) = 1;
+            *(tool_switch(argv[i]) == 1   ? &no_tools_opt
+              : tool_switch(argv[i]) == 2 ? &no_builtin_opt
+              : tool_switch(argv[i]) == 3 ? &no_mcp_opt
+                                          : &strict_mcp_opt) = 1;
         }
         i++;
     }
@@ -4986,7 +4992,10 @@ int main(int argc, char **argv) {
             continue;
         }
         if (tool_switch(argv[i])) {
-            *(tool_switch(argv[i]) == 1 ? &no_tools_opt : tool_switch(argv[i]) == 2 ? &no_builtin_opt : &no_mcp_opt) = 1;
+            *(tool_switch(argv[i]) == 1   ? &no_tools_opt
+              : tool_switch(argv[i]) == 2 ? &no_builtin_opt
+              : tool_switch(argv[i]) == 3 ? &no_mcp_opt
+                                          : &strict_mcp_opt) = 1;
             i++;
             continue;
         }
@@ -4997,6 +5006,15 @@ int main(int argc, char **argv) {
         }
         if (tool_option(argv[i]) == 2) {
             exclude_opt = argv[i + 1];
+            i += 2;
+            continue;
+        }
+        if (strcmp(argv[i], "--mcp-config") == 0) {
+            if (mcp_config_n >= sizeof mcp_config_opt / sizeof mcp_config_opt[0]) {
+                fputs("pic: at most 16 --mcp-config\n", stderr);
+                return 2;
+            }
+            mcp_config_opt[mcp_config_n++] = argv[i + 1];
             i += 2;
             continue;
         }
@@ -5165,6 +5183,13 @@ int main(int argc, char **argv) {
         return 2;
     }
     pic_mcp_pipe_register(&pic_mcp_host_pipes); /* stdio MCP servers, as programs (mcp_stdio.c) */
+    if (mcp_config_n || strict_mcp_opt) { /* --mcp-config's servers for this run (mcp.c) */
+        char err[PIC_ERR_CAP];
+        if (pic_mcp_configs(mcp_config_opt, mcp_config_n, strict_mcp_opt, err, sizeof err) != 0) {
+            fprintf(stderr, "pic: %s\n", err);
+            return 2;
+        }
+    }
     { /* Pi's tool selection: --tools, --exclude-tools, --no-tools, --no-builtin-tools, the defaultTools setting */
         char *saved = setting("defaultTools"), err[256];
         int bad = pic_toolset_configure(tools_opt, exclude_opt, no_tools_opt, no_builtin_opt, saved, err, sizeof err);
@@ -5494,6 +5519,8 @@ int main(int argc, char **argv) {
         t.no_tools = no_tools_opt;
         t.no_builtin_tools = no_builtin_opt;
         t.no_mcp = no_mcp_opt;
+        t.mcp_configs = pic_mcp_config_texts(&t.mcp_nconfigs);
+        t.strict_mcp = strict_mcp_opt;
         t.permission_mode = permission_opt;
         t.key = key_opt;
         t.model_named = model_flag != NULL;

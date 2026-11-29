@@ -19,6 +19,14 @@
  * the user's of the same name. The number registered, or -1 when ~/.pic/pic.sqlite cannot be read. */
 int pic_mcp_register(const char *workspace);
 
+/* Claude Code's --mcp-config VALUES (each a file or a JSON object of mcpServers), servers for
+ * this run beside the user's (each replacing one of the same name), and --strict-mcp-config
+ * (STRICT: theirs only, not the user's nor a project's). Their values are as given, not sealed;
+ * their tool lists are kept like a project's. Call before pic_mcp_register. 0, or -1 with err. */
+int pic_mcp_configs(const char *const *values, size_t n, int strict, char *err, size_t errcap);
+/* The configs as JSON text, for a child pic's --mcp-config. */
+const char *const *pic_mcp_config_texts(size_t *n);
+
 /* The system prompt's section of the instructions the registered servers gave when last listed
  * (each enabled one that is not hidden, up to 8 KB of each), as Claude Code words it (malloc'd), or
  * NULL when none gave any. */

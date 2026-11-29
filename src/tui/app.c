@@ -1659,6 +1659,13 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
     if (a->o->no_mcp) {
         argv[n++] = "--no-mcp";
     }
+    for (size_t k = 0; k < a->o->mcp_nconfigs && n < 150; k++) {
+        argv[n++] = "--mcp-config";
+        argv[n++] = a->o->mcp_configs[k];
+    }
+    if (a->o->strict_mcp) {
+        argv[n++] = "--strict-mcp-config";
+    }
     if (a->key_run[0]) { /* --key, or what replaced it: for requests to its provider only */
         pic_model km;
         char why[256];
