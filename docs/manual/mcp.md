@@ -78,6 +78,13 @@ a name one of your tools has, and is left out instead. They are on by default an
 was added or last listed, so starting a request connects to nothing; a call connects to its server.
 `--no-mcp` leaves every server out of one run: no MCP tools and no resources.
 
+A server whose tools change says so with `notifications/tools/list_changed`, on its pipe or in the
+event stream of an answer. pic then lists its tools again at once and keeps the new list; requests
+from the next one on are offered it (one already running keeps the tools it started with).
+`notifications/prompts/list_changed` lists its [prompts](#prompts) again the same way, and
+`notifications/resources/list_changed` from a server pic did not think had resources starts
+offering the resource tools for it; resources themselves are always listed fresh.
+
 ### Exposure
 
 A server's exposure says how the model reaches its tools:

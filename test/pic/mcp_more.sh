@@ -208,3 +208,33 @@ grep -qF 'uri=\"file:///x\"' "$T/llm/$asked.req" && fail "a server that is none 
 pic --model fake/m ask 'Read @res:file:///missing.txt' > /dev/null 2> "$T/e" && fail "a missing resource was sent"
 grep -q "Resource not found" "$T/e" || fail "the missing resource: $(cat "$T/e")"
 printf 'PASS: @server:uri reads an MCP resource into the message; other @words are left alone\n'
+
+# ---- notifications/tools/list_changed, prompts/list_changed and resources/list_changed ---------
+mkdir "$T/sg"
+pic mcp add chg -- env FAKE_MCP_CHANGE=1 FAKE_MCP_PROMPTS=1 "$MCP" --stdio "$T/sg" 120 modern > "$T/o" 2>&1 ||
+    fail "add chg: $(cat "$T/o")"
+grep -q "8 tools and 2 prompts" "$T/o" || fail "add chg said: $(cat "$T/o")"
+printf 'tool raw mcp__chg__change {}\ntext done\n' > "$T/s8"
+fresh
+pic submit job 'change' > /dev/null
+pic run --script "$T/s8" > /dev/null 2> "$T/e" || fail "run change: $(cat "$T/e")"
+result mcp__chg__change | grep -q '^changed$' || fail "change: $(result mcp__chg__change)"
+pic mcp get chg > "$T/g" 2>&1
+grep -q 'mcp__chg__added' "$T/g" || fail "tools/list_changed did not list the tools again: $(cat "$T/g")"
+grep -q 'resources: offered' "$T/g" || fail "resources/list_changed did not offer resources: $(cat "$T/g")"
+printf '{"id":"c","type":"get_commands"}\n' | pic --mode rpc 2> /dev/null | grep -q '"name":"mcp__chg__later"' ||
+    fail "prompts/list_changed did not list the prompts again"
+fresh
+pic submit job 'after the change' > /dev/null
+pic run --script "$T/done" > /dev/null 2>&1 || fail "run after change"
+declared | grep -q 'mcp__chg__added' || fail "the next request did not declare the new tool: $(declared)"
+pic mcp remove chg > /dev/null
+export FAKE_MCP_CHANGE=1
+serve chgh modern sse
+unset FAKE_MCP_CHANGE
+pic mcp add chgh --url "$url" > /dev/null 2>&1 || fail "add chgh"
+pic mcp get chgh | grep -q 'mcp__chgh__added' && fail "chgh had the new tool before the change"
+pic mcp call chgh change > "$T/c" 2>&1 || fail "call chgh: $(cat "$T/c")"
+pic mcp get chgh | grep -q 'mcp__chgh__added' || fail "an SSE stream's tools/list_changed: $(pic mcp get chgh)"
+pic mcp remove chgh > /dev/null
+printf 'PASS: list_changed notifications list a server'"'"'s tools and prompts again, for the next request\n'

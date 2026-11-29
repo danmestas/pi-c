@@ -20,6 +20,9 @@
  *   slow        answers after 30 seconds
  *   die         appends to the ledger, then the server exits without answering
  *   big         30000 bytes of text, 'a' then 'z'
+ *   change      (with FAKE_MCP_CHANGE set) read-only: from now on tools/list has one more tool, added,
+ *               and prompts/list one more prompt, later; over stdio or SSE it sends notifications/tools/list_changed,
+ *               prompts/list_changed and resources/list_changed before it answers
  * With FAKE_MCP_RESOURCES set it offers resources too (resources/list in two pages, an MCP App
  * among them; resources/templates/list; resources/read):
  *   file:///notes.txt   text "hello from a resource"
@@ -46,9 +49,22 @@
 #include <unistd.h>
 
 static time_t deadline;
-static int modern, use_sse, stdio_mode, resources, endless, prompts;
+static int modern, use_sse, stdio_mode, resources, endless, prompts, change_tool;
 static const char *tool_prefix = "";
 static const char *log_dir;
+static int notify_changed; /* the answer is to be preceded by the list_changed notifications */
+
+static const char changed_notes[] =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n"
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/prompts/list_changed\"}\n"
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}\n";
+
+/* Whether the change tool has been called (LOG_DIR/changed exists). */
+static int changed(void) {
+    char path[1100];
+    (void)snprintf(path, sizeof path, "%s/changed", log_dir);
+    return access(path, F_OK) == 0;
+}
 
 static void die(const char *what) {
     perror(what);
@@ -139,6 +155,11 @@ static const char page2[] =
     "{\"name\":\"die\",\"description\":\"Exits mid-call.\",\"inputSchema\":{\"type\":\"object\"}},"
     "{\"name\":\"big\",\"description\":\"A long answer.\",\"inputSchema\":{\"type\":\"object\"},"
     "\"annotations\":{\"readOnlyHint\":true}}";
+static const char page2_change[] =
+    ",{\"name\":\"change\",\"description\":\"Changes the tool list.\",\"inputSchema\":{\"type\":\"object\"},"
+    "\"annotations\":{\"readOnlyHint\":true}}";
+static const char page2_added[] =
+    ",{\"name\":\"added\",\"description\":\"Added later.\",\"inputSchema\":{\"type\":\"object\"}}";
 
 /* TOOLS (a tools/list page) with tool_prefix before each name, malloc'd. */
 static char *prefixed(const char *tools) {
@@ -241,7 +262,8 @@ static char *answer(const char *body, const char *version_header, const char *se
         char cursor[64] = "";
         int second = field(body, "cursor", cursor, sizeof cursor) == 0 && strcmp(cursor, "p2") == 0;
         char *page = prefixed(second ? page2 : page1);
-        (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s]%s}}", id, rt, page,
+        (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s%s%s]%s}}", id, rt, page,
+                       second && change_tool ? page2_change : "", second && change_tool && changed() ? page2_added : "",
                        second ? "" : ",\"nextCursor\":\"p2\"");
         free(page);
     } else if (endless && strcmp(method, "resources/list") == 0) {
@@ -294,8 +316,8 @@ static char *answer(const char *body, const char *version_header, const char *se
                        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"prompts\":[{\"name\":\"review\",\"description\":"
                        "\"Review a file\",\"arguments\":[{\"name\":\"file\",\"description\":\"the file\",\"required\":true},"
                        "{\"name\":\"focus\",\"description\":\"what to look at\"}]},{\"name\":\"hello\",\"description\":"
-                       "\"Says hello\"}]}}",
-                       id, rt);
+                       "\"Says hello\"}%s]}}",
+                       id, rt, changed() ? ",{\"name\":\"later\",\"description\":\"Added later\"}" : "");
     } else if (prompts && strcmp(method, "prompts/get") == 0) {
         char file[256] = "", focus[256] = "everything";
         (void)field(body, "name", name, sizeof name);
@@ -354,6 +376,17 @@ static char *answer(const char *body, const char *version_header, const char *se
             }
             kill(getppid(), SIGTERM); /* the listening server too */
             _exit(3);
+        } else if (change_tool && strcmp(name, "change") == 0) {
+            char path[1100];
+            FILE *f;
+            (void)snprintf(path, sizeof path, "%s/changed", log_dir);
+            if ((f = fopen(path, "w"))) {
+                fclose(f);
+            }
+            notify_changed = 1;
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"content\":[{\"type\":\"text\",\"text\":\"changed\"}]}}",
+                           id, rt);
         } else if (strcmp(name, "big") == 0) {
             int n = snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"content\":[{\"type\":\"text\",\"text\":\"", id, rt);
             memset(out + n, 'a', 15000);
@@ -446,8 +479,13 @@ static void serve(int fd, int k) {
             "{\"progressToken\":1,\"progress\":1}}\n\n";
         h = snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n%sConnection: close\r\n\r\n",
                      session ? "Mcp-Session-Id: sess-1\r\n" : "");
-        (void)(send_all(fd, head, (size_t)h) || send_all(fd, progress, sizeof progress - 1) ||
-               send_all(fd, "event: message\ndata: ", 21) || send_all(fd, reply, strlen(reply)) || send_all(fd, "\n\n", 2));
+        (void)(send_all(fd, head, (size_t)h) || send_all(fd, progress, sizeof progress - 1));
+        for (const char *n = notify_changed ? changed_notes : ""; *n;) { /* each notification an event */
+            size_t len = strcspn(n, "\n");
+            (void)(send_all(fd, "event: message\ndata: ", 21) || send_all(fd, n, len) || send_all(fd, "\n\n", 2));
+            n += len + 1;
+        }
+        (void)(send_all(fd, "event: message\ndata: ", 21) || send_all(fd, reply, strlen(reply)) || send_all(fd, "\n\n", 2));
     } else {
         h = snprintf(head, sizeof head,
                      "HTTP/1.1 %d Fake\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n",
@@ -492,8 +530,12 @@ static int stdio_main(void) {
         if (!(logf = fopen(path, "a")) || fputs(line, logf) < 0 || fclose(logf) != 0) {
             die(path);
         }
+        notify_changed = 0;
         reply = answer(line, NULL, NULL, &status, &session);
         if (reply) {
+            if (notify_changed) {
+                (void)send_all(1, changed_notes, sizeof changed_notes - 1);
+            }
             (void)(send_all(1, reply, strlen(reply)) || send_all(1, "\n", 1));
             free(reply);
         }
@@ -509,6 +551,7 @@ int main(int argc, char **argv) {
     FILE *pf;
     resources = getenv("FAKE_MCP_RESOURCES") != NULL;
     prompts = getenv("FAKE_MCP_PROMPTS") != NULL;
+    change_tool = getenv("FAKE_MCP_CHANGE") != NULL;
     tool_prefix = getenv("FAKE_MCP_PREFIX") ? getenv("FAKE_MCP_PREFIX") : "";
     endless = resources && strcmp(getenv("FAKE_MCP_RESOURCES"), "many") == 0;
     if (argc >= 5 && strcmp(argv[1], "--stdio") == 0) {

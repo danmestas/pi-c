@@ -47,6 +47,12 @@ const char *pic_mcp_instructions(const pic_mcp_conn *c);
 /* The server's capabilities object as server/discover or initialize gave it, or NULL when this
  * connection did not ask (a cached revision: open with T->era NULL to ask). */
 const char *pic_mcp_capabilities(const pic_mcp_conn *c);
+/* The list_changed notifications the server sent on this connection since the last call, as
+ * bits, and forgets them. */
+#define PIC_MCP_TOOLS_CHANGED 1
+#define PIC_MCP_PROMPTS_CHANGED 2
+#define PIC_MCP_RESOURCES_CHANGED 4
+int pic_mcp_changed(pic_mcp_conn *c);
 /* Ends the connection: a 2025 session is ended with DELETE (best effort), a stdio server is
  * stopped. NULL is ignored. */
 void pic_mcp_close(pic_mcp_conn *c);

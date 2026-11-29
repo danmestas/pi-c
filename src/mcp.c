@@ -1819,6 +1819,24 @@ static void mcp_kept_stop(void) {
     }
 }
 
+/* What the list_changed notifications C brought (CHANGED, PIC_MCP_*_CHANGED) say of R, listed
+ * again on C and recorded in its row: the tools and the prompts, and resources now offered. The
+ * registry keeps what it has; the next request takes the new lists. */
+static void mcp_row_relist(const mcp_row *r, pic_mcp_conn *c, int changed) {
+    char err[PIC_ERR_CAP], *tools = NULL, *prompts = NULL;
+    if (changed & PIC_MCP_TOOLS_CHANGED) {
+        tools = pic_mcp_list_tools(c, err, sizeof err);
+    }
+    if (changed & PIC_MCP_PROMPTS_CHANGED) {
+        prompts = pic_mcp_list_prompts(c, err, sizeof err);
+    }
+    mcp_row_note(r, pic_mcp_era(c), tools ? tools : r->tools ? r->tools : "[]",
+                 r->resources || (changed & PIC_MCP_RESOURCES_CHANGED), r->instructions, prompts ? prompts : r->prompts,
+                 NULL);
+    free(tools);
+    free(prompts);
+}
+
 /* Asks R METHOD with PARAMS (NAME: what it is about, for Mcp-Name): the result (malloc'd), or
  * NULL with err (secrets scrubbed) and *WHY: -1 its target could not be made (nothing was sent),
  * 0 R could not be reached (nothing ran there), 1 it answered with an error, 2 it did not answer
@@ -1878,6 +1896,12 @@ static char *mcp_row_ask(const mcp_row *r, const char *workspace, const char *me
             mcp_live_free(l);
         }
         return NULL;
+    }
+    {
+        int changed = pic_mcp_changed(c);
+        if (changed) {
+            mcp_row_relist(r, c, changed);
+        }
     }
     if (!k) {
         pic_mcp_close(c);

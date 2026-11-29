@@ -43,6 +43,7 @@ struct pic_mcp_conn {
     char *instructions;
     char *capabilities; /* the server's, when this connection asked for them; NULL otherwise */
     long long next_id;
+    int changed; /* PIC_MCP_*_CHANGED: the list_changed notifications seen */
 };
 
 /* One exchange's outcome: the status (200 for a pipe), the response to our id when one came, and
@@ -106,7 +107,18 @@ static char *mw_answer_to(sqlite3 *db, const char *json, long long id) {
 
 /* ---- streamable HTTP ------------------------------------------------------------------------ */
 
+/* Notes a list_changed notification in JSON, a message that is not the answer. */
+static void mw_note(pic_mcp_conn *c, const char *json) {
+    long long bit = mw_int(c->db,
+                           "SELECT CASE json_extract(?1, '$.method') WHEN 'notifications/tools/list_changed' THEN 1"
+                           " WHEN 'notifications/prompts/list_changed' THEN 2 WHEN 'notifications/resources/list_changed'"
+                           " THEN 4 ELSE 0 END WHERE json_valid(?1) AND json_type(?1, '$.id') IS NULL",
+                           json, 0);
+    c->changed |= (int)bit;
+}
+
 typedef struct {
+    pic_mcp_conn *c;
     mcp_reply *rep;
     sqlite3 *db;
     long long id;
@@ -121,6 +133,7 @@ static int mw_http_event(void *ctx, const char *event, const char *data, size_t 
     if (!h->rep->msg && (h->rep->msg = mw_answer_to(h->db, data, h->id))) {
         return 1; /* the answer is in: stop reading */
     }
+    mw_note(h->c, data);
     return 0;
 }
 
@@ -219,6 +232,7 @@ static int mw_http_exchange(pic_mcp_conn *c, const char *method, const char *nam
         h[nh++] = t->headers[i];
     }
     memset(&ctx, 0, sizeof ctx);
+    ctx.c = c;
     ctx.rep = rep;
     ctx.db = c->db;
     ctx.id = id;
@@ -269,6 +283,7 @@ static int mw_pipe_exchange(pic_mcp_conn *c, const char *body, long long id, int
             free(line);
             return 0;
         }
+        mw_note(c, line);
         /* a request of the server's own: ping is answered, anything else is not supported */
         rid = mw_text(c->db,
                      "SELECT json_extract(?1, '$.id') WHERE json_valid(?1) AND json_type(?1, '$.method') = 'text'"
@@ -640,6 +655,12 @@ char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap) {
 
 char *pic_mcp_list_prompts(pic_mcp_conn *c, char *err, size_t errcap) {
     return mw_list(c, "prompts/list", "prompts", "json_type(value, '$.name') = 'text'", err, errcap);
+}
+
+int pic_mcp_changed(pic_mcp_conn *c) {
+    int bits = c->changed;
+    c->changed = 0;
+    return bits;
 }
 
 const char *pic_mcp_era(const pic_mcp_conn *c) { return c->era; }
