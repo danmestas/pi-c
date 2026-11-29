@@ -171,35 +171,72 @@ printf 'PASS: quitting during a stuck request cancels it and exits\n'
 # fsync): the terminal waits a short bounded time, leaves, and the request
 # finishes its cancel on its own; the journal is whole afterwards (#14).
 if [ "$FAULTS" = yes ]; then
-    mkdir "$T/logq" "$T/wsq"
-    "$SERVER" "$T/portq" "$T/logq" 60 "hang:$S/text.sse:200" &
-    qpid=$!
-    i=0
-    while [ ! -s "$T/portq" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server q"; sleep 0.05; done
-    printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
-        "$(cat "$T/portq")" > "$T/modelsq.json"
-    t0=$(date +%s)
-    PIC_MODELS_FILE="$T/modelsq.json" PIC_RUN_AT="before-cancel:sleep 8" "$DRIVE" "$T/quitslow.tx" 80 24 "$PIC" --tui-mode regular \
-        --db "$T/jq" --workspace "$T/wsq" --model fake/m <<'EOF2' || fail "quit slow: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/quitslow.tx" | grep -v '^\s*$' | tail -8)"
+    mkdir "$T/wsq"
+    now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
+    # quit_slow NAME SECONDS: quit under a request that takes SECONDS to let go; the milliseconds it took
+    quit_slow() {
+        qn=$1
+        QLOG="$T/logq-$qn"
+        export QLOG
+        mkdir "$QLOG"
+        "$SERVER" "$T/portq-$qn" "$QLOG" 60 "hang:$S/text.sse:200" &
+        qpid=$!
+        i=0
+        while [ ! -s "$T/portq-$qn" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server q"; sleep 0.05; done
+        printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
+            "$(cat "$T/portq-$qn")" > "$T/modelsq-$qn.json"
+        t0=$(now_ms)
+        PIC_MODELS_FILE="$T/modelsq-$qn.json" PIC_RUN_AT="before-cancel:sleep $2" "$DRIVE" "$T/$qn.tx" 80 24 "$PIC" --tui-mode regular \
+            --db "$T/j$qn" --workspace "$T/wsq" --model fake/m <<'EOF2' || fail "$qn: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$qn.tx" | grep -v '^\s*$' | tail -8)"
 expect pic fake/m
 send stuck\r
 expect Working
-waitfile $T/logq/1.req
+waitfile $QLOG/1.req
 send \x03
 wait 100
 send \x03
 expect pic: conversation
 EOF2
-    took=$(($(date +%s) - t0))
-    [ "$took" -lt 6 ] || fail "quit slow: leaving took ${took}s with the request still finishing"
+        took=$(($(now_ms) - t0))
+        kill "$qpid" 2> /dev/null || :
+    }
+    PIC_TEST_QUIT_GRACE_MS=60000 quit_slow quitslow 15
+    [ "$took" -lt 11000 ] || fail "quit slow: leaving took ${took} ms with the request still finishing (it needs 15 s)"
     i=0
-    until "$PIC" --db "$T/jq" --workspace "$T/wsq" log 2> /dev/null | grep -q '(request cancelled)'; do
+    until "$PIC" --db "$T/jquitslow" --workspace "$T/wsq" log 2> /dev/null | grep -q '(request cancelled)'; do
         i=$((i + 1))
-        [ "$i" -lt 400 ] || fail "quit slow: the request never finished its cancel"
+        [ "$i" -lt 600 ] || fail "quit slow: the request never finished its cancel"
         sleep 0.1
     done
-    "$PIC" --db "$T/jq" --workspace "$T/wsq" check > /dev/null || fail "quit slow: integrity"
-    kill "$qpid" 2> /dev/null || :
+    "$PIC" --db "$T/jquitslow" --workspace "$T/wsq" check > /dev/null || fail "quit slow: integrity"
+    # With a SessionEnd hook, leaving is no slower: the hook runs detached once the request lets go.
+    hh="$T/homeh"
+    mkdir -p "$hh/.pic"
+    cat > "$hh/hook.sh" <<'SH'
+in=$(cat)
+printf '%s %s\n' "$1" "$(printf '%s' "$in" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')" >> "$(dirname "$0")/hooks.log"
+SH
+    printf '{"hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": "sh %s/hook.sh SessionEnd"}]}]}}\n' "$hh" > "$hh/.pic/hooks.json"
+    home0=$HOME
+    HOME=$hh
+    PIC_TEST_QUIT_GRACE_MS=60000 quit_slow quithook 15
+    HOME=$home0
+    [ "$took" -lt 11000 ] || fail "quit hook: leaving took ${took} ms with a SessionEnd hook and the request still finishing"
+    i=0
+    until grep -q '^SessionEnd prompt_input_exit' "$hh/hooks.log" 2> /dev/null; do
+        i=$((i + 1))
+        [ "$i" -lt 600 ] || fail "quit hook: no SessionEnd after the request finished: $(cat "$hh/hooks.log" 2> /dev/null)"
+        sleep 0.1
+    done
+    # A request that does not let go on SIGINT is stopped by a detached watcher, not left holding the conversation.
+    PIC_TEST_QUIT_GRACE_MS=1000 quit_slow quitign 20
+    i=0
+    while pgrep -f -- "--db $T/jquitign " > /dev/null 2>&1; do
+        i=$((i + 1))
+        [ "$i" -lt 80 ] || fail "quit ignore: the request that ignored SIGINT was still running 8 s after quit"
+        sleep 0.1
+    done
+    "$PIC" --db "$T/jquitign" --workspace "$T/wsq" check > /dev/null || fail "quit ignore: integrity"
     printf 'PASS: quitting leaves a slow-to-cancel request to finish on its own; the journal is whole\n'
 fi
 

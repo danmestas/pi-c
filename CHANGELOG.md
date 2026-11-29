@@ -3,10 +3,13 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-29
+
+- Quitting the terminal while a request is stopping no longer waits for a slow disk: pic leaves after a couple of seconds and the request finishes recording its cancel on its own. A SessionEnd hook then runs once it has, and a request that will not stop is ended after 10 and 20 seconds.
+- A terminal sitting idle on a conversation now counts as open there: a message sent with wake off says "open in a terminal", and the marker goes when the terminal exits or crashes; a message that wakes the conversation is drawn in that terminal.
+
 ## 2026-11-28
 
-- A terminal sitting idle on a conversation now counts as open there: a message sent with wake off says "open in a terminal", and the marker goes when the terminal exits or crashes; a message that wakes the conversation is drawn in that terminal.
-- Quitting the terminal while a request is stopping no longer waits for a slow disk: pic leaves after a couple of seconds and the request finishes recording its cancel on its own.
 - A fork with no prompt of its own is titled by the first prompt along the conversations it was forked from (the earliest that has one), instead of showing as Untitled; a fork of a fork takes the original's first prompt, not the middle fork's.
 - `pic remote` lists your skills and prompt templates to a paired phone, for its `/` menu. That list, and `get_commands` in `pic --mode rpc`, now leaves out control characters and cuts a name, description or hint at 200 bytes, so a project's file cannot flood or garble the screen.
 - A forked conversation now shows what it shares with the one it came from on a paired phone and in `pic attach`, instead of opening empty, and a prompt to it from the phone runs on that conversation's model (until the fork has a request of its own, the one the original last used). `pic fork` while a request runs starts from before that request, as the phone's fork does.

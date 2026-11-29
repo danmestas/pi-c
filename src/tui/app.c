@@ -489,6 +489,47 @@ static void on_winch(int sig) {
  * PIC_HOOK_OWNER, made ready at start so stop_check runs it with
  * no allocation. */
 static pic_host_exec stop_exec;
+/* The same for a quit that leaves its request running: `pic hooks end prompt_input_exit`. */
+static pic_host_exec quit_exec;
+
+/* A detached watcher for a request the terminal left running on quit: it gets SIGTERM after GRACE and
+ * SIGKILL after twice that if it has not let go, so a request that ignores SIGINT cannot hold the
+ * conversation for good. It outlives the terminal and needs no tty. Only async-signal-safe calls
+ * after the fork. */
+static void quit_reaper(pid_t pid, long grace_ms) {
+    pid_t w;
+    sigset_t all, saved;
+    sigfillset(&all);
+    (void)sigprocmask(SIG_BLOCK, &all, &saved);
+    w = fork();
+    if (w != 0) {
+        (void)sigprocmask(SIG_SETMASK, &saved, NULL);
+        return;
+    }
+    {
+        sigset_t none;
+        int null = open("/dev/null", O_RDWR);
+        (void)signal(SIGHUP, SIG_IGN);
+        (void)setsid();
+        sigemptyset(&none);
+        (void)sigprocmask(SIG_SETMASK, &none, NULL);
+        if (null >= 0) {
+            (void)dup2(null, STDIN_FILENO);
+            (void)dup2(null, STDOUT_FILENO);
+            (void)dup2(null, STDERR_FILENO);
+        }
+        for (long ms = 0; ms < 2 * grace_ms + 1000 && kill(pid, 0) == 0; ms += 50) {
+            struct timespec pause = {0, 50000000};
+            (void)nanosleep(&pause, NULL);
+            if (ms == grace_ms) {
+                (void)kill(pid, SIGTERM);
+            } else if (ms >= 2 * grace_ms) {
+                (void)kill(pid, SIGKILL);
+            }
+        }
+        _exit(0);
+    }
+}
 
 /* Crashed: the terminal is put back, and a running request is cancelled
  * (pic finishes the cancel on its own; it ignores a reader that went away).
@@ -12798,6 +12839,7 @@ static void up_exec(const app *a) {
 int pic_tui_main(const pic_tui_options *o) {
     app a;
     int rc = 0;
+    pid_t left_pid = 0; /* the request quit left running */
     memset(&a, 0, sizeof a);
     a.o = o;
     if (o->permission_mode) {
@@ -12813,6 +12855,8 @@ int pic_tui_main(const pic_tui_options *o) {
             char owner[96];
             (void)snprintf(owner, sizeof owner, "PIC_HOOK_OWNER=%s", hook_owner);
             (void)pic_host_exec_prepare(&stop_exec, argv, owner);
+            argv[7] = "prompt_input_exit";
+            (void)pic_host_exec_prepare(&quit_exec, argv, owner);
         }
     }
     a.run.out = a.run.err = -1;
@@ -13145,6 +13189,7 @@ int pic_tui_main(const pic_tui_options *o) {
     if (a.working && a.run.pid > 0) { /* quitting mid-reply: tell it to stop, wait a moment, then leave it to finish */
         long t0 = now_ms();
         int status = 0, ended = 0;
+        long grace = STOP_GRACE_MS;
         (void)kill(a.run.pid, SIGINT);
         while (!(ended = waitpid(a.run.pid, &status, WNOHANG) == a.run.pid) && now_ms() - t0 < QUIT_WAIT_MS) {
             struct pollfd p[2] = {{a.run.out, POLLIN, 0}, {a.run.err, POLLIN, 0}};
@@ -13155,6 +13200,14 @@ int pic_tui_main(const pic_tui_options *o) {
          * a long time to sync it) and ignores a reader that went away; the next open recovers if it dies. */
         if (ended) {
             run_ended(&a.run, status);
+        } else {
+            left_pid = a.run.pid;
+#ifdef PIC_FAULTS
+            if (getenv("PIC_TEST_QUIT_GRACE_MS")) {
+                grace = atol(getenv("PIC_TEST_QUIT_GRACE_MS"));
+            }
+#endif
+            quit_reaper(left_pid, grace);
         }
         child_pid = 0;
         free(a.run.outbuf.buf);
@@ -13195,7 +13248,10 @@ int pic_tui_main(const pic_tui_options *o) {
         free(a.keychk.outbuf.buf);
         free(a.keychk.errbuf.buf);
     }
-    if (a.r) {
+    if (a.r && left_pid > 0 && quit_exec.envp) { /* the request still holds the conversation: end it once that lets go */
+        tui_term_restore();
+        pic_host_exec_start(&quit_exec, left_pid);
+    } else if (a.r) {
         hook_end(&a, "prompt_input_exit");
     }
     (void)tui_render_finish(a.r);
