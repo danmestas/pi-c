@@ -5246,9 +5246,17 @@ int main(int argc, char **argv) {
         }
         return prc;
     }
-    if (i < argc && strcmp(argv[i], "usage") == 0 && argc - i >= 3 && argc - i <= 4 && strcmp(argv[i + 1], "--lapse") == 0 &&
-        strcmp(argv[i + 2], "--all") == 0 && (argc - i == 3 || strcmp(argv[i + 3], "--json") == 0)) {
-        return usage_lapse_all(argc - i == 4);
+    if (i < argc && strcmp(argv[i], "usage") == 0) { /* usage --lapse --all [--json], the flags in any order */
+        int has_lapse = 0, has_all = 0, has_json = 0, other = 0;
+        for (int a = i + 1; a < argc; a++) {
+            has_lapse |= strcmp(argv[a], "--lapse") == 0;
+            has_all |= strcmp(argv[a], "--all") == 0;
+            has_json |= strcmp(argv[a], "--json") == 0;
+            other |= strcmp(argv[a], "--lapse") != 0 && strcmp(argv[a], "--all") != 0 && strcmp(argv[a], "--json") != 0;
+        }
+        if (has_lapse && has_all && !other) {
+            return usage_lapse_all(has_json);
+        }
     }
     pic_proc_sink_set(&pic_procs_sink);
     pic_procs_init(!json_events);

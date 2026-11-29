@@ -231,6 +231,7 @@ case $all in
 '{"compacted":10,"heldOut":10,"small":2,"modes":[{"mode":"trim","compacted":10,"heldOut":10,'*'"saved":10.0000,'*'"workspaces":2,"skipped":2}') ;;
 *) fail "usage --lapse --all --json: $all" ;;
 esac
+[ "$("$PIC" usage --json --all --lapse)" = "$all" ] || fail "usage --json --all --lapse: flags in another order"
 "$PIC" usage --lapse --all | grep -q '^saved: \$10.00 over 10 compactions' || fail "usage --lapse --all: $("$PIC" usage --lapse --all)"
 "$PIC" usage --lapse --all | grep -q '^2 workspaces pooled, 2 skipped' || fail "usage --lapse --all: no skipped count"
 export HOME=$home1
