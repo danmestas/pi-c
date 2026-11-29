@@ -27,3 +27,9 @@ redirect the page. The child is given 30 seconds (`run_piped` in `src/tui/app.c`
 that); the overlay's notice says it is sharing. `pic_share_url_ok` is the one check for an address
 and for the viewer link: https://, or http:// to 127.0.0.1, localhost or [::1], printable ASCII
 only. `artifactsUrl` falls back to `HTML_PUBLISHER_URL`.
+
+`--yes --to URL` is the one way past the yes, and it sends the stored publisher token to any
+https:// address it names. A model's `bash` call could run it, as it could run `curl` with the same
+token: the permission mode, not `pic share`, is what stands between a model and that call. The
+token is one the user stored for this publisher; a user who lets a model run commands unasked
+should keep it out of the store and use `HTML_PUBLISHER_TOKEN` only when sharing.
