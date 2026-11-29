@@ -346,6 +346,9 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic usage --by-tool [--json]`: per tool, its calls, its failures, and the requests that called it with their
   tokens and cost.
 - `pic usage --lapse [--json]`: what lapse compaction saved, compacted lapses against held-out ones.
+- `pic usage --lapse --all [--json]`: the same pooled over every workspace in `~/.pic/pic.sqlite`, with no
+  `--db`. A workspace whose journal is missing, locked or not a pic journal is skipped and counted
+  (`workspaces` and `skipped` with `--json`), never an error.
 - `pic usage --by-wake [--json]`: per loop, its runs, the requests they made, and their tokens and cost.
 - `pic prune [--dry-run]`: drop the bytes of images no request sends any more (compacted away) or
   older than `imageRetentionDays` (default 30, 0 never), and the saved file contents (for

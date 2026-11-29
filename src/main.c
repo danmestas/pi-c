@@ -4807,6 +4807,41 @@ static void main_test_tool_register(void) {
 }
 #endif
 
+/* pic usage --lapse --all [--json]: the lapse savings pooled over every journal pic.sqlite lists. A workspace
+ * whose journal is gone, locked or not a pic journal is counted as skipped, never an error. */
+static int usage_lapse_all(int json) {
+    char err[256] = "";
+    sqlite3 *u = pic_userdb(err, sizeof err), **dbs = NULL;
+    sqlite3_stmt *q = NULL;
+    size_t n = 0;
+    int skipped = 0, rc;
+    if (!u || sqlite3_prepare_v2(u, "SELECT journal FROM picu_workspace ORDER BY last_used_ms DESC", -1, &q, NULL) != SQLITE_OK) {
+        fprintf(stderr, "pic: %s\n", u ? sqlite3_errmsg(u) : err);
+        return 1;
+    }
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *path = (const char *)sqlite3_column_text(q, 0);
+        sqlite3 *db = NULL, **grown;
+        if (!path || access(path, R_OK) != 0 ||
+            sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, pic_platform_get()->vfs) != SQLITE_OK ||
+            !(grown = realloc(dbs, (n + 1) * sizeof *dbs))) {
+            sqlite3_close(db);
+            skipped++;
+            continue;
+        }
+        sqlite3_busy_timeout(db, 1000);
+        dbs = grown;
+        dbs[n++] = db;
+    }
+    sqlite3_finalize(q);
+    rc = pic_lapse_report_dbs(dbs, n, skipped, json, stdout);
+    for (size_t k = 0; k < n; k++) {
+        sqlite3_close(dbs[k]);
+    }
+    free(dbs);
+    return rc == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX], claude_cwd[PATH_MAX];
@@ -5210,6 +5245,10 @@ int main(int argc, char **argv) {
             pic_close(&w);
         }
         return prc;
+    }
+    if (i < argc && strcmp(argv[i], "usage") == 0 && argc - i >= 3 && argc - i <= 4 && strcmp(argv[i + 1], "--lapse") == 0 &&
+        strcmp(argv[i + 2], "--all") == 0 && (argc - i == 3 || strcmp(argv[i + 3], "--json") == 0)) {
+        return usage_lapse_all(argc - i == 4);
     }
     pic_proc_sink_set(&pic_procs_sink);
     pic_procs_init(!json_events);

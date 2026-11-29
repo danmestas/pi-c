@@ -191,6 +191,51 @@ pic usage --lapse --json | grep -q '"compacted":6,"heldOut":5,"small":1,"modes":
     fail "usage --lapse with old rows: $(pic usage --lapse --json)"
 printf 'PASS: pic usage --lapse compares the cost from each cold cache to the next, compacted against held out\n'
 
+# usage --lapse --all pools every registered workspace's journal (no --db): two workspaces each
+# with the report fixture's ten cold caches give twenty; one whose journal is gone and one whose
+# journal is not a database are skipped and counted, not an error.
+home1=$HOME
+export HOME="$T/home-all" # its own list of workspaces
+mkdir "$HOME"
+wspic() { w=$1; shift; "$PIC" --workspace "$w" "$@"; }
+lapse_fixture() { # WORKSPACE: five compacted lapses whose windows cost 1, five held out costing 2, one small
+    w=$1
+    mkdir -p "$w"
+    wspic "$w" submit r1 one > /dev/null
+    wspic "$w" --lapse off run --script "$T/done.txt" 2>> "$T/stderr" || fail "all: run: $(tail -2 "$T/stderr")"
+    sid=$(wspic "$w" sessions | awk '{print $1}')
+    k=1
+    while [ "$k" -lt 12 ]; do
+        wspic "$w" submit "r$((k + 1))" "go on" --session "$sid" > /dev/null
+        wspic "$w" --lapse off run --script "$T/done.txt" 2>> "$T/stderr" || fail "all: run: $(tail -2 "$T/stderr")"
+        k=$((k + 1))
+    done
+    sqlite3 "$w/.pic/journal.sqlite" "UPDATE pic_generation SET usage = json_set(coalesce(usage, '{}'), '\$.pic_cost.total',
+      CASE WHEN submission_id <= 5 THEN 1 WHEN submission_id <= 10 THEN 2 ELSE 7 END) WHERE state = 'done';
+      INSERT INTO pic_hook_run(event, session_id, submission_id, ref, command, duration_ms, state, reason, context, created_ms)
+      SELECT 'PreRequest', u.session_id, u.id, (SELECT min(turn) FROM pic_generation WHERE submission_id = u.id), 'pic:compact', 0, 'done', 'lapse',
+      json_object('arm', CASE WHEN u.id <= 5 THEN 'compact' WHEN u.id <= 10 THEN 'holdout' ELSE 'small' END, 'mode', 'trim'), 0
+      FROM pic_submission u WHERE u.id <= 11"
+}
+lapse_fixture "$T/wa"
+lapse_fixture "$T/wb"
+for gone in wc wd; do
+    mkdir "$T/$gone"
+    wspic "$T/$gone" submit g1 hello > /dev/null
+done
+rm -f "$T/wc/.pic/journal.sqlite" "$T/wc/.pic/journal.sqlite-wal" "$T/wc/.pic/journal.sqlite-shm"
+rm -f "$T/wd/.pic/journal.sqlite-wal" "$T/wd/.pic/journal.sqlite-shm"
+printf 'this is not a database\n' > "$T/wd/.pic/journal.sqlite"
+all=$(cd "$T" && "$PIC" usage --lapse --all --json) || fail "usage --lapse --all"
+case $all in
+'{"compacted":10,"heldOut":10,"small":2,"modes":[{"mode":"trim","compacted":10,"heldOut":10,'*'"saved":10.0000,'*'"workspaces":2,"skipped":2}') ;;
+*) fail "usage --lapse --all --json: $all" ;;
+esac
+"$PIC" usage --lapse --all | grep -q '^saved: \$10.00 over 10 compactions' || fail "usage --lapse --all: $("$PIC" usage --lapse --all)"
+"$PIC" usage --lapse --all | grep -q '^2 workspaces pooled, 2 skipped' || fail "usage --lapse --all: no skipped count"
+export HOME=$home1
+printf 'PASS: pic usage --lapse --all pools every registered workspace and skips the ones it cannot read\n'
+
 if [ "$FAULTS" = yes ]; then
     DB="$T/lapse-crash.sqlite"
     pic submit c0 "$(big A)" > /dev/null
