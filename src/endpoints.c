@@ -73,6 +73,9 @@ int pic_endpoint_url_check(const char *url, char *out, size_t cap, char *err, si
     if (end > url + n) {
         end = url + n;
     }
+    if (end < host) { /* "https://" with its slashes trimmed: no host, not a negative length */
+        end = host;
+    }
     if (memchr(host, '@', (size_t)(end - host))) {
         (void)snprintf(err, errcap, "the URL names a user: give the key with --key instead");
         return -1;

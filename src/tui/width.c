@@ -102,6 +102,81 @@ int tui_cp_width(uint32_t cp)
     return 1;
 }
 
+
+/* ---- grapheme clusters (mode 2027) ------------------------------------------------------------
+ * When the terminal clusters (it reported DECRQM 2027 and pic set it), a ZWJ sequence, an emoji with
+ * a skin tone or VS16, a keycap and a flag are one two-column cell, and a combining mark joins the
+ * character before it. Off, every code point is measured alone, as terminals that do not cluster do. */
+static int clusters_on;
+
+void tui_width_clusters(int on)
+{
+    clusters_on = on != 0;
+}
+
+int tui_width_clusters_on(void)
+{
+    return clusters_on;
+}
+
+static int is_pict(uint32_t cp)
+{
+    return (cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x2190 && cp <= 0x2BFF) || cp == 0xA9 || cp == 0xAE ||
+           cp == 0x203C || cp == 0x2049 || cp == 0x2122 || cp == 0x2139 || cp == 0x3030 || cp == 0x303D ||
+           cp == 0x3297 || cp == 0x3299;
+}
+
+/* Marks that stay in the cluster of the character before them: combining marks, variation selectors,
+ * the combining keycap, skin tones, emoji tags. */
+static int is_extend(uint32_t cp)
+{
+    return (cp >= 0x300 && cp <= 0x36F) || (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+           (cp >= 0x20D0 && cp <= 0x20FF) || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xFE20 && cp <= 0xFE2F) ||
+           (cp >= 0x1F3FB && cp <= 0x1F3FF) || (cp >= 0xE0020 && cp <= 0xE007F) || (cp >= 0xE0100 && cp <= 0xE01EF);
+}
+
+size_t tui_cluster_at(const char *s, size_t len, int *cols)
+{
+    uint32_t c0, c, last;
+    size_t n = tui_utf8_decode(s, len, &c0), used = n;
+    int w = tui_cp_width(c0), emoji = 0, pictbase = 0, ri = c0 >= 0x1F1E6 && c0 <= 0x1F1FF;
+    if (!clusters_on || n >= len || (unsigned char)s[n] < 0xCC || c0 < 0x20) {
+        *cols = w;
+        return n;
+    }
+    last = c0;
+    pictbase = w == 2 || is_pict(c0);
+    while (used < len) {
+        size_t m = tui_utf8_decode(s + used, len - used, &c);
+        if (c == 0x200D) { /* ZWJ: joins the next pictograph to this one */
+            uint32_t nx;
+            size_t k;
+            if (!is_pict(last) || used + m >= len)
+                break;
+            k = tui_utf8_decode(s + used + m, len - used - m, &nx);
+            if (!is_pict(nx))
+                break;
+            used += m + k;
+            last = nx;
+            emoji = 1;
+        } else if (is_extend(c) || c == 0x20E3) {
+            /* Only an emoji base widens: a letter keeps its width under VS16 or a skin tone. */
+            if (c == 0x20E3 || c == 0xFE0F)
+                emoji |= pictbase || (c0 >= '0' && c0 <= '9') || c0 == '#' || c0 == '*';
+            else if (c >= 0x1F3FB && c <= 0x1F3FF)
+                emoji |= pictbase;
+            used += m;
+        } else if (ri && c >= 0x1F1E6 && c <= 0x1F1FF && used == n) { /* a flag: two regional indicators */
+            used += m;
+            emoji = 1;
+        } else {
+            break;
+        }
+    }
+    *cols = emoji ? 2 : w;
+    return used;
+}
+
 /* Bytes of the escape sequence at s[0] == ESC. CSI ends at a final byte
  * 0x40..0x7E, OSC at BEL or ESC \; any other ESC x is two bytes. A
  * truncated sequence takes the rest of the text. */
@@ -138,9 +213,9 @@ size_t tui_width(const char *s, size_t len)
         } else if (s[i] == '\t') {
             w += 4, i++;
         } else {
-            uint32_t cp;
-            i += tui_utf8_decode(s + i, len - i, &cp);
-            w += (size_t)tui_cp_width(cp);
+            int cw;
+            i += tui_cluster_at(s + i, len - i, &cw);
+            w += (size_t)cw;
         }
     }
     return w;
@@ -158,9 +233,9 @@ size_t tui_fit(const char *s, size_t len, size_t cols)
         } else if (s[i] == '\t') {
             n = 1, cw = 4;
         } else {
-            uint32_t cp;
-            n = tui_utf8_decode(s + i, len - i, &cp);
-            cw = (size_t)tui_cp_width(cp);
+            int c;
+            n = tui_cluster_at(s + i, len - i, &c);
+            cw = (size_t)c;
         }
         if (w + cw > cols)
             break;
@@ -384,12 +459,14 @@ int tui_wrap(const char *text, size_t len, size_t cols, tui_lines *out)
             i++; /* other C0 controls would corrupt the screen */
         } else {
             uint32_t cp;
+            int cw;
             size_t n = tui_utf8_decode(text + i, len - i, &cp);
             if (cp >= 0x80 && cp <= 0x9F) { /* C1 controls */
                 i += n;
                 continue;
             }
-            rc = add_char(&w, text + i, n, (size_t)tui_cp_width(cp));
+            n = tui_cluster_at(text + i, len - i, &cw);
+            rc = add_char(&w, text + i, n, (size_t)cw);
             i += n;
         }
     }

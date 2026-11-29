@@ -88,6 +88,8 @@ const char *pic_lapse_mode(void);
  * its session, each mode's compacted against its held out, with a 95%
  * interval. */
 int pic_lapse_report(sqlite3 *db, int json, FILE *out);
+/* The same pooled over the journals DBS (SKIPPED: ones the caller could not open): 0, or -1. */
+int pic_lapse_report_dbs(sqlite3 *const *dbs, size_t n, int skipped, int json, FILE *out);
 
 /* A branch summary (Pi's branch-summarization.ts), made when /tree leaves
  * the conversation ending at FROM for entry TARGET: the entries on FROM's

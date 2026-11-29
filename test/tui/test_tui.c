@@ -1367,6 +1367,9 @@ static void test_keys2(void)
         {"\x1b[3;3~", TUI_KEY_DELETE_WORD_FWD, "alt+delete"},
         {"\x1f", TUI_KEY_UNDO, "ctrl+- (0x1f)"},
         {"\x1b[45;5u", TUI_KEY_UNDO, "ctrl+- (kitty)"},
+        {"\x1b[45;6u", TUI_KEY_UNDO, "ctrl+_ (kitty, shift+ctrl+-)"},
+        {"\x1b[95;5u", TUI_KEY_UNDO, "ctrl+_ (kitty, by character)"},
+        {"\x1b[47;5u", TUI_KEY_UNDO, "ctrl+/ (kitty)"},
         {"\x1d", TUI_KEY_JUMP, "ctrl+]"},
         {"\x1b\x1d", TUI_KEY_JUMP_BACK, "ctrl+alt+]"},
         {"\x07", TUI_KEY_CTRL_G, "ctrl+g"},
@@ -5015,6 +5018,109 @@ static void test_suggest(void)
     pass("model picker suggestions: current, default, recent, the newest of each family, flagships only from OpenRouter");
 }
 
+
+/* ---- grapheme clusters (mode 2027) and kitty keys ----------------------- */
+
+#define THUMB "\xF0\x9F\x91\x8D"          /* U+1F44D */
+#define TONE "\xF0\x9F\x8F\xBD"           /* U+1F3FD */
+#define ZWJ "\xE2\x80\x8D"
+#define VS16 "\xEF\xB8\x8F"
+#define FAMILY "\xF0\x9F\x91\xA8" ZWJ "\xF0\x9F\x91\xA9" ZWJ "\xF0\x9F\x91\xA7"
+#define KEYCAP "1" VS16 "\xE2\x83\xA3"
+#define FLAG "\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8"
+#define HEART "\xE2\x9D\xA4" VS16         /* U+2764 U+FE0F: text by default, emoji with VS16 */
+
+static void test_clusters(void)
+{
+    tui_width_clusters(0);
+    check_int("off: skin tone is two cells", (long)tui_width(THUMB TONE, strlen(THUMB TONE)), 4);
+    check_int("off: family is the sum", (long)tui_width(FAMILY, strlen(FAMILY)), 6);
+    tui_width_clusters(1);
+    check_int("on: skin tone is one cell of two", (long)tui_width(THUMB TONE, strlen(THUMB TONE)), 2);
+    check_int("on: ZWJ family is two", (long)tui_width(FAMILY, strlen(FAMILY)), 2);
+    check_int("on: VS16 makes a text symbol wide", (long)tui_width(HEART, strlen(HEART)), 2);
+    check_int("on: a letter keeps one cell under VS16", (long)tui_width("a" VS16, 4), 1);
+    check_int("on: a letter keeps one cell under a skin tone", (long)tui_width("a" TONE, 5), 1);
+    check_int("on: a digit under a skin tone is one cell", (long)tui_width("1" TONE, 5), 1);
+    check_int("on: keycap is two", (long)tui_width(KEYCAP, strlen(KEYCAP)), 2);
+    check_int("on: flag is two", (long)tui_width(FLAG, strlen(FLAG)), 2);
+    check_int("on: combining mark joins its letter", (long)tui_width("e\xCC\x81x", 4), 2);
+    check_int("on: plain text is unchanged", (long)tui_width("abc", 3), 3);
+    check_int("on: ZWJ between letters is not a join", (long)tui_width("a" ZWJ "b", 5), 2);
+    check_int("on: text then emoji", (long)tui_width("a" FAMILY "b", strlen("a" FAMILY "b")), 4);
+    check_int("on: fit never splits a cluster", (long)tui_fit(FAMILY "x", strlen(FAMILY "x"), 1), 0);
+    check_int("on: fit takes whole clusters", (long)tui_fit(FAMILY "x", strlen(FAMILY "x"), 3), (long)strlen(FAMILY "x"));
+    {
+        tui_lines l = {0};
+        const char *src = "ab" FAMILY "cd";
+        check_int("on: wrap ok", tui_wrap(src, strlen(src), 3, &l), 0);
+        check_str("on: wrap second line", l.lines[1], FAMILY "c");
+        tui_lines_clear(&l);
+    }
+    {
+        tui_editor *e = tui_editor_new();
+        type(e, "a" FAMILY "b");
+        press(e, TUI_KEY_LEFT);
+        check_int("editor: left from the end stops before b", (long)tui_editor_cursor(e), (long)strlen("a" FAMILY));
+        press(e, TUI_KEY_LEFT);
+        check_int("editor: left moves over the whole family", (long)tui_editor_cursor(e), 1);
+        press(e, TUI_KEY_RIGHT);
+        check_int("editor: right moves over the whole family", (long)tui_editor_cursor(e), (long)strlen("a" FAMILY));
+        press(e, TUI_KEY_BACKSPACE);
+        text_is("editor: backspace deletes the whole family", e, "ab");
+        tui_editor_free(e);
+    }
+    tui_width_clusters(0);
+    pass("clusters: ZWJ, skin tone, VS16, keycap and flag are one cell; the editor moves by cluster; off measures code points");
+}
+
+static void test_search_clusters(void)
+{
+    const char *l[] = {"x " FAMILY " y", "a" FLAG "b"};
+    tui_width_clusters(1);
+    find_is("search: a ZWJ family matches whole", l, 2, FAMILY, "0:2-4");
+    find_is("search: a flag matches whole", l, 2, FLAG, "1:1-3");
+    tui_width_clusters(0);
+    pass("search: a cluster is indexed whole");
+}
+
+static void test_kitty(void)
+{
+    DECODE("kitty escape", "\x1b[27u", "ESC");
+    DECODE("kitty ctrl+c", "\x1b[99;5u", "CTRL_C");
+    DECODE("kitty ctrl+d", "\x1b[100;5u", "CTRL_D");
+    DECODE("kitty ctrl+o", "\x1b[111;5u", "CTRL_O");
+    DECODE("kitty ctrl+a is home", "\x1b[97;5u", "HOME");
+    DECODE("kitty ctrl+w", "\x1b[119;5u", "DELETE_WORD");
+    DECODE("kitty ctrl+caps lock", "\x1b[99;69u", "CTRL_C");
+    DECODE("kitty alt+b", "\x1b[98;3u", "WORD_LEFT");
+    DECODE("kitty alt+f", "\x1b[102;3u", "WORD_RIGHT");
+    DECODE("kitty alt+d", "\x1b[100;3u", "DELETE_WORD_FWD");
+    DECODE("kitty alt+backspace", "\x1b[127;3u", "DELETE_WORD");
+    DECODE("kitty alt+enter", "\x1b[13;3u", "ALT_ENTER");
+    DECODE("kitty shift+tab", "\x1b[9;2u", "BACKTAB");
+    DECODE("kitty tab", "\x1b[9u", "TAB");
+    DECODE("kitty backspace", "\x1b[127u", "BACKSPACE");
+    DECODE("kitty ctrl+] stays a jump", "\x1b[93;5u", "JUMP");
+    {
+        tui_keys *k = tui_keys_new();
+        const tui_term_replies *r = tui_keys_replies(k);
+        check_int("no kitty answer yet", r->kitty, -1);
+        check_int("no cluster answer yet", r->cluster, -1);
+        tui_keys_expect(k, 1);
+        REPLY("kitty flags reply", k, "\x1b[?0u", "");
+        check_int("kitty answered with no flags", r->kitty, 0);
+        REPLY("2027 set", k, "\x1b[?2027;1$y", "");
+        check_int("2027 set is 1", r->cluster, 1);
+        REPLY("2027 reset", k, "\x1b[?2027;2$y", "");
+        check_int("2027 reset is 2", r->cluster, 2);
+        REPLY("2027 unknown", k, "\x1b[?2027;0$y", "");
+        check_int("2027 unknown is 0", r->cluster, 0);
+        tui_keys_free(k);
+    }
+    pass("kitty: Escape, Ctrl and Alt keys sent as CSI u decode as the keys their bytes are; the probe's 2027 and flags replies are read");
+}
+
 int main(void)
 {
     test_width();
@@ -5051,6 +5157,9 @@ int main(void)
     test_keymap();
     test_key_ids();
     test_replies();
+    test_clusters();
+    test_search_clusters();
+    test_kitty();
     test_remote_qr();
     test_panel();
     test_filter_unify();

@@ -8,6 +8,10 @@ In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/
 model (Ctrl+L redraws the screen), Ctrl+P cycles models, Shift+Tab cycles thinking levels, Esc stops
 a reply. `/help` shows a short card of the keys and commands, `/help keys` every key, and `/help TOPIC` a topic of this manual. A long answer such as `/hotkeys` or `/help keys` is shown from its first line in fullscreen.
 
+`/share` builds the whole conversation as one web page, tells you its size and that it goes to
+gist.github.com through the `gh` command as a secret gist, and uploads only after you answer yes.
+It exists only here: `print` and RPC modes never upload a conversation.
+
 When the conversation `pic tui -c` (or `/resume`) continues has a request a crash cut off, it says
 so: Enter finishes it there, Esc drops it (journaled as a cancel; its prompt stays in the context,
 marked as interrupted), and a new message drops it too. A request always finishes with the
@@ -125,6 +129,19 @@ window lost focus, or, in a terminal that never reports focus, after a turn of 1
 Nothing is sent after Esc stops a reply. Ghostty, iTerm2, kitty and WezTerm show the notification;
 foot and VTE terminals get theirs in the form they understand; Terminal.app and others ring the bell
 only. `pic settings notifyWhenDone false` turns it off.
+
+## Emoji and keys in capable terminals
+
+At start pic asks the terminal what it supports and uses what it finds, with nothing to set. When the
+terminal groups characters into clusters (mode 2027: Ghostty, kitty, WezTerm, iTerm2, foot), pic
+measures an emoji with a skin tone, a family or other joined sequence, a flag, a keycap and a symbol
+followed by the emoji selector as one two-column character, as the terminal draws it, so wrapped
+lines and the cursor stay in place, and the arrow keys and Backspace move over the whole cluster.
+Terminals that do not group them keep the older, character by character measure.
+
+When the terminal speaks the kitty keyboard protocol, pic turns on its first level (Escape, Ctrl and
+Alt keys are sent as unambiguous codes), so a lone Esc no longer waits to see whether more bytes
+follow. Both are put back when pic exits.
 
 ## When a newer pic is installed
 

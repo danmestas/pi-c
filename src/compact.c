@@ -1122,12 +1122,11 @@ static int lapse_compare(lapse_cmp *m) {
  * session (or the session's end), so where a window ends does not depend
  * on its arm. Its cost is every done request in it, summaries included. A
  * mode's compacted lapses are compared with its held-out ones. */
-int pic_lapse_report(sqlite3 *db, int json, FILE *out) {
+/* Adds DB's cold caches to M (and its under-the-floor ones to *SMALL). 0, or -1 when DB cannot be read. */
+static int lapse_collect(sqlite3 *db, lapse_cmp m[LAPSE_MODES], int *small) {
     sqlite3_stmt *q = NULL;
-    lapse_cmp m[LAPSE_MODES];
-    int small = 0, rc = -1, legacy = 0, compacted = 0, held = 0, printed = 0;
+    int rc = -1, legacy = 0;
     char *sql;
-    memset(m, 0, sizeof m);
     if (sqlite3_prepare_v2(db, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'pic_lapse'", -1, &q, NULL) ==
             SQLITE_OK &&
         sqlite3_step(q) == SQLITE_ROW) {
@@ -1159,7 +1158,7 @@ int pic_lapse_report(sqlite3 *db, int json, FILE *out) {
         int a = strcmp(arm, "compact") == 0 ? 0 : strcmp(arm, "holdout") == 0 ? 1 : -1, k = 0;
         lapse_cmp *c;
         if (a < 0) {
-            small++;
+            (*small)++;
             continue;
         }
         while (k < LAPSE_MODES - 1 && strcmp(mode, lapse_modes[k]) != 0) {
@@ -1175,9 +1174,18 @@ int pic_lapse_report(sqlite3 *db, int json, FILE *out) {
         }
         c->cost[a][c->n[a]++] = sqlite3_column_double(q, 2);
     }
+    rc = 0;
+done:
+    sqlite3_finalize(q);
+    return rc;
+}
+
+/* The comparison of M, as text or JSON. WS >= 0: the workspaces it pools, SKIPPED the ones left out. */
+static int lapse_render(lapse_cmp m[LAPSE_MODES], int small, int json, FILE *out, int ws, int skipped) {
+    int compacted = 0, held = 0, printed = 0;
     for (int k = 0; k < LAPSE_MODES; k++) {
         if (lapse_compare(&m[k]) != 0) {
-            goto done;
+            return -1;
         }
         compacted += m[k].n[0];
         held += m[k].n[1];
@@ -1217,15 +1225,46 @@ int pic_lapse_report(sqlite3 *db, int json, FILE *out) {
         printed = 1;
     }
     if (json) {
-        fputs("]}\n", out);
+        if (ws >= 0) {
+            fprintf(out, "],\"workspaces\":%d,\"skipped\":%d}\n", ws, skipped);
+        } else {
+            fputs("]}\n", out);
+        }
+    } else if (ws >= 0) {
+        fprintf(out, "%d workspace%s pooled, %d skipped (no journal, or one that cannot be read)\n", ws, ws == 1 ? "" : "s", skipped);
     }
-    rc = 0;
-done:
-    sqlite3_finalize(q);
+    return 0;
+}
+
+static void lapse_free(lapse_cmp m[LAPSE_MODES]) {
     for (int k = 0; k < LAPSE_MODES; k++) {
         free(m[k].cost[0]);
         free(m[k].cost[1]);
     }
+}
+
+int pic_lapse_report(sqlite3 *db, int json, FILE *out) {
+    lapse_cmp m[LAPSE_MODES];
+    int small = 0, rc;
+    memset(m, 0, sizeof m);
+    rc = lapse_collect(db, m, &small) == 0 ? lapse_render(m, small, json, out, -1, 0) : -1;
+    lapse_free(m);
+    return rc;
+}
+
+int pic_lapse_report_dbs(sqlite3 *const *dbs, size_t n, int skipped, int json, FILE *out) {
+    lapse_cmp m[LAPSE_MODES];
+    int small = 0, rc = 0, used = 0;
+    memset(m, 0, sizeof m);
+    for (size_t k = 0; k < n; k++) {
+        if (lapse_collect(dbs[k], m, &small) == 0) {
+            used++;
+        } else {
+            skipped++;
+        }
+    }
+    rc = lapse_render(m, small, json, out, used, skipped);
+    lapse_free(m);
     return rc;
 }
 
