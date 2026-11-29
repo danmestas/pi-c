@@ -92,7 +92,9 @@ and no response or product; a `queued_id` names a `pic_queued` row of the same c
 
 `inbox_accept` and `inbox_deliver`, each reached twice per message: arrival 1 just before the
 commit, arrival 2 just after. `before-cancel` (`src/loop.c`) is where the loop has seen an abort or
-Ctrl-C and not yet journaled the cancel. `test/pic/grapevine.sh` crashes at all five.
+Ctrl-C and not yet journaled the cancel. `test/pic/grapevine.sh` crashes at all five. `live-first`
+(`src/store.c`) is just before a reply's first text goes to the `.live` file; the same test delays it
+with `PIC_RUN_AT` to show a follower's terminal draws the reply before its owner dies.
 
 ## pic attach
 
