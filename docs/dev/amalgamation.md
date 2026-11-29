@@ -8,7 +8,7 @@ compiler line builds it:
 - `libfossil.c`, `sqlite3.c`, zlib's `.c` and `.h` files, BearSSL's, `qrcodegen.c` and `.h`, and
   QuickJS's, shipped as vendored (the [vendoring](vendoring.md) pins apply), with their licenses in
   `licenses/`;
-- `README`, whose `cc -O2 -fwrapv *.c -o pic -lm -lpthread` line is the build, and `SHA256SUMS`.
+- `README`, whose `cc -O2 -fwrapv -I. *.c -o pic -lm -lpthread` line is the build, and `SHA256SUMS`.
   `-fwrapv` is QuickJS's: it counts on signed overflow wrapping.
 
 There are no `-D` flags. The dependencies are not edited in `vendor/`, but their configuration is
@@ -105,3 +105,11 @@ Add it to `PIC_SRC` (the amalgamation takes the list from there, and the check f
 is missing), put its internal header's include in the file that needs it, and run `make test-amal`.
 If it reports a duplicate name, rename in the new file. A new vendored source needs its copy line in
 `tools/amalgamation.sh`; two vendored files of the same name fail the bundle.
+
+## A static Linux binary
+
+`make pic-musl` builds the bundle's sources with musl, `-static`: with `musl-gcc` where it is
+installed (Debian and Ubuntu: `musl-tools`), otherwise with `zig cc -target ARCH-linux-musl`, so the
+Mac can build it too. The binary runs on any Linux of its architecture with nothing installed.
+`make test-pic-musl` runs the bundle's slice of the suite (crash, print, tools) against it, on Linux
+only; the nightly Linux run (`ci/linux-nightly.yml`) does both.

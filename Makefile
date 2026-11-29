@@ -145,6 +145,28 @@ test-standalone: src/changelog.inc src/manual.inc
 		$(PIC_RUN) standalone-musl $(PIC_ZIG_ENV) CC="zig cc -target $(PIC_ZIG_ARCH)-linux-musl" sh test/pic/standalone.sh; \
 	else echo "skip standalone-glibc, standalone-musl: no zig here; Linux's own run covers its libc"; fi
 
+# A static Linux binary against musl (#10): the release bundle's own sources, built with musl-gcc
+# where it is installed (Debian and Ubuntu: musl-tools) and with zig cc otherwise, -static. It runs
+# on any Linux of its architecture with nothing installed. test-pic-musl runs the bundle's slice of
+# the suite against it, on Linux only.
+PIC_MUSL_OUT := build/pic/musl
+PIC_MUSL_CC := $(shell if command -v musl-gcc > /dev/null 2>&1; then echo musl-gcc; \
+	elif command -v zig > /dev/null 2>&1; then echo "zig cc -target $(PIC_ZIG_ARCH)-linux-musl"; fi)
+.PHONY: pic-musl test-pic-musl
+pic-musl: $(PIC_AMAL_OUT)/$(PIC_AMAL_NAME).tar.gz
+	@[ -n "$(PIC_MUSL_CC)" ] || { echo "pic-musl: needs musl-gcc (apt install musl-tools) or zig"; exit 1; }
+	rm -rf $(PIC_MUSL_OUT) && mkdir -p $(PIC_MUSL_OUT)
+	tar -C $(PIC_MUSL_OUT) -xzf $<
+	cd $(PIC_MUSL_OUT)/$(PIC_AMAL_NAME) && $(PIC_ZIG_ENV) $(PIC_MUSL_CC) -static -s -O2 -fwrapv -I. *.c -o ../pic -lm -lpthread
+	@ls -l $(PIC_MUSL_OUT)/pic | awk '{print "pic-musl: " $$5 " bytes, static"}'
+
+PIC_MUSL_ENV := PIC="$(CURDIR)/$(PIC_MUSL_OUT)/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive"
+test-pic-musl: build/pic/fake_server build/pic/pty_drive build/pic/sqlite3
+	@if [ "$$(uname -s)" != Linux ]; then echo "skip test-pic-musl: the musl binary runs on Linux only"; \
+	elif [ -z "$(PIC_MUSL_CC)" ]; then echo "skip test-pic-musl: no musl-gcc (apt install musl-tools) and no zig"; \
+	else $(MAKE) pic-musl && file $(PIC_MUSL_OUT)/pic | grep -q 'statically linked' && \
+		for t in $(PIC_AMAL_RUNS); do $(PIC_RUN) musl-$$t $(PIC_MUSL_ENV) sh test/pic/$$t.sh $$( [ $$t = print ] || echo --no-faults) || exit 1; done; fi
+
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
 # links only libc, libm and pthread. No iconv, no -ldl, no system zlib.
