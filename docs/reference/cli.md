@@ -273,7 +273,7 @@ See [remote control](../manual/remote-control.md) for the relay.
   servers](../manual/mcp.md)). `pic mcp list` connects to each and exits 1 when one is not
   connected; `pic mcp get NAME`, `pic mcp remove NAME`, `pic mcp call SERVER TOOL [JSON]`;
   `pic mcp add-from-claude-desktop [NAME...]` adds Claude Desktop's servers (the named ones, or
-  all), a name you have already taken getting `_1`.
+  all), a name you have already taken getting `_1`; `pic mcp serve` offers pic's own tools to an MCP client over stdio.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser] [--json]`: sign in with
   PROVIDER's subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with
   `--api-key` (and for a provider with no sign-in). `--as LABEL` stores another API key beside the provider's

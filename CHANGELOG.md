@@ -7,6 +7,7 @@ here with each landing; `/changelog` shows this file.
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
 ## 2026-11-29
 
+- `pic mcp serve` runs pic as an MCP server over stdio, as `claude mcp serve` does: another client can call pic's own tools in a workspace.
 - An MCP server that says its tools, prompts or resources changed (`list_changed`) is listed again at once, and the next request has the new ones.
 - `@server:uri` in a message now reads that MCP resource and sends it with the message, as in Claude Code.
 - An MCP server's prompts are now slash commands, `/mcp__SERVER__PROMPT ARGS`, as in Claude Code: the words fill the prompt's arguments and the server's messages are what you send.

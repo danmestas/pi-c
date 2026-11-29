@@ -238,3 +238,39 @@ pic mcp call chgh change > "$T/c" 2>&1 || fail "call chgh: $(cat "$T/c")"
 pic mcp get chgh | grep -q 'mcp__chgh__added' || fail "an SSE stream's tools/list_changed: $(pic mcp get chgh)"
 pic mcp remove chgh > /dev/null
 printf 'PASS: list_changed notifications list a server'"'"'s tools and prompts again, for the next request\n'
+
+# ---- pic mcp serve: pic's own tools to an MCP client over stdio, as claude mcp serve ------------
+printf 'hello from the workspace\n' > "$T/ws/f.txt"
+{
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}'
+    printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read","arguments":{"path":"f.txt"}}}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bash","arguments":{"command":"echo from-bash"}}}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nosuch","arguments":{}}}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":6,"method":"bogus"}'
+    printf '%s\n' 'not json'
+} | pic mcp serve > "$T/serve.out" 2> "$T/serve.err" || fail "mcp serve: $(cat "$T/serve.err")"
+line() { sed -n "$1p" "$T/serve.out"; }
+[ "$(wc -l < "$T/serve.out" | tr -d ' ')" = 7 ] || fail "serve answered: $(cat "$T/serve.out")"
+line 1 | grep -q '"id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"pic"' ||
+    fail "initialize: $(line 1)"
+line 2 | grep -q '"name":"read","description":' || fail "tools/list: $(line 2)"
+line 2 | grep -q '"name":"bash"' || fail "tools/list has no bash: $(line 2)"
+line 2 | grep -q '"inputSchema":{' || fail "tools/list schemas: $(line 2)"
+line 2 | grep -q '"name":"send_message"\|"name":"wake"\|"name":"mcp__' && fail "serve offered a tool of the journal's or an MCP server's: $(line 2)"
+line 3 | grep -q 'hello from the workspace' || fail "read: $(line 3)"
+line 4 | grep -q 'from-bash' || fail "bash: $(line 4)"
+line 5 | grep -q '"isError":true' || fail "an unknown tool: $(line 5)"
+line 6 | grep -q '"code":-32601' || fail "an unknown method: $(line 6)"
+line 7 | grep -q '"code":-32700' || fail "not JSON: $(line 7)"
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | pic --tools read mcp serve > "$T/serve.out" 2>&1
+grep -q '"name":"bash"' "$T/serve.out" && fail "--tools read still served bash"
+grep -q '"name":"read"' "$T/serve.out" || fail "--tools read: $(cat "$T/serve.out")"
+# pic as its own client: the current revision, and a call through it
+pic mcp add self -- "$PIC" --workspace "$T/ws" mcp serve > "$T/o" 2> "$T/e" || fail "add self: $(cat "$T/e")"
+grep -q "Added self (stdio): .* tools, MCP 2026-07-28" "$T/o" || fail "add self said: $(cat "$T/o")"
+pic mcp call self read '{"path":"f.txt"}' > "$T/c" 2>&1 || fail "call self: $(cat "$T/c")"
+grep -q 'hello from the workspace' "$T/c" || fail "call self said: $(cat "$T/c")"
+pic mcp remove self > /dev/null
+printf 'PASS: pic mcp serve offers pic'"'"'s own tools over stdio, to another client and to pic\n'

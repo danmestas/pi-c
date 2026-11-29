@@ -27,6 +27,7 @@
 #include "cred.h"
 #include "endpoints.h"
 #include "mcp.h"
+#include "mcp_serve.h"
 #include "mcp_stdio.h"
 #include "models.h"
 #include "keyhealth.h"
@@ -5330,7 +5331,8 @@ int main(int argc, char **argv) {
     if (i < argc && strcmp(argv[i], "models") == 0) {
         return models_command(argc - i - 1, argv + i + 1);
     }
-    if (i < argc && strcmp(argv[i], "mcp") == 0) { /* picu_mcp_server in ~/.pic/pic.sqlite */
+    if (i < argc && strcmp(argv[i], "mcp") == 0 && !(i + 1 < argc && strcmp(argv[i + 1], "serve") == 0)) {
+        /* picu_mcp_server in ~/.pic/pic.sqlite; pic mcp serve waits for the tools, below */
         return pic_mcp_command(argc - i - 1, argv + i + 1, workspace);
     }
     if (i < argc && strcmp(argv[i], "endpoints") == 0) { /* picu_endpoint in ~/.pic/pic.sqlite */
@@ -5485,6 +5487,13 @@ int main(int argc, char **argv) {
     verify_command = pic_verify_load(workspace, stderr);
     if (i < argc && strcmp(argv[i], "hooks") == 0 && argc - i == 3 && strcmp(argv[i + 1], "end") == 0 && !hooks) {
         return 0; /* nothing configured: nothing to end */
+    }
+    if (i + 1 < argc && strcmp(argv[i], "mcp") == 0 && strcmp(argv[i + 1], "serve") == 0) {
+        if (i + 2 != argc) {
+            fputs("pic: pic mcp serve takes no arguments\n", stderr);
+            return 2;
+        }
+        return pic_mcp_serve(workspace, exec_seconds); /* pic's own tools to an MCP client (mcp_serve.c) */
     }
     if (rpc_mode) {
         pic_rpc_host h;

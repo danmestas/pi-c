@@ -253,6 +253,21 @@ leave or join requests from the next one), `d` removes one after `y`, and `a` (o
 `/mcp add ` in the editor: `/mcp add` takes the same arguments as `pic mcp add` and waits while it
 connects.
 
+## pic as a server
+
+`pic mcp serve` is pic as an MCP server over stdio, as `claude mcp serve` is Claude Code: another
+client (Claude Desktop, Claude Code, an editor, or pic itself) starts it and calls pic's own tools,
+`read`, `bash`, `edit`, `write` and the rest that are on, in the workspace it starts in (or
+`--workspace`). The tool flags choose them as for a request: `pic --tools read,grep,find,ls mcp
+serve` offers only those. It answers the 2025 handshake and the current revision. Nothing is
+journaled and no hook or permission mode runs: the client asks its person before a call. MCP
+servers' tools, `send_message` and `wake` are not offered.
+
+```sh
+claude mcp add pic -- pic mcp serve
+pic mcp add self -- pic --workspace ~/src/app mcp serve
+```
+
 ## Commands
 
 - `pic mcp list` connects to each server, lists its tools again and prints its state; it exits 1
