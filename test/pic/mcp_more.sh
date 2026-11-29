@@ -274,3 +274,19 @@ pic mcp call self read '{"path":"f.txt"}' > "$T/c" 2>&1 || fail "call self: $(ca
 grep -q 'hello from the workspace' "$T/c" || fail "call self said: $(cat "$T/c")"
 pic mcp remove self > /dev/null
 printf 'PASS: pic mcp serve offers pic'"'"'s own tools over stdio, to another client and to pic\n'
+
+# ---- UTCP manuals through UTCP's MCP bridge (experimental), added with pic mcp add ---------------
+mkdir "$T/su"
+printf 'weather-manual\n' > "$T/utcp_config.json"
+pic mcp add utcp -e UTCP_CONFIG_FILE="$T/utcp_config.json" -- env FAKE_MCP_UTCP=1 "$MCP" --stdio "$T/su" 120 legacy \
+    > "$T/o" 2> "$T/e" || fail "add the bridge: $(cat "$T/e")"
+grep -q "Added utcp (stdio): 4 tools" "$T/o" || fail "add the bridge said: $(cat "$T/o")"
+printf 'tool raw mcp__utcp__call_tool {"tool_name":"weather.get","tool_args":{"city":"Oslo"}}\ntext done\n' > "$T/s9"
+fresh
+pic submit job 'utcp' > /dev/null
+pic run --script "$T/s9" > /dev/null 2> "$T/e" || fail "run utcp: $(cat "$T/e")"
+declared | grep -q 'mcp__utcp__register_manual' || fail "the bridge's tools: $(declared)"
+result mcp__utcp__call_tool | grep -q 'utcp weather.get: {"city":"Oslo"} from weather-manual' ||
+    fail "a UTCP call through the bridge: $(result mcp__utcp__call_tool)"
+pic mcp remove utcp > /dev/null
+printf 'PASS: a UTCP manual'"'"'s tools are called through its MCP bridge, added with pic mcp add\n'

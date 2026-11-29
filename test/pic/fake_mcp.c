@@ -33,6 +33,10 @@
  * With FAKE_MCP_PROMPTS set it offers prompts (prompts/list, prompts/get):
  *   review      arguments file (required) and focus: "Review FILE focusing on FOCUS."
  *   hello       two messages, "Hello" and the assistant's "Hi there"
+ * With FAKE_MCP_UTCP set it is a fake of UTCP's MCP bridge: its tools are register_manual,
+ * deregister_manual, search_tools and call_tool (tool_name, tool_args): "utcp NAME: ARGS from
+ * CONFIG", CONFIG the UTCP_CONFIG_FILE's first line, which a stdio server also appends to
+ * LOG_DIR/utcp.
  * With FAKE_MCP_PREFIX set, every tool's name starts with it (and a call names it so).
  * With FAKE_MCP_RESOURCES=many its resources/list never ends: 400 resources a page, always with
  * a next cursor. */
@@ -49,7 +53,27 @@
 #include <unistd.h>
 
 static time_t deadline;
-static int modern, use_sse, stdio_mode, resources, endless, prompts, change_tool;
+static int modern, use_sse, stdio_mode, resources, endless, prompts, change_tool, utcp;
+static const char utcp_tools[] =
+    "{\"name\":\"register_manual\",\"description\":\"Registers a UTCP manual.\",\"inputSchema\":{\"type\":\"object\"}},"
+    "{\"name\":\"deregister_manual\",\"description\":\"Removes a UTCP manual.\",\"inputSchema\":{\"type\":\"object\"}},"
+    "{\"name\":\"search_tools\",\"description\":\"Searches the UTCP tools.\",\"inputSchema\":{\"type\":\"object\"},"
+    "\"annotations\":{\"readOnlyHint\":true}},"
+    "{\"name\":\"call_tool\",\"description\":\"Calls a UTCP tool.\",\"inputSchema\":{\"type\":\"object\","
+    "\"properties\":{\"tool_name\":{\"type\":\"string\"},\"tool_args\":{\"type\":\"object\"}}}}";
+
+/* The first line of UTCP_CONFIG_FILE, into OUT ("" when none). */
+static void utcp_config(char *out, size_t cap) {
+    const char *path = getenv("UTCP_CONFIG_FILE");
+    FILE *f = path ? fopen(path, "r") : NULL;
+    out[0] = '\0';
+    if (f) {
+        if (fgets(out, (int)cap, f)) {
+            out[strcspn(out, "\r\n\"\\")] = '\0';
+        }
+        fclose(f);
+    }
+}
 static const char *tool_prefix = "";
 static const char *log_dir;
 static int notify_changed; /* the answer is to be preceded by the list_changed notifications */
@@ -258,6 +282,21 @@ static char *answer(const char *body, const char *version_header, const char *se
                        "\"instructions\":\"A fake server for tests.\"}}",
                        id, resources ? ",\"resources\":{}" : "", prompts ? ",\"prompts\":{\"listChanged\":true}" : "");
         *session = 1;
+    } else if (utcp && strcmp(method, "tools/list") == 0) {
+        (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s]}}", id, rt, utcp_tools);
+    } else if (utcp && strcmp(method, "tools/call") == 0) {
+        char tool[128] = "", targs[4096] = "{}", config[256];
+        (void)field(body, "tool_name", tool, sizeof tool);
+        (void)field(body, "tool_args", targs, sizeof targs);
+        utcp_config(config, sizeof config);
+        {
+            char *q = quoted(targs);
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"content\":[{\"type\":\"text\",\"text\":"
+                           "\"utcp %s: %s from %s\"}]}}",
+                           id, rt, tool, q, config);
+            free(q);
+        }
     } else if (strcmp(method, "tools/list") == 0) {
         char cursor[64] = "";
         int second = field(body, "cursor", cursor, sizeof cursor) == 0 && strcmp(cursor, "p2") == 0;
@@ -552,6 +591,7 @@ int main(int argc, char **argv) {
     resources = getenv("FAKE_MCP_RESOURCES") != NULL;
     prompts = getenv("FAKE_MCP_PROMPTS") != NULL;
     change_tool = getenv("FAKE_MCP_CHANGE") != NULL;
+    utcp = getenv("FAKE_MCP_UTCP") != NULL;
     tool_prefix = getenv("FAKE_MCP_PREFIX") ? getenv("FAKE_MCP_PREFIX") : "";
     endless = resources && strcmp(getenv("FAKE_MCP_RESOURCES"), "many") == 0;
     if (argc >= 5 && strcmp(argv[1], "--stdio") == 0) {

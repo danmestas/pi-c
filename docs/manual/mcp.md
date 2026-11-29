@@ -253,6 +253,24 @@ leave or join requests from the next one), `d` removes one after `y`, and `a` (o
 `/mcp add ` in the editor: `/mcp add` takes the same arguments as `pic mcp add` and waits while it
 connects.
 
+## UTCP manuals (experimental)
+
+A [UTCP](https://www.utcp.io) manual describes tools a service offers over its own protocol (HTTP,
+a command line, and others) instead of through an MCP server. pic reaches them, for now, through
+UTCP's MCP bridge, added like any stdio server, with its configuration file (which lists the
+manuals) in `UTCP_CONFIG_FILE`:
+
+```sh
+pic mcp add utcp -e UTCP_CONFIG_FILE=$HOME/.utcp_config.json -- npx -y @utcp/mcp-bridge
+```
+
+The model then gets the bridge's own tools, `mcp__utcp__call_tool` (a manual's tool by
+`tool_name`, with `tool_args`), `mcp__utcp__search_tools`, `mcp__utcp__register_manual` and
+`mcp__utcp__deregister_manual`, rather than one tool per manual's tool; `--exposure deferred` keeps
+them out of requests until `tool_search` finds them. The bridge is a separate program, and how its
+tools are named may change with its versions: this is experimental. A reader of HTTP manuals inside
+pic, without the bridge, may come later.
+
 ## pic as a server
 
 `pic mcp serve` is pic as an MCP server over stdio, as `claude mcp serve` is Claude Code: another
