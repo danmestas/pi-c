@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-29
+
+- `/share` now says how big the page is and that it goes to gist.github.com through `gh` before it asks for your yes. Nothing else in pic uploads a conversation, so there is no flag to give in `print` or RPC mode.
+
 ## 2026-11-28
 
 - A fork with no prompt of its own is titled by the first prompt along the conversations it was forked from (the earliest that has one), instead of showing as Untitled; a fork of a fork takes the original's first prompt, not the middle fork's.

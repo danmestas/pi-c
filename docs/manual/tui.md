@@ -8,6 +8,10 @@ In the terminal interface: `/` opens the command menu (`/model`, `/settings`, `/
 model (Ctrl+L redraws the screen), Ctrl+P cycles models, Shift+Tab cycles thinking levels, Esc stops
 a reply. `/help` shows a short card of the keys and commands, `/help keys` every key, and `/help TOPIC` a topic of this manual. A long answer such as `/hotkeys` or `/help keys` is shown from its first line in fullscreen.
 
+`/share` builds the whole conversation as one web page, tells you its size and that it goes to
+gist.github.com through the `gh` command as a secret gist, and uploads only after you answer yes.
+It exists only here: `print` and RPC modes never upload a conversation.
+
 When the conversation `pic tui -c` (or `/resume`) continues has a request a crash cut off, it says
 so: Enter finishes it there, Esc drops it (journaled as a cancel; its prompt stays in the context,
 marked as interrupted), and a new message drops it too. A request always finishes with the

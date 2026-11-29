@@ -403,6 +403,8 @@ send /export $T/out.html\r
 expect written to
 send /share\r
 expect Share this conversation as a secret GitHub gist
+expect KB as one HTML
+expect gist.github.com through the gh command
 wait 200
 send n
 expect not shared
