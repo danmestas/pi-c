@@ -345,7 +345,7 @@ static char *ms_recv(pic_mcp_pipe *p, int timeout, char *err, size_t errcap) {
 /* COMMAND through /bin/sh in a process group of its own, ENV added: its stdout when it exits 0
  * within TIMEOUT seconds (malloc'd), else NULL with err. The group is killed at the deadline. */
 static char *ms_run(const char *command, const char *const *env, int timeout, char *err, size_t errcap) {
-    int out[2], status = 0;
+    int out[2], status = 0, late = 0;
     long long until = ms_now() + (long long)timeout * 1000;
     char *buf = malloc(MS_RUN_CAP + 1);
     size_t len = 0;
@@ -411,15 +411,26 @@ static char *ms_run(const char *command, const char *const *env, int timeout, ch
         len += got > 0 ? (size_t)got : 0;
     }
     close(out[0]);
-    if (ms_now() >= until || pic_interrupted || len > MS_RUN_CAP) {
-        (void)kill(-pid, SIGKILL);
-    }
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    /* The deadline holds for the whole run, not only its output: one that closed its stdout and
+     * kept going is killed at the limit too. */
+    for (;;) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid || (w < 0 && errno != EINTR)) {
+            break;
+        }
+        if (ms_now() >= until || pic_interrupted || len > MS_RUN_CAP) {
+            late = ms_now() >= until;
+            (void)kill(-pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            break;
+        }
+        (void)poll(NULL, 0, 20);
     }
     (void)kill(-pid, SIGKILL); /* what it left behind in its group */
     if (len > MS_RUN_CAP) {
         (void)snprintf(err, errcap, "the command wrote more than %d KB", MS_RUN_CAP / 1024);
-    } else if (ms_now() >= until) {
+    } else if (late) {
         (void)snprintf(err, errcap, "the command did not finish within %d seconds", timeout);
     } else if (pic_interrupted) {
         (void)snprintf(err, errcap, "interrupted");

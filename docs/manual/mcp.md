@@ -27,16 +27,21 @@ Headers (`-H "Name: value"` or `--header Name=value`) and environment values (`-
 are sealed in the [credential store](credentials.md), bound to the server and its address, and are
 never printed: `pic mcp list` and `pic mcp get` name them and say they are sealed. A value may name
 a variable as `${NAME}`, read when the server is called; `--bearer-token-env-var NAME` is
-`Authorization: Bearer ${NAME}`. As in Pi, a value that starts with `!` is a shell command, run
-each time the server is reached, and what it prints (trimmed) is the value: `-H 'Authorization:
-!vault read -field=token mcp/docs'`. It has 10 seconds, and one that fails or prints nothing stops
-the call.
+`Authorization: Bearer ${NAME}`. As in Pi, a value given to `pic mcp add`'s flags that starts
+with `!` is a shell command, run each time the server is reached, and what it prints (trimmed) is
+the value: `-H 'Authorization: !vault read -field=token mcp/docs'`. It has 10 seconds, and one that
+fails or prints nothing stops the call; `$!` at the start is a literal `!`. Pi's rule holds where
+Pi's format is used, `pic mcp add`'s flags and a project's `.pic/mcp.json`. In Claude Code's JSON
+(a snippet, `add-json`, Claude Desktop's servers, `.mcp.json` and `--mcp-config`) a leading `!` is
+part of the value, as there, and so is one in a value saved by a pic older than this rule.
 
 Claude Code's `headersHelper`, in a snippet, `add-json` or a project's file, is a command that
-prints a JSON object of headers when pic connects: `{"type": "http", "url": "...", "headersHelper":
-"~/bin/mcp-headers.sh"}`. It runs with `CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL`
-set, has 10 seconds, and a header it prints replaces a fixed one of the same name. `--timeout SECONDS` (default 60) is how long a call may go without
-an answer, and `--description` keeps a line about the server. A program's arguments are kept as
+prints a JSON object of headers when pic connects: `{"type": "http", "url": "...",
+"headersHelper": "~/bin/mcp-headers.sh"}`, with fixed headers or without. It runs with
+`CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL` set and has 10 seconds in all (one
+still running then is stopped, with what it started), and a header it prints replaces a fixed one
+of the same name. `--timeout SECONDS` (default 60) is how long a call may go without an answer,
+and `--description` keeps a line about the server. A program's arguments are kept as
 given, not sealed: give its secrets with `--env`.
 
 `pic mcp add-from-claude-desktop` adds the servers in Claude Desktop's configuration
@@ -80,10 +85,12 @@ was added or last listed, so starting a request connects to nothing; a call conn
 
 A server whose tools change says so with `notifications/tools/list_changed`, on its pipe or in the
 event stream of an answer. pic then lists its tools again at once and keeps the new list; requests
-from the next one on are offered it (one already running keeps the tools it started with).
+from the next one on are offered it (one already running keeps the tools it started with). A
+request lists a server again once at most, however often it says so.
 `notifications/prompts/list_changed` lists its [prompts](#prompts) again the same way, and
 `notifications/resources/list_changed` from a server pic did not think had resources starts
-offering the resource tools for it; resources themselves are always listed fresh.
+offering the resource tools for it when the server then lists resources; resources themselves are
+always listed fresh.
 
 ### Exposure
 
@@ -179,7 +186,8 @@ prompts are not offered.
 A server may give instructions for its tools when pic connects. pic keeps what each server gave
 when it was added or last listed, and puts them in the system prompt under `# MCP Server
 Instructions`, one `## SERVER` heading each, as Claude Code does: up to 8 KB of each enabled server
-that is not `hidden`. `--no-mcp` leaves them out with the tools.
+that is not `hidden`, and 32 KB in all; a note says how many servers' instructions did not fit.
+`--no-mcp` leaves them out with the tools.
 
 ## Resources
 
@@ -236,11 +244,11 @@ A project's server is listed, and its tools saved for that workspace, by `pic mc
 
 As in Claude Code, `--mcp-config FILE` (or the JSON itself, `--mcp-config '{"mcpServers": {...}}'`)
 adds servers for one run, beside yours; give it again for more. A server there replaces one of
-yours of the same name for that run, its values are used as written and never saved, and it is
-listed the first time a run needs its tools (afterwards as a project's server is). With
-`--strict-mcp-config`, only those servers are used: not yours, and not a project's. `pic
---mcp-config FILE mcp list` shows them, marked `config`; the terminal interface passes both flags
-to each of its requests.
+yours of the same name for that run, and its values are used as written. Nothing of it is saved,
+its tool list included, so a run lists it when it starts. With `--strict-mcp-config`, only those
+servers are used: not yours, and not a project's. `pic --mcp-config FILE mcp list` shows them,
+marked `config`; the terminal interface passes both flags to each of its requests, the servers as
+a file only that request can read, not on its command line, where other programs could see them.
 
 ## The /mcp screen
 
@@ -279,7 +287,8 @@ client (Claude Desktop, Claude Code, an editor, or pic itself) starts it and cal
 `--workspace`). The tool flags choose them as for a request: `pic --tools read,grep,find,ls mcp
 serve` offers only those. It answers the 2025 handshake and the current revision. Nothing is
 journaled and no hook or permission mode runs: the client asks its person before a call. MCP
-servers' tools, `send_message` and `wake` are not offered.
+servers' tools, `send_message` and `wake` are not offered. Flags it would ignore, such as
+`--permission-mode`, `--model` or `--no-mcp`, are refused.
 
 ```sh
 claude mcp add pic -- pic mcp serve

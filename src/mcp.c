@@ -195,6 +195,7 @@ typedef struct {
     char **env; /* "NAME=value" */
     size_t nenv;
     int timeout;
+    int bang; /* its values follow Pi's rule, a leading ! a command: pic mcp add's flags, not JSON */
 } mcp_spec;
 
 static void mcp_list_free(char **l, size_t n, int secret) {
@@ -345,6 +346,7 @@ static const char mcp_no_oauth[] =
 static int mcp_spec_parse(int argc, char **argv, mcp_spec *s, char *err, size_t errcap) {
     const char *transport = NULL, *name = NULL;
     memset(s, 0, sizeof *s);
+    s->bang = 1;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL, *eq = strchr(a, '=');
         char opt[48];
@@ -728,7 +730,28 @@ static int mcp_config_merge(const char *only, mcp_row **rows, size_t *n);
 static char **mcp_cfg_texts;
 static size_t mcp_cfg_n;
 static int mcp_cfg_strict;
-#define MCP_CONFIG_KEY "--mcp-config" /* their tool lists' workspace in picu_mcp_project */
+#define MCP_CONFIG_KEY "--mcp-config" /* their rows' workspace */
+
+/* What a --mcp-config server listed, kept in this process only: its entry may hold secrets, so
+ * nothing of it is written to the database. */
+typedef struct {
+    char *name, *entry, *era, *tools, *error, *instructions, *prompts;
+    long long listed_ms;
+    int resources;
+} mcp_cfg_listing;
+static mcp_cfg_listing *mcp_cfg_listings;
+static size_t mcp_cfg_nlistings;
+
+static mcp_cfg_listing *mcp_cfg_listing_of(const char *name) {
+    for (size_t i = 0; i < mcp_cfg_nlistings; i++) {
+        if (strcmp(mcp_cfg_listings[i].name, name) == 0) {
+            return &mcp_cfg_listings[i];
+        }
+    }
+    return NULL;
+}
+
+static char *mcp_dup_or_null(const char *s) { return s ? strdup(s) : NULL; }
 
 /* Every server (or NAME's) into *OUT: the user's, by name, then a trusted WORKSPACE's own (NULL:
  * none). 0, or -1 when the database cannot be read. */
@@ -858,6 +881,21 @@ static int mcp_project_row(const char *real, const char *path, const char *name,
         r->enabled = 0;
     }
     mcp_spec_free(&spec);
+    if (strcmp(path, MCP_CONFIG_KEY) == 0) { /* --mcp-config's: what this process listed */
+        const mcp_cfg_listing *c = mcp_cfg_listing_of(name);
+        if (c && c->entry && strcmp(c->entry, entry) == 0) {
+            r->era = mcp_dup_or_null(c->era);
+            r->tools = mcp_dup_or_null(c->tools);
+            r->listed_ms = c->listed_ms;
+            if (!r->error) {
+                r->error = mcp_dup_or_null(c->error);
+            }
+            r->resources = c->resources;
+            r->instructions = mcp_dup_or_null(c->instructions);
+            r->prompts = mcp_dup_or_null(c->prompts);
+        }
+        db = NULL;
+    }
     if (db && sqlite3_prepare_v2(db,
                                  "SELECT era, tools, coalesce(listed_ms, 0), error, resources, instructions, prompts FROM picu_mcp_project"
                                  " WHERE workspace = ?1 AND name = ?2 AND entry = json(?3)",
@@ -1038,10 +1076,18 @@ static int mcp_config_merge(const char *only, mcp_row **rows, size_t *n) {
 }
 
 int pic_mcp_configs(const char *const *values, size_t n, int strict, char *err, size_t errcap) {
+    sqlite3 *udb = n ? pic_userdb(NULL, 0) : NULL;
     mcp_cfg_strict = strict;
+    if (udb) { /* what builds that kept --mcp-config's entries in the database left there */
+        (void)sqlite3_exec(udb, "DELETE FROM picu_mcp_project WHERE workspace = '" MCP_CONFIG_KEY "'", NULL, NULL, NULL);
+    }
     for (size_t i = 0; i < n; i++) {
         const char *v = values[i];
-        char *text = v[0] == '{' ? strdup(v) : mcp_slurp(v), **grown;
+        char *text = v[0] == '{' ? strdup(v) : mcp_slurp(v), **grown, *end = NULL;
+        long fd = strncmp(v, "/dev/fd/", 8) == 0 ? strtol(v + 8, &end, 10) : -1;
+        if (fd > 2 && !*end) { /* the interface's handoff (tui/app.c): read once, then nothing else may */
+            (void)close((int)fd);
+        }
         if (!text) {
             (void)snprintf(err, errcap, "--mcp-config %.200s: %s", v, v[0] == '{' ? "out of memory" : "cannot read the file");
             return -1;
@@ -1136,7 +1182,7 @@ static char *mcp_secrets_json(const mcp_spec *s, int *oom) {
         }
         sqlite3_str_appendall(t, "\"]");
     }
-    sqlite3_str_appendall(t, "]}");
+    sqlite3_str_appendf(t, "]%s}", s->bang ? ",\"bang\":true" : "");
     if (sqlite3_str_errcode(t) != SQLITE_OK) {
         *oom = 1;
     }
@@ -1262,9 +1308,53 @@ done:
  * entry. */
 static void mcp_row_note(const mcp_row *r, const char *era, const char *tools, int resources, const char *instructions,
                          const char *prompts, const char *error) {
-    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3 *db;
     sqlite3_stmt *q = NULL;
     const char *name = r->name;
+    if (r->config) { /* in memory only: never written */
+        mcp_cfg_listing *c = mcp_cfg_listing_of(name), *grown;
+        if (c && tools) {
+            free(c->era);
+            free(c->tools);
+            free(c->instructions);
+            free(c->prompts);
+            c->era = c->tools = c->instructions = c->prompts = NULL;
+        } else if (c && (!c->entry || strcmp(c->entry, r->entry) != 0)) { /* another entry's listing is not this one's */
+            free(c->era);
+            free(c->tools);
+            free(c->instructions);
+            free(c->prompts);
+            c->era = c->tools = c->instructions = c->prompts = NULL;
+            c->listed_ms = 0;
+            c->resources = 0;
+        }
+        if (!c) {
+            if (!(grown = realloc(mcp_cfg_listings, (mcp_cfg_nlistings + 1) * sizeof *grown))) {
+                return;
+            }
+            mcp_cfg_listings = grown;
+            c = &mcp_cfg_listings[mcp_cfg_nlistings];
+            memset(c, 0, sizeof *c);
+            if (!(c->name = strdup(name))) {
+                return;
+            }
+            mcp_cfg_nlistings++;
+        }
+        free(c->entry);
+        c->entry = strdup(r->entry);
+        free(c->error);
+        c->error = tools ? NULL : mcp_dup_or_null(error);
+        if (tools) {
+            c->era = mcp_dup_or_null(era);
+            c->tools = strdup(tools);
+            c->listed_ms = mcp_now_ms();
+            c->resources = resources != 0;
+            c->instructions = mcp_dup_or_null(instructions);
+            c->prompts = mcp_dup_or_null(prompts);
+        }
+        return;
+    }
+    db = pic_userdb(NULL, 0);
     if (db && r->source) {
         if (sqlite3_prepare_v2(db,
                                "INSERT INTO picu_mcp_project(workspace, name, entry, era, tools, listed_ms, error, resources,"
@@ -1486,6 +1576,13 @@ done:
     return rc;
 }
 
+/* Whether R comes from pic's own project file (.pic/mcp.json, in Pi's format, where a leading !
+ * is a command), not Claude Code's .mcp.json or --mcp-config (where it is literal). */
+static int mcp_pi_file(const mcp_row *r) {
+    size_t n = r->source ? strlen(r->source) : 0, m = strlen("/.pic/mcp.json");
+    return !r->config && n > m && strcmp(r->source + n - m, "/.pic/mcp.json") == 0;
+}
+
 /* R's target: its URL or command, and its sealed headers and environment opened (QUIET: never
  * asking for a passphrase) and bound to its origin. 0, or -1 with err. */
 static int mcp_live_open(const mcp_row *r, const char *workspace, int quiet, mcp_live *l, char *err, size_t errcap) {
@@ -1496,7 +1593,7 @@ static int mcp_live_open(const mcp_row *r, const char *workspace, int quiet, mcp
     char aad[sizeof MCP_AAD + MCP_NAME_CAP], origin[MCP_URL_CAP + 16], *plain = NULL, *sealed_origin = NULL;
     sqlite3 *db = mcp_jdb();
     sqlite3_stmt *q = NULL;
-    int rc = -1;
+    int rc = -1, bang = 0;
     memset(l, 0, sizeof *l);
     l->t.name = r->name;
     l->t.url = r->url;
@@ -1541,6 +1638,7 @@ static int mcp_live_open(const mcp_row *r, const char *workspace, int quiet, mcp
     mcp_origin(r->url, l->argc ? l->argv[0] : NULL, origin, sizeof origin);
     if (r->entry) { /* a project's server: its values as the trusted file writes them */
         doc = r->entry;
+        bang = mcp_pi_file(r);
         values_sql = "SELECT 'h', key, value FROM json_each(?1, '$.headers') WHERE type = 'text'"
                      " UNION ALL SELECT 'e', key, CAST(value AS TEXT) FROM json_each(?1, '$.env')"
                      " WHERE type IN ('text', 'integer', 'real')";
@@ -1552,8 +1650,7 @@ static int mcp_live_open(const mcp_row *r, const char *workspace, int quiet, mcp
             (void)snprintf(err, errcap, "%s's sealed headers and environment are gone (pic auth reset); add it again", r->name);
             goto fail;
         }
-        rc = 0;
-        goto done;
+        goto helper; /* nothing sealed, but a headersHelper may still give headers */
     }
     {
         int q_rc = quiet ? pic_cred_quiet(err, errcap) : pic_cred_unlock(err, errcap);
@@ -1580,6 +1677,7 @@ static int mcp_live_open(const mcp_row *r, const char *workspace, int quiet, mcp
         goto fail;
     }
     doc = plain;
+    bang = mcp_jint("SELECT json_extract(?1, '$.bang') IS 1", plain, NULL, 0) == 1;
 values:
     if (sqlite3_prepare_v2(db, values_sql, -1, &q, NULL) != SQLITE_OK) {
         goto oom;
@@ -1594,8 +1692,10 @@ values:
             continue;
         }
         (void)snprintf(what, sizeof what, "%s %s", kind[0] == 'h' ? "header" : "variable", k);
-        if (!(value = v[0] == '!' ? mcp_command_value(r->name, what, v + 1, err, errcap)
-                                  : mcp_expand(r->name, what, v, err, errcap))) {
+        /* Pi's rule, only where Pi's format wrote it: a leading ! is a command, $! a literal ! */
+        if (!(value = bang && v[0] == '!' ? mcp_command_value(r->name, what, v + 1, err, errcap)
+                                          : mcp_expand(r->name, what, bang && strncmp(v, "$!", 2) == 0 ? v + 1 : v,
+                                                       err, errcap))) {
             goto fail;
         }
         if (!(line = malloc(strlen(k) + strlen(value) + 3))) {
@@ -1615,6 +1715,7 @@ values:
     }
     sqlite3_finalize(q);
     q = NULL;
+helper:
     if (r->headers_helper && r->url && mcp_helper_headers(r, l, err, errcap) != 0) {
         goto fail;
     }
@@ -1819,20 +1920,40 @@ static void mcp_kept_stop(void) {
     }
 }
 
+/* The servers listed again in this process (a request): one relist each, however often they
+ * say their lists changed. */
+static char *mcp_relisted[64];
+static size_t mcp_nrelisted;
+
 /* What the list_changed notifications C brought (CHANGED, PIC_MCP_*_CHANGED) say of R, listed
- * again on C and recorded in its row: the tools and the prompts, and resources now offered. The
- * registry keeps what it has; the next request takes the new lists. */
+ * again on C and recorded in its row: the tools and the prompts, and resources when the server
+ * now lists some (a notification alone does not make it a server with resources). The registry
+ * keeps what it has; the next request takes the new lists. At most once per server in a request. */
 static void mcp_row_relist(const mcp_row *r, pic_mcp_conn *c, int changed) {
     char err[PIC_ERR_CAP], *tools = NULL, *prompts = NULL;
+    int resources = r->resources;
+    for (size_t i = 0; i < mcp_nrelisted; i++) {
+        if (strcmp(mcp_relisted[i], r->name) == 0) {
+            return;
+        }
+    }
+    if (mcp_nrelisted < sizeof mcp_relisted / sizeof mcp_relisted[0] && (mcp_relisted[mcp_nrelisted] = strdup(r->name))) {
+        mcp_nrelisted++;
+    }
     if (changed & PIC_MCP_TOOLS_CHANGED) {
         tools = pic_mcp_list_tools(c, err, sizeof err);
     }
     if (changed & PIC_MCP_PROMPTS_CHANGED) {
         prompts = pic_mcp_list_prompts(c, err, sizeof err);
     }
-    mcp_row_note(r, pic_mcp_era(c), tools ? tools : r->tools ? r->tools : "[]",
-                 r->resources || (changed & PIC_MCP_RESOURCES_CHANGED), r->instructions, prompts ? prompts : r->prompts,
-                 NULL);
+    if ((changed & PIC_MCP_RESOURCES_CHANGED) && !resources) {
+        int answered = 0;
+        char *page = pic_mcp_ask(c, "resources/list", "{}", NULL, &answered, err, sizeof err);
+        resources = page && mcp_jint("SELECT json_type(?1, '$.resources') = 'array'", page, NULL, 0) == 1;
+        free(page);
+    }
+    mcp_row_note(r, pic_mcp_era(c), tools ? tools : r->tools ? r->tools : "[]", resources, r->instructions,
+                 prompts ? prompts : r->prompts, NULL);
     free(tools);
     free(prompts);
 }
@@ -2935,12 +3056,14 @@ int pic_mcp_mentions(const char *workspace, const char *text, char **out, char *
     return rc;
 }
 
-#define MCP_INSTRUCTIONS_MAX 8192 /* bytes of one server's instructions the system prompt takes */
+#define MCP_INSTRUCTIONS_MAX 8192    /* bytes of one server's instructions the system prompt takes */
+#define MCP_INSTRUCTIONS_TOTAL 32768 /* and of every server's, in all */
 
 char *pic_mcp_prompt_section(void) {
     sqlite3_str *t = sqlite3_str_new(NULL);
     char *res, *out = NULL;
-    int any = 0;
+    int any = 0, left_out = 0;
+    size_t used = 0;
     for (size_t i = 0; i < mcp_reg_nrows; i++) {
         const mcp_row *r = &mcp_reg_rows[i];
         const char *text = r->instructions;
@@ -2955,16 +3078,28 @@ char *pic_mcp_prompt_section(void) {
             continue;
         }
         whole = n;
-        if (n > MCP_INSTRUCTIONS_MAX) { /* cut at a character's start */
-            for (n = MCP_INSTRUCTIONS_MAX; n > 0 && ((unsigned char)text[n] & 0xc0) == 0x80; n--) {
+        if (used >= MCP_INSTRUCTIONS_TOTAL) { /* the section is full: this server's are left out */
+            left_out++;
+            continue;
+        }
+        if (n > MCP_INSTRUCTIONS_MAX || n > MCP_INSTRUCTIONS_TOTAL - used) { /* cut at a character's start */
+            size_t cap = MCP_INSTRUCTIONS_TOTAL - used < MCP_INSTRUCTIONS_MAX ? MCP_INSTRUCTIONS_TOTAL - used
+                                                                               : MCP_INSTRUCTIONS_MAX;
+            for (n = cap; n > 0 && ((unsigned char)text[n] & 0xc0) == 0x80; n--) {
             }
         }
+        used += n;
         if (!any) {
             sqlite3_str_appendall(t, "# MCP Server Instructions\n\nThe following MCP servers have provided instructions for"
                                      " how to use their tools and resources:");
             any = 1;
         }
         sqlite3_str_appendf(t, "\n\n## %s\n%.*s%s", r->name, (int)n, text, n < whole ? "\xe2\x80\xa6" : "");
+    }
+    if (left_out) {
+        sqlite3_str_appendf(t, "\n\n(The instructions of %d more server%s are left out: the servers' instructions here are"
+                               " limited to %d KB in all.)",
+                            left_out, left_out == 1 ? "" : "s", MCP_INSTRUCTIONS_TOTAL / 1024);
     }
     res = sqlite3_str_finish(t);
     if (any && res) {

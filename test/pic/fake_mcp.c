@@ -54,6 +54,9 @@
 
 static time_t deadline;
 static int modern, use_sse, stdio_mode, resources, endless, prompts, change_tool, utcp;
+static int change_bare; /* FAKE_MCP_CHANGE=bare: resources/list_changed, but still no resources */
+/* the instructions it gives; FAKE_MCP_INSTRUCTIONS_KB=N makes them N KB long */
+static const char *instructions = "A fake server for tests.";
 static const char utcp_tools[] =
     "{\"name\":\"register_manual\",\"description\":\"Registers a UTCP manual.\",\"inputSchema\":{\"type\":\"object\"}},"
     "{\"name\":\"deregister_manual\",\"description\":\"Removes a UTCP manual.\",\"inputSchema\":{\"type\":\"object\"}},"
@@ -272,15 +275,16 @@ static char *answer(const char *body, const char *version_header, const char *se
     if (strcmp(method, "server/discover") == 0 && modern) {
         (void)snprintf(out, 65536,
                        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"supportedVersions\":[\"2026-07-28\"],"
-                       "\"capabilities\":{\"tools\":{}%s%s},\"instructions\":\"A fake server for tests.\","
+                       "\"capabilities\":{\"tools\":{}%s%s},\"instructions\":\"%s\","
                        "\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}}",
-                       id, rt, resources ? ",\"resources\":{}" : "", prompts ? ",\"prompts\":{\"listChanged\":true}" : "");
+                       id, rt, resources ? ",\"resources\":{}" : "", prompts ? ",\"prompts\":{\"listChanged\":true}" : "", instructions);
     } else if (strcmp(method, "initialize") == 0 && !modern) {
         (void)snprintf(out, 65536,
                        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-11-25\","
                        "\"capabilities\":{\"tools\":{}%s%s},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"},"
-                       "\"instructions\":\"A fake server for tests.\"}}",
-                       id, resources ? ",\"resources\":{}" : "", prompts ? ",\"prompts\":{\"listChanged\":true}" : "");
+                       "\"instructions\":\"%s\"}}",
+                       id, resources ? ",\"resources\":{}" : "", prompts ? ",\"prompts\":{\"listChanged\":true}" : "",
+                       instructions);
         *session = 1;
     } else if (utcp && strcmp(method, "tools/list") == 0) {
         (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s]}}", id, rt, utcp_tools);
@@ -314,7 +318,7 @@ static char *answer(const char *body, const char *version_header, const char *se
                           k ? "," : "", page, k, k);
         }
         (void)snprintf(out + n, 65536 - (size_t)n, "],\"nextCursor\":\"r%d\"}}", page + 1);
-    } else if (resources && strcmp(method, "resources/list") == 0) {
+    } else if ((resources || (change_tool && !change_bare && changed())) && strcmp(method, "resources/list") == 0) {
         char cursor[64] = "";
         int second = field(body, "cursor", cursor, sizeof cursor) == 0 && strcmp(cursor, "r2") == 0;
         (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"resources\":[%s]%s}}", id, rt,
@@ -591,9 +595,20 @@ int main(int argc, char **argv) {
     resources = getenv("FAKE_MCP_RESOURCES") != NULL;
     prompts = getenv("FAKE_MCP_PROMPTS") != NULL;
     change_tool = getenv("FAKE_MCP_CHANGE") != NULL;
+    change_bare = change_tool && strcmp(getenv("FAKE_MCP_CHANGE"), "bare") == 0;
     utcp = getenv("FAKE_MCP_UTCP") != NULL;
     tool_prefix = getenv("FAKE_MCP_PREFIX") ? getenv("FAKE_MCP_PREFIX") : "";
     endless = resources && strcmp(getenv("FAKE_MCP_RESOURCES"), "many") == 0;
+    if (getenv("FAKE_MCP_INSTRUCTIONS_KB")) {
+        size_t kb = (size_t)atoi(getenv("FAKE_MCP_INSTRUCTIONS_KB"));
+        char *long_text = malloc(kb * 1024 + 1);
+        if (!long_text || kb > 48) {
+            die("FAKE_MCP_INSTRUCTIONS_KB");
+        }
+        memset(long_text, 'i', kb * 1024);
+        long_text[kb * 1024] = '\0';
+        instructions = long_text;
+    }
     if (argc >= 5 && strcmp(argv[1], "--stdio") == 0) {
         stdio_mode = 1;
         log_dir = argv[2];

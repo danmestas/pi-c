@@ -5493,6 +5493,18 @@ int main(int argc, char **argv) {
             fputs("pic: pic mcp serve takes no arguments\n", stderr);
             return 2;
         }
+        for (int k = 1; k < i; k++) { /* refuse what it would ignore, --permission-mode and --model among them */
+            int value = strcmp(argv[k], "--db") == 0 || strcmp(argv[k], "--workspace") == 0 ||
+                        strcmp(argv[k], "--exec-timeout") == 0 || tool_option(argv[k]);
+            if (value) {
+                k++;
+            } else if (tool_switch(argv[k]) != 1 && tool_switch(argv[k]) != 2) {
+                fprintf(stderr, "pic: pic mcp serve does not take %s: it serves pic's own tools, chosen with --tools,"
+                                " --exclude-tools, --no-tools and --no-builtin-tools, in --workspace\n",
+                        argv[k]);
+                return 2;
+            }
+        }
         return pic_mcp_serve(workspace, exec_seconds); /* pic's own tools to an MCP client (mcp_serve.c) */
     }
     if (rpc_mode) {

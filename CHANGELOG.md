@@ -7,6 +7,7 @@ here with each landing; `/changelog` shows this file.
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
 ## 2026-11-29
 
+- MCP fixes: a `headersHelper` now runs on a server with no fixed headers too, and is stopped after 10 seconds even when it has closed its output; a leading `!` runs a command only in values given to `pic mcp add` or in `.pic/mcp.json`, as Pi's format has it, and stays literal in Claude Code's JSON and in values saved before; `--mcp-config` servers, secrets included, are never written to `~/.pic` and reach the terminal's requests as a file rather than on their command line; the servers' instructions take 32 KB of the prompt at most; a server is listed again once per request at most; `pic mcp serve` refuses flags it would ignore.
 - UTCP manuals can be used, experimentally, through UTCP's MCP bridge added with `pic mcp add`; `pic help mcp` says how.
 - `pic mcp serve` runs pic as an MCP server over stdio, as `claude mcp serve` does: another client can call pic's own tools in a workspace.
 - An MCP server that says its tools, prompts or resources changed (`list_changed`) is listed again at once, and the next request has the new ones.
@@ -14,7 +15,7 @@ here with each landing; `/changelog` shows this file.
 - An MCP server's prompts are now slash commands, `/mcp__SERVER__PROMPT ARGS`, as in Claude Code: the words fill the prompt's arguments and the server's messages are what you send.
 - `--mcp-config` and `--strict-mcp-config` work as in Claude Code: MCP servers from a file or JSON for one run, and only those when strict.
 - `pic mcp add-from-claude-desktop [NAME...]` adds the MCP servers from Claude Desktop's configuration, as Claude Code's command does; a name you already use gets `_1`.
-- An MCP server's header or environment value that starts with `!` is now a shell command whose output is the value, as in Pi, and Claude Code's `headersHelper` adds headers from a command's output each time pic connects.
+- An MCP server's header or environment value given to `pic mcp add` that starts with `!` is now a shell command whose output is the value, as in Pi, and Claude Code's `headersHelper` adds headers from a command's output each time pic connects.
 - `MAX_MCP_OUTPUT_TOKENS` and `MCP_TOOL_TIMEOUT` work as in Claude Code: how long an MCP tool's result may be before its middle is cut, and how long its call may take.
 - The instructions an MCP server gives now reach the system prompt, under "MCP Server Instructions", as in Claude Code; a hidden server's do not, nor any with `--no-mcp`.
 - `pic endpoints add` no longer reads past the end of a URL that is only `https://`; it says the URL has no host.

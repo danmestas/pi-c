@@ -56,7 +56,22 @@ pic --no-mcp submit job 'hello' > /dev/null
 pic --no-mcp run --script "$T/done" > /dev/null 2>&1 || fail "run --no-mcp"
 system | grep -q 'MCP Server Instructions' && fail "--no-mcp still sent the servers' instructions"
 pic mcp remove quiet > /dev/null
-printf 'PASS: the instructions MCP servers give are in the system prompt, unless hidden or --no-mcp\n'
+for k in 1 2 3 4 5; do
+    mkdir "$T/sbig$k"
+    pic mcp add "big$k" -- env FAKE_MCP_INSTRUCTIONS_KB=9 "$MCP" --stdio "$T/sbig$k" 120 modern > /dev/null 2>&1 ||
+        fail "add big$k"
+done
+fresh
+pic submit job 'hello' > /dev/null
+pic run --script "$T/done" > /dev/null 2> "$T/e" || fail "run big: $(cat "$T/e")"
+system > "$T/sp"
+took=$(grep -oE 'i{200,}' "$T/sp" | tr -d '\n' | wc -c | tr -d ' ')
+[ "$took" -le 32768 ] || fail "the servers' instructions took $took bytes, over 32 KB in all"
+[ "$took" -ge 30000 ] || fail "the servers' instructions took only $took bytes"
+grep -q '^(The instructions of 2 more servers are left out: .* 32 KB in all\.)$' "$T/sp" ||
+    fail "no note of the instructions left out: $(tail -c 400 "$T/sp")"
+for k in 1 2 3 4 5; do pic mcp remove "big$k" > /dev/null; done
+printf 'PASS: the instructions MCP servers give are in the system prompt, unless hidden or --no-mcp, 32 KB in all\n'
 
 # ---- MAX_MCP_OUTPUT_TOKENS and MCP_TOOL_TIMEOUT, as Claude Code's ------------------------------
 serve lim modern
@@ -105,8 +120,36 @@ mkdir "$T/sb"
 pic mcp add sbang --env 'FAKE_MCP_TOKEN=!printf tok-from-cmd' -- "$MCP" --stdio "$T/sb" 120 modern > /dev/null 2> "$T/e" ||
     fail "add sbang: $(cat "$T/e")"
 grep -qx tok-from-cmd "$T/sb/env" || fail "the !command environment value: $(cat "$T/sb/env" 2>/dev/null)"
-for s in hh bang bad sbang; do pic mcp remove "$s" > /dev/null; done
-printf 'PASS: headersHelper adds and replaces headers; a !command value is the command'"'"'s output\n'
+# a headersHelper alone, nothing sealed: Claude Code's usual shape
+serve hho modern
+helper='printf '"'"'{"Authorization":"Bearer from-helper"}'"'"''
+json=$("$SQLITE3" :memory: "SELECT json_object('type','http','url','$url','headersHelper','$(printf '%s' "$helper" | sed "s/'/''/g")')")
+pic mcp add-json hho "$json" > "$T/o" 2> "$T/e" || fail "add hho: $(cat "$T/e")"
+grep -qi '^Authorization: Bearer from-helper' "$T/hho/1.req" || fail "a headersHelper with no fixed headers: $(cat "$T/hho/1.req")"
+# its 10 seconds hold for the whole run: one that closes its output and goes on is killed then
+json=$("$SQLITE3" :memory: "SELECT json_object('type','http','url','$url','headersHelper','echo {}; exec >&-; sleep 25')")
+start=$(date +%s)
+pic mcp add-json slowh "$json" > /dev/null 2> "$T/e" && fail "a helper that did not end was reached"
+[ $(($(date +%s) - start)) -lt 18 ] || fail "the helper's 10 seconds did not hold: $(($(date +%s) - start)) s"
+grep -q "headersHelper: the command did not finish within 10 seconds" "$T/e" || fail "the slow helper: $(cat "$T/e")"
+# a leading ! is a command only in Pi's format (pic mcp add's flags, .pic/mcp.json); in Claude
+# Code's JSON (add-json, a snippet, Claude Desktop's, .mcp.json, --mcp-config) it is the value
+serve lit modern
+pic mcp add-json lit "{\"type\":\"http\",\"url\":\"$url\",\"headers\":{\"X-Lit\":\"!printf ran\"}}" > /dev/null 2> "$T/e" ||
+    fail "add lit: $(cat "$T/e")"
+cat "$T/lit/"*.req | grep -qi '^X-Lit: !printf ran' || fail "add-json ran a ! value: $(cat "$T/lit/1.req")"
+pic mcp add esc --url "$url" -H 'X-Esc: $!kept' > /dev/null 2> "$T/e" || fail "add esc: $(cat "$T/e")"
+cat "$T/lit/"*.req | grep -qi '^X-Esc: !kept' || fail "\$! did not give a literal !"
+mkdir -p "$T/pw/.pic"
+printf '{"mcpServers":{"plit":{"url":"%s","headers":{"X-P1":"!printf ran"}}}}\n' "$url" > "$T/pw/.mcp.json"
+printf '{"mcpServers":{"prun":{"url":"%s","headers":{"X-P2":"!printf ran"}}}}\n' "$url" > "$T/pw/.pic/mcp.json"
+"$PIC" --db "$DB" --workspace "$T/pw" trust yes > /dev/null || fail "trust pw"
+"$PIC" --db "$DB" --workspace "$T/pw" mcp list > "$T/l" 2>&1 || :
+cat "$T/lit/"*.req | grep -qi '^X-P1: !printf ran' || fail ".mcp.json's ! value: $(cat "$T/l")"
+cat "$T/lit/"*.req | grep -qi '^X-P2: ran' || fail ".pic/mcp.json's !command: $(cat "$T/l")"
+"$PIC" --db "$DB" --workspace "$T/pw" trust no > /dev/null
+for s in hh bang bad sbang hho slowh lit esc; do pic mcp remove "$s" > /dev/null; done
+printf 'PASS: headersHelper adds and replaces headers, alone too, in 10 s; a !command runs in Pi'"'"'s format\n'
 
 # ---- pic mcp add-from-claude-desktop -----------------------------------------------------------
 serve desk modern
@@ -159,6 +202,14 @@ grep -q "nope.json" "$T/e" || fail "the missing config: $(cat "$T/e")"
 pic --mcp-config '{"mcpServers":' mcp list 2> "$T/e" && fail "a broken config was accepted"
 "$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_mcp_server WHERE name LIKE 'cfg%'" | grep -q '^0$' ||
     fail "a --mcp-config server was saved as one of yours"
+printf '{"mcpServers":{"cfgs":{"type":"http","url":"%s","headers":{"X-Secret":"cfg-secret-4242"}}}}\n' "$url" > "$T/cfgs.json"
+pic --mcp-config "$T/cfgs.json" mcp list > "$T/l" 2>&1 || fail "list cfgs: $(cat "$T/l")"
+grep -q '^cfgs ' "$T/l" || fail "list cfgs: $(cat "$T/l")"
+fresh
+pic --mcp-config "$T/cfgs.json" submit job 'secret' > /dev/null
+pic --mcp-config "$T/cfgs.json" run --script "$T/done" > /dev/null 2> "$T/e" || fail "run cfgs: $(cat "$T/e")"
+grep -q 'X-Secret: cfg-secret-4242' "$T/cfgsrv/"*.req || fail "the config's header was not sent"
+cat "$HOME/.pic/pic.sqlite"* "$DB" "$DB-wal" 2> /dev/null | grep -q cfg-secret-4242 && fail "a --mcp-config secret was written to a database"
 printf 'PASS: --mcp-config adds servers from files and JSON for one run; --strict-mcp-config uses only them\n'
 
 # ---- a model server for pic ask: each request's body in $T/llm/k.req ----------------------------
@@ -214,10 +265,13 @@ mkdir "$T/sg"
 pic mcp add chg -- env FAKE_MCP_CHANGE=1 FAKE_MCP_PROMPTS=1 "$MCP" --stdio "$T/sg" 120 modern > "$T/o" 2>&1 ||
     fail "add chg: $(cat "$T/o")"
 grep -q "8 tools and 2 prompts" "$T/o" || fail "add chg said: $(cat "$T/o")"
-printf 'tool raw mcp__chg__change {}\ntext done\n' > "$T/s8"
+printf 'tool raw mcp__chg__change {}\traw mcp__chg__change {}\ntext done\n' > "$T/s8"
 fresh
 pic submit job 'change' > /dev/null
+lists=$(grep -c '"method":"tools/list"' "$T/sg/stdio.log" || :)
 pic run --script "$T/s8" > /dev/null 2> "$T/e" || fail "run change: $(cat "$T/e")"
+lists=$(($(grep -c '"method":"tools/list"' "$T/sg/stdio.log") - lists))
+[ "$lists" = 2 ] || fail "two changes in one request listed the tools $lists times, not once (two pages)"
 result mcp__chg__change | grep -q '^changed$' || fail "change: $(result mcp__chg__change)"
 pic mcp get chg > "$T/g" 2>&1
 grep -q 'mcp__chg__added' "$T/g" || fail "tools/list_changed did not list the tools again: $(cat "$T/g")"
@@ -229,6 +283,11 @@ pic submit job 'after the change' > /dev/null
 pic run --script "$T/done" > /dev/null 2>&1 || fail "run after change"
 declared | grep -q 'mcp__chg__added' || fail "the next request did not declare the new tool: $(declared)"
 pic mcp remove chg > /dev/null
+mkdir "$T/sgb"
+pic mcp add chb -- env FAKE_MCP_CHANGE=bare "$MCP" --stdio "$T/sgb" 120 modern > /dev/null 2>&1 || fail "add chb"
+pic mcp call chb change > "$T/c" 2>&1 || fail "call chb: $(cat "$T/c")"
+pic mcp get chb | grep -q 'resources: offered' && fail "a resources/list_changed alone offered resources"
+pic mcp remove chb > /dev/null
 export FAKE_MCP_CHANGE=1
 serve chgh modern sse
 unset FAKE_MCP_CHANGE
@@ -267,6 +326,11 @@ line 7 | grep -q '"code":-32700' || fail "not JSON: $(line 7)"
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | pic --tools read mcp serve > "$T/serve.out" 2>&1
 grep -q '"name":"bash"' "$T/serve.out" && fail "--tools read still served bash"
 grep -q '"name":"read"' "$T/serve.out" || fail "--tools read: $(cat "$T/serve.out")"
+for flag in '--permission-mode read-only' '--model fake/m' '--no-mcp'; do
+    # shellcheck disable=SC2086
+    pic $flag mcp serve < /dev/null > /dev/null 2> "$T/e" && fail "pic mcp serve took $flag"
+    grep -q "pic mcp serve does not take ${flag%% *}" "$T/e" || fail "serve $flag: $(cat "$T/e")"
+done
 # pic as its own client: the current revision, and a call through it
 pic mcp add self -- "$PIC" --workspace "$T/ws" mcp serve > "$T/o" 2> "$T/e" || fail "add self: $(cat "$T/e")"
 grep -q "Added self (stdio): .* tools, MCP 2026-07-28" "$T/o" || fail "add self said: $(cat "$T/o")"
