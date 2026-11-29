@@ -588,11 +588,17 @@ char *pic_mcp_ask(pic_mcp_conn *c, const char *method, const char *params, const
     return result;
 }
 
-char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap) {
-    char *all = strdup("[]"), *cursor = NULL;
+/* Every KEY entry of METHOD's pages that WHERE (SQL over value) keeps. */
+static char *mw_list(pic_mcp_conn *c, const char *method, const char *key, const char *where, char *err, size_t errcap) {
+    char *all = strdup("[]"), *cursor = NULL, sql[512], has[128];
+    (void)snprintf(sql, sizeof sql,
+                   "SELECT json_group_array(json(v)) FROM (SELECT 0 p, key k, value v FROM json_each(?1)"
+                   " UNION ALL SELECT 1, key, value FROM json_each(?2, '$.%s') WHERE %s ORDER BY p, k)",
+                   key, where);
+    (void)snprintf(has, sizeof has, "SELECT json_type(?1, '$.%s') = 'array'", key);
     for (int page = 0; all && page < MCP_LIST_PAGES; page++) {
         char *params = cursor ? mw_text(c->db, "SELECT json_object('cursor', ?1)", cursor, NULL) : NULL;
-        char *res = pic_mcp_ask(c, "tools/list", params, NULL, NULL, err, errcap), *more;
+        char *res = pic_mcp_ask(c, method, params, NULL, NULL, err, errcap), *more;
         free(params);
         free(cursor);
         cursor = NULL;
@@ -600,18 +606,13 @@ char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap) {
             free(all);
             return NULL;
         }
-        if (mw_int(c->db, "SELECT json_type(?1, '$.tools') = 'array'", res, 0) != 1) {
-            (void)snprintf(err, errcap, "%s answered tools/list without a list of tools", c->t->name);
+        if (mw_int(c->db, has, res, 0) != 1) {
+            (void)snprintf(err, errcap, "%s answered %s without a list of %s", c->t->name, method, key);
             free(res);
             free(all);
             return NULL;
         }
-        more = mw_text(c->db,
-                      "SELECT json_group_array(json(v)) FROM (SELECT 0 p, key k, value v FROM json_each(?1)"
-                      " UNION ALL SELECT 1, key, value FROM json_each(?2, '$.tools')"
-                      "  WHERE json_type(value, '$.name') = 'text' AND json_type(value, '$.inputSchema') = 'object'"
-                      " ORDER BY p, k)",
-                      all, res);
+        more = mw_text(c->db, sql, all, res);
         cursor = mw_text(c->db, "SELECT json_extract(?1, '$.nextCursor') WHERE json_type(?1, '$.nextCursor') = 'text'"
                                " AND json_extract(?1, '$.nextCursor') <> ''",
                         res, NULL);
@@ -624,12 +625,21 @@ char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap) {
     }
     free(cursor);
     if (all) {
-        (void)snprintf(err, errcap, "%s's tool list did not end after %d pages", c->t->name, MCP_LIST_PAGES);
+        (void)snprintf(err, errcap, "%s's %s did not end after %d pages", c->t->name, method, MCP_LIST_PAGES);
     } else {
         (void)snprintf(err, errcap, "out of memory");
     }
     free(all);
     return NULL;
+}
+
+char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap) {
+    return mw_list(c, "tools/list", "tools",
+                   "json_type(value, '$.name') = 'text' AND json_type(value, '$.inputSchema') = 'object'", err, errcap);
+}
+
+char *pic_mcp_list_prompts(pic_mcp_conn *c, char *err, size_t errcap) {
+    return mw_list(c, "prompts/list", "prompts", "json_type(value, '$.name') = 'text'", err, errcap);
 }
 
 const char *pic_mcp_era(const pic_mcp_conn *c) { return c->era; }

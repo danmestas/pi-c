@@ -2390,6 +2390,10 @@ static char *expand_template(void *workspace, const char *text) {
         }
         return expanded;
     }
+    if (strncmp(text, "/mcp__", 6) == 0) { /* an MCP server's prompt; one that fails is left as typed */
+        char err[PIC_ERR_CAP];
+        return pic_mcp_prompt_expand(workspace, text, &expanded, err, sizeof err) == 1 ? expanded : NULL;
+    }
     if (text[0] == '/' && load_prompts(&templates, workspace) == 0) {
         expanded = pic_prompts_expand(&templates, text);
         pic_prompts_free(&templates);
@@ -3078,6 +3082,11 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
             pic_skills_free(&skills);
         }
         if (found < 0) {
+            provider.free(&provider);
+            return -1;
+        }
+    } else if (strncmp(text, "/mcp__", 6) == 0) { /* an MCP server's prompt: one that cannot be had is an error */
+        if (pic_mcp_prompt_expand(workspace, text, &expanded, s->err, sizeof s->err) < 0) {
             provider.free(&provider);
             return -1;
         }

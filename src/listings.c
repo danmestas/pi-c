@@ -12,6 +12,7 @@
 #include "endpoints.h"
 #include "ignore.h"
 #include "listings.h"
+#include "mcp.h"
 #include "models.h"
 #include "prompts.h"
 #include "skills.h"
@@ -210,7 +211,8 @@ static const char *ls_clean(const char *in, char *out) {
     return out;
 }
 
-/* Pi's get_commands: prompt templates and skills (pic has no extensions). */
+/* Pi's get_commands: prompt templates and skills (pic has no extensions), and the MCP servers'
+ * prompts as Claude Code offers them. */
 static int ls_commands_answer(pic_rpc_call *c) {
     pic_prompts p;
     pic_skills k;
@@ -265,6 +267,13 @@ static int ls_commands_answer(pic_rpc_call *c) {
             free(o);
         }
         pic_skills_free(&k);
+    }
+    { /* the MCP servers' prompts, /mcp__SERVER__PROMPT (mcp.c) */
+        char *mcp = pic_mcp_prompt_commands();
+        if (mcp && strlen(mcp) > 2) {
+            sqlite3_str_appendf(t, "%s%.*s", first ? "" : ",", (int)strlen(mcp) - 2, mcp + 1);
+        }
+        free(mcp);
     }
     sqlite3_str_appendall(t, "]");
     if (warning) {

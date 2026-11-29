@@ -651,7 +651,7 @@ static char *mcp_layer_warning(const char *path, const char *entry) {
 
 typedef struct {
     char *name, *transport, *url, *command, *cwd, *header_names, *env_names, *description, *exposure, *era, *tools,
-        *error, *tool_exposure, *instructions, *headers_helper;
+        *error, *tool_exposure, *instructions, *headers_helper, *prompts;
     /* A trusted project's overrides of this server, one layer a project file (exposure and
      * toolExposure above stay the server's own): each may only narrow (mcp_exposure_of). A layer's
      * exposure is text ("?" when it is no exposure, or its toolExposure no object), its
@@ -700,6 +700,7 @@ static void mcp_row_free(mcp_row *r) {
     free(r->tool_exposure);
     free(r->instructions);
     free(r->headers_helper);
+    free(r->prompts);
     for (int i = 0; i < r->nlayers; i++) {
         free(r->layer_exposure[i]);
         free(r->layer_tool_exposure[i]);
@@ -740,7 +741,7 @@ static int mcp_rows_load(const char *workspace, const char *name, mcp_row **out,
     if (!db || sqlite3_prepare_v2(db,
                                   "SELECT name, transport, url, command, cwd, header_names, env_names, description, exposure,"
                                   " era, tools, error, sealed, timeout, enabled, added_ms, coalesce(listed_ms, 0),"
-                                  " resources, tool_exposure, instructions, headers_helper FROM picu_mcp_server"
+                                  " resources, tool_exposure, instructions, headers_helper, prompts FROM picu_mcp_server"
                                   " WHERE (?1 IS NULL OR name = ?1) AND NOT ?2 ORDER BY name",
                                   -1, &q, NULL) != SQLITE_OK) {
         sqlite3_finalize(q);
@@ -780,6 +781,7 @@ static int mcp_rows_load(const char *workspace, const char *name, mcp_row **out,
         r->tool_exposure = mcp_col_dup(q, 18);
         r->instructions = mcp_col_dup(q, 19);
         r->headers_helper = mcp_col_dup(q, 20);
+        r->prompts = mcp_col_dup(q, 21);
         (*n)++;
     }
     sqlite3_finalize(q);
@@ -857,7 +859,7 @@ static int mcp_project_row(const char *real, const char *path, const char *name,
     }
     mcp_spec_free(&spec);
     if (db && sqlite3_prepare_v2(db,
-                                 "SELECT era, tools, coalesce(listed_ms, 0), error, resources, instructions FROM picu_mcp_project"
+                                 "SELECT era, tools, coalesce(listed_ms, 0), error, resources, instructions, prompts FROM picu_mcp_project"
                                  " WHERE workspace = ?1 AND name = ?2 AND entry = json(?3)",
                                  -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, real, -1, SQLITE_STATIC);
@@ -872,6 +874,7 @@ static int mcp_project_row(const char *real, const char *path, const char *name,
             }
             r->resources = sqlite3_column_int(q, 4);
             r->instructions = mcp_col_dup(q, 5);
+            r->prompts = mcp_col_dup(q, 6);
         }
     }
     sqlite3_finalize(q);
@@ -1254,17 +1257,19 @@ done:
     return rc;
 }
 
-/* Records R's listing: ERA, TOOLS, whether it has RESOURCES and its INSTRUCTIONS when it worked
- * (TOOLS not NULL), else ERROR. A project's server is recorded for its workspace and entry. */
+/* Records R's listing: ERA, TOOLS, whether it has RESOURCES, its INSTRUCTIONS and PROMPTS when
+ * it worked (TOOLS not NULL), else ERROR. A project's server is recorded for its workspace and
+ * entry. */
 static void mcp_row_note(const mcp_row *r, const char *era, const char *tools, int resources, const char *instructions,
-                         const char *error) {
+                         const char *prompts, const char *error) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
     const char *name = r->name;
     if (db && r->source) {
         if (sqlite3_prepare_v2(db,
                                "INSERT INTO picu_mcp_project(workspace, name, entry, era, tools, listed_ms, error, resources,"
-                               " instructions) VALUES(?1, ?2, json(?3), ?4, coalesce(json(?5), '[]'), ?6, ?7, ?8, ?9)"
+                               " instructions, prompts) VALUES(?1, ?2, json(?3), ?4, coalesce(json(?5), '[]'), ?6, ?7, ?8,"
+                               " ?9, json(?10))"
                                " ON CONFLICT(workspace, name) DO UPDATE SET"
                                " era = iif(?5 IS NULL AND entry = excluded.entry, era, excluded.era),"
                                " tools = iif(?5 IS NULL AND entry = excluded.entry, tools, excluded.tools),"
@@ -1272,6 +1277,7 @@ static void mcp_row_note(const mcp_row *r, const char *era, const char *tools, i
                                " resources = iif(?5 IS NULL AND entry = excluded.entry, resources, excluded.resources),"
                                " instructions = iif(?5 IS NULL AND entry = excluded.entry, instructions,"
                                " excluded.instructions),"
+                               " prompts = iif(?5 IS NULL AND entry = excluded.entry, prompts, excluded.prompts),"
                                " entry = excluded.entry, error = excluded.error",
                                -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_text(q, 1, r->workspace, -1, SQLITE_STATIC);
@@ -1285,6 +1291,7 @@ static void mcp_row_note(const mcp_row *r, const char *era, const char *tools, i
             sqlite3_bind_text(q, 7, tools ? NULL : error, -1, SQLITE_STATIC);
             sqlite3_bind_int(q, 8, tools && resources);
             sqlite3_bind_text(q, 9, tools ? instructions : NULL, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 10, tools ? prompts : NULL, -1, SQLITE_STATIC);
             (void)sqlite3_step(q);
         }
         sqlite3_finalize(q);
@@ -1292,7 +1299,7 @@ static void mcp_row_note(const mcp_row *r, const char *era, const char *tools, i
     }
     if (db && sqlite3_prepare_v2(db,
                                  tools ? "UPDATE picu_mcp_server SET era = ?2, tools = json(?3), listed_ms = ?4, error = NULL,"
-                                         " resources = ?6, instructions = ?7 WHERE name = ?1"
+                                         " resources = ?6, instructions = ?7, prompts = json(?8) WHERE name = ?1"
                                        : "UPDATE picu_mcp_server SET error = ?5 WHERE name = ?1",
                                  -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
@@ -1302,6 +1309,7 @@ static void mcp_row_note(const mcp_row *r, const char *era, const char *tools, i
             sqlite3_bind_int64(q, 4, mcp_now_ms());
             sqlite3_bind_int(q, 6, resources != 0);
             sqlite3_bind_text(q, 7, instructions, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 8, prompts, -1, SQLITE_STATIC);
         } else {
             sqlite3_bind_text(q, 5, error, -1, SQLITE_STATIC);
         }
@@ -1651,35 +1659,49 @@ static void mcp_live_scrub(const mcp_live *l, char *err) {
     }
 }
 
-/* Connects to R and lists its tools, and asks whether it has resources (*RESOURCES, may be
- * NULL), recording them (or why not) in its row. The number of tools, or -1 with err. */
-static int mcp_row_refresh(const mcp_row *r, char *era, size_t eracap, int *resources, char *err, size_t errcap) {
+/* Connects to R and lists its tools (and its prompts, when it has them), and asks whether it has
+ * resources (*RESOURCES, may be NULL), recording them (or why not) in its row. The number of
+ * tools, or -1 with err; *NPROMPTS (may be NULL) the number of prompts. */
+static int mcp_row_refresh(const mcp_row *r, char *era, size_t eracap, int *resources, int *nprompts, char *err,
+                           size_t errcap) {
     mcp_live l;
     pic_mcp_conn *c;
     char *tools;
-    int n = -1, has = 0;
+    int n = -1, has = 0, np = 0;
     era[0] = '\0';
+    if (nprompts) {
+        *nprompts = 0;
+    }
     if (mcp_live_open(r, NULL, 0, &l, err, errcap) != 0) {
-        mcp_row_note(r, NULL, NULL, 0, NULL, err);
+        mcp_row_note(r, NULL, NULL, 0, NULL, NULL, err);
         return -1;
     }
     l.t.era = NULL; /* asked again, with the server's capabilities */
     if ((c = pic_mcp_open(&l.t, err, errcap)) && (tools = pic_mcp_list_tools(c, err, errcap))) {
         const char *caps = pic_mcp_capabilities(c);
+        char perr[PIC_ERR_CAP], *prompts = NULL;
         has = caps && mcp_jint("SELECT json_type(?1, '$.resources') = 'object'", caps, NULL, 0) == 1;
+        if (caps && mcp_jint("SELECT json_type(?1, '$.prompts') = 'object'", caps, NULL, 0) == 1) {
+            prompts = pic_mcp_list_prompts(c, perr, sizeof perr); /* none, when it cannot list them */
+            np = prompts ? (int)mcp_jint("SELECT json_array_length(?1)", prompts, NULL, 0) : 0;
+        }
         (void)snprintf(era, eracap, "%s", pic_mcp_era(c));
-        mcp_row_note(r, era, tools, has, pic_mcp_instructions(c), NULL);
+        mcp_row_note(r, era, tools, has, pic_mcp_instructions(c), prompts, NULL);
         n = (int)mcp_jint("SELECT json_array_length(?1)", tools, NULL, 0);
         free(tools);
+        free(prompts);
     }
     pic_mcp_close(c);
     if (n < 0) {
         mcp_live_scrub(&l, err);
-        mcp_row_note(r, NULL, NULL, 0, NULL, err);
+        mcp_row_note(r, NULL, NULL, 0, NULL, NULL, err);
     }
     mcp_live_free(&l);
     if (resources) {
         *resources = has;
+    }
+    if (nprompts) {
+        *nprompts = np;
     }
     return n;
 }
@@ -2486,7 +2508,7 @@ int pic_mcp_register(const char *workspace) {
         if (!r->config || r->listed_ms || !r->enabled || r->error) {
             continue;
         }
-        if (mcp_row_refresh(r, era, sizeof era, NULL, err, sizeof err) < 0) {
+        if (mcp_row_refresh(r, era, sizeof era, NULL, NULL, err, sizeof err) < 0) {
             (void)fprintf(stderr, "pic: MCP server %s (--mcp-config) could not be reached: %s\n", r->name, err);
         }
         if (mcp_project_row(MCP_CONFIG_KEY, MCP_CONFIG_KEY, r->name, r->entry, &again) == 0) {
@@ -2621,6 +2643,182 @@ int pic_mcp_register(const char *workspace) {
     return (int)mcp_reg_ntools;
 }
 
+/* ---- prompts: Claude Code's /mcp__SERVER__PROMPT commands ---------------------------------- */
+
+/* Whether R's prompts are offered: enabled and not hidden. */
+static int mcp_prompts_reach(const mcp_row *r) {
+    return r->enabled && r->prompts && strcmp(mcp_exposure_of(r, NULL), "hidden") != 0;
+}
+
+char *pic_mcp_prompt_commands(void) {
+    sqlite3 *db = mcp_jdb();
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *res, *out;
+    int first = 1;
+    sqlite3_str_appendall(t, "[");
+    for (size_t i = 0; db && i < mcp_reg_nrows; i++) {
+        const mcp_row *r = &mcp_reg_rows[i];
+        sqlite3_stmt *q = NULL;
+        if (!mcp_prompts_reach(r) ||
+            sqlite3_prepare_v2(db,
+                               "SELECT json_extract(value, '$.name'), coalesce(json_extract(value, '$.description'), ''),"
+                               " (SELECT coalesce(group_concat(CASE WHEN json_extract(a.value, '$.required') = 1"
+                               "  THEN '<' || json_extract(a.value, '$.name') || '>'"
+                               "  ELSE '[' || json_extract(a.value, '$.name') || ']' END, ' '), '')"
+                               "  FROM json_each(p.value, '$.arguments') a WHERE json_type(p.value, '$.arguments') = 'array')"
+                               " FROM json_each(?1) p WHERE json_type(value, '$.name') = 'text'",
+                               -1, &q, NULL) != SQLITE_OK) {
+            sqlite3_finalize(q);
+            continue;
+        }
+        sqlite3_bind_text(q, 1, r->prompts, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            char name[128];
+            mcp_tool_name(r->name, (const char *)sqlite3_column_text(q, 0), 0, name, sizeof name);
+            sqlite3_str_appendall(t, first ? "{\"name\":" : ",{\"name\":");
+            pic_rpc_quote(t, name);
+            sqlite3_str_appendall(t, ",\"description\":");
+            pic_rpc_quote(t, (const char *)sqlite3_column_text(q, 1));
+            sqlite3_str_appendall(t, ",\"source\":\"mcp\",\"argumentHint\":");
+            pic_rpc_quote(t, (const char *)sqlite3_column_text(q, 2));
+            sqlite3_str_appendall(t, "}");
+            first = 0;
+        }
+        sqlite3_finalize(q);
+    }
+    sqlite3_str_appendall(t, "]");
+    res = sqlite3_str_finish(t);
+    out = strdup(res ? res : "[]");
+    sqlite3_free(res);
+    return out;
+}
+
+/* The words of S, split at spaces, a "..." or '...' kept whole, as a JSON array (malloc'd). */
+static char *mcp_words(const char *s) {
+    sqlite3_str *t = sqlite3_str_new(NULL), *w = NULL;
+    char *res, *out;
+    int first = 1;
+    sqlite3_str_appendall(t, "[");
+    for (;;) {
+        char quote = 0;
+        s += strspn(s, " \t\r\n");
+        if (!*s) {
+            break;
+        }
+        w = sqlite3_str_new(NULL);
+        for (; *s && (quote || !strchr(" \t\r\n", *s)); s++) {
+            if (!quote && (*s == '"' || *s == '\'')) {
+                quote = *s;
+            } else if (quote && *s == quote) {
+                quote = 0;
+            } else {
+                sqlite3_str_appendchar(w, 1, *s);
+            }
+        }
+        res = sqlite3_str_finish(w);
+        sqlite3_str_appendall(t, first ? "" : ",");
+        pic_rpc_quote(t, res ? res : "");
+        sqlite3_free(res);
+        first = 0;
+    }
+    sqlite3_str_appendall(t, "]");
+    res = sqlite3_str_finish(t);
+    out = res ? strdup(res) : NULL;
+    sqlite3_free(res);
+    return out;
+}
+
+int pic_mcp_prompt_expand(const char *workspace, const char *text, char **out, char *err, size_t errcap) {
+    char cmd[160], *words = NULL, *args = NULL, *params = NULL, *res = NULL, *missing = NULL, *prompt = NULL;
+    const mcp_row *r = NULL;
+    size_t n;
+    int why, rc = -1;
+    *out = NULL;
+    if (strncmp(text, "/mcp__", 6) != 0 || (n = strcspn(text + 1, " \t\r\n")) >= sizeof cmd) {
+        return 0;
+    }
+    (void)snprintf(cmd, sizeof cmd, "%.*s", (int)n, text + 1);
+    for (size_t i = 0; i < mcp_reg_nrows && !prompt; i++) {
+        sqlite3 *db = mcp_jdb();
+        sqlite3_stmt *q = NULL;
+        if (!db || !mcp_prompts_reach(&mcp_reg_rows[i]) ||
+            sqlite3_prepare_v2(db, "SELECT json_extract(value, '$.name'), json(value) FROM json_each(?1)"
+                                   " WHERE json_type(value, '$.name') = 'text'",
+                               -1, &q, NULL) != SQLITE_OK) {
+            sqlite3_finalize(q);
+            continue;
+        }
+        sqlite3_bind_text(q, 1, mcp_reg_rows[i].prompts, -1, SQLITE_STATIC);
+        while (!prompt && sqlite3_step(q) == SQLITE_ROW) {
+            char name[128];
+            mcp_tool_name(mcp_reg_rows[i].name, (const char *)sqlite3_column_text(q, 0), 0, name, sizeof name);
+            if (strcmp(name, cmd) == 0) {
+                r = &mcp_reg_rows[i];
+                prompt = strdup((const char *)sqlite3_column_text(q, 1));
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    if (!prompt) {
+        return 0;
+    }
+    /* the words in the order of the prompt's arguments, the rest joined into the last */
+    if (!(words = mcp_words(text + 1 + n)) ||
+        !(args = mcp_jtext("SELECT coalesce(json_group_object(json_extract(a.value, '$.name'),"
+                           " CASE WHEN a.key + 1 = json_array_length(?1, '$.arguments')"
+                           " THEN (SELECT group_concat(w.value, ' ') FROM json_each(?2) w WHERE w.key >= a.key)"
+                           " ELSE json_extract(?2, '$[' || a.key || ']') END), '{}')"
+                           " FROM json_each(?1, '$.arguments') a WHERE json_type(?1, '$.arguments') = 'array'"
+                           " AND a.key < json_array_length(?2)",
+                           prompt, words))) {
+        (void)snprintf(err, errcap, "out of memory");
+        goto done;
+    }
+    missing = mcp_jtext("SELECT group_concat(json_extract(value, '$.name'), ', ') FROM json_each(?1, '$.arguments')"
+                        " WHERE json_type(?1, '$.arguments') = 'array' AND json_extract(value, '$.required') = 1"
+                        " AND json_type(?2, '$.\"' || replace(json_extract(value, '$.name'), '\"', '') || '\"') IS NULL",
+                        prompt, args);
+    if (missing && *missing) {
+        (void)snprintf(err, errcap, "/%s needs %s", cmd, missing);
+        goto done;
+    }
+    params = mcp_jtext("SELECT json_object('name', json_extract(?1, '$.name'), 'arguments', json(?2))", prompt, args);
+    {
+        char *pname = mcp_jtext("SELECT json_extract(?1, '$.name')", prompt, NULL);
+        res = params ? mcp_row_ask(r, workspace, "prompts/get", params, pname, 1, 1, &why, err, errcap) : NULL;
+        free(pname);
+    }
+    if (!res) {
+        char was[PIC_ERR_CAP];
+        (void)snprintf(was, sizeof was, "%s", params ? err : "out of memory");
+        (void)snprintf(err, errcap, "MCP server %s: %s", r->name, was);
+        goto done;
+    }
+    *out = mcp_jtext("SELECT group_concat(CASE json_extract(value, '$.content.type')"
+                     " WHEN 'text' THEN json_extract(value, '$.content.text')"
+                     " WHEN 'resource' THEN coalesce(json_extract(value, '$.content.resource.text'),"
+                     "  '[resource: ' || coalesce(json_extract(value, '$.content.resource.uri'), '') || ']')"
+                     " WHEN 'resource_link' THEN '[resource: ' || coalesce(json_extract(value, '$.content.uri'), '') || ']'"
+                     " ELSE '[' || coalesce(json_extract(value, '$.content.type'), 'content') || ']' END, char(10, 10))"
+                     " FROM json_each(?1, '$.messages') WHERE json_type(?1, '$.messages') = 'array'",
+                     res, NULL);
+    if (!*out || !**out) {
+        free(*out);
+        *out = NULL;
+        (void)snprintf(err, errcap, "MCP server %s's prompt /%s gave no messages", r->name, cmd);
+        goto done;
+    }
+    rc = 1;
+done:
+    free(words);
+    free(args);
+    free(params);
+    free(res);
+    free(missing);
+    free(prompt);
+    return rc;
+}
+
 #define MCP_INSTRUCTIONS_MAX 8192 /* bytes of one server's instructions the system prompt takes */
 
 char *pic_mcp_prompt_section(void) {
@@ -2677,9 +2875,11 @@ static int mcp_load_one(const char *name, mcp_row **rows, size_t *n) {
     return 0;
 }
 
-/* Saves S, connects and lists its tools: 0 with *COUNT, ERA and whether it has *RESOURCES; 1
- * saved but not reached (err says why); -1 not saved, with err. */
-static int mcp_add_quiet(mcp_spec *s, int *count, char *era, size_t eracap, int *resources, char *err, size_t errcap) {
+/* Saves S, connects and lists its tools: 0 with *COUNT, ERA, whether it has *RESOURCES and its
+ * number of *NPROMPTS (may be NULL); 1 saved but not reached (err says why); -1 not saved, with
+ * err. */
+static int mcp_add_quiet(mcp_spec *s, int *count, char *era, size_t eracap, int *resources, int *nprompts, char *err,
+                         size_t errcap) {
     mcp_row *rows;
     size_t n;
     *count = 0;
@@ -2692,7 +2892,7 @@ static int mcp_add_quiet(mcp_spec *s, int *count, char *era, size_t eracap, int 
         (void)snprintf(err, errcap, "cannot read ~/.pic/pic.sqlite");
         return -1;
     }
-    *count = mcp_row_refresh(&rows[0], era, eracap, resources, err, errcap);
+    *count = mcp_row_refresh(&rows[0], era, eracap, resources, nprompts, err, errcap);
     mcp_rows_free(rows, n);
     return *count < 0 ? (*count = 0, 1) : 0;
 }
@@ -2700,8 +2900,9 @@ static int mcp_add_quiet(mcp_spec *s, int *count, char *era, size_t eracap, int 
 /* Saves S, connects and lists its tools, and says so. The exit status. */
 static int mcp_add_spec(mcp_spec *s) {
     char err[PIC_ERR_CAP] = "", era[32];
-    int count, resources = 0, sealed = s->nheaders || s->nenv,
-               rc = mcp_add_quiet(s, &count, era, sizeof era, &resources, err, sizeof err);
+    int count, resources = 0, nprompts = 0, sealed = s->nheaders || s->nenv,
+               rc = mcp_add_quiet(s, &count, era, sizeof era, &resources, &nprompts, err, sizeof err);
+    char extra[64] = "";
     if (rc < 0) {
         fprintf(stderr, "pic: %s\n", err);
         return 1;
@@ -2712,8 +2913,11 @@ static int mcp_add_spec(mcp_spec *s) {
         fprintf(stderr, "pic: %s could not be reached, so it has no tools yet: %s (pic mcp list tries again)\n", s->name, err);
         return 1;
     }
-    printf("Added %s (%s): %d tool%s%s, MCP %s.%s\n", s->name, s->url ? s->url : "stdio", count, count == 1 ? "" : "s",
-           resources ? " and resources" : "", era,
+    if (nprompts) {
+        (void)snprintf(extra, sizeof extra, " and %d prompt%s", nprompts, nprompts == 1 ? "" : "s");
+    }
+    printf("Added %s (%s): %d tool%s%s%s, MCP %s.%s\n", s->name, s->url ? s->url : "stdio", count, count == 1 ? "" : "s",
+           resources ? (nprompts ? ", resources" : " and resources") : "", extra, era,
            !sealed ? "" : s->url ? " Its headers are sealed in the credential store." : " Its environment is sealed in the credential store.");
     return 0;
 }
@@ -2916,7 +3120,7 @@ static int mcp_cmd_list(int argc, char **argv) {
         char err[PIC_ERR_CAP] = "", era[32] = "";
         int count = -1;
         if (r->enabled) {
-            count = mcp_row_refresh(r, era, sizeof era, NULL, err, sizeof err);
+            count = mcp_row_refresh(r, era, sizeof era, NULL, NULL, err, sizeof err);
         }
         printf("%-*s  %-5s  %-10s  ", (int)width, r->name, r->transport, era[0] ? era : (r->era ? r->era : "-"));
         if (r->source) {
@@ -3396,7 +3600,7 @@ static int mcp_add_answer(pic_rpc_call *c) {
         } else {
             got = mcp_spec_parse((int)argc, argv, &s, err, sizeof err);
         }
-        if (got != 0 || (got = mcp_add_quiet(&s, &count, era, sizeof era, NULL, err, sizeof err)) < 0) {
+        if (got != 0 || (got = mcp_add_quiet(&s, &count, era, sizeof era, NULL, NULL, err, sizeof err)) < 0) {
             mcp_spec_free(&s);
             (void)snprintf(c->err, sizeof c->err, "%s", err);
             goto done;
@@ -3472,7 +3676,7 @@ static int mcp_refresh_answer(pic_rpc_call *c) {
         if (!rows[i].enabled) {
             continue;
         }
-        count = mcp_row_refresh(&rows[i], era, sizeof era, NULL, err, sizeof err);
+        count = mcp_row_refresh(&rows[i], era, sizeof era, NULL, NULL, err, sizeof err);
         sqlite3_str_appendall(t, any ? ",{\"name\":" : "{\"name\":");
         pic_rpc_quote(t, rows[i].name);
         sqlite3_str_appendf(t, ",\"count\":%d", count < 0 ? 0 : count);

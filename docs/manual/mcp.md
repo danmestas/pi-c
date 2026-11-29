@@ -150,6 +150,23 @@ finished is not.
 Under the `offline` setting MCP servers are still called: a server is something you added, not a
 request pic makes on its own.
 
+## Prompts
+
+A server may offer prompts: messages it writes for you, filled in with arguments. pic lists them
+when the server is added or listed, and offers each as a slash command named as Claude Code names
+it, `/mcp__SERVER__PROMPT`, beside your [prompt templates](prompts-and-skills.md), with its
+arguments as the hint (`<file> [focus]`: `file` is required):
+
+```
+/mcp__github__review_pr 123 "security and tests"
+```
+
+The words after the name fill the prompt's arguments in order, a quoted phrase as one word and any
+words left over joined into the last argument. pic asks the server for the prompt as you send it,
+and the messages it gives, joined, are what you send. A prompt that cannot be had (the server down,
+a required argument missing) is not sent, and the message says why. A hidden or disabled server's
+prompts are not offered.
+
 ## Instructions
 
 A server may give instructions for its tools when pic connects. pic keeps what each server gave

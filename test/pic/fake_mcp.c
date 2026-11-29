@@ -27,6 +27,9 @@
  *   bin://blob          5 bytes of application/octet-stream
  *   ui://app            an MCP App (text/html;profile=mcp-app)
  *   anything else       error -32002 "Resource not found"
+ * With FAKE_MCP_PROMPTS set it offers prompts (prompts/list, prompts/get):
+ *   review      arguments file (required) and focus: "Review FILE focusing on FOCUS."
+ *   hello       two messages, "Hello" and the assistant's "Hi there"
  * With FAKE_MCP_PREFIX set, every tool's name starts with it (and a call names it so).
  * With FAKE_MCP_RESOURCES=many its resources/list never ends: 400 resources a page, always with
  * a next cursor. */
@@ -43,7 +46,7 @@
 #include <unistd.h>
 
 static time_t deadline;
-static int modern, use_sse, stdio_mode, resources, endless;
+static int modern, use_sse, stdio_mode, resources, endless, prompts;
 static const char *tool_prefix = "";
 static const char *log_dir;
 
@@ -224,15 +227,15 @@ static char *answer(const char *body, const char *version_header, const char *se
     if (strcmp(method, "server/discover") == 0 && modern) {
         (void)snprintf(out, 65536,
                        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"supportedVersions\":[\"2026-07-28\"],"
-                       "\"capabilities\":{\"tools\":{}%s},\"instructions\":\"A fake server for tests.\","
+                       "\"capabilities\":{\"tools\":{}%s%s},\"instructions\":\"A fake server for tests.\","
                        "\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}}",
-                       id, rt, resources ? ",\"resources\":{}" : "");
+                       id, rt, resources ? ",\"resources\":{}" : "", prompts ? ",\"prompts\":{\"listChanged\":true}" : "");
     } else if (strcmp(method, "initialize") == 0 && !modern) {
         (void)snprintf(out, 65536,
                        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-11-25\","
-                       "\"capabilities\":{\"tools\":{}%s},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"},"
+                       "\"capabilities\":{\"tools\":{}%s%s},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"},"
                        "\"instructions\":\"A fake server for tests.\"}}",
-                       id, resources ? ",\"resources\":{}" : "");
+                       id, resources ? ",\"resources\":{}" : "", prompts ? ",\"prompts\":{\"listChanged\":true}" : "");
         *session = 1;
     } else if (strcmp(method, "tools/list") == 0) {
         char cursor[64] = "";
@@ -285,6 +288,33 @@ static char *answer(const char *body, const char *version_header, const char *se
         } else {
             (void)snprintf(out, 65536,
                            "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32002,\"message\":\"Resource not found\"}}", id);
+        }
+    } else if (prompts && strcmp(method, "prompts/list") == 0) {
+        (void)snprintf(out, 65536,
+                       "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"prompts\":[{\"name\":\"review\",\"description\":"
+                       "\"Review a file\",\"arguments\":[{\"name\":\"file\",\"description\":\"the file\",\"required\":true},"
+                       "{\"name\":\"focus\",\"description\":\"what to look at\"}]},{\"name\":\"hello\",\"description\":"
+                       "\"Says hello\"}]}}",
+                       id, rt);
+    } else if (prompts && strcmp(method, "prompts/get") == 0) {
+        char file[256] = "", focus[256] = "everything";
+        (void)field(body, "name", name, sizeof name);
+        (void)field(body, "arguments", args, sizeof args);
+        (void)field(args, "focus", focus, sizeof focus);
+        if (strcmp(name, "hello") == 0) {
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"messages\":[{\"role\":\"user\",\"content\":"
+                           "{\"type\":\"text\",\"text\":\"Hello\"}},{\"role\":\"assistant\",\"content\":{\"type\":\"text\","
+                           "\"text\":\"Hi there\"}}]}}",
+                           id, rt);
+        } else if (strcmp(name, "review") == 0 && field(args, "file", file, sizeof file) == 0) {
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"description\":\"A review\",\"messages\":["
+                           "{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Review %s focusing on %s.\"}}]}}",
+                           id, rt, file, focus);
+        } else {
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32602,\"message\":\"bad prompt\"}}", id);
         }
     } else if (strcmp(method, "tools/call") == 0) {
         char *q;
@@ -478,6 +508,7 @@ int main(int argc, char **argv) {
     int lfd, one = 1;
     FILE *pf;
     resources = getenv("FAKE_MCP_RESOURCES") != NULL;
+    prompts = getenv("FAKE_MCP_PROMPTS") != NULL;
     tool_prefix = getenv("FAKE_MCP_PREFIX") ? getenv("FAKE_MCP_PREFIX") : "";
     endless = resources && strcmp(getenv("FAKE_MCP_RESOURCES"), "many") == 0;
     if (argc >= 5 && strcmp(argv[1], "--stdio") == 0) {

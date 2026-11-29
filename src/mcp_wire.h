@@ -54,6 +54,8 @@ void pic_mcp_close(pic_mcp_conn *c);
 /* Every tool of the server, following nextCursor: a JSON array of the tools/list entries
  * (malloc'd), or NULL with err. */
 char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap);
+/* Every prompt of the server, the same way: a JSON array of prompts/list's entries. */
+char *pic_mcp_list_prompts(pic_mcp_conn *c, char *err, size_t errcap);
 
 /* The stdio transport's seam (mcp_stdio.c on hosts; a build without processes has none and
  * refuses stdio servers). start runs T's program with pipes on its stdin and stdout; send

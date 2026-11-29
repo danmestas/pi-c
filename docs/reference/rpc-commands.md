@@ -41,7 +41,7 @@ mode](../manual/rpc.md).
 | `get_last_assistant_text` | the last reply's text |
 | `set_session_name` | name the conversation |
 | `archive_session`, `unarchive_session` | pic's: `session` (optional; the current conversation): out of the lists until unarchived or sent a message, or back; `data.session`, `data.archived`, `data.archivedMs` ([archiving](../manual/sessions.md#archiving)) |
-| `get_commands` | prompt templates and skills; pic adds a template's `argumentHint` and, given `contextWindow`, `skillsWarning`: what the skill listing's budget cuts; each name, description and hint without control characters, at most 200 bytes |
+| `get_commands` | prompt templates and skills, and MCP servers' prompts (`source` `mcp`, named `mcp__SERVER__PROMPT`); pic adds a template's `argumentHint` and, given `contextWindow`, `skillsWarning`: what the skill listing's budget cuts; each name, description and hint without control characters, at most 200 bytes |
 | `extension_ui_response` | `id`, and `value`, `confirmed` or `cancelled`: answers the question with that id, as `answer_ask` does ([questions](../manual/questions.md)) |
 | `login` | `provider`: its subscription sign-in in the browser; messages on stderr, the redirect completes it; a locked store is opened with `unlock` first |
 | `logout` | `provider`: remove its stored sign-in or key, or pic's `label`: that key; `data.removed` |

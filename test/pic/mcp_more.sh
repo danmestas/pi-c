@@ -160,3 +160,38 @@ pic --mcp-config '{"mcpServers":' mcp list 2> "$T/e" && fail "a broken config wa
 "$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_mcp_server WHERE name LIKE 'cfg%'" | grep -q '^0$' ||
     fail "a --mcp-config server was saved as one of yours"
 printf 'PASS: --mcp-config adds servers from files and JSON for one run; --strict-mcp-config uses only them\n'
+
+# ---- a model server for pic ask: each request's body in $T/llm/k.req ----------------------------
+SERVER=${SERVER:-$(dirname "$PIC")/../fake_server}
+S=$(cd "$(dirname "$0")/streams" && pwd)
+mkdir "$T/llm"
+"$SERVER" "$T/llm.port" "$T/llm" 120 "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
+    "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
+pids="$pids $!"
+i=0
+while [ ! -s "$T/llm.port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "model server"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m"}]}}}' \
+    "$(cat "$T/llm.port")" > "$T/models.json"
+export PIC_MODELS_FILE="$T/models.json" ANTHROPIC_API_KEY=pic-mcp-more-key
+"$PIC" settings cacheRetention none > /dev/null
+asked=0
+# ask TEXT: pic ask on the model server; the request's body in $T/llm/$asked.req
+ask() { asked=$((asked + 1)); pic --model fake/m ask "$1" > "$T/ask.out" 2> "$T/ask.err"; }
+
+# ---- MCP prompts as slash commands, /mcp__SERVER__PROMPT ARGS, as Claude Code's ------------------
+mkdir "$T/sp1"
+FAKE_MCP_PROMPTS=1 pic mcp add pr -- env FAKE_MCP_PROMPTS=1 "$MCP" --stdio "$T/sp1" 120 modern > "$T/o" 2> "$T/e" ||
+    fail "add pr: $(cat "$T/e")"
+grep -q "and 2 prompts" "$T/o" || fail "add pr said: $(cat "$T/o")"
+printf '{"id":"c","type":"get_commands"}\n' | pic --mode rpc 2> /dev/null | grep '"type":"response"' > "$T/r"
+grep -q '"name":"mcp__pr__review","description":"Review a file","source":"mcp"' "$T/r" || fail "get_commands: $(cat "$T/r")"
+grep -q '"argumentHint":"<file> \[focus\]"' "$T/r" || fail "the prompt's hint: $(cat "$T/r")"
+ask '/mcp__pr__review main.c error handling' || fail "ask review: $(cat "$T/ask.err")"
+grep -qF 'Review main.c focusing on error handling.' "$T/llm/$asked.req" || fail "the prompt was not expanded: $(cut -c1-600 "$T/llm/$asked.req")"
+grep -qF '/mcp__pr__review' "$T/llm/$asked.req" && fail "the command itself was sent"
+ask '/mcp__pr__hello' || fail "ask hello: $(cat "$T/ask.err")"
+grep -qF 'Hello\n\nHi there' "$T/llm/$asked.req" || fail "hello: $(cut -c1-600 "$T/llm/$asked.req")"
+asked=$((asked + 0))
+pic --model fake/m ask '/mcp__pr__review' > /dev/null 2> "$T/e" && fail "a prompt without its required argument was sent"
+grep -q "file" "$T/e" || fail "the missing argument: $(cat "$T/e")"
+printf 'PASS: an MCP server'"'"'s prompts are slash commands, expanded with their arguments\n'
