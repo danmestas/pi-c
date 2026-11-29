@@ -173,6 +173,8 @@ refused key stops the terminal interface's request with a prompt to switch key, 
 - Links are on in any terminal not known to lack them, where Pi lists the terminals that have them;
   bare URLs and file paths in replies and tool output are links too, a path opens as a `file:///`
   URL, and a click opens a link in fullscreen ([the terminal interface](tui.md#links)).
+- `/share` shows the page's size and that it goes to gist.github.com through `gh`, and asks before
+  uploading; Pi uploads without asking.
 
 ## Benchmarks
 
