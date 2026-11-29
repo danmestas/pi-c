@@ -1029,13 +1029,15 @@ static int keep_output(pic_store *s, int64_t effect, kept_output *k) {
     sqlite3_bind_int64(q, 1, effect);
     while (sqlite3_step(q) == SQLITE_ROW) {
         char **grown = realloc(k->images, (k->nimages + 1) * sizeof *grown);
-        if (!grown) {
-            break;
+        if (!grown || !(grown[k->nimages] = dup_str((const char *)sqlite3_column_text(q, 0)))) {
+            if (grown) {
+                k->images = grown;
+            }
+            sqlite3_finalize(q);
+            (void)snprintf(s->err, sizeof s->err, "out of memory");
+            return -1;
         }
         k->images = grown;
-        if (!(k->images[k->nimages] = dup_str((const char *)sqlite3_column_text(q, 0)))) {
-            break;
-        }
         k->nimages++;
     }
     sqlite3_finalize(q);

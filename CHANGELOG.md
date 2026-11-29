@@ -3,10 +3,13 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
-## 2026-11-28
+## 2026-11-29
 
 - A tool result withheld because a required PostToolUse hook did not finish no longer sends its images to the model, and a hook that replaces a result's output replaces its images too (the replacement is text only).
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
+
+## 2026-11-28
+
 - A fork with no prompt of its own is titled by the first prompt along the conversations it was forked from (the earliest that has one), instead of showing as Untitled; a fork of a fork takes the original's first prompt, not the middle fork's.
 - `pic remote` lists your skills and prompt templates to a paired phone, for its `/` menu. That list, and `get_commands` in `pic --mode rpc`, now leaves out control characters and cuts a name, description or hint at 200 bytes, so a project's file cannot flood or garble the screen.
 - A forked conversation now shows what it shares with the one it came from on a paired phone and in `pic attach`, instead of opening empty, and a prompt to it from the phone runs on that conversation's model (until the fork has a request of its own, the one the original last used). `pic fork` while a request runs starts from before that request, as the phone's fork does.

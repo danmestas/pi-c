@@ -10307,9 +10307,11 @@ static void kp_show(app *a) {
         if (a->kp.state == PIC_KEY_LIMITED && a->kp.until > now + KP_WAIT_MAX_MS) {
             char back[32];
             time_t t = (time_t)(a->kp.until / 1000);
-            struct tm tm;
+            time_t today = (time_t)(now / 1000);
+            struct tm tm, tn;
             (void)localtime_r(&t, &tm);
-            (void)strftime(back, sizeof back, "%Y-%m-%d", &tm);
+            (void)localtime_r(&today, &tn);
+            (void)strftime(back, sizeof back, tm.tm_year == tn.tm_year && tm.tm_yday == tn.tm_yday ? "at %H:%M" : "%Y-%m-%d", &tm);
             notice(a, DIM, "  this key is back %s; waiting that long is not offered", back);
         }
         if (!strchr(offers, 'm')) {

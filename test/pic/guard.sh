@@ -168,6 +168,13 @@ img_run replace
 grep -q 'replaced-text' "$T/log/2.req" || fail "images: no replacement: $(tail -c 400 "$T/log/2.req")"
 grep -q '"type":"image"' "$T/log/2.req" && fail "images: a replaced result still carried its image"
 pic check > /dev/null || fail "images: check after replace"
+# The same with a hook that is not required.
+printf '{"hooks": {"PostToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "sh %s/h/hook.sh", "timeout": 1}]}]}}\n' \
+    "$T" > "$HOME/.pic/hooks.json"
+img_run replace
+grep -q 'replaced-text' "$T/log/2.req" || fail "images: no replacement (optional): $(tail -c 400 "$T/log/2.req")"
+grep -q '"type":"image"' "$T/log/2.req" && fail "images: an optional hook's replaced result still carried its image"
+pic check > /dev/null || fail "images: check after optional replace"
 printf 'PASS: a withheld or replaced result carries no image; a result a required hook passed keeps its image\n'
 
 # Not required: a failing hook is ignored, as before.
