@@ -129,7 +129,7 @@ conversation's name (`set_session_name`) and the commands' own rows in the table
 user: `~/.pic/remote.lock`. It writes `~/.pic/remote.status` (JSON: pid, state, relay, devices,
 attempts, the next try, the last error, `exe`, `exeStamp`, `startedMs`, `streamOpenedAt` (UTC, null
 while not connected), `recycles`, `heardMs` (wall ms of the relay's last byte on the stream, a
-comment included), and `phones`, each phone in a session now with the `W/C` it
+comment included), `recordMs` (wall ms of its last record), and `phones`, each phone in a session now with the `W/C` it
 follows or null and whether its page is showing; replaced by a rename) when the stream's state or
 the phones change and every 5 s; the interface's footer reads `phones` through
 `pic remote status --json`; `pic remote status` trusts it only while the lock is held, and
@@ -182,12 +182,20 @@ can keep commenting on a reader it no longer writes records to (a Worker deploy 
 stream open). So the loop also drops the stream when it has brought no record for `RMT_QUIET_MS`.
 While a device with a confirmed session says it is visible (`presence`) that is news, since the
 phone pings each minute: it kicks the stream, with a line. Otherwise it sets the stream's `probe`:
-the thread drops the connection at its next byte and opens a new one at once, counted as a recycle
-and not logged, so a phone that opens after a deploy is heard within `RMT_QUIET_MS` rather than at
-the 15-minute reopen. The relay holds what was posted meanwhile, and the new stream resumes from
-`Last-Event-ID`. A post that gets no answer at all (not an HTTP status) kicks the stream too, at
-most once every `RMT_LOST_MS`. `pic remote status` reports `heardMs`, the last byte from the relay,
-rather than the thread's state alone: past `RMT_IDLE_S` and 10 s more it says `silent`. A record that does not open is dropped;
+the thread drops the connection and opens a new one at once, counted as a recycle and not logged,
+so a phone that opens after a deploy is heard within `RMT_QUIET_MS` rather than at the 15-minute
+reopen. The quiet time runs from the last record, or from the connection's opening (`quiet_from`);
+a comment never moves it. The relay holds what was posted meanwhile, and the new stream resumes
+from `Last-Event-ID`. A post that gets no answer at all (not an HTTP status) kicks the stream too,
+at most once every `RMT_LOST_MS`: the path may be as dead, and a dead stream sends nothing more.
+
+A kick, a probe or a quit ends the stream's read at once, not at the relay's next byte: the loop
+sets the flag and writes a byte to the stream's own pipe (`rmt_stream_wake`), which every wait of
+the thread's connection polls (`pic_net_stop_fd`); the thread drains it before each connection,
+which is what a kick asks for. No other thread touches the socket. `pic remote status` reports
+`heardMs`, the relay's last byte (a comment counts), and `recordMs`, its last record, apart: a ghost
+stream reads as heard seconds ago with a record minutes old, and a phone that is not open sends no
+records at all. A record that does not open is dropped;
 one whose counter was used already (a replay or a duplicate) says nothing against its session, but
 `RMT_OPEN_FAILS` others in a row on a confirmed session drop the session and answer a reset, as for
 a session pic does not have, so the phone makes a new one.
@@ -269,7 +277,7 @@ interface shows as `from NAME:` using `pic remote devices --json`.
 | any `prompt` that starts a request | the level clamped to the model (`pic_model_thinking_clamp`); with no key or model held, the run's `--key` is the conversation's own (`pic_session_choice`, as `resume_choice` gives `pic ask` its key), refused when that key is gone |
 | `get_available_models` and the other journal-free questions to `+W` or `+F` | answered for the model a new conversation there starts on (`rmt_fresh_model`: the workspace's last request's, else the root's `initial_model`); nothing is made |
 | `prompt`, request running | the inbox, as a steer would |
-| `get_state`, `get_messages`, `get_session_stats`, `get_available_thinking_levels` | answered from the journal (the stats' context estimate by the policy the root hands over; their message counts over the newest 300 entries, their tokens and cost over the whole path from `pic_path_usage`); no row |
+| `get_state`, `get_messages`, `get_session_stats`, `get_available_thinking_levels` | answered from the journal (the stats' context estimate by the policy the root hands over; their message counts over the newest 300 entries, their tokens and cost over the whole path from `pic_path_usage`, both through the head with a running request's finished replies); no row |
 | `get_available_models`, `get_commands` | the root's registry through `pic_remote_options.ask`, journal-free (`get_commands` for the conversation's workspace); no row |
 | `set_model`, `set_thinking_level` | no row: a choice per conversation in memory (`rmt_choice`, 32 at most), passed as `--model` and `--thinking` to the next `pic submit` and `pic run` there and dropped when that starts; `pic submit` with `--model` records both on the submission, as ask does |
 | `set_session_name` | `pic_session_name`, as RPC mode |

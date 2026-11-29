@@ -732,8 +732,11 @@ typedef struct {
     char why[256];        /* the last failure, written before state changes */
     /* what the mailbox stream has read: the last event id, and records and bytes so far */
     atomic_llong read_id, read_records, read_bytes;
-    atomic_llong heard_ms; /* mono ms of the last record, or of the connection when none came yet */
-    atomic_llong byte_ms;  /* wall ms of the relay's last byte on this stream, a comment included, or 0 */
+    /* mono ms of the last record, or of the connection's opening when none came on it yet (and of
+     * the loop's kick or probe): the quiet reopen counts from here, and a comment never moves it */
+    atomic_llong quiet_from;
+    atomic_llong record_ms; /* wall ms of the last record on any connection, or 0: what status reports */
+    atomic_llong byte_ms;   /* wall ms of the relay's last byte, a comment included, or 0 */
     atomic_int probe;      /* the loop asks for a quiet reopen: a stream with no records may be a ghost */
     int asked;             /* this connection was dropped for a kick (the stream's thread only) */
     int probed;            /* this connection was dropped for a probe (the stream's thread only) */
@@ -741,7 +744,17 @@ typedef struct {
      * whichever of the loop and the thread lets go of it last. */
     atomic_int quit;
     atomic_int refs; /* 2 while both hold it; 0 for a stream that is not on the heap */
+    /* A byte here ends the stream's read at once (pic_net_stop_fd): a kick, a probe or a quit
+     * acts now, not at the relay's next byte, which a dead stream never sends. */
+    int wake[2], has_wake;
 } rmt_stream;
+
+/* Asks S's thread to look at its kick, probe and quit now: written after setting one. */
+static void rmt_stream_wake(rmt_stream *s) {
+    if (s->has_wake) {
+        (void)!write(s->wake[1], "w", 1); /* full: a byte is waiting already */
+    }
+}
 
 /* Two streams may write one pipe (pic remote's mailbox stream and an offer's): an event is
  * written whole under this lock. */
@@ -763,6 +776,10 @@ static void rmt_stream_put(rmt_stream *s, int kind, const unsigned char ch[16], 
 /* Lets go of a heap stream: the last of the loop and its thread to do so frees it. */
 static void rmt_stream_release(rmt_stream *s) {
     if (s && atomic_fetch_sub(&s->refs, 1) == 1) {
+        if (s->has_wake) {
+            close(s->wake[0]);
+            close(s->wake[1]);
+        }
         free(s);
     }
 }
@@ -788,7 +805,8 @@ static int rmt_on_event(void *ctx, const char *event, const char *data, size_t l
             atomic_store(&s->read_id, strtoll(p->last_id, NULL, 10));
             atomic_fetch_add(&s->read_records, 1);
             atomic_fetch_add(&s->read_bytes, (long long)len);
-            atomic_store(&s->heard_ms, rmt_mono_ms());
+            atomic_store(&s->quiet_from, rmt_mono_ms());
+            atomic_store(&s->record_ms, rmt_wall_ms());
         }
     } else if (strcmp(event, "gone") == 0) {
         rmt_stream_put(s, RMT_EV_GONE, s->channel, NULL, 0);
@@ -837,7 +855,7 @@ static int rmt_stream_body(void *ctx, const char *bytes, size_t n) {
 static int rmt_stream_head(void *ctx, const pic_http_resp *r) {
     rmt_stream *s = ((void **)ctx)[0];
     if (r->status == 200) {
-        atomic_store(&s->heard_ms, rmt_mono_ms());
+        atomic_store(&s->quiet_from, rmt_mono_ms());
         atomic_store(&s->byte_ms, rmt_wall_ms());
     }
     if (r->status == 200 && atomic_load(&s->state) != RMT_CONN_CONNECTED) {
@@ -890,6 +908,9 @@ static void *rmt_stream_main(void *arg) {
     long long wait = 1000;
     char err[256];
     pic_net *net = pic_net_new(err, sizeof err);
+    if (net && s->has_wake) {
+        pic_net_stop_fd(net, s->wake[0]);
+    }
     while (!rmt_stop && !atomic_load(&s->quit) && net) {
         char ah[160], lh[100];
         const char *hdrs[3] = {ah, "Accept: text/event-stream", lh};
@@ -907,9 +928,24 @@ static void *rmt_stream_main(void *arg) {
         r.on_head = rmt_stream_head;
         atomic_store(&s->state, RMT_CONN_CONNECTING);
         s->asked = s->probed = 0;
+        /* A new connection is what a kick or a probe asks for: one that came before it is done. */
+        if (s->has_wake) {
+            char drain[64];
+            while (read(s->wake[0], drain, sizeof drain) > 0) {
+            }
+        }
         atomic_store(&s->probe, 0);
+        atomic_store(&s->kick, 0);
         rc = pic_http_get(net, s->url, hdrs, s->last[0] ? 3 : 2, &r, rmt_idle_s(), 900, err, sizeof err);
         pic_sse_free(&p);
+        /* Ended by the wake (no byte came to read the kick at): the same as a kick read at a byte. */
+        if (!s->asked && !s->probed) {
+            if (atomic_exchange(&s->kick, 0) || atomic_load(&s->quit)) {
+                s->asked = 1;
+            } else if (atomic_exchange(&s->probe, 0)) {
+                s->probed = 1;
+            }
+        }
         if (s->asked) {
             (void)snprintf(s->why, sizeof s->why, "asked to reconnect");
         } else if (rc != 0) {
@@ -981,11 +1017,23 @@ static int rmt_stream_start(rmt_stream *s, int wfd) {
     sigset_t all, was;
     int rc;
     s->wfd = wfd;
+    s->has_wake = pipe(s->wake) == 0;
+    if (s->has_wake) {
+        for (int i = 0; i < 2; i++) {
+            (void)fcntl(s->wake[i], F_SETFL, O_NONBLOCK);
+            (void)fcntl(s->wake[i], F_SETFD, FD_CLOEXEC);
+        }
+    }
     sigfillset(&all);
     pthread_sigmask(SIG_BLOCK, &all, &was); /* signals are the loop's */
     rc = pthread_create(&s->th, NULL, rmt_stream_main, s);
     pthread_sigmask(SIG_SETMASK, &was, NULL);
     s->started = rc == 0;
+    if (rc != 0 && s->has_wake) {
+        close(s->wake[0]);
+        close(s->wake[1]);
+        s->has_wake = 0;
+    }
     return rc == 0 ? 0 : -1;
 }
 
@@ -8424,6 +8472,7 @@ static void rmt_offer_close(rmt_state *st) {
     rmt_delete_channel(&st->r, st->offer->P);
     if (st->offer_str) {
         atomic_store(&st->offer_str->quit, 1);
+        rmt_stream_wake(st->offer_str);
         rmt_stream_release(st->offer_str);
         st->offer_str = NULL;
     }
@@ -8892,8 +8941,9 @@ static char *rmt_phones;
 
 /* The running one's state, replaced whole (a rename), so a reader never sees half of it. */
 static void rmt_status_write(const char *state, const char *relay, int devices, int attempts, long long retry_at,
-                             const char *why, long long opened_ms, long long recycles, long long heard_ms) {
-    char path[PATH_MAX], tmp[PATH_MAX], pid[24], n[24], a[24], r[24], now[24], started[24], op[24], rc[24], hd[24];
+                             const char *why, long long opened_ms, long long recycles, long long heard_ms,
+                             long long record_ms) {
+    char path[PATH_MAX], tmp[PATH_MAX], pid[24], n[24], a[24], r[24], now[24], started[24], op[24], rc[24], hd[24], rd[24];
     char *json, *with;
     FILE *f;
     if (rmt_status_path(path, sizeof path, "") != 0 || rmt_status_path(tmp, sizeof tmp, ".tmp") != 0) {
@@ -8914,10 +8964,12 @@ static void rmt_status_write(const char *state, const char *relay, int devices, 
     (void)snprintf(op, sizeof op, "%lld", opened_ms);
     (void)snprintf(rc, sizeof rc, "%lld", recycles);
     (void)snprintf(hd, sizeof hd, "%lld", heard_ms);
+    (void)snprintf(rd, sizeof rd, "%lld", record_ms);
     with = json ? rmt_q("SELECT json_set(?1, '$.exe', ?2, '$.exeStamp', ?3, '$.startedMs', CAST(?4 AS INTEGER), '$.streamOpenedAt',"
                         " CASE WHEN CAST(?5 AS INTEGER) > 0 THEN strftime('%Y-%m-%dT%H:%M:%SZ', CAST(?5 AS INTEGER) / 1000, 'unixepoch') END,"
-                        " '$.recycles', CAST(?6 AS INTEGER), '$.heardMs', CASE WHEN CAST(?7 AS INTEGER) > 0 THEN CAST(?7 AS INTEGER) END)",
-                        7, json, rmt_exe, rmt_exe_stamp, started, op, rc, hd)
+                        " '$.recycles', CAST(?6 AS INTEGER), '$.heardMs', CASE WHEN CAST(?7 AS INTEGER) > 0 THEN CAST(?7 AS INTEGER) END,"
+                        " '$.recordMs', CASE WHEN CAST(?8 AS INTEGER) > 0 THEN CAST(?8 AS INTEGER) END)",
+                        8, json, rmt_exe, rmt_exe_stamp, started, op, rc, hd, rd)
                 : NULL;
     free(json);
     json = with;
@@ -9048,7 +9100,7 @@ static void rmt_status_tick(rmt_state *st, rmt_stream *str, int force) {
     rmt_status_write(state == RMT_CONN_CONNECTED ? "connected" : attempts ? "reconnecting" : "connecting", st->r.base, alive,
                      attempts, state == RMT_CONN_WAITING ? atomic_load(&str->retry_at) : 0,
                      state == RMT_CONN_CONNECTED ? "" : str->why, state == RMT_CONN_CONNECTED ? atomic_load(&str->opened_ms) : 0,
-                     last_recycles, atomic_load(&str->byte_ms));
+                     last_recycles, atomic_load(&str->byte_ms), atomic_load(&str->record_ms));
 }
 
 /* The conversation list to D when it differs from the one it has. */
@@ -9804,7 +9856,7 @@ static void rmt_restart(rmt_state *st, int mode) {
             (void)rmt_lane_flush(&st->r, &d->lane);
         }
     }
-    rmt_status_write("restarting", st->r.base, 0, 0, 0, NULL, 0, 0, 0);
+    rmt_status_write("restarting", st->r.base, 0, 0, 0, NULL, 0, 0, 0, 0);
     rmt_log(stdout, "pic remote: %s; starting %s\n", rmt_restart_asked ? "asked to restart" : "a newer pic was installed",
             rmt_exe);
     (void)fflush(stdout);
@@ -9874,7 +9926,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             rmt_exe[0] = rmt_exe_stamp[0] = '\0';
         }
     }
-    rmt_status_write("starting", NULL, 0, 0, 0, NULL, 0, 0, 0);
+    rmt_status_write("starting", NULL, 0, 0, 0, NULL, 0, 0, 0, 0);
     /* At the terminal the key comes from the store's source every time (a passphrase store asks).
      * Started by /rc (detached), the key is
      * the one the person at the terminal just unlocked, handed down on an inherited pipe. */
@@ -9895,12 +9947,12 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             } else {
                 rmt_log(stderr, "pic remote: %s\n", err);
             }
-            rmt_status_write("stopped", NULL, 0, 0, 0, q < 0 ? err : NULL, 0, 0, 0);
+            rmt_status_write("stopped", NULL, 0, 0, 0, q < 0 ? err : NULL, 0, 0, 0, 0);
             return q < 0 ? 1 : 0;
         }
     } else if ((mode == RMT_DETACHED ? pic_cred_unlock(err, sizeof err) : rmt_unlock_fresh(err, sizeof err)) != 0) {
         rmt_log(stderr, "pic remote: %s\n", err);
-        rmt_status_write("stopped", NULL, 0, 0, 0, err, 0, 0, 0);
+        rmt_status_write("stopped", NULL, 0, 0, 0, err, 0, 0, 0, 0);
         return 1;
     }
     for (;;) {
@@ -9916,7 +9968,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
         if (!waiting) { /* started at login before the first pairing: it waits for one */
             rmt_log(stdout, "pic remote: no phone is paired yet; pair one with /rc in pic (waiting)\n");
             (void)fflush(stdout);
-            rmt_status_write("waiting for a phone", NULL, 0, 0, 0, NULL, 0, 0, 0);
+            rmt_status_write("waiting for a phone", NULL, 0, 0, 0, NULL, 0, 0, 0, 0);
             waiting = 1;
         }
         for (int t = 0; t < 10 && !rmt_stop; t++) {
@@ -9924,7 +9976,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             (void)nanosleep(&ts, NULL);
         }
         if (rmt_stop) {
-            rmt_status_write("stopped", NULL, 0, 0, 0, NULL, 0, 0, 0);
+            rmt_status_write("stopped", NULL, 0, 0, 0, NULL, 0, 0, 0, 0);
             return 0;
         }
     }
@@ -9953,7 +10005,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
         if (!waiting) {
             rmt_log(stdout, "pic remote: no phone is paired yet; pair one with /rc in pic (waiting)\n");
             (void)fflush(stdout);
-            rmt_status_write("waiting for a phone", st.r.base, 0, 0, 0, NULL, 0, 0, 0);
+            rmt_status_write("waiting for a phone", st.r.base, 0, 0, 0, NULL, 0, 0, 0, 0);
             waiting = 1;
         }
         {
@@ -9973,14 +10025,14 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             long long w;
             if (st.r.last_status > 0) {
                 rmt_log(stderr, "pic remote: %s\n", err);
-                rmt_status_write("stopped", st.r.base, 0, 0, 0, err, 0, 0, 0);
+                rmt_status_write("stopped", st.r.base, 0, 0, 0, err, 0, 0, 0, 0);
                 return 1;
             }
             (void)pic_platform_get()->entropy(&j, 1);
             w = wait - wait / 5 + (long long)j * (2 * wait / 5) / 255;
             rmt_log(stderr, "pic remote: the relay %s is unreachable (%s); trying again in %lld s\n", st.r.base, err,
                     (w + 999) / 1000);
-            rmt_status_write("reconnecting", st.r.base, 0, ++tries, rmt_wall_ms() + w, err, 0, 0, 0);
+            rmt_status_write("reconnecting", st.r.base, 0, ++tries, rmt_wall_ms() + w, err, 0, 0, 0, 0);
             for (long long t = 0; t < w && !rmt_stop; t += 100) {
                 struct timespec ts = {0, 100000000L};
                 (void)nanosleep(&ts, NULL);
@@ -9988,7 +10040,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             wait = wait * 2 > RMT_BACKOFF_MAX_MS ? RMT_BACKOFF_MAX_MS : wait * 2;
         }
         if (rmt_stop) {
-            rmt_status_write("stopped", st.r.base, 0, 0, 0, NULL, 0, 0, 0);
+            rmt_status_write("stopped", st.r.base, 0, 0, 0, NULL, 0, 0, 0, 0);
             return 0;
         }
     }
@@ -10064,6 +10116,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
                     gap / 1000);
             (void)fflush(stdout);
             atomic_store(&str.kick, 1);
+            rmt_stream_wake(&str);
             for (int i = 0; i < st.ndevs; i++) {
                 rmt_lane_restamp(&st.devs[i].lane);
                 for (size_t k = st.devs[i].bulk.head; k < st.devs[i].bulk.n; k++) { /* and what waits unsealed */
@@ -10115,21 +10168,23 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
          * phone on screen pings each minute, so its silence is news, logged; with none, the stream
          * is reopened quietly, so a phone that opens later is heard (a relay deploy can leave the
          * old stream open with nobody writing to it). */
-        if (atomic_load(&str.state) == RMT_CONN_CONNECTED && now - atomic_load(&str.heard_ms) > rmt_quiet_ms()) {
+        if (atomic_load(&str.state) == RMT_CONN_CONNECTED && now - atomic_load(&str.quiet_from) > rmt_quiet_ms()) {
             int told = 0;
             for (int i = 0; i < st.ndevs && !told; i++) {
                 rmt_dev *d = &st.devs[i];
                 if (d->alive && d->sess >= 0 && st.sess[d->sess].confirmed && d->visible) {
                     rmt_log(stdout, "pic remote: no record in %lld s while %s is open; reconnecting\n",
-                            (now - atomic_load(&str.heard_ms)) / 1000, d->d.name);
+                            (now - atomic_load(&str.quiet_from)) / 1000, d->d.name);
                     atomic_store(&str.kick, 1);
+                    rmt_stream_wake(&str);
                     told = 1;
                 }
             }
             if (!told) {
                 atomic_store(&str.probe, 1);
+                rmt_stream_wake(&str);
             }
-            atomic_store(&str.heard_ms, now);
+            atomic_store(&str.quiet_from, now);
         }
         /* A post with no answer at all (not an HTTP status) is a connection that failed: the
          * stream may be as dead without knowing it yet, so it is opened again now rather than
@@ -10140,6 +10195,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
                 st.post_lost_ms = now;
                 rmt_log(stdout, "pic remote: a post to the relay got no answer; reconnecting\n");
                 atomic_store(&str.kick, 1);
+                rmt_stream_wake(&str);
             }
         }
         if ((now - last_user >= 1000 || st.user_force) && !st.draining) { /* devices paired or unpaired meanwhile, new workspaces */
@@ -10221,7 +10277,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
             (void)rmt_lane_flush(&st.r, &d->lane);
         }
     }
-    rmt_status_write("stopped", st.r.base, 0, 0, 0, NULL, 0, 0, 0);
+    rmt_status_write("stopped", st.r.base, 0, 0, 0, NULL, 0, 0, 0, 0);
     puts("pic remote: stopped");
     (void)fflush(stdout);
     _exit(0); /* the stream thread may be in a read; the kernel drops the lock */
@@ -10755,24 +10811,28 @@ static int rmt_status_cmd(int json) {
     char *recycles = st ? rmt_q("SELECT coalesce(json_extract(?1, '$.recycles'), 0)", 1, st) : NULL;
     char *heard = st ? rmt_q("SELECT json_extract(?1, '$.heardMs')", 1, st) : NULL;
     char *heard_at = heard ? rmt_q("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', CAST(?1 AS INTEGER) / 1000, 'unixepoch')", 1, heard) : NULL;
+    char *record = st ? rmt_q("SELECT json_extract(?1, '$.recordMs')", 1, st) : NULL;
+    char *record_at = record ? rmt_q("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', CAST(?1 AS INTEGER) / 1000, 'unixepoch')", 1, record) : NULL;
     /* when the stream opened, as this computer's clock reads it: HH:MM:SS */
     char *since = opened ? rmt_q("SELECT strftime('%H:%M:%S', ?1, 'localtime')", 1, opened) : NULL;
     long long in_ms = retry && atoll(retry) > 0 ? atoll(retry) - rmt_wall_ms() : 0;
     /* Connected, its loop writes this file at least every 5 s: older than that and a stall is a
      * loop that is stuck, whatever it last said. */
     long long still_ms = updated ? rmt_wall_ms() - atoll(updated) : 0;
-    /* and the time of the relay's last byte, not a remembered state: the stream is dropped when it
-     * has none for the idle timeout, so one older than that (and the file's lag) is not connected */
+    /* The relay's last byte (a keepalive counts) and its last record: a stream that brings
+     * keepalives and no records is open but may not be written to (it is reopened after 2 minutes
+     * of that), and a phone that is not open sends none, so the two are reported apart. */
     long long heard_ago = heard && atoll(heard) > 0 ? rmt_wall_ms() - atoll(heard) : -1;
+    long long record_ago = record && atoll(record) > 0 ? rmt_wall_ms() - atoll(record) : -1;
     if (heard_ago < -1) {
         heard_ago = 0;
+    }
+    if (record_ago < -1) {
+        record_ago = 0;
     }
     if (state && strcmp(state, "connected") == 0 && still_ms > rmt_stall_ms() + 5000) {
         free(state);
         state = strdup("stalled");
-    } else if (state && strcmp(state, "connected") == 0 && heard_ago > (long long)rmt_idle_s() * 1000 + 10000) {
-        free(state);
-        state = strdup("silent");
     }
     if (in_ms < 0) {
         in_ms = 0;
@@ -10792,10 +10852,10 @@ static int rmt_status_cmd(int json) {
         out = rmt_q("SELECT json_object('type', 'status', 'running', json(?1), 'pid', CAST(?2 AS INTEGER), 'state', ?3,"
                     " 'relay', ?4, 'devices', CAST(?5 AS INTEGER), 'attempts', CAST(?6 AS INTEGER), 'retryInMs', CAST(?7 AS INTEGER),"
                     " 'error', ?8, 'loginAgent', ?9, 'phones', json(coalesce(?10, '[]')), 'stale', json(?11),"
-                    " 'streamOpenedAt', ?12, 'recycles', CAST(coalesce(?13, 0) AS INTEGER), 'heardAt', ?14)",
-                    14, running == 1 ? "true" : "false", pid, running == 1 ? state : "off", relay, devs, att ? att : "0", ms,
+                    " 'streamOpenedAt', ?12, 'recycles', CAST(coalesce(?13, 0) AS INTEGER), 'heardAt', ?14, 'recordAt', ?15)",
+                    15, running == 1 ? "true" : "false", pid, running == 1 ? state : "off", relay, devs, att ? att : "0", ms,
                     why ? why : "", agent, phones, stale ? "true" : "false", running == 1 ? opened : NULL, running == 1 ? recycles : "0",
-                    running == 1 ? heard_at : NULL);
+                    running == 1 ? heard_at : NULL, running == 1 ? record_at : NULL);
         puts(out ? out : "{}");
         free(out);
     } else if (running != 1) {
@@ -10804,20 +10864,24 @@ static int rmt_status_cmd(int json) {
         printf("pic remote is running (pid %s): stalled for %lld s, not answering phones (~/.pic/remote.log says where); %d "
                "phone%s paired\n",
                pid ? pid : "?", still_ms / 1000, devices, devices == 1 ? "" : "s");
-    } else if (state && strcmp(state, "silent") == 0) {
-        printf("pic remote is running (pid %s): nothing from %s for %lld s; %d phone%s paired\n", pid ? pid : "?",
-               relay && *relay ? relay : "the relay", heard_ago / 1000, devices, devices == 1 ? "" : "s");
     } else if (state && strcmp(state, "reconnecting") == 0) {
         printf("pic remote is running (pid %s): reconnecting to %s (attempt %s, next try in %lld s)%s%s; %d phone%s paired\n",
                pid ? pid : "?", relay ? relay : "the relay", att ? att : "?", (in_ms + 999) / 1000, why && *why ? ": " : "",
                why ? why : "", devices, devices == 1 ? "" : "s");
     } else {
-        char stream[160] = "";
+        char stream[200] = "";
         if (since && state && strcmp(state, "connected") == 0) {
             long long n = recycles ? atoll(recycles) : 0;
             int k = snprintf(stream, sizeof stream, ", stream open since %s, %lld recycle%s", since, n, n == 1 ? "" : "s");
             if (heard_ago >= 0 && k > 0 && (size_t)k < sizeof stream) {
-                (void)snprintf(stream + k, sizeof stream - (size_t)k, ", last heard from it %lld s ago", heard_ago / 1000);
+                k += snprintf(stream + k, sizeof stream - (size_t)k, ", last heard from it %lld s ago", heard_ago / 1000);
+            }
+            if (heard_ago >= 0 && k > 0 && (size_t)k < sizeof stream) {
+                if (record_ago >= 0) {
+                    (void)snprintf(stream + k, sizeof stream - (size_t)k, ", last record %lld s ago", record_ago / 1000);
+                } else {
+                    (void)snprintf(stream + k, sizeof stream - (size_t)k, ", no record yet");
+                }
             }
         }
         printf("pic remote is running (pid %s): %s%s%s%s; %d phone%s paired\n", pid ? pid : "?", state ? state : "starting",
@@ -10845,6 +10909,8 @@ static int rmt_status_cmd(int json) {
     free(recycles);
     free(heard);
     free(heard_at);
+    free(record);
+    free(record_at);
     free(since);
     return 0;
 }

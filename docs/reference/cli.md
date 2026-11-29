@@ -189,8 +189,8 @@ works beside the pic that runs it, the terminal included.
   Connected, it says when the relay stream opened ("stream open since HH:MM:SS", local time;
   `streamOpenedAt` in UTC in JSON) and how many times the relay ended a stream that had lasted and
   `pic remote` opened it again since it started (`recycles`), and how long ago it last heard from
-  the relay ("last heard from it N s ago"; `heardAt` in UTC in JSON); nothing for longer than the
-  idle timeout says `silent` instead of connected. No passphrase.
+  the relay, a keepalive included, and had a message from it ("last heard from it N s ago, last
+  record M s ago" or "no record yet"; `heardAt` and `recordAt` in UTC in JSON). No passphrase.
 - `pic remote stop`: stop the running `pic remote` (one started by `/rc` too), waiting up to 10 s.
 - `pic remote restart`: have the running `pic remote` start again as the pic installed now, once it
   has finished what it is doing, waiting up to 30 s.
