@@ -820,7 +820,9 @@ static char *path_totals(pic_store *s, const char *session) {
 
 char *pic_rpc_session_stats_recent(pic_store *s, const char *session, const char *model, int most) {
     char *e = pic_pi_entries(s, session, most), *data = e ? stats_of(s, e, session, model) : NULL, *sum, *both;
-    /* the newest MOST entries count the messages; the tokens and cost are the whole path's */
+    /* Both run through the head, a running request's finished replies included (pic_pi_entries
+     * binds ?3, so the export's cut at the first running request does not apply to it): the
+     * messages are counted over the newest MOST entries, the tokens and cost over the whole path. */
     if (data && most > 0 && (sum = path_totals(s, session)) != NULL) {
         both = sqlv_on(s->db, "SELECT json_set(?1, '$.tokens', json_extract(?2, '$.tokens'), '$.cost', json_extract(?2, '$.cost'))",
                        data, sum);
