@@ -9,6 +9,7 @@ here with each landing; `/changelog` shows this file.
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
 ## 2026-11-29
 
+- On Linux, the tests now check the real `secret-tool` keyring, the systemd unit `pic remote install` writes (with `systemd-analyze`), that copy and paste pick `wl-copy`, `xclip` or `xsel` as they should, and that written files reach fsync; a machine without one of those tools says which check it skipped.
 - Every source file now compiles on its own under glibc and musl with a plain `cc -std=c11`, so a project that copies one file (flak copies `net.c` and `noise.c`) needs none of pic's build flags. The footer's "not firing: open pic or turn on remote control" for a loop is no longer cut off after 31 characters.
 - `pic endpoints add` no longer reads past the end of a URL that is only `https://`; it says the URL has no host.
 - The remote-control, Web Push, event-stream, HTTP, image, archive, credential, URL, theme and terminal-UI parsers are now tested against buffers of exactly their documented size under the sanitizers (`make test-capacity`); none was found to write past it.

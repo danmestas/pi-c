@@ -15,7 +15,8 @@ What touches the operating system sits behind two interfaces: `pic_platform` (cl
 locks, input files, the SQLite VFS, this program's path, a file's stamp and running a program) and `pic_executor` (file
 operations and running commands).
 Host-only code stays behind them, which is what makes the targets in [where pic can
-run](../manual/platforms.md) reachable.
+run](../manual/platforms.md) reachable. What differs between Linux and macOS, and the test of each
+side, is in [Linux and macOS](linux.md).
 
 ## The terminal interface
 

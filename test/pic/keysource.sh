@@ -18,8 +18,12 @@ S=$(cd "$(dirname "$0")/streams" && pwd)
 FAKE_SRC=$(cd "$(dirname "$0")" && pwd)/fake_keychain.sh
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-keysrc.XXXXXX")
 T=$(cd "$T" && pwd -P)
-spid=
-cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; rm -rf -- "$T"; }
+spid= bus=
+cleanup() {
+    [ -n "$spid" ] && kill "$spid" 2>/dev/null
+    [ -n "$bus" ] && kill "$bus" 2>/dev/null
+    rm -rf -- "$T"
+}
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 mkdir "$T/ws" "$T/log" "$T/out" "$T/bin"
@@ -108,12 +112,17 @@ printf '%s\n' "$KEY" | notty "$PIC" login fake > "$T/out/kc.out" 2> "$T/out/kc.e
 item=$(cat "$FAKE_KEYCHAIN_DIR"/items/*)
 [ "${#item}" = 64 ] || fail "kc: the item is not a 32-byte key in hex"
 ! grep -qF -- "$item" "$FAKE_KEYCHAIN_DIR/argv.log" || fail "kc: the key was in an argv"
-grep -q "^-i$" "$FAKE_KEYCHAIN_DIR/argv.log" || grep -q "^store " "$FAKE_KEYCHAIN_DIR/argv.log" || fail "kc: $(cat "$FAKE_KEYCHAIN_DIR/argv.log")"
+# macOS speaks security's dialect, every other OS secret-tool's.
+if [ "$(uname -s)" = Darwin ]; then
+    keep='^-i$' look="^find-generic-password -s pic credential store -a $HOME/.pic/pic.sqlite -w$" dialect=security
+else
+    keep='^store --label=pic credential store service pic credential store account ' dialect=secret-tool
+    look="^lookup service pic credential store account $HOME/.pic/pic.sqlite$"
+fi
+grep -q "$keep" "$FAKE_KEYCHAIN_DIR/argv.log" || fail "kc: not $dialect's store: $(cat "$FAKE_KEYCHAIN_DIR/argv.log")"
 ask kc1 'from the keychain'
-grep -q "^find-generic-password -s pic credential store -a $HOME/.pic/pic.sqlite -w$" "$FAKE_KEYCHAIN_DIR/argv.log" ||
-    grep -q "^lookup service pic credential store account $HOME/.pic/pic.sqlite$" "$FAKE_KEYCHAIN_DIR/argv.log" ||
-    fail "kc: $(cat "$FAKE_KEYCHAIN_DIR/argv.log")"
-printf 'PASS: a new store keeps a random key in the keychain, never in argv, and opens with no prompt\n'
+grep -q "$look" "$FAKE_KEYCHAIN_DIR/argv.log" || fail "kc: not $dialect's lookup: $(cat "$FAKE_KEYCHAIN_DIR/argv.log")"
+printf 'PASS: a new store keeps a random key in the keychain (%s), never in argv, and opens with no prompt\n' "$dialect"
 
 # A locked keychain: refused at unlock, cleanly; a new store falls back to the key file.
 touch "$FAKE_KEYCHAIN_DIR/locked"
@@ -213,3 +222,31 @@ printf 'PASS: pic remote opens a store whose key is in the keychain with no prom
 pic reset auth reset --yes < /dev/null || fail "reset: $(cat "$T/out/reset.err")"
 [ "$(ls "$FAKE_KEYCHAIN_DIR/items" | wc -l | tr -d ' ')" = 0 ] || fail "reset: the keychain item was kept"
 printf 'PASS: pic auth reset clears the key in the keychain too\n'
+
+# The real Secret Service, where this machine has it (Linux): secret-tool itself, on a session bus
+# and a gnome-keyring of this test's own (XDG dirs under $T), so no one's keyring is touched.
+if [ "$(uname -s)" = Darwin ]; then
+    printf 'SKIP: the real keystore: macOS'"'"'s login Keychain is never touched; security'"'"'s dialect is checked above\n'
+elif ! command -v secret-tool > /dev/null || ! command -v dbus-daemon > /dev/null || ! command -v gnome-keyring-daemon > /dev/null; then
+    printf 'SKIP: the real keystore: this machine lacks secret-tool, dbus-daemon or gnome-keyring-daemon (libsecret-tools, dbus, gnome-keyring)\n'
+else
+    home real
+    mkdir -p "$T/xdg/data" "$T/xdg/run" && chmod 700 "$T/xdg/run"
+    export XDG_DATA_HOME="$T/xdg/data" XDG_RUNTIME_DIR="$T/xdg/run"
+    dbus-daemon --session --fork --print-address=1 --print-pid=1 > "$T/bus" || fail "real: no session bus"
+    bus=$(sed -n 2p "$T/bus")
+    DBUS_SESSION_BUS_ADDRESS=$(sed -n 1p "$T/bus")
+    export DBUS_SESSION_BUS_ADDRESS
+    printf 'pic-keysrc-keyring\n' | gnome-keyring-daemon --unlock --components=secrets > /dev/null || fail "real: no keyring"
+    PIC_TEST_KEYCHAIN=$(command -v secret-tool)
+    export PIC_TEST_KEYCHAIN
+    printf '%s\n' "$KEY" | notty "$PIC" login fake > "$T/out/real.out" 2> "$T/out/real.err" || fail "real: $(cat "$T/out/real.err")"
+    [ "$(source_of)" = "keychain none" ] || fail "real: the source is $(source_of): $(cat "$T/out/real.err")"
+    [ ! -e "$HOME/.pic/master.key" ] || fail "real: a key file was written too"
+    item=$(secret-tool lookup service 'pic credential store' account "$HOME/.pic/pic.sqlite")
+    [ "${#item}" = 64 ] || fail "real: secret-tool holds no 32-byte key: ${#item} characters"
+    ask real1 'from the real keyring'
+    pic realreset auth reset --yes < /dev/null || fail "real: reset: $(cat "$T/out/realreset.err")"
+    ! secret-tool lookup service 'pic credential store' account "$HOME/.pic/pic.sqlite" > /dev/null || fail "real: reset kept the item"
+    printf 'PASS: the real secret-tool keeps, gives back and clears the store'"'"'s key\n'
+fi
