@@ -117,7 +117,9 @@ static int parse_header(pic_http_resp *r, const char *l, size_t n) {
         r->has_length = 1;
         r->remaining = len;
     } else if (IS("content-encoding")) {
-        if (vn != 8 || strncasecmp(v, "identity", 8) != 0) {
+        if (r->gzip_ok && vn == 4 && strncasecmp(v, "gzip", 4) == 0) {
+            r->gzip = 1; /* the caller asked for it and inflates the body itself */
+        } else if (vn != 8 || strncasecmp(v, "identity", 8) != 0) {
             return http_fail(r, "compressed response bodies are not supported");
         }
     } else if (IS("retry-after")) {

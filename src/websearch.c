@@ -1,5 +1,8 @@
 /* The web_search tool: one GET of Brave's web search endpoint over pic's own HTTP and TLS, with
  * the key from the credential store (or BRAVE_API_KEY) sent as the token header and nowhere else.
+ * With no Brave key it asks Stack Exchange's public search instead (Stack Overflow only, no key,
+ * 300 requests a day per address): its replies are always gzip, inflated here, and a "backoff" it
+ * names is kept in ~/.pic/pic.sqlite (picu_meta) so no search goes before that time.
  * The reply is capped (2 MB, 20 s); each result is cut to a title, a URL and a snippet, HTML
  * markup and entities in them are turned to plain text, and control characters are dropped, since
  * these words come from the open web and go to the model and to every screen that shows the call. */
@@ -8,9 +11,13 @@
 #endif
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <time.h>
+
+#include "zlib.h"
 
 #include "cred.h"
 #include "htmltext.h"
@@ -23,6 +30,9 @@
 #include "websearch_native.h"
 
 #define WS_ENDPOINT "https://api.search.brave.com/res/v1/web/search"
+#define WS_SE_ENDPOINT "https://api.stackexchange.com/2.3/search/excerpts"
+#define WS_SE_BACKOFF "stackexchange_backoff_until" /* picu_meta key: epoch seconds */
+#define WS_SE_LOW_QUOTA 20 /* say how many are left at or below this */
 #define WS_MAX_BODY (2u * 1024u * 1024u)
 #define WS_DEADLINE 20
 #define WS_QUERY_CHARS 400
@@ -33,9 +43,10 @@
 #define WS_SNIPPET_CHARS 500
 
 static const char ws_schema[] =
-    "{\"name\":\"web_search\",\"description\":\"Search the web (Brave Search) and return the top results as a numbered "
-    "list of title, URL and a short snippet. Use it to find pages, then read one with web_fetch. count is how many "
-    "results (default 5, at most 10). Needs a Brave Search API key, added with pic login brave-search.\","
+    "{\"name\":\"web_search\",\"description\":\"Search the web and return the top results as a numbered list of title, "
+    "URL and a short snippet. Use it to find pages, then read one with web_fetch. count is how many results (default 5, "
+    "at most 10). It uses Brave Search when a Brave key is set; without one it searches Stack Overflow only, which suits "
+    "error messages and programming questions, so phrase the query as such a question.\","
     "\"input_schema\":{\"type\":\"object\",\"properties\":{"
     "\"query\":{\"type\":\"string\",\"description\":\"What to search for (at most 400 characters)\"},"
     "\"count\":{\"type\":\"integer\",\"description\":\"How many results (default 5, at most 10)\"}},"
@@ -167,6 +178,252 @@ static char *ws_encode(const char *q, const char **why) {
     return out;
 }
 
+/* IN (N bytes of gzip) inflated into *OUT (malloc'd, NUL-ended, *LEN bytes): 0; 1 when it would pass
+ * the reply cap; -1 when it is not gzip or is cut short. */
+static int ws_gunzip(const char *in, size_t n, char **out, size_t *len) {
+    z_stream z;
+    size_t cap = n * 4 + 4096, have = 0;
+    char *buf;
+    int zrc = Z_OK;
+    *out = NULL;
+    *len = 0;
+    if (cap > WS_MAX_BODY + 1) {
+        cap = WS_MAX_BODY + 1;
+    }
+    if (!(buf = malloc(cap + 1))) {
+        return -1;
+    }
+    memset(&z, 0, sizeof z);
+    if (inflateInit2(&z, 16 + MAX_WBITS) != Z_OK) {
+        free(buf);
+        return -1;
+    }
+    z.next_in = (Bytef *)(uintptr_t)in;
+    z.avail_in = (uInt)n;
+    while (zrc == Z_OK) {
+        if (have == cap) {
+            char *grown;
+            if (cap > WS_MAX_BODY) {
+                inflateEnd(&z);
+                free(buf);
+                return 1;
+            }
+            cap = cap * 2 > WS_MAX_BODY + 1 ? WS_MAX_BODY + 1 : cap * 2;
+            if (!(grown = realloc(buf, cap + 1))) {
+                inflateEnd(&z);
+                free(buf);
+                return -1;
+            }
+            buf = grown;
+        }
+        z.next_out = (Bytef *)buf + have;
+        z.avail_out = (uInt)(cap - have);
+        zrc = inflate(&z, Z_NO_FLUSH);
+        have = cap - z.avail_out;
+        if (zrc == Z_BUF_ERROR && z.avail_in == 0) {
+            break; /* the stream stopped before its end */
+        }
+    }
+    inflateEnd(&z);
+    if (zrc != Z_STREAM_END) {
+        free(buf);
+        return -1;
+    }
+    if (have > WS_MAX_BODY) {
+        free(buf);
+        return 1;
+    }
+    buf[have] = '\0';
+    *out = buf;
+    *len = have;
+    return 0;
+}
+
+/* When Stack Exchange said to wait until: epoch seconds, 0 for none (or no ~/.pic). */
+static long long ws_se_backoff(void) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    long long until = 0;
+    if (db && sqlite3_prepare_v2(db, "SELECT cast(value as integer) FROM picu_meta WHERE key = '" WS_SE_BACKOFF "'", -1, &q,
+                                 NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW) {
+        until = sqlite3_column_int64(q, 0);
+    }
+    sqlite3_finalize(q);
+    return until;
+}
+
+static void ws_se_backoff_set(long long until) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    if (db && sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO picu_meta(key, value) VALUES ('" WS_SE_BACKOFF "', ?1)", -1, &q,
+                                 NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, until);
+        (void)sqlite3_step(q);
+    }
+    sqlite3_finalize(q);
+}
+
+#define WS_NO_KEY_HINT "add a Brave Search API key (https://brave.com/search/api/, the free plan is enough) with `pic login brave-search`, or set BRAVE_API_KEY, to search the whole web"
+
+/* The keyless source: Stack Exchange's search of Stack Overflow, ENC the encoded query. */
+static char *ws_stackexchange(const char *enc, long count, int *is_error) {
+    const char *endpoint = WS_SE_ENDPOINT, *hdrs[3] = {"Accept: application/json", "Accept-Encoding: gzip", "User-Agent: pic"};
+    char *url = NULL, *result = NULL, *json = NULL, *valid = NULL, *field = NULL, err[300], neterr[256];
+    size_t urlcap, jlen = 0;
+    long long now = (long long)time(NULL), until = ws_se_backoff();
+    pic_net *net = NULL;
+    pic_http_resp hr;
+    ws_body b;
+    int rc;
+    memset(&b, 0, sizeof b);
+    if (until > now) {
+        return ws_fmt(is_error, "web_search: Stack Exchange asked for a pause; try again in %lld seconds (or %s)", until - now,
+                      WS_NO_KEY_HINT);
+    }
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_STACKEXCHANGE_URL")) {
+        endpoint = getenv("PIC_TEST_STACKEXCHANGE_URL");
+    }
+#endif
+    urlcap = strlen(endpoint) + strlen(enc) + 96;
+    if (!(url = malloc(urlcap))) {
+        return ws_fmt(is_error, "web_search: out of memory");
+    }
+    (void)snprintf(url, urlcap, "%s?order=desc&sort=relevance&site=stackoverflow&pagesize=%ld&q=%s", endpoint, count, enc);
+    if (!(net = pic_net_new(neterr, sizeof neterr))) {
+        result = ws_fmt(is_error, "web_search: cannot start the network: %s", neterr);
+        goto out;
+    }
+    pic_http_resp_init(&hr, ws_on_body, &b);
+    hr.gzip_ok = 1;
+    err[0] = '\0';
+    rc = pic_http_get(net, url, hdrs, 3, &hr, WS_DEADLINE, WS_DEADLINE, err, sizeof err);
+    if (b.oom) {
+        result = ws_fmt(is_error, "web_search: out of memory");
+        goto out;
+    } else if (b.too_big) {
+        result = ws_fmt(is_error, "web_search: the reply is too large (over 2 MB)");
+        goto out;
+    } else if (rc != 0) {
+        result = ws_fmt(is_error, "web_search: could not reach Stack Exchange: %s", err);
+        goto out;
+    }
+    if (hr.gzip) {
+        int z = ws_gunzip(b.p ? b.p : "", b.len, &json, &jlen);
+        if (z != 0) {
+            result = ws_fmt(is_error, z > 0 ? "web_search: the reply is too large (over 2 MB)"
+                                            : "web_search: Stack Exchange's reply was not understood (bad gzip)");
+            goto out;
+        }
+    } else {
+        json = b.p;
+        b.p = NULL;
+    }
+    if (!(valid = json ? pic_web_json("SELECT json_valid(?1) AND json_type(?1) = 'object'", json) : NULL) || strcmp(valid, "1") != 0) {
+        result = hr.status == 200 ? ws_fmt(is_error, "web_search: Stack Exchange's reply was not understood (not JSON)")
+                                  : ws_fmt(is_error, "web_search: Stack Exchange answered HTTP %d", hr.status);
+        goto out;
+    }
+    /* backoff: seconds before this method may be called again, in any reply */
+    if ((field = pic_web_json("SELECT cast(json_extract(?1,'$.backoff') as integer)", json)) && atoll(field) > 0) {
+        long long wait = atoll(field);
+        ws_se_backoff_set(now + (wait > 86400 ? 86400 : wait));
+    }
+    free(field);
+    field = NULL;
+    if ((field = pic_web_json("SELECT json_extract(?1,'$.error_id')", json))) {
+        char *name = pic_web_json("SELECT coalesce(json_extract(?1,'$.error_name'),'')", json);
+        char *msg = pic_web_json("SELECT coalesce(json_extract(?1,'$.error_message'),'')", json);
+        char *n = ws_line(name, 60), *m = ws_line(msg, 300);
+        if (atoi(field) == 502) { /* throttle_violation: the day's quota for this address */
+            result = ws_fmt(is_error, "web_search: Stack Exchange's quota for this address is used up (300 searches a day without a key)%s%s; %s",
+                            m && *m ? ": " : "", m ? m : "", WS_NO_KEY_HINT);
+        } else {
+            result = ws_fmt(is_error, "web_search: Stack Exchange answered HTTP %d: %s%s%s", hr.status, n ? n : "",
+                            m && *m ? ": " : "", m ? m : "");
+        }
+        free(name);
+        free(msg);
+        free(n);
+        free(m);
+        goto out;
+    }
+    if (hr.status != 200) {
+        result = ws_fmt(is_error, "web_search: Stack Exchange answered HTTP %d", hr.status);
+        goto out;
+    }
+    {
+        sqlite3 *db = NULL;
+        sqlite3_stmt *q = NULL;
+        sqlite3_str *o = NULL;
+        int rows = 0;
+        long left = -1;
+        if (sqlite3_open(":memory:", &db) == SQLITE_OK && (o = sqlite3_str_new(db)) &&
+            sqlite3_prepare_v2(db,
+                               "SELECT json_extract(value,'$.title'),"
+                               " CASE WHEN json_extract(value,'$.item_type') = 'answer' AND json_extract(value,'$.answer_id') > 0"
+                               "  THEN 'https://stackoverflow.com/a/' || cast(json_extract(value,'$.answer_id') as integer)"
+                               "  WHEN json_extract(value,'$.question_id') > 0"
+                               "  THEN 'https://stackoverflow.com/q/' || cast(json_extract(value,'$.question_id') as integer) END,"
+                               " CASE WHEN json_extract(value,'$.item_type') = 'answer' THEN"
+                               "  CASE WHEN json_extract(value,'$.is_accepted') THEN 'Accepted answer' ELSE 'Answer' END"
+                               "  ELSE 'Question' || CASE WHEN json_extract(value,'$.has_accepted_answer') THEN ', answered'"
+                               "  WHEN json_extract(value,'$.is_answered') THEN ', has answers' ELSE '' END END"
+                               "  || ', score ' || coalesce(cast(json_extract(value,'$.score') as integer), 0),"
+                               " json_extract(value,'$.excerpt'),"
+                               " coalesce(cast(json_extract(?1,'$.quota_remaining') as integer), -1)"
+                               " FROM json_each(?1,'$.items') LIMIT ?2",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+            sqlite3_bind_int(q, 2, (int)count);
+            sqlite3_str_appendall(o, "Stack Overflow results (no Brave Search key is set, so only Stack Overflow was searched):\n\n");
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                char *t = ws_line((const char *)sqlite3_column_text(q, 0), WS_TITLE_CHARS);
+                const char *u = (const char *)sqlite3_column_text(q, 1);
+                const char *k = (const char *)sqlite3_column_text(q, 2);
+                char *d = ws_line((const char *)sqlite3_column_text(q, 3), WS_SNIPPET_CHARS);
+                left = (long)sqlite3_column_int64(q, 4);
+                if (t && d && u) {
+                    sqlite3_str_appendf(o, "%d. %s\n   %s\n   %s%s%s\n\n", ++rows, *t ? t : "(no title)", u, k ? k : "",
+                                        *d ? ": " : "", d);
+                }
+                free(t);
+                free(d);
+            }
+        }
+        sqlite3_finalize(q);
+        if (rows > 0 && left >= 0 && left <= WS_SE_LOW_QUOTA) {
+            sqlite3_str_appendf(o, "(%ld Stack Exchange searches left today from this address; %s.)\n", left, WS_NO_KEY_HINT);
+        }
+        if (o && sqlite3_str_errcode(o) == SQLITE_OK && rows > 0) {
+            char *text = sqlite3_str_value(o);
+            size_t len = strlen(text);
+            while (len > 0 && text[len - 1] == '\n') {
+                text[--len] = '\0';
+            }
+            result = strdup(text);
+        } else if (rows == 0) {
+            result = strdup("web_search: no results on Stack Overflow (with no Brave Search key only Stack Overflow is searched; " WS_NO_KEY_HINT ")");
+        }
+        sqlite3_free(sqlite3_str_finish(o));
+        sqlite3_close(db);
+        if (!result) {
+            result = ws_fmt(is_error, "web_search: out of memory");
+        }
+    }
+out:
+    free(field);
+    free(valid);
+    free(json);
+    free(b.p);
+    free(url);
+    if (net) {
+        pic_net_free(net);
+    }
+    return result;
+}
+
 static char *ws_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args,
                     const pic_tool_hooks *h, int *is_error) {
     const char *input = h->input && *h->input ? h->input : "{}", *why = NULL, *endpoint = WS_ENDPOINT;
@@ -234,12 +491,12 @@ static char *ws_run(void *state, const char *workspace, const char *tool, const 
                   ? pic_cred_get(PIC_WEBSEARCH_KEY, "BRAVE_API_KEY", "", key, sizeof key, err, sizeof err)
                   : 1;
     }
-    if (got != 0) {
-        result = ws_fmt(is_error, "web_search: %s%s", got > 0
-                            ? "no Brave Search API key is set. Get one at https://brave.com/search/api/ (the free plan is enough), "
-                              "then add it with `pic login brave-search`, or set BRAVE_API_KEY."
-                            : "the Brave Search API key cannot be used: ",
-                        got > 0 ? "" : err);
+    if (got > 0) { /* no Brave key: the keyless source */
+        result = ws_stackexchange(enc, count, is_error);
+        goto out;
+    }
+    if (got < 0) {
+        result = ws_fmt(is_error, "web_search: the Brave Search API key cannot be used: %s", err);
         goto out;
     }
 #ifdef PIC_FAULTS
@@ -355,12 +612,8 @@ out:
     return result;
 }
 
-/* Offered when a key exists (sealed, which needs no unlock to know, or in the variable); named
- * with --tools it is offered without one and explains how to add it. */
-static int ws_on(void) {
-    const char *env = getenv("BRAVE_API_KEY");
-    return pic_cred_stored(PIC_WEBSEARCH_KEY) || (env && *env) || pic_websearch_native_possible();
-}
+/* Always offered: a Brave key, the provider's own search or, with neither, Stack Overflow answers it. */
+static int ws_on(void) { return 1; }
 
 /* A GET that changes nothing here, so a replay after a crash is safe; it still sends words to a
  * third party, so a permission mode counts it as a change (read_only 0), as web_fetch is. */

@@ -33,8 +33,4 @@ char *pic_websearch_prepend(const char *tools, const char *native);
  * that declares no provider search may carry (malloc'd); NULL when they hold none. */
 char *pic_websearch_demote(sqlite3 *db, const char *json);
 
-/* Whether the model the next request goes to (pic_toolset_model) can search through its provider,
- * which has a credential here: web_search is offered then even with no Brave key. */
-int pic_websearch_native_possible(void);
-
 #endif

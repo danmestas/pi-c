@@ -116,14 +116,6 @@ char *pic_websearch_prepend(const char *tools, const char *native) {
     return out;
 }
 
-int pic_websearch_native_possible(void) {
-    pic_model m;
-    char err[160];
-    const char *name = pic_toolset_current_model();
-    return *name && pic_model_resolve(name, &m, err, sizeof err) == 0 && wn_declaration(&m) &&
-           pic_cred_source_of(m.provider, m.key_env, m.key_literal) != PIC_CRED_NONE;
-}
-
 /* A request that does not declare the provider's search must not carry the search of an earlier
  * reply as server-tool blocks: the API would see results of a tool it was not given, beside a
  * function of the same name. Anthropic: the search and its results become two text blocks (the

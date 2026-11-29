@@ -104,7 +104,8 @@ printf 'PASS: modes that ask or refuse changes get the function, which pic gates
 
 "$PIC" settings webSearch brave > /dev/null
 ask anthropic/test-model "sse:$N/anthropic.sse"
-! declared 'web_search' || fail "webSearch brave with no Brave key: offered"
+! declared '"type":"web_search_20250305"' || fail "webSearch brave with no Brave key: the provider's search was declared"
+declared '"name":"web_search","description"' || fail "webSearch brave with no Brave key: no function (Stack Overflow answers it)"
 export BRAVE_API_KEY=brave-test-key
 ask anthropic/test-model "sse:$N/anthropic.sse"
 ! declared '"type":"web_search_20250305"' || fail "webSearch brave: declared"
@@ -167,8 +168,8 @@ API_PATH=/responses ask openai/test-model "sse:$T/queries.sse"
 pic dump | grep -qF 'Searched the web for: c language, c standard' || fail "queries: $(pic dump | head -5 | cut -c1-200)"
 printf 'PASS: responses: a list of queries is shown\n'
 
-# The tool is offered for the model that can use it, not for any provider key: a model with no
-# search of its own and no Brave key is not offered a tool that could only fail.
+# The tool is offered for every model: one with no search of its own and no Brave key gets the
+# function, which Stack Overflow answers.
 for m in groq/test-model anthropic/test-model; do
     fresh
     serve "sse:$(dirname "$N")/chat-streams/text.sse"
@@ -176,10 +177,7 @@ for m in groq/test-model anthropic/test-model; do
     case $m in groq/*) P=/chat/completions ;; *) P=/messages ;; esac
     pic run --model "$m" --api-url "$URL$P" > /dev/null 2>&1 || :
     OFFERED=$("$(dirname "$SERVER")/sqlite3" "$DB" "SELECT group_concat(json_extract(value,'\$.name'),' ') FROM pic_session, json_each(tools)")
-    case $m in
-    groq/*) ! printf '%s' "$OFFERED" | grep -qw web_search || fail "$m with no Brave key: offered web_search" ;;
-    *) printf '%s' "$OFFERED" | grep -qw web_search || fail "$m: web_search not offered" ;;
-    esac
+    printf '%s' "$OFFERED" | grep -qw web_search || fail "$m: web_search not offered"
 done
 printf 'PASS: web_search is offered for a model that can use it\n'
 
