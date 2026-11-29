@@ -37,7 +37,7 @@ serve() {
     spid=$!
     i=0
     while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "server"; sleep 0.05; done
-    printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m"}]}}}' \
+    printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","input":["text","image"]}]}}}' \
         "$(cat "$T/port")" > "$T/models.json"
 }
 export PIC_MODELS_FILE="$T/models.json"
@@ -79,6 +79,7 @@ redact) if grep -q 'sk-guard-SECRET' "$d/in.$$"; then
         printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":{"content":[{"type":"text","text":"%s"}]}}}\n' \
             "$(cat "$d/text.$$")"
     fi ;;
+replace) printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":{"content":[{"type":"text","text":"replaced-text"}]}}}\n' ;;
 sleep) sleep 30 ;;
 fail) echo broken >&2; exit 1 ;;
 garbage) echo 'this is not json' ;;
@@ -143,6 +144,38 @@ for how in sleep fail garbage; do
     pic check > /dev/null || fail "$how: check"
 done
 printf 'PASS: a required hook that times out, exits 1 or prints what is not JSON withholds the output\n'
+
+# ---- a withheld result's images are withheld too --------------------------
+# A read that returns an image, under a required hook on Read: a hook that times out leaves the
+# notice and no image part; one that finishes quietly keeps text and image; one that replaces the
+# text drops the image the replacement does not carry.
+PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='
+printf '%s' "$PNG_B64" | base64 -d > "$WS/dot.png" 2> /dev/null || printf '%s' "$PNG_B64" | base64 -D > "$WS/dot.png"
+printf '{"hooks": {"PostToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "sh %s/h/hook.sh", "timeout": 1, "required": true}]}]}}\n' \
+    "$T" > "$HOME/.pic/hooks.json"
+img_run() { # BEHAVE: a read of dot.png under the hook, then the final reply
+    behave "$1"
+    serve "sse:$S/../image-streams/read_png.sse" "$text"
+    pic ask 'look' > /dev/null 2> "$T/err" || fail "images $1: $(cat "$T/err")"
+}
+img_run sleep
+grep -q "$withheld" "$T/log/2.req" || fail "images: no notice: $(tail -c 400 "$T/log/2.req")"
+grep -q '"type":"image"' "$T/log/2.req" && fail "images: a withheld result still carried its image"
+pic check > /dev/null || fail "images: check"
+img_run quiet
+grep -q '"type":"image"' "$T/log/2.req" || fail "images: a result the hook passed lost its image: $(tail -c 400 "$T/log/2.req")"
+img_run replace
+grep -q 'replaced-text' "$T/log/2.req" || fail "images: no replacement: $(tail -c 400 "$T/log/2.req")"
+grep -q '"type":"image"' "$T/log/2.req" && fail "images: a replaced result still carried its image"
+pic check > /dev/null || fail "images: check after replace"
+# The same with a hook that is not required.
+printf '{"hooks": {"PostToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "sh %s/h/hook.sh", "timeout": 1}]}]}}\n' \
+    "$T" > "$HOME/.pic/hooks.json"
+img_run replace
+grep -q 'replaced-text' "$T/log/2.req" || fail "images: no replacement (optional): $(tail -c 400 "$T/log/2.req")"
+grep -q '"type":"image"' "$T/log/2.req" && fail "images: an optional hook's replaced result still carried its image"
+pic check > /dev/null || fail "images: check after optional replace"
+printf 'PASS: a withheld or replaced result carries no image; a result a required hook passed keeps its image\n'
 
 # Not required: a failing hook is ignored, as before.
 hooks PostToolUse

@@ -3,11 +3,18 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+- A tool result withheld because a required PostToolUse hook did not finish no longer sends its images to the model, and a hook that replaces a result's output replaces its images too (the replacement is text only).
+- The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
 ## 2026-11-29
 
 - In terminals that group emoji into clusters (Ghostty, kitty, WezTerm, iTerm2, foot), skin tones, families, flags, keycaps and emoji-selector symbols now measure as the two columns the terminal draws, so wrapping and the cursor stay right and the arrow keys and Backspace move over a whole emoji. In terminals with the kitty keyboard protocol pic turns on its first level, so Escape and Ctrl and Alt keys arrive unambiguously. A letter followed by an emoji selector or skin tone keeps its width, a mode answer that arrives late redraws the screen, search finds a whole emoji, and Ctrl+_ and Ctrl+/ still undo.
 - A test now guards that your email, login name, real name and hostname never reach the model.
 - `/share` now says how big the page is and that it goes to gist.github.com through `gh` before it asks for your yes. Nothing else in pic uploads a conversation, so there is no flag to give in `print` or RPC mode.
+
+## 2026-11-29
+
+- Quitting the terminal while a request is stopping no longer waits for a slow disk: pic leaves after a couple of seconds and the request finishes recording its cancel on its own. A SessionEnd hook then runs once it has, and a request that will not stop is ended after 10 and 20 seconds.
+- A terminal sitting idle on a conversation now counts as open there: a message sent with wake off says "open in a terminal", and the marker goes when the terminal exits or crashes; a message that wakes the conversation is drawn in that terminal.
 
 ## 2026-11-28
 

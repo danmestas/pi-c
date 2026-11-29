@@ -454,6 +454,8 @@ typedef struct {
  * disk or a loaded machine, where recording the cancellation can take
  * seconds and is worth waiting for. */
 #define STOP_GRACE_MS 10000
+/* Quitting under a running request waits this long for it to finish its cancel, then leaves it to. */
+#define QUIT_WAIT_MS 2000
 /* Claude Code: Ctrl+D on an empty editor exits only when pressed twice within this long. */
 #define QUIT_WINDOW_MS 800
 
@@ -487,6 +489,89 @@ static void on_winch(int sig) {
  * PIC_HOOK_OWNER, made ready at start so stop_check runs it with
  * no allocation. */
 static pic_host_exec stop_exec;
+/* The same for a quit that leaves its request running: `pic hooks end prompt_input_exit`. */
+static pic_host_exec quit_exec;
+
+/* Milliseconds on the monotonic clock; async-signal-safe, for the quit watcher. */
+static long qr_now(void) {
+    struct timespec t;
+    (void)clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* A detached watcher for a request the terminal left running on quit: it gets SIGTERM after GRACE and
+ * SIGKILL after twice that if it has not let go, so a request that ignores SIGINT cannot hold the
+ * conversation for good. It outlives the terminal and needs no tty. LIFE and ERR are the read ends of
+ * the request's output pipes: the watcher drains both (so the request never blocks on a full pipe), and
+ * end of file on LIFE says the request has exited, so a pid the system has since given to another
+ * process is never signalled. Only async-signal-safe calls after the fork. */
+static void quit_reaper(pid_t pid, int life, int err, long grace_ms) {
+    pid_t w;
+    sigset_t all, saved;
+    sigfillset(&all);
+    (void)sigprocmask(SIG_BLOCK, &all, &saved);
+    w = fork();
+    if (w != 0) {
+        (void)sigprocmask(SIG_SETMASK, &saved, NULL);
+        return;
+    }
+    {
+        sigset_t none;
+        int null = open("/dev/null", O_RDWR);
+        char sink[4096];
+        long start, now;
+        int termed = 0;
+        (void)signal(SIGHUP, SIG_IGN);
+        (void)setsid();
+        sigemptyset(&none);
+        (void)sigprocmask(SIG_SETMASK, &none, NULL);
+        if (null >= 0) {
+            (void)dup2(null, STDIN_FILENO);
+            (void)dup2(null, STDOUT_FILENO);
+            (void)dup2(null, STDERR_FILENO);
+        }
+        /* Hold nothing else of the terminal's: the request's stdin among them, so it sees end of file.
+         * The terminal opens few files; 1024 covers them. */
+        for (int fd = 3; fd < 1024; fd++) {
+            if (fd != life && fd != err) {
+                (void)close(fd);
+            }
+        }
+        start = qr_now();
+        while ((now = qr_now()) - start < 2 * grace_ms + 1000) {
+            struct pollfd p[2] = {{life, POLLIN, 0}, {err, POLLIN, 0}};
+            if (life < 0 && kill(pid, 0) != 0) {
+                _exit(0); /* no pipe to watch: the pid alone, as before */
+            }
+            if (poll(p, 2, 50) > 0) {
+                if (p[0].revents) {
+                    ssize_t n = read(life, sink, sizeof sink);
+                    if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+                        _exit(0); /* end of file: the request has exited */
+                    }
+                }
+                if (p[1].revents) {
+                    ssize_t n = read(err, sink, sizeof sink);
+                    if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+                        (void)close(err);
+                        err = -1;
+                    }
+                }
+            }
+            /* The request leads its own group (it called setsid): signal the group, as pic ps --kill
+             * does, so its tools go with it. kill with a negative pid is async-signal-safe. */
+            now = qr_now() - start;
+            if (now >= 2 * grace_ms && termed < 2) {
+                (void)kill(-pid, SIGKILL); /* once: the group is gone after it */
+                termed = 2;
+            } else if (now >= grace_ms && termed < 1) {
+                (void)kill(-pid, SIGTERM);
+                termed = 1;
+            }
+        }
+        _exit(0);
+    }
+}
 
 /* Crashed: the terminal is put back, and a running request is cancelled
  * (pic finishes the cancel on its own; it ignores a reader that went away).
@@ -8953,12 +9038,16 @@ static void key_footer(app *a) {
  * the passphrase), so a slow provider cannot stall the interface; it records what it learns in the
  * credential table, which the footer and /key read. Opening /key checks every key not checked in
  * ten minutes; starting up checks the active one, and gives up on it after two seconds. */
-static int keychk_start(app *a, const char *const *args, long limit_ms) {
-    const char *off = getenv("PIC_NO_KEY_CHECKS");
+static int keychk_setting_offline(void) {
     char *offline = cl_setting("offline");
-    int none = (off && *off) || (offline && strcmp(offline, "true") == 0); /* PIC_NO_KEY_CHECKS: a test seam */
+    int on = offline && strcmp(offline, "true") == 0;
     free(offline);
-    if (none) { /* no check goes out on its own */
+    return on;
+}
+
+static int keychk_start(app *a, const char *const *args, long limit_ms) {
+    const char *off = getenv("PIC_NO_KEY_CHECKS"); /* a test seam */
+    if ((off && *off) || keychk_setting_offline()) { /* no check goes out on its own */
         return 0;
     }
     if (a->keychk_on) {
@@ -9567,8 +9656,12 @@ static void au_key(app *a, const tui_key *k) {
         au_remove(a, 0);
     } else if (c == 'c') {
         const char *check[] = {"auth", "status", "--check", "--refresh", NULL};
-        (void)keychk_start(a, check, 12000);
-        au_note(a, 0, "%s%sChecking every key; rows change as providers answer.", "", "");
+        if (keychk_setting_offline()) {
+            au_note(a, 0, "%s%sOffline is on, so checks are off; rows show what was last known.", "", "");
+        } else {
+            (void)keychk_start(a, check, 12000);
+            au_note(a, 0, "%s%sChecking every key; rows change as providers answer.", "", "");
+        }
     } else if (c == 'm') {
         au_close(a);
         open_models(a, NULL);
@@ -10253,6 +10346,9 @@ static int kp_pick_entry(void *ctx, const pic_cred_entry *e) {
     return 0;
 }
 
+/* w (wait and continue) is offered only when the limit lifts within this long. */
+#define KP_WAIT_MAX_MS (30LL * 60 * 1000)
+
 /* The swap prompt, in place: the request stays unfinished until a choice. */
 static void kp_show(app *a) {
     pic_model m;
@@ -10280,6 +10376,13 @@ static void kp_show(app *a) {
     (void)snprintf(a->kp.other, sizeof a->kp.other, "%s", pick.best);
     offers = pic_cred_key_offers((pic_key_state)a->kp.state, pick.best[0] != '\0');
     (void)snprintf(a->kp.offers, sizeof a->kp.offers, "%s", offers);
+    if (a->kp.until > now + KP_WAIT_MAX_MS) { /* a limit days away: no w, say when the key is back */
+        char *w = strchr(a->kp.offers, 'w');
+        if (w) {
+            memmove(w, w + 1, strlen(w));
+        }
+        offers = a->kp.offers;
+    }
     memset(&h, 0, sizeof h);
     h.state = (pic_key_state)a->kp.state;
     h.status = a->kp.status;
@@ -10315,6 +10418,16 @@ static void kp_show(app *a) {
         }
         (void)snprintf(line + n, sizeof line - n, "  esc  stop");
         notice(a, YELLOW, "%s", line);
+        if (a->kp.state == PIC_KEY_LIMITED && a->kp.until > now + KP_WAIT_MAX_MS) {
+            char back[32];
+            time_t t = (time_t)(a->kp.until / 1000);
+            time_t today = (time_t)(now / 1000);
+            struct tm tm, tn;
+            (void)localtime_r(&t, &tm);
+            (void)localtime_r(&today, &tn);
+            (void)strftime(back, sizeof back, tm.tm_year == tn.tm_year && tm.tm_yday == tn.tm_yday ? "at %H:%M" : "%Y-%m-%d", &tm);
+            notice(a, DIM, "  this key is back %s; waiting that long is not offered", back);
+        }
         if (!strchr(offers, 'm')) {
             notice(a, DIM, "  or /model to pick another model: your message goes back in the editor for it");
         }
@@ -12825,6 +12938,7 @@ static void up_exec(const app *a) {
 int pic_tui_main(const pic_tui_options *o) {
     app a;
     int rc = 0;
+    pid_t left_pid = 0; /* the request quit left running */
     memset(&a, 0, sizeof a);
     a.o = o;
     if (o->permission_mode) {
@@ -12840,6 +12954,8 @@ int pic_tui_main(const pic_tui_options *o) {
             char owner[96];
             (void)snprintf(owner, sizeof owner, "PIC_HOOK_OWNER=%s", hook_owner);
             (void)pic_host_exec_prepare(&stop_exec, argv, owner);
+            argv[7] = "prompt_input_exit";
+            (void)pic_host_exec_prepare(&quit_exec, argv, owner);
         }
     }
     a.run.out = a.run.err = -1;
@@ -13169,25 +13285,40 @@ int pic_tui_main(const pic_tui_options *o) {
             }
         }
     }
-    if (a.working && a.run.pid > 0) { /* quitting mid-reply: cancel it, firmly if it must be */
+    if (a.working && a.run.pid > 0) { /* quitting mid-reply: tell it to stop, wait a moment, then leave it to finish */
         long t0 = now_ms();
-        int level = 1, status = 0;
+        int status = 0, ended = 0;
+        long grace = STOP_GRACE_MS;
         (void)kill(a.run.pid, SIGINT);
-        while (waitpid(a.run.pid, &status, WNOHANG) == 0) {
+        while (!(ended = waitpid(a.run.pid, &status, WNOHANG) == a.run.pid) && now_ms() - t0 < QUIT_WAIT_MS) {
             struct pollfd p[2] = {{a.run.out, POLLIN, 0}, {a.run.err, POLLIN, 0}};
             (void)poll(p, 2, 100);
             (void)drain(&a.run);
-            if (now_ms() - t0 > STOP_GRACE_MS * level && level < 3) {
-                level++;
-                (void)kill(a.run.pid, level == 2 ? SIGTERM : SIGKILL);
-            }
         }
-        run_ended(&a.run, status);
+        /* Past the cap the request keeps going without us: it journals its own cancel (a slow disk can take
+         * a long time to sync it) and ignores a reader that went away; the next open recovers if it dies. */
+        if (ended) {
+            run_ended(&a.run, status);
+        } else {
+            left_pid = a.run.pid;
+#ifdef PIC_FAULTS
+            if (getenv("PIC_TEST_QUIT_GRACE_MS")) {
+                grace = atol(getenv("PIC_TEST_QUIT_GRACE_MS"));
+            }
+#endif
+            quit_reaper(left_pid, a.run.out, a.run.err, grace);
+        }
         child_pid = 0;
         free(a.run.outbuf.buf);
         free(a.run.errbuf.buf);
         if (a.run.in >= 0) {
             close(a.run.in);
+        }
+        if (a.run.out >= 0) {
+            close(a.run.out);
+        }
+        if (a.run.err >= 0) {
+            close(a.run.err);
         }
     }
     if (a.refreshing && a.refresh.pid > 0) { /* the catalog refresh: not worth waiting long for */
@@ -13216,7 +13347,10 @@ int pic_tui_main(const pic_tui_options *o) {
         free(a.keychk.outbuf.buf);
         free(a.keychk.errbuf.buf);
     }
-    if (a.r) {
+    if (a.r && left_pid > 0 && quit_exec.envp) { /* the request still holds the conversation: end it once that lets go */
+        tui_term_restore();
+        pic_host_exec_start(&quit_exec, left_pid);
+    } else if (a.r) {
         hook_end(&a, "prompt_input_exit");
     }
     (void)tui_render_finish(a.r);
