@@ -2376,7 +2376,22 @@ static int provider_for(pic_store *s, pic_provider *p, const char *model, const 
 /* What TEXT expands to: a skill (/skill:name ARGS) or a prompt template
  * (/name ARGS), or NULL. For steering and follow-ups, where a skill that
  * has gone simply leaves the text as typed. */
+static char *expand_command(void *workspace, const char *text);
+
+/* What TEXT becomes: a skill, prompt template or MCP prompt expanded (expand_command), then the
+ * MCP resources its @server:uri words name added; NULL when nothing changed. A resource that cannot
+ * be read leaves the text as it was. */
 static char *expand_template(void *workspace, const char *text) {
+    char *expanded = strchr(text, '/') == text ? expand_command(workspace, text) : NULL, *with = NULL, err[PIC_ERR_CAP];
+    if (strchr(expanded ? expanded : text, '@') &&
+        pic_mcp_mentions(workspace, expanded ? expanded : text, &with, err, sizeof err) == 1) {
+        free(expanded);
+        return with;
+    }
+    return expanded;
+}
+
+static char *expand_command(void *workspace, const char *text) {
     pic_prompts templates;
     char *expanded = NULL;
     if (strncmp(text, "/skill:", 7) == 0) {
@@ -3091,7 +3106,22 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
             return -1;
         }
     } else {
-        expanded = expand_template((void *)(uintptr_t)workspace, text); /* a prompt template */
+        expanded = expand_command((void *)(uintptr_t)workspace, text); /* a prompt template */
+    }
+    { /* @server:uri: the MCP resources it names, read now; one that cannot be had is an error */
+        char *with = NULL;
+        int m = strchr(expanded ? expanded : text, '@') ? pic_mcp_mentions(workspace, expanded ? expanded : text, &with,
+                                                                             s->err, sizeof s->err)
+                                                         : 0;
+        if (m < 0) {
+            free(expanded);
+            provider.free(&provider);
+            return -1;
+        }
+        if (m == 1) {
+            free(expanded);
+            expanded = with;
+        }
     }
     /* Hooks see the conversation before the prompt is admitted, so a new one
      * gets its id now; UserPromptSubmit may reject the prompt. */

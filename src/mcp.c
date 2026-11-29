@@ -2819,6 +2819,98 @@ done:
     return rc;
 }
 
+/* ---- @server:uri: Claude Code's resource mentions ------------------------------------------ */
+
+#define MCP_MENTIONS_MAX 16 /* resources one message may name */
+
+/* What resources/read gave for URI as text (malloc'd): each content's text, binary named. */
+static char *mcp_res_text(const char *res) {
+    return mcp_jtext("SELECT group_concat(CASE WHEN json_type(value, '$.text') = 'text' THEN json_extract(value, '$.text')"
+                     " ELSE '[resource ' || coalesce(json_extract(value, '$.uri'), '') || ': ' ||"
+                     " coalesce(json_extract(value, '$.mimeType'), 'binary') || ', not shown]' END, char(10))"
+                     " FROM json_each(?1, '$.contents') WHERE json_type(?1, '$.contents') = 'array' AND type = 'object'",
+                     res, NULL);
+}
+
+int pic_mcp_mentions(const char *workspace, const char *text, char **out, char *err, size_t errcap) {
+    sqlite3_str *t = NULL;
+    char seen[MCP_MENTIONS_MAX][512];
+    int nseen = 0, rc = 0;
+    *out = NULL;
+    for (const char *p = strchr(text, '@'); p && nseen < MCP_MENTIONS_MAX; p = strchr(p + 1, '@')) {
+        const mcp_row *r = NULL;
+        size_t sn, un;
+        char server[MCP_NAME_CAP], uri[512], *params, *res, *body, *cut;
+        int why, dup = 0;
+        if (p > text && !strchr(" \t\r\n(\"'", p[-1])) {
+            continue; /* inside a word: an address, not a mention */
+        }
+        sn = strspn(p + 1, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
+        if (sn == 0 || sn >= sizeof server || p[1 + sn] != ':') {
+            continue;
+        }
+        (void)snprintf(server, sizeof server, "%.*s", (int)sn, p + 1);
+        un = strcspn(p + 2 + sn, " \t\r\n\"'");
+        while (un > 0 && strchr(".,;:!?)", p[2 + sn + un - 1])) {
+            un--; /* the sentence's punctuation, not the URI's */
+        }
+        if (un == 0 || un >= sizeof uri) {
+            continue;
+        }
+        (void)snprintf(uri, sizeof uri, "%.*s", (int)un, p + 2 + sn);
+        for (size_t i = 0; i < mcp_reg_nrows && !r; i++) {
+            r = mcp_res_reaches(&mcp_reg_rows[i]) && strcmp(mcp_reg_rows[i].name, server) == 0 ? &mcp_reg_rows[i] : NULL;
+        }
+        if (!r) {
+            continue; /* none of the servers with resources */
+        }
+        (void)snprintf(seen[nseen], sizeof seen[nseen], "%.*s", (int)(sn + 1 + un), p + 1);
+        for (int i = 0; i < nseen; i++) {
+            dup |= strcmp(seen[i], seen[nseen]) == 0;
+        }
+        if (dup) {
+            continue;
+        }
+        nseen++;
+        params = mcp_jtext("SELECT json_object('uri', ?1)", uri, NULL);
+        res = params ? mcp_row_ask(r, workspace, "resources/read", params, uri, 1, 1, &why, err, errcap) : NULL;
+        free(params);
+        if (!res) {
+            char was[PIC_ERR_CAP];
+            (void)snprintf(was, sizeof was, "%s", err);
+            (void)snprintf(err, errcap, "@%s:%s: MCP server %s: %s", server, uri, server, was[0] ? was : "out of memory");
+            rc = -1;
+            break;
+        }
+        body = mcp_res_text(res);
+        free(res);
+        cut = body ? mcp_cut_middle(body, NULL) : NULL;
+        if (!t) {
+            t = sqlite3_str_new(NULL);
+            sqlite3_str_appendall(t, text);
+        }
+        sqlite3_str_appendf(t, "\n\n<resource server=\"%s\" uri=\"", server);
+        for (const char *c = uri; *c; c++) {
+            sqlite3_str_appendall(t, *c == '"' ? "&quot;" : *c == '&' ? "&amp;" : *c == '<' ? "&lt;" : "");
+            if (!strchr("\"&<", *c)) {
+                sqlite3_str_appendchar(t, 1, *c);
+            }
+        }
+        sqlite3_str_appendf(t, "\">\n%s\n</resource>", cut ? cut : body ? body : "");
+        free(cut);
+        free(body);
+    }
+    if (t) {
+        char *res = sqlite3_str_finish(t);
+        if (rc == 0 && res) {
+            *out = strdup(res);
+            rc = *out ? 1 : -1;
+        }
+        sqlite3_free(res);
+    }
+    return rc;
+}
+
 #define MCP_INSTRUCTIONS_MAX 8192 /* bytes of one server's instructions the system prompt takes */
 
 char *pic_mcp_prompt_section(void) {

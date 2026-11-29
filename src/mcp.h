@@ -37,6 +37,11 @@ char *pic_mcp_prompt_commands(void);
  * server not reached). */
 int pic_mcp_prompt_expand(const char *workspace, const char *text, char **out, char *err, size_t errcap);
 
+/* Claude Code's @SERVER:URI mentions in TEXT: each names a resource of a registered server that
+ * has resources (at most 16), read and added after the text as <resource server uri>...</resource>.
+ * 1 with *OUT (malloc'd); 0 when TEXT mentions none; -1 with err when one cannot be read. */
+int pic_mcp_mentions(const char *workspace, const char *text, char **out, char *err, size_t errcap);
+
 /* The system prompt's section of the instructions the registered servers gave when last listed
  * (each enabled one that is not hidden, up to 8 KB of each), as Claude Code words it (malloc'd), or
  * NULL when none gave any. */

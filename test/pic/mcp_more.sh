@@ -195,3 +195,16 @@ asked=$((asked + 0))
 pic --model fake/m ask '/mcp__pr__review' > /dev/null 2> "$T/e" && fail "a prompt without its required argument was sent"
 grep -q "file" "$T/e" || fail "the missing argument: $(cat "$T/e")"
 printf 'PASS: an MCP server'"'"'s prompts are slash commands, expanded with their arguments\n'
+
+# ---- @server:uri mentions read the resource into the message, as Claude Code's ----------------
+mkdir "$T/sr1"
+pic mcp add res -- env FAKE_MCP_RESOURCES=1 "$MCP" --stdio "$T/sr1" 120 modern > /dev/null 2>&1 || fail "add res"
+ask 'Sum up @res:file:///notes.txt, and mail me@example.com about @nobody:file:///x' || fail "ask mention: $(cat "$T/ask.err")"
+grep -qF '<resource server=\"res\" uri=\"file:///notes.txt\">\nhello from a resource\n</resource>' "$T/llm/$asked.req" ||
+    fail "the resource was not attached: $(cut -c1-800 "$T/llm/$asked.req")"
+grep -qF 'Sum up @res:file:///notes.txt, and mail me@example.com about @nobody:file:///x' "$T/llm/$asked.req" ||
+    fail "the message was not kept as typed"
+grep -qF 'uri=\"file:///x\"' "$T/llm/$asked.req" && fail "a server that is none of yours was read"
+pic --model fake/m ask 'Read @res:file:///missing.txt' > /dev/null 2> "$T/e" && fail "a missing resource was sent"
+grep -q "Resource not found" "$T/e" || fail "the missing resource: $(cat "$T/e")"
+printf 'PASS: @server:uri reads an MCP resource into the message; other @words are left alone\n'

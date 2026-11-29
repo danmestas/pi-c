@@ -193,6 +193,16 @@ run again after a crash. A [permission mode](permissions.md) counts them as chan
 call, unless `readOnlyTools` names each server the call reaches. A server's apps (`ui://`
 resources) are left out, since pic does not show them.
 
+### Mentions
+
+As in Claude Code, `@SERVER:URI` in a message names a resource: `Sum up @docs:file:///notes.txt`.
+pic reads each one (up to 16, from servers that have resources and are not `hidden`) as you send
+the message, and adds it after your words as `<resource server="docs" uri="file:///notes.txt">`
+with its text, cut in the middle like a tool's result; binary content is named, not shown. Your
+words are sent as you typed them. A resource that cannot be read stops the message, and the error
+names it. An `@` inside a word, as in an email address, or before a name that is none of your
+servers with resources, is left alone.
+
 ## A project's servers
 
 In a [trusted](prompts-and-skills.md#trust) workspace pic also reads the project's own servers from

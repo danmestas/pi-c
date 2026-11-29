@@ -1698,7 +1698,7 @@ static void hold(const char *line, const char *type) {
         free(message);
         return;
     }
-    if (message[0] == '/' && R.h->expand) {
+    if ((message[0] == '/' || strchr(message, '@')) && R.h->expand) { /* a command, or @server:uri */
         expanded = R.h->expand((void *)(uintptr_t)R.h->workspace, message);
     }
     v = realloc(R.held, (R.nheld + 1) * sizeof *v);
