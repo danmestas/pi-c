@@ -928,14 +928,20 @@ static void *rmt_stream_main(void *arg) {
         r.on_head = rmt_stream_head;
         atomic_store(&s->state, RMT_CONN_CONNECTING);
         s->asked = s->probed = 0;
-        /* A new connection is what a kick or a probe asks for: one that came before it is done. */
+        /* A new connection is what a kick or a probe asks for: one that came before it is done. The flags
+         * are cleared before the pipe is drained, so a kick that lands in between keeps both its flag and
+         * its byte, and ends this connection as a kick rather than as a failure. */
+        atomic_store(&s->probe, 0);
+        atomic_store(&s->kick, 0);
         if (s->has_wake) {
             char drain[64];
             while (read(s->wake[0], drain, sizeof drain) > 0) {
             }
+            /* A kick or probe that landed between the clear and the drain lost its byte: put it back. */
+            if (atomic_load(&s->kick) || atomic_load(&s->probe)) {
+                (void)!write(s->wake[1], "w", 1);
+            }
         }
-        atomic_store(&s->probe, 0);
-        atomic_store(&s->kick, 0);
         rc = pic_http_get(net, s->url, hdrs, s->last[0] ? 3 : 2, &r, rmt_idle_s(), 900, err, sizeof err);
         pic_sse_free(&p);
         /* Ended by the wake (no byte came to read the kick at): the same as a kick read at a byte. */
