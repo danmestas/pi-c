@@ -7,6 +7,7 @@ here with each landing; `/changelog` shows this file.
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
 ## 2026-11-29
 
+- `MAX_MCP_OUTPUT_TOKENS` and `MCP_TOOL_TIMEOUT` work as in Claude Code: how long an MCP tool's result may be before its middle is cut, and how long its call may take.
 - The instructions an MCP server gives now reach the system prompt, under "MCP Server Instructions", as in Claude Code; a hidden server's do not, nor any with `--no-mcp`.
 - `pic endpoints add` no longer reads past the end of a URL that is only `https://`; it says the URL has no host.
 - The remote-control, Web Push, event-stream, HTTP, image, archive, credential, URL, theme and terminal-UI parsers are now tested against buffers of exactly their documented size under the sanitizers (`make test-capacity`); none was found to write past it.

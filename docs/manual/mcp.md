@@ -107,7 +107,9 @@ crashes while it runs; any other tool's call becomes "outcome unknown" and is ne
 because the server may already have acted on it. A server's error, a tool's own error and a call
 that gets no answer in time all reach the model as the tool's error. A result longer than 20 KB
 reaches the model with its middle cut out, and the whole text is kept: the notice names it, and the
-`read` tool reads it.
+`read` tool reads it. As in Claude Code, `MAX_MCP_OUTPUT_TOKENS` sets that limit in tokens (four
+bytes each), and `MCP_TOOL_TIMEOUT` (milliseconds) how long any server's tool call may take, instead
+of the server's `--timeout`.
 
 ### Deferred tools
 

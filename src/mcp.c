@@ -1476,19 +1476,33 @@ static int mcp_row_refresh(const mcp_row *r, char *era, size_t eracap, int *reso
 
 /* ---- a call --------------------------------------------------------------------------------- */
 
-/* TEXT cut to MCP_OUTPUT_MAX bytes in the middle, as Pi cuts it (malloc'd), naming WHERE the
+/* A variable's value V as a positive whole number, or 0 when it is unset or not one. */
+static long mcp_env_count(const char *v) {
+    char *end;
+    long n = v && *v ? strtol(v, &end, 10) : 0;
+    return v && *v && !*end && n > 0 && n < 100000000 ? n : 0;
+}
+
+/* The bytes of a result the model gets: Claude Code's MAX_MCP_OUTPUT_TOKENS (four bytes a token)
+ * when it is set, else Pi's MCP_OUTPUT_MAX. */
+static size_t mcp_output_max(void) {
+    long tokens = mcp_env_count(getenv("MAX_MCP_OUTPUT_TOKENS"));
+    return tokens ? (size_t)tokens * 4 : MCP_OUTPUT_MAX;
+}
+
+/* TEXT cut to mcp_output_max() bytes in the middle, as Pi cuts it (malloc'd), naming WHERE the
  * whole text is kept; NULL when it fits. */
 static char *mcp_cut_middle(const char *text, const char *where) {
-    size_t len = strlen(text), head = MCP_OUTPUT_MAX / 2, tail, lines = 0, removed = 0;
+    size_t max = mcp_output_max(), len = strlen(text), head = max / 2, tail, lines = 0, removed = 0;
     sqlite3_str *t;
     char *res, *out;
-    if (len <= MCP_OUTPUT_MAX) {
+    if (len <= max) {
         return NULL;
     }
     while (head > 0 && ((unsigned char)text[head] & 0xc0) == 0x80) {
         head--;
     }
-    tail = len - (MCP_OUTPUT_MAX - MCP_OUTPUT_MAX / 2);
+    tail = len - (max - max / 2);
     while (tail < len && ((unsigned char)text[tail] & 0xc0) == 0x80) {
         tail++;
     }
@@ -1615,6 +1629,11 @@ static char *mcp_row_ask(const mcp_row *r, const char *workspace, const char *me
         if (k) {
             k->c = c;
         }
+    }
+    { /* Claude Code's MCP_TOOL_TIMEOUT (milliseconds) for a tool's call, else the server's */
+        long ms = strcmp(method, "tools/call") == 0 ? mcp_env_count(getenv("MCP_TOOL_TIMEOUT")) : 0;
+        l->t.timeout = ms ? (int)((ms + 999) / 1000 < 86400 ? (ms + 999) / 1000 : 86400)
+                          : r->timeout > 0 ? r->timeout : MCP_TIMEOUT;
     }
     result = c ? pic_mcp_ask(c, method, params, name, &answered, err, errcap) : NULL;
     if (!result) {

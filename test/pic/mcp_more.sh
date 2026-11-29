@@ -57,3 +57,27 @@ pic --no-mcp run --script "$T/done" > /dev/null 2>&1 || fail "run --no-mcp"
 system | grep -q 'MCP Server Instructions' && fail "--no-mcp still sent the servers' instructions"
 pic mcp remove quiet > /dev/null
 printf 'PASS: the instructions MCP servers give are in the system prompt, unless hidden or --no-mcp\n'
+
+# ---- MAX_MCP_OUTPUT_TOKENS and MCP_TOOL_TIMEOUT, as Claude Code's ------------------------------
+serve lim modern
+pic mcp add lim --url "$url" > /dev/null 2>&1 || fail "add lim"
+long=$(printf '%0600d' 0)
+printf 'tool raw mcp__lim__echo {"text":"%s"}\traw mcp__lim__big {}\ntext done\n' "$long" > "$T/s6"
+fresh
+pic submit job 'limits' > /dev/null
+MAX_MCP_OUTPUT_TOKENS=100 pic run --script "$T/s6" > /dev/null 2> "$T/e" || fail "run tokens: $(cat "$T/e")"
+result mcp__lim__echo | grep -q 'chars truncated' || fail "100 tokens did not cut 600 characters: $(result mcp__lim__echo)"
+fresh
+pic submit job 'limits' > /dev/null
+MAX_MCP_OUTPUT_TOKENS=20000 pic run --script "$T/s6" > /dev/null 2> "$T/e" || fail "run tokens: $(cat "$T/e")"
+result mcp__lim__big | grep -q 'chars truncated' && fail "20000 tokens still cut 30000 bytes"
+[ "$(result mcp__lim__big | wc -c | tr -d ' ')" -ge 30000 ] || fail "the big answer: $(result mcp__lim__big | wc -c)"
+printf 'tool raw mcp__lim__slow {}\ntext done\n' > "$T/s6b"
+fresh
+pic submit job 'slow' > /dev/null
+start=$(date +%s)
+MCP_TOOL_TIMEOUT=1500 pic run --script "$T/s6b" > /dev/null 2>&1 || fail "run slow"
+[ $(($(date +%s) - start)) -lt 20 ] || fail "MCP_TOOL_TIMEOUT did not hold"
+result mcp__lim__slow | grep -q 'timed out (no answer within 2 seconds)' || fail "slow: $(result mcp__lim__slow)"
+pic mcp remove lim > /dev/null
+printf 'PASS: MAX_MCP_OUTPUT_TOKENS sets where a result is cut, MCP_TOOL_TIMEOUT how long a call may take\n'
