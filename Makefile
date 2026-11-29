@@ -5,7 +5,7 @@ export CC
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -420,6 +420,18 @@ build/pic/dev/test_noise: test/pic/test_noise.c src/noise.c src/noise.h src/plat
 test-noise: build/pic/dev/test_noise
 	build/pic/dev/test_noise test/pic/remote-vectors.json
 
+# Exact-capacity tests: every parser and decoder that fills a caller's buffer, into a heap buffer of exactly
+# the size it needs, under the sanitizers (docs/dev/testing.md).
+PIC_CAPACITY_UNITS := $(sort src/noise.c src/image.c src/webpush.c src/sse.c src/sqlar.c src/keyhealth.c $(PIC_OAUTH_UNITS) $(PIC_NET))
+build/pic/dev/test_capacity: test/pic/test_capacity.c $(PIC_CAPACITY_UNITS) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_capacity.c $(PIC_CAPACITY_UNITS) \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+test-capacity: build/pic/dev/test_capacity
+	rm -rf build/pic/capacity-home && mkdir -p build/pic/capacity-home
+	HOME="$(CURDIR)/build/pic/capacity-home" build/pic/dev/test_capacity
+
 # A HOME of its own: the store test needs a pic.sqlite with no credentials.
 build/pic/dev/test_keyhealth: test/pic/test_keyhealth.c src/keyhealth.c src/keyhealth.h src/cred.h
 	@mkdir -p $(@D)
@@ -573,7 +585,7 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a build/pic/release/
 run-engines: build/pic/release/pic build/pic/inproc/pic build/pic/sqlite3
 	@$(PIC_RUN) engines $(PIC_REL_ENV) PIC_INPROC="$(CURDIR)/build/pic/inproc/pic" sh test/pic/codemode_engines.sh
 
-test-pic-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
+test-pic-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)
