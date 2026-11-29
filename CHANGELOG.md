@@ -7,7 +7,7 @@ here with each landing; `/changelog` shows this file.
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
 ## 2026-11-29
 
-- `/share` can publish to your HTML artifact publisher: add its token with `pic login artifacts`, set `artifactsUrl`, and `sessionShareDestination` (auto, gist or artifacts) picks it over the gist once both are there; the yes prompt names where the page goes.
+- `/share` can publish to your HTML artifact publisher: add its token with `pic login artifacts`, set `artifactsUrl`, and `sessionShareDestination` (auto, gist or artifacts) picks it over the gist once both are there; the yes prompt names where the page goes. A new manual topic, `pic help network`, lists everything pic sends and to whom.
 - `pic endpoints add` no longer reads past the end of a URL that is only `https://`; it says the URL has no host.
 - The remote-control, Web Push, event-stream, HTTP, image, archive, credential, URL, theme and terminal-UI parsers are now tested against buffers of exactly their documented size under the sanitizers (`make test-capacity`); none was found to write past it.
 - `pic usage --lapse --all` adds up what lapse compaction saved across every workspace pic has opened, with no `--db`; a workspace whose journal is missing or locked is skipped and counted.

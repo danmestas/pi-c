@@ -25,4 +25,4 @@ Where a change is documented is in [AGENTS.md](../AGENTS.md).
 [conversations messaging each other](manual/peers.md), [loops](manual/loops.md), [questions](manual/questions.md), [permissions](manual/permissions.md),
 [print mode and JSON](manual/print-and-json.md),
 [RPC mode](manual/rpc.md), [benchmarks](manual/benchmarks.md),
-[where pic can run](manual/platforms.md), [differences from Pi](manual/differences-from-pi.md).
+[what pic sends](manual/network.md), [where pic can run](manual/platforms.md), [differences from Pi](manual/differences-from-pi.md).
