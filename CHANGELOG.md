@@ -5,7 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-29
 
-- Nothing user-facing: a new test checks that the request pic sends holds none of your email, login name, real name or hostname.
+- A test now guards that your email, login name, real name and hostname never reach the model.
 - `/share` now says how big the page is and that it goes to gist.github.com through `gh` before it asks for your yes. Nothing else in pic uploads a conversation, so there is no flag to give in `print` or RPC mode.
 
 ## 2026-11-28
