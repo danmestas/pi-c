@@ -988,7 +988,18 @@ typedef struct {
     void *data;
     int len;
     int64_t sz;
+    char **images; /* the hashes of its images, in order: a withheld result holds them back too */
+    size_t nimages;
 } kept_output;
+
+static void kept_free(kept_output *k) {
+    free(k->data);
+    for (size_t i = 0; i < k->nimages; i++) {
+        free(k->images[i]);
+    }
+    free(k->images);
+    memset(k, 0, sizeof *k);
+}
 
 static int keep_output(pic_store *s, int64_t effect, kept_output *k) {
     sqlite3_stmt *q = NULL;
@@ -1009,16 +1020,37 @@ static int keep_output(pic_store *s, int64_t effect, kept_output *k) {
         (void)snprintf(s->err, sizeof s->err, "out of memory");
         return -1;
     }
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT image FROM pic_attachment WHERE entry_seq ="
+                           " (SELECT seq FROM pic_entry WHERE kind = 'tool_result' AND effect_id = ?1) ORDER BY ordinal",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return hk_sql_fail(s);
+    }
+    sqlite3_bind_int64(q, 1, effect);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        char **grown = realloc(k->images, (k->nimages + 1) * sizeof *grown);
+        if (!grown) {
+            break;
+        }
+        k->images = grown;
+        if (!(k->images[k->nimages] = dup_str((const char *)sqlite3_column_text(q, 0)))) {
+            break;
+        }
+        k->nimages++;
+    }
+    sqlite3_finalize(q);
     return 0;
 }
 
 /* In a transaction of its own: what the model sees of call EFFECT, in the
  * call and its tool_result entry, becomes TEXT, so a resumed run and the next
- * request agree. Its whole output goes too, unless KEEP gives it back. */
+ * request agree. Its whole output and its images go too, unless KEEP gives
+ * them back. */
 static int set_result(pic_store *s, int64_t effect, const char *text, const kept_output *keep) {
     static const char *const steps[] = {
         "UPDATE pic_effect SET result = ?1 WHERE id = ?2",
         "UPDATE pic_entry SET body = ?1 WHERE kind = 'tool_result' AND effect_id = ?2",
+        "DELETE FROM pic_attachment WHERE entry_seq = (SELECT seq FROM pic_entry WHERE kind = 'tool_result' AND effect_id = ?2)",
         "DELETE FROM pic_output WHERE effect_id = ?2",
         "INSERT INTO pic_output(effect_id, sz, data) VALUES(?2, ?3, ?4)",
     };
@@ -1028,7 +1060,7 @@ static int set_result(pic_store *s, int64_t effect, const char *text, const kept
     }
     for (size_t k = 0; ok && k < sizeof steps / sizeof steps[0]; k++) {
         sqlite3_stmt *u = NULL;
-        if (k == 3 && !(keep && keep->data)) {
+        if (k == 4 && !(keep && keep->data)) {
             break;
         }
         if (sqlite3_prepare_v2(s->db, steps[k], -1, &u, NULL) != SQLITE_OK) {
@@ -1039,11 +1071,25 @@ static int set_result(pic_store *s, int64_t effect, const char *text, const kept
             sqlite3_bind_text(u, 1, text, -1, SQLITE_STATIC);
         }
         sqlite3_bind_int64(u, 2, effect);
-        if (k == 3) {
+        if (k == 4) {
             sqlite3_bind_int64(u, 3, keep->sz);
             sqlite3_bind_blob(u, 4, keep->data, keep->len, SQLITE_STATIC);
         }
         ok = sqlite3_step(u) == SQLITE_DONE && (k >= 2 || sqlite3_changes(s->db) == 1);
+        sqlite3_finalize(u);
+    }
+    for (size_t i = 0; ok && keep && i < keep->nimages; i++) { /* given back, in their order */
+        sqlite3_stmt *u = NULL;
+        ok = sqlite3_prepare_v2(s->db,
+                                "INSERT INTO pic_attachment(entry_seq, queued_id, ordinal, image)"
+                                " SELECT seq, NULL, ?3, ?1 FROM pic_entry WHERE kind = 'tool_result' AND effect_id = ?2",
+                                -1, &u, NULL) == SQLITE_OK;
+        if (ok) {
+            sqlite3_bind_text(u, 1, keep->images[i], -1, SQLITE_STATIC);
+            sqlite3_bind_int64(u, 2, effect);
+            sqlite3_bind_int64(u, 3, (sqlite3_int64)i);
+            ok = sqlite3_step(u) == SQLITE_DONE;
+        }
         sqlite3_finalize(u);
     }
     if (!ok) {
@@ -1125,7 +1171,7 @@ int pic_hooks_post_tools(pic_store *s, int64_t submission) {
         struct call *c = &calls[i];
         if (rc == 0 && c->tool && c->input && c->call_id && c->result) {
             pic_hook_fire f;
-            kept_output keep = {NULL, 0, 0};
+            kept_output keep = {NULL, 0, 0, NULL, 0};
             char *extra = pic_hooks_tool_extra(s, c->tool, c->input, c->call_id, c->result, c->is_error);
             const char *names[4];
             const hook *required;
@@ -1146,7 +1192,7 @@ int pic_hooks_post_tools(pic_store *s, int64_t submission) {
             if (rc == 0 && post_settle(s, &f, c->effect, required, c->result, &keep) != 0) {
                 rc = -1;
             }
-            free(keep.data);
+            kept_free(&keep);
             pic_hook_fire_free(&f);
         }
         free(c->tool);
