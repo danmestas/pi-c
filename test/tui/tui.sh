@@ -25,7 +25,7 @@ export T # pty_drive scripts name files as $T/...
 export PIC_NO_NATIVE_CLIPBOARD=1 # never the real clipboard
 unset PIC_TEST_PASSPHRASE OPENAI_API_KEY GROQ_API_KEY
 # 1 text, 2 tool call, 3 text, 4 hang (cancelled), 5 hang (quit), then text
-"$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "hang:$S/text.sse:200" \
+"$SERVER" "$T/port" "$T/log" 300 "sse:$S/text.sse" "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "hang:$S/text.sse:200" \
     "hang:$S/text.sse:200" "sse:$S/text.sse" &
 spid=$!
 i=0
@@ -166,6 +166,79 @@ EOF2
 "$PIC" --db "$T/j" --workspace "$T/ws" log | grep -q '(request cancelled)' || fail "quit: request not cancelled"
 "$PIC" --db "$T/j" --workspace "$T/ws" check > /dev/null || fail "quit: integrity"
 printf 'PASS: quitting during a stuck request cancels it and exits\n'
+
+# Quitting while the cancelled request is slow to let go (a loaded disk's
+# fsync): the terminal waits a short bounded time, leaves, and the request
+# finishes its cancel on its own; the journal is whole afterwards (#14).
+if [ "$FAULTS" = yes ]; then
+    mkdir "$T/wsq"
+    now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
+    # quit_slow NAME SECONDS: quit under a request that takes SECONDS to let go; the milliseconds it took
+    quit_slow() {
+        qn=$1
+        QLOG="$T/logq-$qn"
+        export QLOG
+        mkdir "$QLOG"
+        "$SERVER" "$T/portq-$qn" "$QLOG" 60 "hang:$S/text.sse:200" &
+        qpid=$!
+        i=0
+        while [ ! -s "$T/portq-$qn" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server q"; sleep 0.05; done
+        printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
+            "$(cat "$T/portq-$qn")" > "$T/modelsq-$qn.json"
+        t0=$(now_ms)
+        PIC_MODELS_FILE="$T/modelsq-$qn.json" PIC_RUN_AT="before-cancel:sleep $2" "$DRIVE" "$T/$qn.tx" 80 24 "$PIC" --tui-mode regular \
+            --db "$T/j$qn" --workspace "$T/wsq" --model fake/m <<'EOF2' || fail "$qn: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$qn.tx" | grep -v '^\s*$' | tail -8)"
+expect pic fake/m
+send stuck\r
+expect Working
+waitfile $QLOG/1.req
+send \x03
+wait 100
+send \x03
+expect pic: conversation
+EOF2
+        took=$(($(now_ms) - t0))
+        kill "$qpid" 2> /dev/null || :
+    }
+    PIC_TEST_QUIT_GRACE_MS=60000 quit_slow quitslow 15
+    [ "$took" -lt 11000 ] || fail "quit slow: leaving took ${took} ms with the request still finishing (it needs 15 s)"
+    i=0
+    until "$PIC" --db "$T/jquitslow" --workspace "$T/wsq" log 2> /dev/null | grep -q '(request cancelled)'; do
+        i=$((i + 1))
+        [ "$i" -lt 600 ] || fail "quit slow: the request never finished its cancel"
+        sleep 0.1
+    done
+    "$PIC" --db "$T/jquitslow" --workspace "$T/wsq" check > /dev/null || fail "quit slow: integrity"
+    # With a SessionEnd hook, leaving is no slower: the hook runs detached once the request lets go.
+    hh="$T/homeh"
+    mkdir -p "$hh/.pic"
+    cat > "$hh/hook.sh" <<'SH'
+in=$(cat)
+printf '%s %s\n' "$1" "$(printf '%s' "$in" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')" >> "$(dirname "$0")/hooks.log"
+SH
+    printf '{"hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": "sh %s/hook.sh SessionEnd"}]}]}}\n' "$hh" > "$hh/.pic/hooks.json"
+    home0=$HOME
+    HOME=$hh
+    PIC_TEST_QUIT_GRACE_MS=60000 quit_slow quithook 15
+    HOME=$home0
+    [ "$took" -lt 11000 ] || fail "quit hook: leaving took ${took} ms with a SessionEnd hook and the request still finishing"
+    i=0
+    until grep -q '^SessionEnd prompt_input_exit' "$hh/hooks.log" 2> /dev/null; do
+        i=$((i + 1))
+        [ "$i" -lt 600 ] || fail "quit hook: no SessionEnd after the request finished: $(cat "$hh/hooks.log" 2> /dev/null)"
+        sleep 0.1
+    done
+    # A request that does not let go on SIGINT is stopped by a detached watcher, not left holding the conversation.
+    PIC_TEST_QUIT_GRACE_MS=1030 quit_slow quitign 20
+    i=0
+    while pgrep -f -- "--db $T/jquitign " > /dev/null 2>&1; do
+        i=$((i + 1))
+        [ "$i" -lt 80 ] || fail "quit ignore: the request that ignored SIGINT was still running 8 s after quit"
+        sleep 0.1
+    done
+    "$PIC" --db "$T/jquitign" --workspace "$T/wsq" check > /dev/null || fail "quit ignore: integrity"
+    printf 'PASS: quitting leaves a slow-to-cancel request to finish on its own; the journal is whole\n'
+fi
 
 # Slash menu and model picker: /mod completes with Tab; /model completes a
 # model name; Alt+P opens the picker (Ctrl+L redraws, as in Claude Code), typing filters, Enter picks and saves it for the next conversation, Ctrl+S
@@ -2214,3 +2287,71 @@ perl -0777 -ne 'my $t = $_; $t =~ s/\e\[[0-9;?]*[A-Za-z]//g; $t = substr($t, rin
     my $b = index($t, "echo hi-there"); my $r = index($t, "done-elsewhere"); exit(!($b >= 0 && $r > $b))' "$T/x.tx" ||
     fail "elsewhere: the tool block was drawn after the reply"
 printf 'PASS: a request from elsewhere is drawn in order, its tool block before its reply, and Esc stops it\n'
+
+# An idle terminal on a conversation holds its presence marker (a sender with wake off is told it
+# is open in a terminal), draws the request a peer's message wakes there, and lets the marker go
+# when it exits (#96).
+mkdir -p "$T/wsw" "$T/logw"
+"$SERVER" "$T/portw" "$T/logw" 60 "sse:$S/text.sse" "sse:$S/text.sse" &
+wpid=$!
+i=0
+while [ ! -s "$T/portw" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server w"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
+    "$(cat "$T/portw")" > "$T/modelsw.json"
+export PIC_MODELS_FILE="$T/modelsw.json"
+pw() { "$PIC" --db "$T/jw" --workspace "$T/wsw" "$@"; }
+pw --model fake/m ask 'first' > /dev/null 2>&1 || fail "idle tui: setup"
+wsid=$(pw sessions | awk 'NR == 1 { print $1 }')
+mkfifo "$T/w.in"
+"$DRIVE" "$T/w.tx" 80 24 "$PIC" --tui-mode regular --db "$T/jw" --workspace "$T/wsw" --model fake/m tui -c < "$T/w.in" > "$T/w.drv" 2>&1 &
+wdp=$!
+exec 4> "$T/w.in"
+printf '%s\n' 'expect Hello' 'wait 1500' >&4
+i=0
+until pw settings grapevine.wake false > /dev/null 2>&1 && pw send --session "$wsid" prompt 'probe' 2> "$T/w.probe" > /dev/null &&
+    grep -q 'open in a terminal' "$T/w.probe"; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || fail "idle tui: a sender with wake off was not told it is open in a terminal: $(cat "$T/w.probe")"
+    sleep 0.25
+done
+pw settings grapevine.wake true > /dev/null
+pw send --session "$wsid" prompt 'ping from afar' > /dev/null 2>&1 || fail "idle tui: send"
+printf '%s\n' 'expect ping from afar' 'wait 300' 'send \x04\x04' 'expect pic: conversation' >&4
+exec 4>&-
+wait "$wdp" || fail "idle tui: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/w.tx" | grep -v '^\s*$' | tail -12)"
+pw settings grapevine.wake false > /dev/null
+i=0
+while :; do
+    pw send --session "$wsid" prompt 'after' 2> "$T/w.after" > /dev/null || :
+    ! grep -q 'open in a terminal' "$T/w.after" && break
+    i=$((i + 1))
+    [ "$i" -lt 40 ] || fail "idle tui: the presence marker outlived the terminal"
+    sleep 0.25
+done
+# A crash lets it go too: the follower's lifeline closes with the terminal.
+mkfifo "$T/w2.in"
+"$DRIVE" "$T/w2.tx" 80 24 "$PIC" --tui-mode regular --db "$T/jw" --workspace "$T/wsw" --model fake/m tui -c < "$T/w2.in" > "$T/w2.drv" 2>&1 &
+wdp=$!
+exec 4> "$T/w2.in"
+printf '%s\n' 'expect Hello' 'wait 60000' >&4
+i=0
+until pw send --session "$wsid" prompt 'probe' 2> "$T/w.probe" > /dev/null && grep -q 'open in a terminal' "$T/w.probe"; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || fail "idle tui: the second terminal holds no marker: $(cat "$T/w.probe")"
+    sleep 0.25
+done
+tpid=$(pgrep -f "^$PIC --tui-mode regular --db $T/jw " | head -1)
+[ -n "$tpid" ] || fail "idle tui: the terminal's pid"
+kill -9 "$tpid"
+i=0
+while :; do
+    pw send --session "$wsid" prompt 'after the crash' 2> "$T/w.after" > /dev/null || :
+    ! grep -q 'open in a terminal' "$T/w.after" && break
+    i=$((i + 1))
+    [ "$i" -lt 40 ] || fail "idle tui: the presence marker outlived a crashed terminal"
+    sleep 0.25
+done
+exec 4>&-
+kill "$wdp" 2> /dev/null || :
+kill "$wpid" 2> /dev/null || :
+printf 'PASS: an idle terminal holds the presence marker, draws a request a peer wakes, and lets the marker go on exit or crash\n'

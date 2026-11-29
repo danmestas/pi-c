@@ -10,6 +10,11 @@ here with each landing; `/changelog` shows this file.
 - A test now guards that your email, login name, real name and hostname never reach the model.
 - `/share` now says how big the page is and that it goes to gist.github.com through `gh` before it asks for your yes. Nothing else in pic uploads a conversation, so there is no flag to give in `print` or RPC mode.
 
+## 2026-11-29
+
+- Quitting the terminal while a request is stopping no longer waits for a slow disk: pic leaves after a couple of seconds and the request finishes recording its cancel on its own. A SessionEnd hook then runs once it has, and a request that will not stop is ended after 10 and 20 seconds.
+- A terminal sitting idle on a conversation now counts as open there: a message sent with wake off says "open in a terminal", and the marker goes when the terminal exits or crashes; a message that wakes the conversation is drawn in that terminal.
+
 ## 2026-11-28
 
 - A fork with no prompt of its own is titled by the first prompt along the conversations it was forked from (the earliest that has one), instead of showing as Untitled; a fork of a fork takes the original's first prompt, not the middle fork's.

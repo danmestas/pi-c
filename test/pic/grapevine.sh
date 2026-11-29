@@ -666,8 +666,6 @@ q "SELECT body FROM pic_entry WHERE kind = 'tool_result' AND body LIKE '%convers
 touch "$WS/release"
 finish
 [ "$rc" = 0 ] || fail "running: exit $rc: $(cat "$T/err$n")"
-# An idle terminal open on the receiver: the wake starts a request there, but whether the
-# terminal draws the peer message is not yet tested (see the ticket for the idle-TUI case).
 # ...and when wake is off: nothing is running there, or it is open in a terminal (a follower holds its watch).
 "$PIC" settings grapevine.wake false > /dev/null
 reserve "sse:$T/send_b.sse" "sse:$S/text.sse"
