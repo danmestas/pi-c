@@ -7705,8 +7705,18 @@ static void share_confirm(app *a) {
         notice(a, RED, "could not build the page to share");
         return;
     }
-    ov_open(a, OV_SHARE, "Share this conversation as a secret GitHub gist?  (y/N)",
-            "The whole conversation leaves this machine, as one HTML page, through the gh command. Nothing is sent unless you say yes.");
+    char what[256];
+    size_t n = strlen(html);
+    if (n >= 1024 * 1024) {
+        (void)snprintf(what, sizeof what, "%.1f MB", (double)n / (1024.0 * 1024.0));
+    } else {
+        (void)snprintf(what, sizeof what, "%zu KB", (n + 1023) / 1024);
+    }
+    char msg[512];
+    (void)snprintf(msg, sizeof msg,
+                   "The whole conversation, %s as one HTML page, leaves this machine for gist.github.com through the gh command. Nothing is sent unless you say yes.",
+                   what);
+    ov_open(a, OV_SHARE, "Share this conversation as a secret GitHub gist?  (y/N)", msg);
     ov_add(a, "No, keep it here", "no", 0);
     ov_add(a, "Yes, create the gist", "yes", 0);
     ov_refilter(a);
