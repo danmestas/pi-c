@@ -454,6 +454,8 @@ typedef struct {
  * disk or a loaded machine, where recording the cancellation can take
  * seconds and is worth waiting for. */
 #define STOP_GRACE_MS 10000
+/* Quitting under a running request waits this long for it to finish its cancel, then leaves it to. */
+#define QUIT_WAIT_MS 2000
 /* Claude Code: Ctrl+D on an empty editor exits only when pressed twice within this long. */
 #define QUIT_WINDOW_MS 800
 
@@ -13140,25 +13142,31 @@ int pic_tui_main(const pic_tui_options *o) {
             }
         }
     }
-    if (a.working && a.run.pid > 0) { /* quitting mid-reply: cancel it, firmly if it must be */
+    if (a.working && a.run.pid > 0) { /* quitting mid-reply: tell it to stop, wait a moment, then leave it to finish */
         long t0 = now_ms();
-        int level = 1, status = 0;
+        int status = 0, ended = 0;
         (void)kill(a.run.pid, SIGINT);
-        while (waitpid(a.run.pid, &status, WNOHANG) == 0) {
+        while (!(ended = waitpid(a.run.pid, &status, WNOHANG) == a.run.pid) && now_ms() - t0 < QUIT_WAIT_MS) {
             struct pollfd p[2] = {{a.run.out, POLLIN, 0}, {a.run.err, POLLIN, 0}};
             (void)poll(p, 2, 100);
             (void)drain(&a.run);
-            if (now_ms() - t0 > STOP_GRACE_MS * level && level < 3) {
-                level++;
-                (void)kill(a.run.pid, level == 2 ? SIGTERM : SIGKILL);
-            }
         }
-        run_ended(&a.run, status);
+        /* Past the cap the request keeps going without us: it journals its own cancel (a slow disk can take
+         * a long time to sync it) and ignores a reader that went away; the next open recovers if it dies. */
+        if (ended) {
+            run_ended(&a.run, status);
+        }
         child_pid = 0;
         free(a.run.outbuf.buf);
         free(a.run.errbuf.buf);
         if (a.run.in >= 0) {
             close(a.run.in);
+        }
+        if (a.run.out >= 0) {
+            close(a.run.out);
+        }
+        if (a.run.err >= 0) {
+            close(a.run.err);
         }
     }
     if (a.refreshing && a.refresh.pid > 0) { /* the catalog refresh: not worth waiting long for */

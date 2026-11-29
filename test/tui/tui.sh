@@ -167,6 +167,42 @@ EOF2
 "$PIC" --db "$T/j" --workspace "$T/ws" check > /dev/null || fail "quit: integrity"
 printf 'PASS: quitting during a stuck request cancels it and exits\n'
 
+# Quitting while the cancelled request is slow to let go (a loaded disk's
+# fsync): the terminal waits a short bounded time, leaves, and the request
+# finishes its cancel on its own; the journal is whole afterwards (#14).
+if [ "$FAULTS" = yes ]; then
+    mkdir "$T/logq" "$T/wsq"
+    "$SERVER" "$T/portq" "$T/logq" 60 "hang:$S/text.sse:200" &
+    qpid=$!
+    i=0
+    while [ ! -s "$T/portq" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server q"; sleep 0.05; done
+    printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
+        "$(cat "$T/portq")" > "$T/modelsq.json"
+    t0=$(date +%s)
+    PIC_MODELS_FILE="$T/modelsq.json" PIC_RUN_AT="before-cancel:sleep 8" "$DRIVE" "$T/quitslow.tx" 80 24 "$PIC" --tui-mode regular \
+        --db "$T/jq" --workspace "$T/wsq" --model fake/m <<'EOF2' || fail "quit slow: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/quitslow.tx" | grep -v '^\s*$' | tail -8)"
+expect pic fake/m
+send stuck\r
+expect Working
+waitfile $T/logq/1.req
+send \x03
+wait 100
+send \x03
+expect pic: conversation
+EOF2
+    took=$(($(date +%s) - t0))
+    [ "$took" -lt 6 ] || fail "quit slow: leaving took ${took}s with the request still finishing"
+    i=0
+    until "$PIC" --db "$T/jq" --workspace "$T/wsq" log 2> /dev/null | grep -q '(request cancelled)'; do
+        i=$((i + 1))
+        [ "$i" -lt 400 ] || fail "quit slow: the request never finished its cancel"
+        sleep 0.1
+    done
+    "$PIC" --db "$T/jq" --workspace "$T/wsq" check > /dev/null || fail "quit slow: integrity"
+    kill "$qpid" 2> /dev/null || :
+    printf 'PASS: quitting leaves a slow-to-cancel request to finish on its own; the journal is whole\n'
+fi
+
 # Slash menu and model picker: /mod completes with Tab; /model completes a
 # model name; Alt+P opens the picker (Ctrl+L redraws, as in Claude Code), typing filters, Enter picks and saves it for the next conversation, Ctrl+S
 # says so; /copy copies the last reply.
