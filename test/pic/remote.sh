@@ -933,7 +933,7 @@ printf 'PASS: pic remote killed before or after a command'"'"'s commit: the phon
 
 # pic remote status: running, connected, the phones counted without the passphrase.
 env -u PIC_TEST_PASSPHRASE "$PIC" remote status > "$T/status.out" 2>&1 || fail "status: $(cat "$T/status.out")"
-grep -qE "pic remote is running \(pid $RP\): connected to $BASE, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, 0 recycles; 2 phones paired" "$T/status.out" ||
+grep -qE "pic remote is running \(pid $RP\): connected to $BASE, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, 0 recycles, last heard from it [0-9]+ s ago, (last record [0-9]+ s ago|no record yet); 2 phones paired" "$T/status.out" ||
     fail "status: $(cat "$T/status.out")"
 env -u PIC_TEST_PASSPHRASE "$PIC" remote status --json > "$T/status.json"
 grep -qF '"running":true' "$T/status.json" && grep -qF '"state":"connected"' "$T/status.json" && grep -qF '"devices":2' "$T/status.json" ||
@@ -1081,7 +1081,7 @@ grep -qF 'the stream ended' "$RO" && fail "recycle: logged: $(grep -F 'the strea
 [ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/recycle.json'), '\$.attempts')")" = 0 ] || fail "recycle: attempts: $(cat "$T/recycle.json")"
 await "$HOME/.pic/remote.status" '"state":"connected"'
 "$PIC" remote status --json | grep -qE '"streamOpenedAt":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"' || fail "recycle: opened: $("$PIC" remote status --json)"
-"$PIC" remote status | grep -qE 'connected to .*, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, [0-9]+ recycles;' || fail "recycle: status: $("$PIC" remote status)"
+"$PIC" remote status | grep -qE 'connected to .*, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, [0-9]+ recycles, last heard from it [0-9]+ s ago, (last record [0-9]+ s ago|no record yet);' || fail "recycle: status: $("$PIC" remote status)"
 script "$T/ph1" <<EOS
 send {"type":"sessions"}
 expect "session":"$SESS"
@@ -1095,6 +1095,78 @@ kill "$RP"
 gone "$RP"
 remote
 printf 'PASS: a stream the relay ends after it lasted is reconnected quietly and counted; a slow way back is logged\n'
+
+# A ghost stream (keepalives, every 300 ms here, and no records, as after a relay deploy): status
+# says the relay was heard just now but tells the last record apart, so it does not read as a
+# stream that works.
+kill "$RP"
+gone "$RP"
+remote
+ctl "beat?300"
+script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "ghost: a ping first"
+ctl deaf
+i=0
+until "$PIC" remote status > "$T/ghost.out" && grep -qE 'connected to .*, last heard from it [0-5] s ago, last record ([7-9]|[1-9][0-9]) s ago;' "$T/ghost.out"; do
+    i=$((i + 1)); [ "$i" -lt 300 ] || fail "ghost: status: $(cat "$T/ghost.out")"; sleep 0.1
+done
+"$PIC" remote status --json > "$T/ghost.json"
+[ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/ghost.json'), '\$.recordAt') < json_extract(readfile('$T/ghost.json'), '\$.heardAt')")" = 1 ] ||
+    fail "ghost: json: $(cat "$T/ghost.json")"
+printf 'PASS: a stream bringing keepalives and no records reads as heard but with an old last record (%s)\n' \
+    "$(head -1 "$T/ghost.out" | sed 's/.*last heard/last heard/; s/;.*//')"
+
+# The same ghost with no phone on screen to notice: once it has brought no record for
+# PIC_TEST_RC_QUIET_MS, however many keepalives came, pic remote opens it again quietly, so a phone
+# that comes to it afterwards is heard; it is counted as a recycle and not logged.
+kill "$RP"
+gone "$RP"
+export PIC_TEST_RC_QUIET_MS=1500
+remote
+unset PIC_TEST_RC_QUIET_MS
+i=0
+until "$PIC" remote status > "$T/heard.out" && grep -qE 'connected to .*, last heard from it [0-9]+ s ago, no record yet;' "$T/heard.out"; do
+    i=$((i + 1)); [ "$i" -lt 300 ] || fail "heard: status: $(cat "$T/heard.out")"; sleep 0.1
+done
+"$PIC" remote status --json | grep -qE '"heardAt":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"' || fail "heard: json: $("$PIC" remote status --json)"
+ctl deaf
+script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "deaf, no phone on screen"
+grep -qF 'the stream ended' "$RO" && fail "deaf, no phone: logged: $(grep -F 'the stream ended' "$RO")"
+ctl "beat?15000"
+printf 'PASS: a stream that brings keepalives and no records is reopened quietly with no phone on screen\n'
+
+# A path that dies both ways at once (pic's stream brings nothing more, not even a keepalive, and
+# a post gets no answer): the failed post ends the stream's read at once, so the next ping is heard
+# in seconds rather than after the 45 s idle timeout.
+kill "$RP"
+gone "$RP"
+remote
+ctl lost
+script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+mark go-lost
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+i=0; until [ -e "$T/ph1/go-lost" ]; do i=$((i + 1)); [ "$i" -lt $TRIES ] || fail "lost: $(cat "$T/ph1.run")"; sleep 0.05; done
+t0=$(date +%s)
+done_ok $PR "lost: a ping after a lost post"
+t1=$(date +%s)
+[ $((t1 - t0)) -lt 15 ] || fail "lost: the second ping took $((t1 - t0)) s"
+grep -qF 'a post to the relay got no answer; reconnecting' "$RO" || fail "lost: no line: $(cat "$RO")"
+grep -qF 'the stream ended (asked to reconnect)' "$RO" || fail "lost: the stream was not reopened: $(cat "$RO")"
+kill "$RP"
+gone "$RP"
+remote
+printf 'PASS: a post with no answer reopens a dead stream at once: the next ping answered in %d s\n' "$((t1 - t0))"
 
 # A workspace an older pic last used and no pic has open: pic remote updates its journal itself when
 # it starts, and serves it, with nothing for the phone to press.
@@ -1573,6 +1645,7 @@ cmd k-big-state-000001 {"type":"command","session":"$BS","key":"k-big-state-0000
 expect "command":"get_state","success":true
 cmd k-big-stats-000001 {"type":"command","session":"$BS","key":"k-big-stats-000001","payload":{"type":"get_session_stats"}}
 expect "command":"get_session_stats","success":true
+seen "tokens":{"input":24000000,"output":240000,"cacheRead":0,"cacheWrite":0,"total":24240000}
 cmd k-big-msgs-0000001 {"type":"command","session":"$BS","key":"k-big-msgs-0000001","payload":{"type":"get_messages"}}
 expect "command":"get_messages","success":true
 cmd k-big-wakes-000001 {"type":"command","session":"$BS","key":"k-big-wakes-000001","payload":{"type":"get_wakes"}}
@@ -1592,6 +1665,27 @@ done
 [ "$(grep -c "listed $BIG in " "$RO")" -ge 2 ] || fail "big: built once only, though the journal changed: $(grep -F listed "$RO")"
 printf 'PASS: a large journal written all along: each list part a bounded amount of work, built again only on a change; the loop keeps answering (%s parts, at most %s steps)\n' \
     "$(grep -c "listed $BIG in " "$RO")" "$(sed -n "s|^pic remote: listed $BIG in [0-9]* ms, \([0-9]*\) steps\$|\1|p" "$RO" | sort -n | tail -1)"
+# Its stats count the tokens of the whole conversation, not of the newest entries read: totals
+# kept as replies are written. Without them (a journal from before) the entries' own usage is
+# summed, to the same totals; a reply written after starts the totals again.
+"$SQLITE3" "$BIG" "DELETE FROM pic_path_usage" || fail "big: totals not kept: $("$SQLITE3" "$BIG" "SELECT count(*) FROM pic_path_usage")"
+script "$T/ph1" <<EOS
+cmd k-big-stats-000002 {"type":"command","session":"$BS","key":"k-big-stats-000002","payload":{"type":"get_session_stats"}}
+seen "key":"k-big-stats-000002"
+EOS
+done_ok $PR "big: stats without the totals"
+grep -F '"key":"k-big-stats-000002"' "$T/ph1.run" | grep -qF '"tokens":{"input":24000000,"output":240000,' ||
+    fail "big: stats without the totals: $(grep -F '"key":"k-big-stats-000002"' "$T/ph1.run" | cut -c1-400)"
+"$SQLITE3" "$BIG" "BEGIN; INSERT INTO pic_entry(submission_id, kind, body) VALUES(60, 'assistant', '[]');
+  INSERT INTO pic_generation(submission_id, turn, attempt, state, entry_seq, usage)
+    VALUES(60, 999999, 1, 'done', last_insert_rowid(), json_object('input_tokens', 5, 'output_tokens', 1, 'attribution',
+    json_object('items', json_object('fc_1', json_object('input_tokens', 5)))));
+  COMMIT" || fail "big: a new reply"
+[ "$("$SQLITE3" "$BIG" "SELECT input || ' ' || output FROM pic_path_usage ORDER BY seq DESC LIMIT 1")" = "24000005 240001" ] ||
+    fail "big: the new reply's totals: $("$SQLITE3" "$BIG" "SELECT * FROM pic_path_usage")"
+[ "$("$SQLITE3" "$BIG" "SELECT usage FROM pic_generation WHERE turn = 999999")" = '{"input_tokens":5,"output_tokens":1,"attribution":{}}' ] ||
+    fail "big: the usage is not trimmed: $("$SQLITE3" "$BIG" "SELECT usage FROM pic_generation WHERE turn = 999999")"
+printf 'PASS: a phone'"'"'s stats count the whole conversation from totals kept as replies are written, and without them\n'
 # A phone asking get_state of 20 conversations at once (each asked twice, each 150 ms slow): the
 # second asking of a question still queued is answered with the first, and a second phone's ping
 # and get_state on the same journal are each answered within a second, its turn coming between
@@ -2725,6 +2819,23 @@ wbytes=$(grep -F '"key":"k-long-fetch-wide01"' "$T/ph1.run" | wc -c | tr -d ' ')
 [ "$wbytes" -le 2621440 ] || fail "long: a page of 200 KB entries came to $wbytes bytes"
 grep -qF '{"type":"fetch","session":"'"$LW"'","seq":'"$(printf '%s\n' "$wseqs" | head -1)"',"key":"k-long-fetch-wide01"' "$T/ph1.run" ||
     fail "long: the wide page's end does not name its first entry"
+# A pong is not queued behind the page on its way to the same phone: over a slow link (512 KB a
+# second here, the page about 2 MB), a ping sent once the page has begun is answered before it ends.
+ctl "slow?524288"
+script "$T/ph1" <<EOS
+send {"type":"fetch","session":"$LW","key":"k-long-fetch-wide02","payload":{"before":$WEND,"limit":200}}
+expect "key":"k-long-fetch-wide02"
+send {"type":"ping"}
+expect {"type":"pong"}
+expect "key":"k-long-fetch-wide02","payload":{"done":true,"more":true}}
+EOS
+done_ok $PR "long: a ping during a page"
+ctl "slow?0"
+pl=$(grep -n '^<- {"type":"pong"}' "$T/ph1.run" | tail -1 | cut -d: -f1)
+el=$(grep -n '"key":"k-long-fetch-wide02","payload":{"done":true' "$T/ph1.run" | tail -1 | cut -d: -f1)
+[ -n "$pl" ] && [ -n "$el" ] && [ "$pl" -lt "$el" ] || fail "long: the pong waited for the page (pong at line $pl, the page's end at $el)"
+before=$(head -n "$pl" "$T/ph1.run" | grep -cF '"key":"k-long-fetch-wide02"' || true)
+printf 'PASS: a ping during a long page to the same phone is answered before the page ends (after %s of its messages)\n' "$before"
 # No poster thread would start (a dev build's seam): pic remote says so and posts on its loop.
 kill "$RP"
 gone "$RP"

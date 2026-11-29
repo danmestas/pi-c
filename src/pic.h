@@ -652,6 +652,37 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column);
     " v(seq, fresh) AS (SELECT x.seq, x.seq > kk.cseq FROM pic_entry x JOIN p ON p.seq = x.seq, kk" \
     "   WHERE x.seq = kk.cseq OR (x.kind != 'compaction' AND x.seq >= kk.kept AND NOT EXISTS" \
     "   (SELECT 1 FROM pic_bash b WHERE b.entry_seq = x.seq AND b.exclude))) "
+/* Pi's usage of a done generation's usage JSON U, one field (export_pi's PI_USAGE): 0 for one that
+ * is not JSON. */
+#define PIC_USAGE_X(U, A, B, C, D)                                                                                       \
+    "(CASE WHEN json_valid(" U ") THEN coalesce(json_extract(" U ",'$." A "'), json_extract(" U ",'$." B "'),"           \
+    " json_extract(" U ",'$." C "'), json_extract(" U ",'$." D "'), 0) ELSE 0 END)"
+/* Each reply entry's own usage as Pi's session stats count it (replies and branch summaries;
+ * compactions do not count): the view pic_reply_usage(seq, input, output, cache_read, cache_write,
+ * cost) that pic_open makes (store.c). */
+#define PIC_REPLY_USAGE_SELECT                                                                                           \
+    "SELECT g.entry_seq AS seq,"                                                                                         \
+    " " PIC_USAGE_X("g.usage", "pic_tokens.input", "input_tokens", "prompt_tokens", "pic_tokens.input") " AS input,"     \
+    " " PIC_USAGE_X("g.usage", "pic_tokens.output", "output_tokens", "completion_tokens", "pic_tokens.output") " AS output," \
+    " " PIC_USAGE_X("g.usage", "pic_tokens.cacheRead", "cache_read_input_tokens", "prompt_tokens_details.cached_tokens",  \
+                    "input_tokens_details.cached_tokens") " AS cache_read,"                                              \
+    " " PIC_USAGE_X("g.usage", "pic_tokens.cacheWrite", "cache_creation_input_tokens", "pic_tokens.cacheWrite",          \
+                    "pic_tokens.cacheWrite") " AS cache_write,"                                                          \
+    " " PIC_USAGE_X("g.usage", "pic_cost.total", "pic_cost.total", "pic_cost.total", "pic_cost.total") " AS cost"        \
+    " FROM pic_generation g WHERE g.state = 'done'" /* one table, so a join to it looks it up by its entry */           \
+    " AND (SELECT x.kind FROM pic_entry x WHERE x.seq = g.entry_seq) IN ('assistant','answer','branch_summary')"
+/* Pi's token and cost totals over a conversation's path ending at entry START (an SQL expression;
+ * NULL: none), as columns input, output, cache_read, cache_write, cost: pic_path_usage's row for
+ * the nearest entry on the way back that has one, and below it each entry's own usage. */
+#define PIC_PATH_TOTALS_SQL(START)                                                                                        \
+    "WITH RECURSIVE w(seq) AS (SELECT " START " WHERE " START " IS NOT NULL"                                              \
+    " UNION ALL SELECT e.parent_seq FROM w JOIN pic_entry e ON e.seq = w.seq WHERE e.parent_seq IS NOT NULL"            \
+    "  AND NOT EXISTS (SELECT 1 FROM pic_path_usage t WHERE t.seq = w.seq))"                                             \
+    " SELECT coalesce(sum(coalesce(u.input, r.input)), 0) AS input, coalesce(sum(coalesce(u.output, r.output)), 0) AS output," \
+    " coalesce(sum(coalesce(u.cache_read, r.cache_read)), 0) AS cache_read,"                                             \
+    " coalesce(sum(coalesce(u.cache_write, r.cache_write)), 0) AS cache_write,"                                          \
+    " coalesce(sum(coalesce(u.cost, r.cost)), 0) AS cost"                                                                \
+    " FROM w LEFT JOIN pic_path_usage u ON u.seq = w.seq LEFT JOIN pic_reply_usage r ON r.seq = w.seq AND u.seq IS NULL"
 /* Who sent a user entry, when it was not the person at this computer's terminal: the inbox row's
  * sender for a delivered steer or follow-up, remote:DEVICE for a phone's prompt (its request key
  * rc:DEVICE:KEY); NULL otherwise, which json_patch leaves out. E and U are the entry and its

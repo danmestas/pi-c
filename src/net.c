@@ -62,6 +62,7 @@ struct pic_net {
     unsigned char *arena; /* anchors' names and keys; fits in the PEM's size */
     int fd, tls, eof, failed_tls, idle_ms;
     int web, web_port, refused;
+    int stop_fd; /* readable: every wait ends at once (pic_net_stop_fd), or -1 */
     uint64_t deadline; /* CLOCK_MONOTONIC ns */
     char err[300];
 };
@@ -105,7 +106,7 @@ static int wait_fd(pic_net *n, int fd, short ev, const char *what) {
     for (;;) {
         uint64_t now = now_ns(), left, idle_left;
         int ms, r;
-        struct pollfd p[3];
+        struct pollfd p[4];
         if (pic_interrupted) {
             return why(n, "%s: interrupted", what);
         }
@@ -127,7 +128,13 @@ static int wait_fd(pic_net *n, int fd, short ev, const char *what) {
         p[2].fd = pic_watch_ready ? pic_watch_fd : -1;
         p[2].events = POLLIN;
         p[2].revents = 0;
-        r = poll(p, 3, ms);
+        p[3].fd = n->stop_fd;
+        p[3].events = POLLIN;
+        p[3].revents = 0;
+        r = poll(p, 4, ms);
+        if (r > 0 && p[3].revents) {
+            return why(n, "%s: stopped", what);
+        }
         if (r > 0 && p[1].revents && pic_side_ready) {
             pic_side_ready();
         }
@@ -332,7 +339,7 @@ pic_net *pic_net_new(char *err, size_t cap) {
         (void)snprintf(err, cap, "out of memory");
         return NULL;
     }
-    n->fd = -1;
+    n->fd = n->stop_fd = -1;
     if (load_anchors(n) != 0) {
         (void)snprintf(err, cap, "%s", n->err);
         pic_net_free(n);
@@ -368,6 +375,8 @@ pic_net *pic_net_new(char *err, size_t cap) {
     br_x509_minimal_set_time(&n->xc, (uint32_t)(now / 86400 + 719528), (uint32_t)(now % 86400));
     return n;
 }
+
+void pic_net_stop_fd(pic_net *n, int fd) { n->stop_fd = fd; }
 
 void pic_net_free(pic_net *n) {
     if (n) {

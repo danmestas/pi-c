@@ -102,9 +102,33 @@ and indexes don't bump the schema. A table of its own, or an index, made `IF NOT
 `pic_open` (which runs under the shared lock beside other pics), is invisible to older pics, and
 its readers take a missing table or row as the old behaviour: `pic_session_origin` is one, and the
 indexes readers look up by, `pic_entry_submission`, `pic_submission_session` and
-`pic_generation_entry`, are others. A narrow open never creates them, so a query from one falls
-back, is slower, or (`pic remote`'s Pi entries, which without `pic_generation_entry` copy all of
-`pic_generation`) is refused when they are absent.
+`pic_generation_entry`, are others, and so are `pic_path_usage` and its view `pic_reply_usage`. A
+narrow open never creates them, so a query from one falls back, is slower, or (`pic remote`'s Pi
+entries, which without `pic_generation_entry` copy all of `pic_generation`) is refused when they are
+absent.
+
+A trigger is not invisible: SQLite runs it in whichever pic writes the table, an older one too, so
+it changes what an older pic writes with code that pic does not have. The usage triggers (store.c's
+`usage_sql`: `pic_usage_trim` and `pic_usage_trim_new` cut each usage to what pic reads,
+`pic_path_usage_done` and `pic_path_usage_new` keep the running totals) need no version bump because
+three things hold, and any change to them must keep all three or bump the version:
+
+1. **An older pic reads the same numbers.** The trim removes only arrays at a usage's top level and
+   what is nested inside a top-level object. Every reader of a stored usage in every pic reads a
+   number by a path one or two keys deep (`input_tokens`, `pic_tokens.input`, `pic_cost.total`,
+   `prompt_tokens_details.cached_tokens`: export_pi.c's `PI_USAGE`, rpc.c, loop.c); pricing
+   (`pic_usage_priced`) reads the provider's usage before it is journaled. A reader of a deeper
+   path or of an array inside a stored usage is a change that needs a version bump.
+2. **An older pic's write cannot fail because of them.** Each trigger acts only on valid JSON
+   (`json_valid`), uses SQL the SQLite vendored in every pic of this version has, and writes only
+   `pic_path_usage`, which no older pic reads or writes.
+3. **They do not stand in a migration's way.** A pic of a newer version drops them before its first
+   step (`usage_drop_sql` in `st_migrate`), since a rebuild of `pic_generation` or `pic_entry` fails
+   on a trigger that names it, as it drops `pic_entry_link`; `pic_open` makes them again after the
+   steps. A pic of this version never migrates a journal that has them.
+
+Totals an older pic wrote before the triggers existed are not missing: a reply with no
+`pic_path_usage` row below it is summed from the entries' own usage (`PIC_PATH_TOTALS_SQL`).
 
 `pic_fork_key(key, session_id, asked, fork_id, at, created_ms)` is another, made by the first
 phone's fork in a journal (`pic remote`'s `fork_session`, [remote](remote.md)) rather than by

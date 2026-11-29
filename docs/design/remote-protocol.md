@@ -358,7 +358,8 @@ streaming and roughly how long it is.
   holds after that id, or all it holds when it does not know the id. Duplicates fall to the
   counter rule.
 - **pic.** Reconnects after 1 second, doubling to 60, each wait varied by a fifth either way; a
-  connection that lasted 30 seconds resets the wait. It reconnects at least every 15 minutes. A
+  connection that lasted 30 seconds resets the wait. It reconnects at least every 15 minutes, and
+  when its stream has brought no record for 2 minutes (comments say only that it is open). A
   record that has waited 30 seconds to be posted is dropped unsent, which the phone sees as a gap.
 - **The phone.** The same schedule capped at 30 seconds instead of 60, and the 45-second idle
   timeout of section 6. It retries at once, resetting the wait, when the page becomes visible,
