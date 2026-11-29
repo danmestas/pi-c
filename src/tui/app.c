@@ -7433,7 +7433,7 @@ static void wk_mark(const app *a, char *out, size_t cap) {
     const struct app_wake *next = NULL;
     double cost = 0;
     int active = 0;
-    char when[32];
+    char when[64]; /* whole: "not firing: open pic or turn on remote control" */
     out[0] = '\0';
     for (int i = 0; i < a->wk_n; i++) {
         cost += a->wk[i].cost;

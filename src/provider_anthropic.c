@@ -5,6 +5,9 @@
  * The API's limits that core's caps sit under: 5MB of base64 and 8000px a
  * side per image (image.h), 32MB a request, and 2000px images asked for past
  * 20 of them (pic.h's request image budget; pic does not resize). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

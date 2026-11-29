@@ -69,10 +69,11 @@ warning flags is `make pic` and `make pic-dev`.
 ## Each file alone
 
 Every source also compiles by itself, as a project that vendors one builds it (flak vendors `net.c`
-and `noise.c`): with `-std=c11 -pedantic`, the include paths, and none of `PIC_WARN`'s feature-test
-macros. So a file includes every header it uses, rather than leaning on an earlier file of the unit,
-and one that calls what glibc hides under `-std=c11` (`strdup`, `realpath`, `clock_gettime`,
-`getaddrinfo`, `PATH_MAX`, `O_CLOEXEC`) starts, before its first include, with
+and `noise.c`): a plain `cc -std=c11 -pedantic -c` with the include paths and no `-D` flag. So a
+file includes every header it uses, rather than leaning on an earlier file of the unit, and one that
+reaches a header outside C11's own set (`unistd.h`, `sys/socket.h`, `pthread.h`, `strings.h`), or
+calls what glibc hides under `-std=c11` (`strdup`, `realpath`, `clock_gettime`, `getaddrinfo`,
+`PATH_MAX`, `O_CLOEXEC`), starts, before its first include, with
 
 ```c
 #ifndef _DEFAULT_SOURCE
@@ -80,10 +81,17 @@ and one that calls what glibc hides under `-std=c11` (`strdup`, `realpath`, `clo
 #endif
 ```
 
-and `_GNU_SOURCE` the same way when it needs `strptime`. The value is 1, as the Makefile's `-D` and
-the unit's own defines give it, so the three agree. `test/pic/standalone.sh` checks it (`make
-test-standalone`, and `make test-pic`); macOS shows every call whatever the macros, so it is the
-Linux run that catches a missing define, and a missing include fails on either.
+and `_GNU_SOURCE` the same way when it needs `strptime`. glibc and musl both take `_DEFAULT_SOURCE`
+as POSIX 2008 plus the BSD calls, and macOS ignores it. The value is 1, as the Makefile's `-D` and
+the unit's own defines give it, so the three agree.
+
+`test/pic/standalone.sh` checks it (`make test-standalone`, and `make test-pic`):
+
+| Check | Catches | Where it bites |
+|-------|---------|----------------|
+| the compile, with `$CC` | a missing include; on glibc or musl, a missing macro | everywhere; Linux for macros |
+| the macro rule, from `$CC -H`'s header list and a list of POSIX calls in C11 headers | a file that uses POSIX and defines no macro | everywhere, the Mac included |
+| the compile again with `zig cc -target ARCH-linux-gnu.2.39` and `-linux-musl` | glibc's and musl's own hiding | the Mac, when zig is installed |
 
 ## Testing it
 

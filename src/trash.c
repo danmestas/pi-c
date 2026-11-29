@@ -3,6 +3,9 @@
  * invariants count (entries are numbered without gaps, a tool call keeps its result) and the costs
  * of its requests; it touches only requests no other conversation's path reaches, since a fork
  * shares the entries it was forked from. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>

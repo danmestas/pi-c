@@ -133,10 +133,17 @@ test-amal: amalgam-names $(PIC_AMAL_RUNS:%=run-amal-%)
 amalgam-names: src/changelog.inc src/manual.inc
 	@$(PIC_RUN) amal-names sh test/pic/amalgam.sh $(PIC_SRC)
 
-# Each source compiles alone with -std=c11 -pedantic and none of PIC_WARN's feature-test macros, as a
-# project that vendors it builds it (docs/dev/amalgamation.md).
+# Each source compiles alone with -std=c11 -pedantic and no -D flag, as a project that vendors it
+# builds it (docs/dev/amalgamation.md). Where zig is installed (the Mac's Homebrew has it) the same
+# check runs again against glibc's and musl's headers, which hide what macOS's show.
+PIC_ZIG_ARCH := $(shell uname -m | sed 's/arm64/aarch64/; s/amd64/x86_64/')
+PIC_ZIG_ENV := ZIG_GLOBAL_CACHE_DIR="$(CURDIR)/build/pic/zig-cache" ZIG_LOCAL_CACHE_DIR="$(CURDIR)/build/pic/zig-cache"
 test-standalone: src/changelog.inc src/manual.inc
 	@$(PIC_RUN) standalone sh test/pic/standalone.sh
+	@if command -v zig > /dev/null 2>&1; then \
+		$(PIC_RUN) standalone-glibc $(PIC_ZIG_ENV) CC="zig cc -target $(PIC_ZIG_ARCH)-linux-gnu.2.39" sh test/pic/standalone.sh && \
+		$(PIC_RUN) standalone-musl $(PIC_ZIG_ENV) CC="zig cc -target $(PIC_ZIG_ARCH)-linux-musl" sh test/pic/standalone.sh; \
+	else echo "skip standalone-glibc, standalone-musl: no zig here; Linux's own run covers its libc"; fi
 
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
