@@ -1470,6 +1470,23 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
   and U+2066 to U+2069 are left out; a byte that is not UTF-8 becomes `?`) and cut on a character to
   at most 200 bytes, `…` ending one that was cut, as `pic --mode rpc` sends it. Tier: client. Clock:
   none. Record: none. Default: on.
+- Helpers (2026-11-29): `get_state`'s data carries `helpers`, pic's own member as `asks` is: the
+  conversations the conversation's tool calls or hooks started (`pic_session_origin.parent`), in
+  every workspace `pic remote` serves, running or ended, newest first, at most 50,
+  `[{"session","title","state","running","startedMs","lastMs"}]`. `session` is the helper's
+  `W/C`, `title` as the list's (absent when there is none), `state` `running`, `attention` (its
+  last request failed) or `idle`. It is read from what `pic remote` keeps for the list (each
+  workspace's running helpers and its 200 most recent), so it is as fresh as the list. `helpers`
+  is absent when there are none, and from an older pic. It rides on `get_state` rather than a
+  command of its own because a page asks for the state each time a conversation opens, and a
+  channel carries 120 requests a minute (section 6).
+  - A helper is followed like any conversation, by `sync` to its `W/C`, though `sessions` never
+    lists it. A page shows a conversation's helpers on a line over its message box ("2 helpers · 1
+    running"), asks for the state again when the list's `helpers` count changes (a request's end
+    asks already), and opens a helper read-only: no message box and no menu, Back going to the
+    conversation that started it.
+  - Tier: client. Clock: none. Record: none (`pic_session_origin`, as the list reads it).
+    Default: on.
 
 ### Pairing from a paired phone
 

@@ -69,6 +69,7 @@ extern char **environ;
 #define RMT_EARLIER 5             /* the requests an "earlier" sync point adds */
 #define RMT_SESSIONS 32
 #define RMT_LIST 50
+#define RMT_HELPERS 200           /* a journal's helpers kept for the list: the running, then the newest */
 #define RMT_IDLE_S 45             /* a stream with no byte this long is dead: the relay comments every 15 s */
 #define RMT_QUIET_MS 120000LL     /* no record this long while a phone is on screen (it pings each minute): reconnect */
 #define RMT_LOST_MS 30000LL       /* a post with no answer reopens the stream at most this often */
@@ -1788,9 +1789,13 @@ typedef struct {
     char perm[12]; /* its permission mode when not allow (perm.h); "" for allow */
 } rmt_item;
 
+/* A helper: a conversation an agent or a hook started from inside another, its parent. */
 typedef struct {
     char *parent; /* JOURNAL/ID */
-    int n;
+    char id[64];
+    char *title;
+    int running, attention;
+    long long ms, started;
 } rmt_helpers;
 
 typedef struct {
@@ -3588,9 +3593,16 @@ static void rmt_items_free(rmt_item *items, size_t n) {
     free(items);
 }
 
+/* Whether H was started by conversation ID of the journal at REAL. */
+static int rmt_helper_of(const rmt_helpers *h, const char *real, const char *id) {
+    size_t rn = strlen(real);
+    return strncmp(h->parent, real, rn) == 0 && h->parent[rn] == '/' && strcmp(h->parent + rn + 1, id) == 0;
+}
+
 static void rmt_helpers_free(rmt_helpers *h, size_t n) {
     for (size_t i = 0; i < n; i++) {
         free(h[i].parent);
+        free(h[i].title);
     }
     free(h);
 }
@@ -3604,7 +3616,8 @@ static void rmt_helpers_free(rmt_helpers *h, size_t n) {
 static _Thread_local long long rmt_list_steps;
 
 /* Journal I's part of the list: its MOST newest conversations a person drives, each with its
- * title and last line (ITEMS), and its running helpers by parent (HELPERS). 0, or -1 (none given
+ * title and last line (ITEMS), and its helpers (HELPERS: the running ones, then the RMT_HELPERS most
+ * recently active). 0, or -1 (none given
  * back) when it failed or took longer than BUDGET_MS. */
 static int rmt_list_build(rmt_journal *j, int i, size_t most, long long budget_ms, rmt_item **items, size_t *n,
                           rmt_helpers **helpers, size_t *nh) {
@@ -3695,15 +3708,19 @@ static int rmt_list_build(rmt_journal *j, int i, size_t most, long long budget_m
         (*items)[k].preview = pic_session_last_line(&j->s, (*items)[k].id, 120);
         rc = rmt_mono_ms() > deadline ? -1 : 0; /* an interrupted read gives no line: not one to keep */
     }
-    /* the helpers running here, by the conversation that started them; a journal no pic of this
-     * build has opened has no origins, and no helpers */
+    /* the helpers here, each with the conversation that started them: every one running, then the
+     * most recently active; a journal no pic of this build has opened has no origins, and no
+     * helpers */
     if (rc == 0 &&
         sqlite3_prepare_v2(j->s.db,
-                           "SELECT o.parent, count(*) FROM pic_session_origin o JOIN pic_session c ON c.id = o.session_id"
-                           " WHERE o.parent IS NOT NULL AND " PIC_LISTED_SQL("c")
-                           " AND EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = c.id AND u.status = 'admitted')"
-                           " GROUP BY o.parent",
+                           "SELECT o.parent, c.id, " PIC_TITLE_SQL("c") ","
+                           " EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = c.id AND u.status = 'admitted') AS r,"
+                           " coalesce((SELECT u.status = 'failed' AND coalesce(u.error, '') != 'cancelled' FROM pic_submission u"
+                           " WHERE u.session_id = c.id ORDER BY u.id DESC LIMIT 1), 0), c.updated_ms, c.created_ms"
+                           " FROM pic_session_origin o JOIN pic_session c ON c.id = o.session_id"
+                           " WHERE o.parent IS NOT NULL AND " PIC_LISTED_SQL("c") " ORDER BY r DESC, c.updated_ms DESC LIMIT ?",
                            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int(q, 1, RMT_HELPERS);
         while ((step = sqlite3_step(q)) == SQLITE_ROW) {
             if (*nh == hcap) {
                 rmt_helpers *grown = realloc(*helpers, (hcap = hcap ? hcap * 2 : 8) * sizeof *grown);
@@ -3713,11 +3730,19 @@ static int rmt_list_build(rmt_journal *j, int i, size_t most, long long budget_m
                 }
                 *helpers = grown;
             }
-            if (!((*helpers)[*nh].parent = strdup((const char *)sqlite3_column_text(q, 0)))) {
+            rmt_helpers *hp = &(*helpers)[*nh];
+            memset(hp, 0, sizeof *hp);
+            if (!(hp->parent = strdup((const char *)sqlite3_column_text(q, 0)))) {
                 rc = -1;
                 break;
             }
-            (*helpers)[(*nh)++].n = sqlite3_column_int(q, 1);
+            (*nh)++;
+            (void)snprintf(hp->id, sizeof hp->id, "%s", (const char *)sqlite3_column_text(q, 1));
+            hp->title = sqlite3_column_type(q, 2) == SQLITE_NULL ? NULL : strdup((const char *)sqlite3_column_text(q, 2));
+            hp->running = sqlite3_column_int(q, 3);
+            hp->attention = sqlite3_column_int(q, 4);
+            hp->ms = sqlite3_column_int64(q, 5);
+            hp->started = sqlite3_column_int64(q, 6);
         }
         rc = rc == 0 && step == SQLITE_DONE ? 0 : -1;
     }
@@ -3821,13 +3846,12 @@ static char *rmt_list(rmt_state *st, int only, rmt_item *own, size_t nown, rmt_h
     for (size_t i = 0; i < n && i < most; i++) {
         char *sess = NULL, ms[32], seq[32], *one, wname[256], loops[16], nhelp[16] = "0", nasks[16], started[32], dms[32];
         rmt_journal *j = st->js[items[i].jx];
-        size_t rn = strlen(j->real);
         for (int h = 0; h < st->njs; h++) { /* a helper may run in any journal */
             rmt_helpers *hs = only >= 0 ? ownh : st->js[h]->open ? st->js[h]->lh : NULL;
             size_t nhs = only >= 0 ? nownh : st->js[h]->open ? st->js[h]->nlh : 0;
             for (size_t k = 0; k < nhs; k++) {
-                if (strncmp(hs[k].parent, j->real, rn) == 0 && hs[k].parent[rn] == '/' && strcmp(hs[k].parent + rn + 1, items[i].id) == 0) {
-                    (void)snprintf(nhelp, sizeof nhelp, "%d", atoi(nhelp) + hs[k].n);
+                if (hs[k].running && rmt_helper_of(&hs[k], j->real, items[i].id)) {
+                    (void)snprintf(nhelp, sizeof nhelp, "%d", atoi(nhelp) + 1);
                 }
             }
             if (only >= 0) {
@@ -4522,6 +4546,7 @@ typedef struct {
     int known;       /* the key is a command the device has in hand (a prompt starting) */
     rmt_choice ch;   /* the conversation's choice when the job ran; ch.conv "" for none */
     char *names;     /* the devices' names by id */
+    char *helpers;   /* get_state: the conversation's helpers, from the list's parts (rmt_helpers_json) */
     const pic_remote_options *o;
     /* found */
     char row[96];
@@ -4544,6 +4569,7 @@ static void rmt_cmdjob_drop(void *p) {
     }
     rmt_env_free(&c->e);
     free(c->names);
+    free(c->helpers);
     free(c->keep);
     free(c->text);
     free(c->focus);
@@ -4646,6 +4672,13 @@ static void rmt_query(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
                 data = patched;
             }
             free(asks);
+        }
+        if (data && c->helpers && strcmp(c->helpers, "[]") != 0) { /* the conversations it started (pic's own, as asks are); none: absent */
+            char *patched = rmt_q("SELECT json_set(?1, '$.helpers', json(?2))", 2, data, c->helpers);
+            if (patched) {
+                free(data);
+                data = patched;
+            }
         }
         if (data && ch) { /* what the next request runs on */
             char model[256], thinking[32], *patched;
@@ -6275,6 +6308,70 @@ static int rmt_folder_hold(rmt_state *st, const char *f) {
 
 /* A command from D, on the loop: what needs no journal is answered here; the rest is a job on its
  * journal's lane, one per key at a time (a repeat while it is in hand joins it). */
+static int rmt_helper_cmp(const void *a, const void *b) {
+    const rmt_helpers *x = *(rmt_helpers *const *)a, *y = *(rmt_helpers *const *)b;
+    return x->ms < y->ms ? 1 : x->ms > y->ms ? -1 : 0;
+}
+
+/* The conversations that conversation CONV of journal JX started from its tool calls or hooks, in
+ * every journal served, newest first, at most RMT_LIST, from each journal's part of the list (its
+ * tick jobs build it): a JSON array (malloc'd), get_state's helpers. On the loop. */
+static char *rmt_helpers_json(rmt_state *st, int jx, const char *conv) {
+    rmt_helpers **v = NULL;
+    size_t n = 0, cap = 0;
+    rmt_buf b = {NULL, 0, 0};
+    for (int h = 0; h < st->njs; h++) {
+        for (size_t k = 0; st->js[h]->open && k < st->js[h]->nlh; k++) {
+            rmt_helpers *hp = &st->js[h]->lh[k];
+            if (!rmt_helper_of(hp, st->js[jx]->real, conv)) {
+                continue;
+            }
+            if (n == cap) {
+                rmt_helpers **grown = realloc(v, (cap = cap ? cap * 2 : 16) * sizeof *grown);
+                if (!grown) {
+                    break;
+                }
+                v = grown;
+            }
+            v[n++] = hp;
+        }
+    }
+    if (n > 1) {
+        qsort(v, n, sizeof *v, rmt_helper_cmp);
+    }
+    (void)rmt_buf_add(&b, "[", 1);
+    for (size_t i = 0; i < n && i < RMT_LIST; i++) {
+        const char *path = NULL;
+        char ms[32], started[32], *sess = NULL, *one;
+        for (int h = 0; h < st->njs && !path; h++) {
+            if (st->js[h]->open && v[i] >= st->js[h]->lh && v[i] < st->js[h]->lh + st->js[h]->nlh) {
+                path = st->js[h]->path;
+            }
+        }
+        size_t pn = strlen(path) + strlen(v[i]->id) + 2;
+        if ((sess = malloc(pn))) {
+            (void)snprintf(sess, pn, "%s/%s", path, v[i]->id);
+        }
+        (void)snprintf(ms, sizeof ms, "%lld", v[i]->ms);
+        (void)snprintf(started, sizeof started, "%lld", v[i]->started);
+        one = rmt_q("SELECT json_patch(json_object('session', ?1, 'state', ?2, 'running', json(?3), 'startedMs', CAST(?4 AS"
+                    " INTEGER), 'lastMs', CAST(?5 AS INTEGER)), json_object('title', ?6))",
+                    6, sess, v[i]->running ? "running" : v[i]->attention ? "attention" : "idle", v[i]->running ? "true" : "false",
+                    started, ms, v[i]->title);
+        if (one) {
+            if (b.len > 1) {
+                (void)rmt_buf_add(&b, ",", 1);
+            }
+            (void)rmt_buf_add(&b, one, strlen(one));
+        }
+        free(one);
+        free(sess);
+    }
+    (void)rmt_buf_add(&b, "]", 1);
+    free(v);
+    return b.buf;
+}
+
 static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
     int jx = -1, user, create = 0;
     char conv[64] = "", what[160];
@@ -6365,6 +6462,9 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
     c->jx = jx;
     if (strcmp(t, "get_state") == 0 || strcmp(t, "answer") == 0) {
         c->names = strdup(rmt_names(st));
+    }
+    if (strcmp(t, "get_state") == 0 && !c->fresh) { /* read on the loop, where the list's parts are */
+        c->helpers = rmt_helpers_json(st, jx, conv);
     }
     /* what calls into pic's own state (models, keys, settings, the registry) */
     user = rmt_asked(t) || strcmp(t, "set_model") == 0 || strcmp(t, "set_credential") == 0 ||

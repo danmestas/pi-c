@@ -1795,6 +1795,30 @@ for id in $(q "SELECT id FROM pic_session WHERE id != '$PSID'"); do
 done
 grep -qF "$RT/tmp/3f9a1c07" "$T/last.json" && fail "temporary: listed: $(cat "$T/last.json")"
 grep -qF "\"workspace\":\"$RT/tmpx\"" "$T/last.json" || fail "temporary: its neighbour is not listed: $(cat "$T/last.json")"
+# get_state's helpers (pic's own, as its asks are): the parent's helpers, newest first, each its
+# W/C, title and state, absent for none; a helper is followed like any conversation, though the
+# list leaves it out.
+hl() { "$SQLITE3" :memory: "SELECT $1 FROM json_each(json_extract(CAST(readfile('$T/helpers.json') AS TEXT), '\$.payload.data.helpers'))"; }
+H1=$(q "SELECT session_id FROM pic_submission WHERE content = 'helper 1'")
+script "$T/ph1" <<EOS
+cmd k-helpers-0000000001 {"type":"command","session":"$DB/$PSID","key":"k-helpers-0000000001","payload":{"type":"get_state"}}
+expect "key":"k-helpers-0000000001","payload":{"type":"response","command":"get_state","success":true
+cmd k-helpers-0000000002 {"type":"command","session":"$DB/$H1","key":"k-helpers-0000000002","payload":{"type":"get_state"}}
+expect "key":"k-helpers-0000000002","payload":{"type":"response","command":"get_state","success":true
+send {"type":"sync","session":"$DB/$H1","seq":-1,"key":"k-follow-helper-0001"}
+expect "text":"helper 1"
+expect {"type":"sync","session":"$DB/$H1"
+EOS
+done_ok $PR "get_state's helpers"
+grep -F '"key":"k-helpers-0000000002"' "$T/ph1.run" | tail -1 | grep -qF '"helpers"' && fail "get_state: a helper with none has helpers"
+grep -F '"key":"k-helpers-0000000001"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/helpers.json"
+[ "$(hl "count(*)")" = 3 ] || fail "get_state's helpers: $(cat "$T/helpers.json")"
+[ "$(hl "json_extract(value, '\$.title') || ':' || json_extract(value, '\$.state')" | LC_ALL=C sort | tr '\n' '|')" = \
+    "helper 1:running|helper 2:running|helper:idle|" ] || fail "get_state's helpers: titles and states: $(cat "$T/helpers.json")"
+[ "$(hl "min(json_extract(value, '\$.session') LIKE '$DB/%')")" = 1 ] ||
+    fail "get_state's helpers: sessions: $(cat "$T/helpers.json")"
+[ "$(hl "json_extract(value, '\$.title')" | tail -1)" = helper ] ||
+    fail "get_state's helpers: not newest first: $(cat "$T/helpers.json")"
 touch "$WS/release"
 until_sql "SELECT count(*) FROM pic_submission WHERE status = 'admitted'" 0
 script "$T/ph1" <<EOS
@@ -1803,6 +1827,13 @@ expect "session":"$DB/$PSID"
 EOS
 done_ok $PR "helpers done"
 grep -F "\"session\":\"$DB/$PSID\"" "$T/ph1.run" | tail -1 | grep -qF '"helpers"' && fail "helpers: still counted after they ended"
+script "$T/ph1" <<EOS
+cmd k-helpers-0000000003 {"type":"command","session":"$DB/$PSID","key":"k-helpers-0000000003","payload":{"type":"get_state"}}
+expect "key":"k-helpers-0000000003","payload":{"type":"response","command":"get_state","success":true
+EOS
+done_ok $PR "get_state's helpers after"
+grep -F '"key":"k-helpers-0000000003"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/helpers.json"
+[ "$(hl "count(*)")" = 3 ] && [ "$(hl "max(json_extract(value, '\$.running'))")" = 0 ] || fail "get_state's helpers: after they ended: $(cat "$T/helpers.json")"
 # A journal only older pics have opened has no record of origins: its conversations are a person's.
 q "DROP TABLE pic_session_origin"
 script "$T/ph1" <<EOS
@@ -1812,7 +1843,14 @@ EOS
 done_ok $PR "no origins"
 pic check > /dev/null || fail "origin: integrity"
 [ "$(q "SELECT count(*) FROM pic_session_origin")" = 0 ] || fail "origin: the table is not made again on open"
+script "$T/ph1" <<EOS
+cmd k-helpers-0000000004 {"type":"command","session":"$DB/$PSID","key":"k-helpers-0000000004","payload":{"type":"get_state"}}
+expect "key":"k-helpers-0000000004","payload":{"type":"response","command":"get_state","success":true
+EOS
+done_ok $PR "get_state's helpers, no origins"
+grep -F '"key":"k-helpers-0000000004"' "$T/ph1.run" | tail -1 | grep -qF '"helpers"' && fail "get_state: helpers with no record of origins"
 printf 'PASS: the phone lists the conversations a person drives, with their running helpers counted, and no workspace under a temporary directory; with no record of origins, every conversation\n'
+printf 'PASS: get_state lists a conversation'"'"'s helpers, running or ended, newest first, and the phone follows one\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 

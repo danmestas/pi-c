@@ -332,6 +332,9 @@ same way.
   conversation's own menu. Undo on the notice brings it back; a running one is refused
   ([deleting](sessions.md#deleting)).
 - Copy a reply.
+- See a conversation's helpers: the line over the box you type in ("2 helpers · 1 running") lists
+  the conversations its tool calls or hooks started, running or ended, newest first. Tap one to
+  watch it as it runs; it takes no messages, and Back goes to the conversation that started it.
 
 While a phone has a conversation open on its screen, pic's footer for that conversation says so:
 `NAME watching`.
