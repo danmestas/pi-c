@@ -38,6 +38,7 @@
 #include "platform.h"
 #include "prompts.h"
 #include "remote.h"
+#include "rewind.h"
 #include "rpc.h"
 #include "sqlar.h"
 #include "skills.h"
@@ -5878,6 +5879,16 @@ static int rmt_folder_open(rmt_job *jb, rmt_journal *j) {
 }
 
 /* A command's work on its journal's lane. */
+/* get_changes, pic's own: the files the conversation's write and edit calls changed, each with its
+ * diff from before the first of them to now (rewind.h), answered from the journal and the files. */
+static void rmt_changes(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
+    char *data = pic_rewind_changes(&j->s, c->conv, j->workspace), *line;
+    line = rmt_pi_response(c->e.payload, c->e.ptype, data != NULL, data, data ? NULL : rmt_busy(&j->s) ? RMT_BUSY_TEXT : j->s.err);
+    rmt_out_response(jb, c->e.key, line);
+    free(line);
+    sqlite3_free(data);
+}
+
 static void rmt_cmd_run(rmt_job *jb) {
     rmt_cmdjob *c = jb->ctx;
     rmt_journal *j = jb->j;
@@ -5932,6 +5943,8 @@ static void rmt_cmd_run(rmt_job *jb) {
         rmt_perm(jb, j, c);
     } else if (strcmp(t, "fork_session") == 0) {
         rmt_fork(jb, j, c);
+    } else if (strcmp(t, "get_changes") == 0) {
+        rmt_changes(jb, j, c);
     } else if (rmt_asked(t)) {
         rmt_ask(jb, j, c); /* get_credentials and the rest: names, kinds, states and numbers, never a key */
     } else {
@@ -6441,7 +6454,8 @@ static void rmt_command(rmt_state *st, rmt_dev *d, rmt_env *e) {
               strcmp(t, "unarchive_session") == 0 || strcmp(t, "purge_session") == 0 || strcmp(t, "get_wakes") == 0 ||
               strcmp(t, "pause_wake") == 0 || strcmp(t, "resume_wake") == 0 || strcmp(t, "stop_wake") == 0 ||
               strcmp(t, "pause_wakes") == 0 || strcmp(t, "approve_wake") == 0 || strcmp(t, "decline_wake") == 0 ||
-              strcmp(t, "answer") == 0 || strcmp(t, "set_permission_mode") == 0 || strcmp(t, "fork_session") == 0)) {
+              strcmp(t, "answer") == 0 || strcmp(t, "set_permission_mode") == 0 || strcmp(t, "fork_session") == 0 ||
+              strcmp(t, "get_changes") == 0)) {
             rmt_error(st, d, e->key, "not_available", "this command is not carried by remote control yet");
             return;
         }

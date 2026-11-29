@@ -1854,6 +1854,51 @@ printf 'PASS: get_state lists a conversation'"'"'s helpers, running or ended, ne
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
 
+# get_changes (pic's own): the files a conversation's write and edit calls changed, each from before
+# the first of them to what it holds now, with its lines added and removed and its diff's hunks; a
+# file put back as it was is left out, one whose earlier bytes are not text says so; a fork shows
+# its origin's changes too.
+printf 'v0\nkeep\n' > "$WS/ch-mod.txt"
+printf 'gone\n' > "$WS/ch-del.txt"
+printf 'same\n' > "$WS/ch-back.txt"
+printf 'a\000b' > "$WS/ch-bin.dat"
+TAB=$(printf '\t')
+chedit() { printf 'raw edit {"path":"%s","edits":[{"oldText":"%s","newText":"%s"}]}' "$1" "$2" "$3"; }
+printf '%s\n' "tool write ch-new.txt n1${TAB}$(chedit ch-mod.txt v0 v1)${TAB}write ch-del.txt x${TAB}$(chedit ch-back.txt same other)${TAB}write ch-bin.dat text" \
+    "tool $(chedit ch-back.txt other same)" "text done" > "$T/changes.script"
+pic submit k-changes-1 'change some files' > /dev/null || fail "changes: submit"
+CSID=$(q "SELECT session_id FROM pic_submission WHERE request_key = 'k-changes-1'")
+pic run --script "$T/changes.script" > /dev/null 2> "$T/changes.err" || fail "changes: run: $(cat "$T/changes.err")"
+rm "$WS/ch-del.txt"
+cl() { # SELECT [WHERE]: of the files the last get_changes listed
+    "$SQLITE3" :memory: "SELECT $1 FROM json_each(json_extract(CAST(readfile('$T/changes.json') AS TEXT), '\$.payload.data.files')) ${2:-}"
+}
+script "$T/ph1" <<EOS
+cmd k-changes-00000001 {"type":"command","session":"$DB/$CSID","key":"k-changes-00000001","payload":{"type":"get_changes"}}
+expect "key":"k-changes-00000001","payload":{"type":"response","command":"get_changes","success":true
+cmd k-changes-00000002 {"type":"command","session":"$SESS","key":"k-changes-00000002","payload":{"type":"get_changes"}}
+expect "key":"k-changes-00000002","payload":{"type":"response","command":"get_changes","success":true,"data":{"files":[]}}
+EOS
+done_ok $PR "get_changes"
+grep -F '"key":"k-changes-00000001"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/changes.json"
+[ "$(cl "group_concat(json_extract(value, '\$.path') || ' ' || json_extract(value, '\$.status') || ' ' ||
+    coalesce(json_extract(value, '\$.added') || '+' || json_extract(value, '\$.removed') || '-', json_extract(value, '\$.why')), '|')")" = \
+    "ch-bin.dat modified binary|ch-del.txt deleted 0+1-|ch-mod.txt modified 1+1-|ch-new.txt added 1+0-" ] ||
+    fail "get_changes: files: $(cat "$T/changes.json")"
+[ "$(cl "json_extract(value, '\$.diff')" "WHERE json_extract(value, '\$.path') = 'ch-del.txt'" | head -1)" = "@@ -1,1 +0,0 @@" ] || fail "get_changes: the deleted file's diff: $(cat "$T/changes.json")"
+cl "json_extract(value, '\$.diff')" "WHERE json_extract(value, '\$.path') = 'ch-mod.txt'" > "$T/ch-mod.diff"
+grep -qx -- '-v0' "$T/ch-mod.diff" && grep -qx -- '+v1' "$T/ch-mod.diff" && grep -qx -- ' keep' "$T/ch-mod.diff" ||
+    fail "get_changes: the edit's diff: $(cat "$T/ch-mod.diff")"
+FORK=$(pic fork "$CSID" 2> "$T/chfork.err" | tail -1) || fail "changes: fork: $(cat "$T/chfork.err")"
+FCSID=$(q "SELECT id FROM pic_session WHERE forked_from = '$CSID'")
+[ -n "$FCSID" ] || fail "changes: no fork: $FORK"
+script "$T/ph1" <<EOS
+cmd k-changes-00000003 {"type":"command","session":"$DB/$FCSID","key":"k-changes-00000003","payload":{"type":"get_changes"}}
+expect "key":"k-changes-00000003","payload":{"type":"response","command":"get_changes","success":true,"data":{"files":[{"path":"ch-bin.dat"
+EOS
+done_ok $PR "get_changes, a fork"
+printf 'PASS: get_changes lists the files a conversation changed with their diffs, leaving out what was put back; a fork shows its origin'"'"'s\n'
+
 # The reply as it streams: live values while it runs, rev rising, each the reply's text from its
 # offset (the last 8 KiB of it), none after the committed reply, which carries the text once.
 SAVE_DB=$DB SAVE_WS=$WS SAVE_LOG=$LOG SAVE_SPID=$spid SAVE_MODELS=$PIC_MODELS_FILE

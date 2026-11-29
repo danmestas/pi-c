@@ -10,6 +10,7 @@ here with each landing; `/changelog` shows this file.
 ## 2026-11-29
 
 - A paired phone shows a conversation's helpers (the conversations its tools or hooks started), running or ended, and opens one to watch it read-only.
+- A paired phone's conversation menu has Changes: the files the conversation's edits and writes changed, each with its diff from before the conversation touched it. Changes made by `bash` are not recorded, so they are not shown.
 - `pic endpoints add` no longer reads past the end of a URL that is only `https://`; it says the URL has no host.
 - The remote-control, Web Push, event-stream, HTTP, image, archive, credential, URL, theme and terminal-UI parsers are now tested against buffers of exactly their documented size under the sanitizers (`make test-capacity`); none was found to write past it.
 - `pic usage --lapse --all` adds up what lapse compaction saved across every workspace pic has opened, with no `--db`; a workspace whose journal is missing or locked is skipped and counted.
