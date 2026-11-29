@@ -7,6 +7,7 @@ here with each landing; `/changelog` shows this file.
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
 ## 2026-11-29
 
+- The instructions an MCP server gives now reach the system prompt, under "MCP Server Instructions", as in Claude Code; a hidden server's do not, nor any with `--no-mcp`.
 - `pic endpoints add` no longer reads past the end of a URL that is only `https://`; it says the URL has no host.
 - The remote-control, Web Push, event-stream, HTTP, image, archive, credential, URL, theme and terminal-UI parsers are now tested against buffers of exactly their documented size under the sanitizers (`make test-capacity`); none was found to write past it.
 - `pic usage --lapse --all` adds up what lapse compaction saved across every workspace pic has opened, with no `--db`; a workspace whose journal is missing or locked is skipped and counted.

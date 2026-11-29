@@ -19,6 +19,11 @@
  * the user's of the same name. The number registered, or -1 when ~/.pic/pic.sqlite cannot be read. */
 int pic_mcp_register(const char *workspace);
 
+/* The system prompt's section of the instructions the registered servers gave when last listed
+ * (each enabled one that is not hidden, up to 8 KB of each), as Claude Code words it (malloc'd), or
+ * NULL when none gave any. */
+char *pic_mcp_prompt_section(void);
+
 /* pic mcp add | add-json | list | get | remove | call in WORKSPACE (NULL: the current directory):
  * the process's exit status. */
 int pic_mcp_command(int argc, char **argv, const char *workspace);

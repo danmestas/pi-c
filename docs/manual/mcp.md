@@ -134,6 +134,13 @@ finished is not.
 Under the `offline` setting MCP servers are still called: a server is something you added, not a
 request pic makes on its own.
 
+## Instructions
+
+A server may give instructions for its tools when pic connects. pic keeps what each server gave
+when it was added or last listed, and puts them in the system prompt under `# MCP Server
+Instructions`, one `## SERVER` heading each, as Claude Code does: up to 8 KB of each enabled server
+that is not `hidden`. `--no-mcp` leaves them out with the tools.
+
 ## Resources
 
 A server may offer resources: files, records or pages it shares by URI. When it is added or listed,

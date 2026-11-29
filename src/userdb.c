@@ -116,17 +116,20 @@ static const char schema_more[] =
      * tool list its last tools/list gave (tools, a JSON array), the MCP revision it spoke (era),
      * when (listed_ms) and why the last listing failed (error, NULL when it worked); whether its
      * capabilities named resources then (resources), and the exposure of single tools (tool_exposure,
-     * a JSON object of tool name or pattern to exposure, NULL: none). */
+     * a JSON object of tool name or pattern to exposure, NULL: none); the instructions the server
+     * gave then (instructions, NULL: none), for the system prompt. */
     "CREATE TABLE IF NOT EXISTS picu_mcp_server(name TEXT PRIMARY KEY, transport TEXT NOT NULL"
     " CHECK(transport IN ('http', 'stdio')), url TEXT, command TEXT, cwd TEXT, header_names TEXT NOT NULL DEFAULT '[]',"
     " env_names TEXT NOT NULL DEFAULT '[]', sealed BLOB, description TEXT, exposure TEXT,"
     " timeout INTEGER NOT NULL DEFAULT 60, enabled INTEGER NOT NULL DEFAULT 1, era TEXT, tools TEXT NOT NULL DEFAULT '[]',"
-    " added_ms INTEGER NOT NULL, listed_ms INTEGER, error TEXT, resources INTEGER NOT NULL DEFAULT 0, tool_exposure TEXT);"
+    " added_ms INTEGER NOT NULL, listed_ms INTEGER, error TEXT, resources INTEGER NOT NULL DEFAULT 0, tool_exposure TEXT,"
+    " instructions TEXT);"
     /* A trusted project's MCP servers (mcp.c): the tool list its entry (as the project file has it)
-     * last gave, per workspace, and whether it has resources; listed again when the entry changes. */
+     * last gave, per workspace, whether it has resources and its instructions; listed again when the
+     * entry changes. */
     "CREATE TABLE IF NOT EXISTS picu_mcp_project(workspace TEXT NOT NULL, name TEXT NOT NULL, entry TEXT NOT NULL,"
     " era TEXT, tools TEXT NOT NULL DEFAULT '[]', listed_ms INTEGER, error TEXT, resources INTEGER NOT NULL DEFAULT 0,"
-    " PRIMARY KEY(workspace, name));"
+    " instructions TEXT, PRIMARY KEY(workspace, name));"
     "INSERT OR IGNORE INTO picu_meta(key, value) VALUES('schema_version', '" USERDB_VERSION "');";
 
 static int home_path(const char *name, char *out, size_t cap) {
@@ -264,11 +267,12 @@ static int add_columns(sqlite3 *db, const char *table, const char *const (*cols)
     return 0;
 }
 
-/* MCP tables made before resources and single tools' exposure. */
+/* MCP tables made before resources, single tools' exposure and server instructions. */
 static int mcp_columns(sqlite3 *db) {
-    static const char *const server[][2] = {{"resources", "INTEGER NOT NULL DEFAULT 0"}, {"tool_exposure", "TEXT"}};
-    static const char *const project[][2] = {{"resources", "INTEGER NOT NULL DEFAULT 0"}};
-    return add_columns(db, "picu_mcp_server", server, 2) == 0 && add_columns(db, "picu_mcp_project", project, 1) == 0 ? 0
+    static const char *const server[][2] = {
+        {"resources", "INTEGER NOT NULL DEFAULT 0"}, {"tool_exposure", "TEXT"}, {"instructions", "TEXT"}};
+    static const char *const project[][2] = {{"resources", "INTEGER NOT NULL DEFAULT 0"}, {"instructions", "TEXT"}};
+    return add_columns(db, "picu_mcp_server", server, 3) == 0 && add_columns(db, "picu_mcp_project", project, 2) == 0 ? 0
                                                                                                                    : -1;
 }
 

@@ -641,7 +641,7 @@ static char *mcp_layer_warning(const char *path, const char *entry) {
 
 typedef struct {
     char *name, *transport, *url, *command, *cwd, *header_names, *env_names, *description, *exposure, *era, *tools,
-        *error, *tool_exposure;
+        *error, *tool_exposure, *instructions;
     /* A trusted project's overrides of this server, one layer a project file (exposure and
      * toolExposure above stay the server's own): each may only narrow (mcp_exposure_of). A layer's
      * exposure is text ("?" when it is no exposure, or its toolExposure no object), its
@@ -686,6 +686,7 @@ static void mcp_row_free(mcp_row *r) {
     free(r->description);
     free(r->exposure);
     free(r->tool_exposure);
+    free(r->instructions);
     for (int i = 0; i < r->nlayers; i++) {
         free(r->layer_exposure[i]);
         free(r->layer_tool_exposure[i]);
@@ -719,7 +720,7 @@ static int mcp_rows_load(const char *workspace, const char *name, mcp_row **out,
     if (!db || sqlite3_prepare_v2(db,
                                   "SELECT name, transport, url, command, cwd, header_names, env_names, description, exposure,"
                                   " era, tools, error, sealed, timeout, enabled, added_ms, coalesce(listed_ms, 0),"
-                                  " resources, tool_exposure FROM picu_mcp_server WHERE ?1 IS NULL OR name = ?1 ORDER BY name",
+                                  " resources, tool_exposure, instructions FROM picu_mcp_server WHERE ?1 IS NULL OR name = ?1 ORDER BY name",
                                   -1, &q, NULL) != SQLITE_OK) {
         sqlite3_finalize(q);
         return -1;
@@ -755,6 +756,7 @@ static int mcp_rows_load(const char *workspace, const char *name, mcp_row **out,
         r->listed_ms = sqlite3_column_int64(q, 16);
         r->resources = sqlite3_column_int(q, 17);
         r->tool_exposure = mcp_col_dup(q, 18);
+        r->instructions = mcp_col_dup(q, 19);
         (*n)++;
     }
     sqlite3_finalize(q);
@@ -826,7 +828,7 @@ static int mcp_project_row(const char *real, const char *path, const char *name,
     }
     mcp_spec_free(&spec);
     if (db && sqlite3_prepare_v2(db,
-                                 "SELECT era, tools, coalesce(listed_ms, 0), error, resources FROM picu_mcp_project"
+                                 "SELECT era, tools, coalesce(listed_ms, 0), error, resources, instructions FROM picu_mcp_project"
                                  " WHERE workspace = ?1 AND name = ?2 AND entry = json(?3)",
                                  -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, real, -1, SQLITE_STATIC);
@@ -840,6 +842,7 @@ static int mcp_project_row(const char *real, const char *path, const char *name,
                 r->error = mcp_col_dup(q, 3);
             }
             r->resources = sqlite3_column_int(q, 4);
+            r->instructions = mcp_col_dup(q, 5);
         }
     }
     sqlite3_finalize(q);
@@ -1143,21 +1146,24 @@ done:
     return rc;
 }
 
-/* Records R's listing: ERA, TOOLS and whether it has RESOURCES when it worked (TOOLS not NULL),
- * else ERROR. A project's server is recorded for its workspace and entry. */
-static void mcp_row_note(const mcp_row *r, const char *era, const char *tools, int resources, const char *error) {
+/* Records R's listing: ERA, TOOLS, whether it has RESOURCES and its INSTRUCTIONS when it worked
+ * (TOOLS not NULL), else ERROR. A project's server is recorded for its workspace and entry. */
+static void mcp_row_note(const mcp_row *r, const char *era, const char *tools, int resources, const char *instructions,
+                         const char *error) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
     const char *name = r->name;
     if (db && r->source) {
         if (sqlite3_prepare_v2(db,
-                               "INSERT INTO picu_mcp_project(workspace, name, entry, era, tools, listed_ms, error, resources)"
-                               " VALUES(?1, ?2, json(?3), ?4, coalesce(json(?5), '[]'), ?6, ?7, ?8)"
+                               "INSERT INTO picu_mcp_project(workspace, name, entry, era, tools, listed_ms, error, resources,"
+                               " instructions) VALUES(?1, ?2, json(?3), ?4, coalesce(json(?5), '[]'), ?6, ?7, ?8, ?9)"
                                " ON CONFLICT(workspace, name) DO UPDATE SET"
                                " era = iif(?5 IS NULL AND entry = excluded.entry, era, excluded.era),"
                                " tools = iif(?5 IS NULL AND entry = excluded.entry, tools, excluded.tools),"
                                " listed_ms = iif(?5 IS NULL AND entry = excluded.entry, listed_ms, excluded.listed_ms),"
                                " resources = iif(?5 IS NULL AND entry = excluded.entry, resources, excluded.resources),"
+                               " instructions = iif(?5 IS NULL AND entry = excluded.entry, instructions,"
+                               " excluded.instructions),"
                                " entry = excluded.entry, error = excluded.error",
                                -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_text(q, 1, r->workspace, -1, SQLITE_STATIC);
@@ -1170,6 +1176,7 @@ static void mcp_row_note(const mcp_row *r, const char *era, const char *tools, i
             }
             sqlite3_bind_text(q, 7, tools ? NULL : error, -1, SQLITE_STATIC);
             sqlite3_bind_int(q, 8, tools && resources);
+            sqlite3_bind_text(q, 9, tools ? instructions : NULL, -1, SQLITE_STATIC);
             (void)sqlite3_step(q);
         }
         sqlite3_finalize(q);
@@ -1177,7 +1184,7 @@ static void mcp_row_note(const mcp_row *r, const char *era, const char *tools, i
     }
     if (db && sqlite3_prepare_v2(db,
                                  tools ? "UPDATE picu_mcp_server SET era = ?2, tools = json(?3), listed_ms = ?4, error = NULL,"
-                                         " resources = ?6 WHERE name = ?1"
+                                         " resources = ?6, instructions = ?7 WHERE name = ?1"
                                        : "UPDATE picu_mcp_server SET error = ?5 WHERE name = ?1",
                                  -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
@@ -1186,6 +1193,7 @@ static void mcp_row_note(const mcp_row *r, const char *era, const char *tools, i
             sqlite3_bind_text(q, 3, tools, -1, SQLITE_STATIC);
             sqlite3_bind_int64(q, 4, mcp_now_ms());
             sqlite3_bind_int(q, 6, resources != 0);
+            sqlite3_bind_text(q, 7, instructions, -1, SQLITE_STATIC);
         } else {
             sqlite3_bind_text(q, 5, error, -1, SQLITE_STATIC);
         }
@@ -1442,7 +1450,7 @@ static int mcp_row_refresh(const mcp_row *r, char *era, size_t eracap, int *reso
     int n = -1, has = 0;
     era[0] = '\0';
     if (mcp_live_open(r, NULL, 0, &l, err, errcap) != 0) {
-        mcp_row_note(r, NULL, NULL, 0, err);
+        mcp_row_note(r, NULL, NULL, 0, NULL, err);
         return -1;
     }
     l.t.era = NULL; /* asked again, with the server's capabilities */
@@ -1450,14 +1458,14 @@ static int mcp_row_refresh(const mcp_row *r, char *era, size_t eracap, int *reso
         const char *caps = pic_mcp_capabilities(c);
         has = caps && mcp_jint("SELECT json_type(?1, '$.resources') = 'object'", caps, NULL, 0) == 1;
         (void)snprintf(era, eracap, "%s", pic_mcp_era(c));
-        mcp_row_note(r, era, tools, has, NULL);
+        mcp_row_note(r, era, tools, has, pic_mcp_instructions(c), NULL);
         n = (int)mcp_jint("SELECT json_array_length(?1)", tools, NULL, 0);
         free(tools);
     }
     pic_mcp_close(c);
     if (n < 0) {
         mcp_live_scrub(&l, err);
-        mcp_row_note(r, NULL, NULL, 0, err);
+        mcp_row_note(r, NULL, NULL, 0, NULL, err);
     }
     mcp_live_free(&l);
     if (resources) {
@@ -2365,6 +2373,45 @@ int pic_mcp_register(const char *workspace) {
     }
     mcp_res_register();
     return (int)mcp_reg_ntools;
+}
+
+#define MCP_INSTRUCTIONS_MAX 8192 /* bytes of one server's instructions the system prompt takes */
+
+char *pic_mcp_prompt_section(void) {
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *res, *out = NULL;
+    int any = 0;
+    for (size_t i = 0; i < mcp_reg_nrows; i++) {
+        const mcp_row *r = &mcp_reg_rows[i];
+        const char *text = r->instructions;
+        size_t n, whole;
+        if (!r->enabled || !text || strcmp(mcp_exposure_of(r, NULL), "hidden") == 0) {
+            continue;
+        }
+        text += strspn(text, " \t\r\n");
+        for (n = strlen(text); n > 0 && strchr(" \t\r\n", text[n - 1]); n--) {
+        }
+        if (n == 0) {
+            continue;
+        }
+        whole = n;
+        if (n > MCP_INSTRUCTIONS_MAX) { /* cut at a character's start */
+            for (n = MCP_INSTRUCTIONS_MAX; n > 0 && ((unsigned char)text[n] & 0xc0) == 0x80; n--) {
+            }
+        }
+        if (!any) {
+            sqlite3_str_appendall(t, "# MCP Server Instructions\n\nThe following MCP servers have provided instructions for"
+                                     " how to use their tools and resources:");
+            any = 1;
+        }
+        sqlite3_str_appendf(t, "\n\n## %s\n%.*s%s", r->name, (int)n, text, n < whole ? "\xe2\x80\xa6" : "");
+    }
+    res = sqlite3_str_finish(t);
+    if (any && res) {
+        out = strdup(res);
+    }
+    sqlite3_free(res);
+    return out;
 }
 
 /* ---- pic mcp ------------------------------------------------------------------------------- */

@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "input.h"
+#include "mcp.h"
 #include "pic.h"
 #include "skills.h"
 #include "toolreg.h"
@@ -309,6 +310,14 @@ char *pic_system_prompt(const char *workspace, long context_window) {
             }
             free(listing);
             pic_skills_free(&skills);
+        }
+    }
+    {
+        char *servers = pic_mcp_prompt_section(); /* the MCP servers' own instructions (mcp.c) */
+        if (servers) {
+            adds(&t, "\n\n");
+            adds(&t, servers);
+            free(servers);
         }
     }
     adds(&t, "\n\n<cwd>\n");
