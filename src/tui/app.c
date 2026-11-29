@@ -7790,8 +7790,18 @@ static void share_confirm(app *a) {
         notice(a, RED, "could not build the page to share");
         return;
     }
-    ov_open(a, OV_SHARE, "Share this conversation as a secret GitHub gist?  (y/N)",
-            "The whole conversation leaves this machine, as one HTML page, through the gh command. Nothing is sent unless you say yes.");
+    char what[256];
+    size_t n = strlen(html);
+    if (n >= 1024 * 1024) {
+        (void)snprintf(what, sizeof what, "%.1f MB", (double)n / (1024.0 * 1024.0));
+    } else {
+        (void)snprintf(what, sizeof what, "%zu KB", (n + 1023) / 1024);
+    }
+    char msg[512];
+    (void)snprintf(msg, sizeof msg,
+                   "The whole conversation, %s as one HTML page, leaves this machine for gist.github.com through the gh command. Nothing is sent unless you say yes.",
+                   what);
+    ov_open(a, OV_SHARE, "Share this conversation as a secret GitHub gist?  (y/N)", msg);
     ov_add(a, "No, keep it here", "no", 0);
     ov_add(a, "Yes, create the gist", "yes", 0);
     ov_refilter(a);
@@ -9009,12 +9019,16 @@ static void key_footer(app *a) {
  * the passphrase), so a slow provider cannot stall the interface; it records what it learns in the
  * credential table, which the footer and /key read. Opening /key checks every key not checked in
  * ten minutes; starting up checks the active one, and gives up on it after two seconds. */
-static int keychk_start(app *a, const char *const *args, long limit_ms) {
-    const char *off = getenv("PIC_NO_KEY_CHECKS");
+static int keychk_setting_offline(void) {
     char *offline = cl_setting("offline");
-    int none = (off && *off) || (offline && strcmp(offline, "true") == 0); /* PIC_NO_KEY_CHECKS: a test seam */
+    int on = offline && strcmp(offline, "true") == 0;
     free(offline);
-    if (none) { /* no check goes out on its own */
+    return on;
+}
+
+static int keychk_start(app *a, const char *const *args, long limit_ms) {
+    const char *off = getenv("PIC_NO_KEY_CHECKS"); /* a test seam */
+    if ((off && *off) || keychk_setting_offline()) { /* no check goes out on its own */
         return 0;
     }
     if (a->keychk_on) {
@@ -9623,8 +9637,12 @@ static void au_key(app *a, const tui_key *k) {
         au_remove(a, 0);
     } else if (c == 'c') {
         const char *check[] = {"auth", "status", "--check", "--refresh", NULL};
-        (void)keychk_start(a, check, 12000);
-        au_note(a, 0, "%s%sChecking every key; rows change as providers answer.", "", "");
+        if (keychk_setting_offline()) {
+            au_note(a, 0, "%s%sOffline is on, so checks are off; rows show what was last known.", "", "");
+        } else {
+            (void)keychk_start(a, check, 12000);
+            au_note(a, 0, "%s%sChecking every key; rows change as providers answer.", "", "");
+        }
     } else if (c == 'm') {
         au_close(a);
         open_models(a, NULL);
@@ -10309,6 +10327,9 @@ static int kp_pick_entry(void *ctx, const pic_cred_entry *e) {
     return 0;
 }
 
+/* w (wait and continue) is offered only when the limit lifts within this long. */
+#define KP_WAIT_MAX_MS (30LL * 60 * 1000)
+
 /* The swap prompt, in place: the request stays unfinished until a choice. */
 static void kp_show(app *a) {
     pic_model m;
@@ -10336,6 +10357,13 @@ static void kp_show(app *a) {
     (void)snprintf(a->kp.other, sizeof a->kp.other, "%s", pick.best);
     offers = pic_cred_key_offers((pic_key_state)a->kp.state, pick.best[0] != '\0');
     (void)snprintf(a->kp.offers, sizeof a->kp.offers, "%s", offers);
+    if (a->kp.until > now + KP_WAIT_MAX_MS) { /* a limit days away: no w, say when the key is back */
+        char *w = strchr(a->kp.offers, 'w');
+        if (w) {
+            memmove(w, w + 1, strlen(w));
+        }
+        offers = a->kp.offers;
+    }
     memset(&h, 0, sizeof h);
     h.state = (pic_key_state)a->kp.state;
     h.status = a->kp.status;
@@ -10371,6 +10399,16 @@ static void kp_show(app *a) {
         }
         (void)snprintf(line + n, sizeof line - n, "  esc  stop");
         notice(a, YELLOW, "%s", line);
+        if (a->kp.state == PIC_KEY_LIMITED && a->kp.until > now + KP_WAIT_MAX_MS) {
+            char back[32];
+            time_t t = (time_t)(a->kp.until / 1000);
+            time_t today = (time_t)(now / 1000);
+            struct tm tm, tn;
+            (void)localtime_r(&t, &tm);
+            (void)localtime_r(&today, &tn);
+            (void)strftime(back, sizeof back, tm.tm_year == tn.tm_year && tm.tm_yday == tn.tm_yday ? "at %H:%M" : "%Y-%m-%d", &tm);
+            notice(a, DIM, "  this key is back %s; waiting that long is not offered", back);
+        }
         if (!strchr(offers, 'm')) {
             notice(a, DIM, "  or /model to pick another model: your message goes back in the editor for it");
         }
