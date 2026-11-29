@@ -118,8 +118,15 @@ the k-th function call's id from the k-th neutral tool call, which is the id its
 When the search is not declared, the turn is rebuilt from its neutral form and the search goes as
 text.
 
-Not built: the ChatGPT sign-in (unknown whether its token may search; it gets the
-function). A search the provider runs is not a call pic makes: hooks, the secret guard and the
+The ChatGPT sign-in (ticket 119) declares `{"type":"web_search"}` as an API key does. pic's sign-in is
+OpenAI's token sharing for open-source agents (`chatgpt.tokens.use.direct`, requests to
+`api.openai.com/v1/responses`); its preview-limitations page lists the refused tools (image
+generation, file search, Code Interpreter, computer use, hosted MCP, `tool_search`) and says web
+search "remains subject to model and account/workspace policy". The Codex CLI, whose sign-in goes
+to a different endpoint, declares the same tool for every sign-in (`create_web_search_tool` in
+`codex-rs/core/src/tools/hosted_spec.rs`, with `external_web_access`; no check of the sign-in kind).
+Not checked against the live service from here; `test/live/websearch-live.sh` does. A search
+the provider runs the provider runs is not a call pic makes: hooks, the secret guard and the
 permission gate never see it.
 
 Anthropic's tool version: the docs list `web_search_20250305` (basic), `web_search_20260209` (adds

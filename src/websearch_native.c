@@ -7,7 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "cred.h"
 #include "model.h"
 #include "perm.h"
 #include "provider_http.h"
@@ -16,7 +15,10 @@
 #include "userdb.h"
 #include "websearch_native.h"
 
-/* Providers with a search of their own: name, key variable, the declaration in the wire shape. */
+/* Providers with a search of their own: name, key variable, the declaration in the wire shape.
+ * OpenAI's applies to a ChatGPT sign-in too: OpenAI's Sign in with ChatGPT preview limitations
+ * list web search as subject to the model's and the workspace's policy, not among the refused
+ * tools, and the Codex CLI declares it for its ChatGPT sign-in as well. */
 static const struct {
     const char *provider, *api, *env, *native;
 } wn_table[] = {
@@ -48,8 +50,7 @@ static char *wn_text(sqlite3 *db, const char *sql, const char *a) {
 }
 
 /* The declaration of M's provider's own search, or NULL when M cannot use one: no table entry, a
- * Gemini before 3, or a ChatGPT sign-in (whether it may search is not known, so it gets the
- * function), or the setting
+ * Gemini before 3, or the setting
  * webSearch says brave, or offline is on. */
 static const char *wn_declaration(const pic_model *m) {
     const char *decl = NULL;
@@ -60,9 +61,7 @@ static const char *wn_declaration(const pic_model *m) {
             decl = wn_table[i].native;
         }
     }
-    if (!decl || (strcmp(m->provider, "openai") == 0 &&
-                  pic_cred_source_of(m->provider, m->key_env, m->key_literal) == PIC_CRED_STORED_OAUTH) ||
-        (strcmp(m->provider, "google") == 0 && !wn_gemini3(m->id))) {
+    if (!decl || (strcmp(m->provider, "google") == 0 && !wn_gemini3(m->id))) {
         return NULL;
     }
     how = pic_setting("webSearch");

@@ -55,8 +55,9 @@ by default. `pic settings webSearch brave` makes every search Brave's, which spe
 provider's meter; `--exclude-tools web_search` (or `-web_search`, or the same in `defaultTools`)
 removes the tool altogether; `offline` refuses it.
 
-- **The provider's own search**, for Anthropic, OpenAI (with an API key), xAI, OpenRouter and
-  Gemini 3 and later (Google Search grounding; earlier Geminis cannot mix it with pic's tools).
+- **The provider's own search**, for Anthropic, OpenAI (an API key or a ChatGPT sign-in), xAI,
+  OpenRouter and Gemini 3 and later (Google Search grounding; earlier Geminis cannot mix it with
+  pic's tools).
   pic declares the provider's search tool in place of its own, the provider runs the searches, and
   its answer carries them with their sources. The search and its citations are kept in the
   conversation as they came, so a resumed conversation sends them back and a crash never searches
@@ -66,7 +67,8 @@ removes the tool altogether; `offline` refuses it.
 - **Stack Overflow**, when there is neither: the same function asks Stack Exchange's public search,
   which needs no key ([below](#stack-overflow)). It finds questions and answers, not the web, so it
   suits an error message or a programming question.
-- A ChatGPT sign-in is not known to allow the provider's search, so it uses pic's function.
+- With a ChatGPT sign-in, OpenAI lets a model or a workspace's policy turn web search off; if
+  requests then fail, `pic settings webSearch brave` uses pic's search instead.
 
 The tool is offered to every model, since one of the three can always answer. A conversation fixes
 its tools at its first request; after a switch of model `web_search` is whichever of the provider's
