@@ -24,7 +24,14 @@ static const struct {
     {"openai", "openai-responses", "OPENAI_API_KEY", "{\"type\":\"web_search\"}"},
     {"xai", "openai-responses", "XAI_API_KEY", "{\"type\":\"web_search\"}"},
     {"openrouter", "openai-completions", "OPENROUTER_API_KEY", "{\"type\":\"openrouter:web_search\"}"},
+    {"google", "google-generative-ai", "GEMINI_API_KEY", "{\"googleSearch\":{}}"},
 };
+
+/* Gemini mixes Google Search with function tools from Gemini 3 on: "gemini-N..." with N at least 3. */
+static int wn_gemini3(const char *id) {
+    const char *p = strncmp(id, "models/", 7) == 0 ? id + 7 : id;
+    return strncmp(p, "gemini-", 7) == 0 && isdigit((unsigned char)p[7]) && atoi(p + 7) >= 3;
+}
 
 static char *wn_text(sqlite3 *db, const char *sql, const char *a) {
     sqlite3_stmt *q = NULL;
@@ -40,8 +47,9 @@ static char *wn_text(sqlite3 *db, const char *sql, const char *a) {
     return out;
 }
 
-/* The declaration of M's provider's own search, or NULL when M cannot use one: no table entry, or a
- * ChatGPT sign-in (whether it may search is not known, so it gets the function), or the setting
+/* The declaration of M's provider's own search, or NULL when M cannot use one: no table entry, a
+ * Gemini before 3, or a ChatGPT sign-in (whether it may search is not known, so it gets the
+ * function), or the setting
  * webSearch says brave, or offline is on. */
 static const char *wn_declaration(const pic_model *m) {
     const char *decl = NULL;
@@ -53,7 +61,8 @@ static const char *wn_declaration(const pic_model *m) {
         }
     }
     if (!decl || (strcmp(m->provider, "openai") == 0 &&
-                  pic_cred_source_of(m->provider, m->key_env, m->key_literal) == PIC_CRED_STORED_OAUTH)) {
+                  pic_cred_source_of(m->provider, m->key_env, m->key_literal) == PIC_CRED_STORED_OAUTH) ||
+        (strcmp(m->provider, "google") == 0 && !wn_gemini3(m->id))) {
         return NULL;
     }
     how = pic_setting("webSearch");

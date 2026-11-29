@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "gemini.h"
+#include "stripctl.h"
 
 static int gem_fail(pic_gemini *g, const char *fmt, ...) {
     va_list ap;
@@ -83,6 +84,7 @@ int pic_gemini_init(pic_gemini *g, sqlite3 *db) {
     g->ids = gem_dup_n("\n", 1);
     sqlite3_str_appendall(g->native, "[");
     sqlite3_str_appendall(g->neutral, "[");
+    (void)pic_strip_register(db); /* a search's queries and titles come from the open web */
     return g->native && g->neutral && g->text && g->ids ? 0 : -1;
 }
 
@@ -96,6 +98,7 @@ void pic_gemini_free(pic_gemini *g) {
     free(g->usage);
     free(g->response_id);
     free(g->error);
+    free(g->sources);
     memset(g, 0, sizeof *g);
 }
 
@@ -224,7 +227,28 @@ static int call_part(pic_gemini *g, const char *call, const char *name, const ch
     return rc;
 }
 
-/* The parts of a response: text (thought or not) and function calls. */
+/* A server-side tool's part (PART, whole): native as it came; a search call also as text. */
+static int server_part(pic_gemini *g, const char *part) {
+    char *neutral = NULL;
+    if (flush(g) != 0 || gem_add(g, g->native, &g->nnative, part) != 0) {
+        return -1;
+    }
+    if (gem_sql_text(g,
+                     "SELECT CASE WHEN json_type(?1,'$.toolCall') = 'object' AND json_extract(?1,'$.toolCall.toolType') LIKE 'GOOGLE_SEARCH%'"
+                     " THEN json_object('type','text','text','Searched the web for: ' || pic_strip(coalesce((SELECT group_concat(q.value, ', ')"
+                     " FROM json_each(?1,'$.toolCall.args.queries') q), json_extract(?1,'$.toolCall.args.query'), '')) || char(10)) END",
+                     &neutral, 1, part, strlen(part)) != 0) {
+        return -1;
+    }
+    if (neutral) {
+        int rc = gem_add(g, g->neutral, &g->nneutral, neutral);
+        free(neutral);
+        return rc;
+    }
+    return 0;
+}
+
+/* The parts of a response: text (thought or not), function calls and server-side tool parts. */
 static int parts(pic_gemini *g, const char *data, size_t len) {
     sqlite3_stmt *q = NULL;
     int step, rc = 0;
@@ -232,7 +256,8 @@ static int parts(pic_gemini *g, const char *data, size_t len) {
                            "SELECT json_type(p.value,'$.text'), json_extract(p.value,'$.text'),"
                            " coalesce(json_extract(p.value,'$.thought') = 1, 0), json_extract(p.value,'$.thoughtSignature'),"
                            " json_type(p.value,'$.functionCall'), json_extract(p.value,'$.functionCall'),"
-                           " json_extract(p.value,'$.functionCall.name'), json_extract(p.value,'$.functionCall.id')"
+                           " json_extract(p.value,'$.functionCall.name'), json_extract(p.value,'$.functionCall.id'),"
+                           " json_type(p.value,'$.toolCall') = 'object' OR json_type(p.value,'$.toolResponse') = 'object', json(p.value)"
                            " FROM json_each(?1,'$.candidates[0].content.parts') p ORDER BY p.key",
                            -1, &q, NULL) != SQLITE_OK) {
         return gem_fail(g, "json: %s", sqlite3_errmsg(g->db));
@@ -243,6 +268,9 @@ static int parts(pic_gemini *g, const char *data, size_t len) {
         if (sqlite3_column_text(q, 0) && strcmp((const char *)sqlite3_column_text(q, 0), "text") == 0) {
             rc = text_part(g, (const char *)sqlite3_column_text(q, 1), (size_t)sqlite3_column_bytes(q, 1),
                            sqlite3_column_int(q, 2), sig);
+        }
+        if (rc == 0 && sqlite3_column_int(q, 8)) {
+            rc = server_part(g, (const char *)sqlite3_column_text(q, 9));
         }
         if (rc == 0 && sqlite3_column_text(q, 4) && strcmp((const char *)sqlite3_column_text(q, 4), "object") == 0) {
             rc = call_part(g, (const char *)sqlite3_column_text(q, 5), (const char *)sqlite3_column_text(q, 6),
@@ -292,6 +320,18 @@ int pic_gemini_event(void *ctx, const char *event, const char *data, size_t len)
     if (parts(g, data, len) != 0) {
         return -1;
     }
+    /* Grounding sources: the last event that names them wins (they come whole, with the finish). */
+    if (gem_sql_text(g,
+                     "SELECT 'Sources:' || group_concat(char(10) || (c.key + 1) || '. ' || pic_strip(coalesce(json_extract(c.value,'$.web.title'),''))"
+                     " || char(10) || '   ' || pic_strip(coalesce(json_extract(c.value,'$.web.uri'),'')), '') || char(10,10)"
+                     " FROM json_each(?1,'$.candidates[0].groundingMetadata.groundingChunks') c WHERE json_type(c.value,'$.web') = 'object'"
+                     " HAVING count(*) > 0",
+                     &s, 1, data, len) != 0) {
+        return -1;
+    }
+    if (s && gem_keep(g, &g->sources, s) != 0) {
+        return -1;
+    }
     if (gem_sql_text(g, "SELECT json_extract(?1,'$.candidates[0].finishReason')", &s, 1, data, len) != 0) {
         return -1;
     }
@@ -335,10 +375,19 @@ int pic_gemini_finish(pic_gemini *g) {
         return gem_fail(g, "Provider stopped with: %.60s", why);
     }
     if (!g->flushed) {
+        char *src = NULL;
         if (flush(g) != 0) {
             return -1;
         }
         g->flushed = 1;
+        if (g->sources) {
+            if (gem_sql_text(g, "SELECT json_object('type','text','text',?1)", &src, 1, g->sources, strlen(g->sources)) != 0 ||
+                gem_add(g, g->neutral, &g->nneutral, src) != 0) {
+                free(src);
+                return -1;
+            }
+            free(src);
+        }
     }
     return 0;
 }

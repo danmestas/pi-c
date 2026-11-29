@@ -82,13 +82,16 @@ cache marks, so the mark on the last tool stays on a function; last otherwise). 
 - the setting `webSearch` is auto and offline is off;
 - the conversation's permission mode is allow or ask-edits (pic cannot gate a call the provider
   makes, so the gating modes get the function);
-- the provider and sign-in are known to search: Anthropic, OpenAI with an API key, xAI, OpenRouter.
+- the provider and sign-in are known to search: Anthropic, OpenAI with an API key, xAI, OpenRouter,
+  and Google for a model id `gemini-N...` with N at least 3.
 
 What a reply keeps: Anthropic's `server_tool_use` and `web_search_tool_result` blocks and a text
 block's `citations` (decoded from `citations_delta`); Responses' `web_search_call` items (replayed
 with the reasoning item before them, which the API takes only with the item that followed it) and
 `url_citation` annotations; OpenRouter's `delta.annotations` (shown, not replayed: the assistant
-message goes back as it came). The neutral content, which the transcript and other models see, gets
+message goes back as it came); Gemini's `toolCall` and `toolResponse` parts, whole, with their
+`thoughtSignature` and `id` (the candidate's `groundingMetadata.groundingChunks` give the sources
+and are not replayed). The neutral content, which the transcript and other models see, gets
 a "Searched the web for" line (the call's `query`, or its `queries` joined) and a "Sources" list.
 The web text in them (titles, addresses, queries) goes through the SQL function `pic_strip`
 (`stripctl.h`, registered on the decoder's connection), which removes what a terminal could be
@@ -103,9 +106,19 @@ model switch (no reasoning items, no item ids; the call ids of its results follo
 call in the same turn does not lose the reasoning item it needs. Another provider gets the neutral
 form anyway.
 
-Not built: Gemini (search shares a request with function tools only from Gemini 3 with
-`includeServerSideToolInvocations`, and the server-side tool parts must be passed back, which the
-decoder does not keep) and the ChatGPT sign-in (unknown whether its token may search; it gets the
+Gemini (status: built 2026-11-29, ticket 119; tier bundled, clock vendor, record the reply's
+native parts, default on for Gemini 3): the request puts `{"googleSearch":{}}` after the
+`functionDeclarations` entry and sets `toolConfig.includeServerSideToolInvocations`, without which
+Gemini 3 will not mix the two. The adapter otherwise rebuilds every turn from its neutral form;
+the decoder keeps server-side parts in the native list only (the neutral list gets the search as
+text, so the lists stop being one-for-one), and while the search is declared a same-model turn
+holding such parts is sent from its native form, every part as it came, as the API requires. A
+native `functionCall` may lack an id while its neutral call was named `NAME_K`: the replay sets
+the k-th function call's id from the k-th neutral tool call, which is the id its result carries.
+When the search is not declared, the turn is rebuilt from its neutral form and the search goes as
+text.
+
+Not built: the ChatGPT sign-in (unknown whether its token may search; it gets the
 function). A search the provider runs is not a call pic makes: hooks, the secret guard and the
 permission gate never see it.
 

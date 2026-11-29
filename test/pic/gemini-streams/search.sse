@@ -1,0 +1,6 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["c language","c standard"]},"id":"a7b3k9p2"},"thoughtSignature":"c2lnLXRj"}]},"index":0}],"usageMetadata":{"promptTokenCount":30,"totalTokenCount":30},"modelVersion":"gemini-3-flash-preview","responseId":"resp-search"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{"search_suggestions":"<div class=\"chips\">c language</div>"},"id":"a7b3k9p2"},"thoughtSignature":"c2lnLXRy"}]},"index":0}],"modelVersion":"gemini-3-flash-preview","responseId":"resp-search"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"C is a language.","thoughtSignature":"c2lnLXR4"}]},"finishReason":"STOP","index":0,"groundingMetadata":{"webSearchQueries":["c language","c standard"],"searchEntryPoint":{"renderedContent":"<div>chips</div>"},"groundingChunks":[{"web":{"uri":"https://example.org/c","title":"The C\u001b]8;;http://evil\u0007 language‮"}},{"web":{"uri":"https://example.net/iso","title":"ISO C"}}],"groundingSupports":[{"segment":{"startIndex":0,"endIndex":16,"text":"C is a language."},"groundingChunkIndices":[0,1]}]}}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":8,"totalTokenCount":38},"modelVersion":"gemini-3-flash-preview","responseId":"resp-search"}
+

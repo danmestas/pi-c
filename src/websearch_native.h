@@ -21,9 +21,8 @@
  * is auto, offline is off, the conversation's permission mode is allow or ask-edits (pic cannot
  * ask before a call the provider makes, so the modes that ask or refuse changes get the function,
  * which pic gates), and the provider has a search that M and its sign-in can use: Anthropic,
- * OpenAI with an API key, xAI and OpenRouter. (Gemini is not among them: its search shares a request
- * with function tools only from Gemini 3, with server-side tool parts that must be passed back,
- * which the Gemini decoder does not keep; it gets the function.) */
+ * OpenAI with an API key, xAI, OpenRouter and Gemini 3 and later (Google Search grounding, which
+ * shares a request with function tools only from Gemini 3; earlier Geminis get the function). */
 char *pic_websearch_native(pic_store *s, int64_t submission, const pic_model *m, const char *tools, char **native);
 
 /* TOOLS with NATIVE put first in the array (malloc'd): for a wire whose tools are the neutral shape. */

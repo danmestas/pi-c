@@ -3,7 +3,10 @@
  * decoder. Replies are rebuilt from their neutral form for every target, as
  * Pi does: the model that made a reply gets its thinking and thought
  * signatures back (valid base64 only), any other gets text and tool calls,
- * its thinking dropped as everywhere in pic (transform.c). */
+ * its thinking dropped as everywhere in pic (transform.c). The one exception is a reply that
+ * searched with Google Search (websearch_native.h): while the request declares that search, the
+ * model that made it gets its parts back verbatim from the native form, as the API requires of
+ * server-side tool parts, with each function call's id the one its result carries. */
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +16,7 @@
 #include "gemini.h"
 #include "provider_http.h"
 #include "models.h"
+#include "websearch_native.h"
 
 typedef struct {
     pic_model model;
@@ -110,15 +114,29 @@ static void thinking_config(const pic_model *m, const char *level, char *out, si
     }
 }
 
+/* A same-model reply with server-side tool parts, while the request declares the search (?6): its
+ * native parts as they came, each functionCall given the id of the neutral toolCall it is (the k-th
+ * of each), which its result carries. Spliced into build_contents's query, whose CASE it extends. */
+static const char native_replay[] =
+            " ELSE CASE WHEN ?6 AND v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4"
+            "   AND json_valid(e.native) AND EXISTS (SELECT 1 FROM json_each(e.native) n WHERE json_type(n.value,'$.toolCall') = 'object'"
+            "   OR json_type(n.value,'$.toolResponse') = 'object')"
+            " THEN json_object('role','model','parts',json((SELECT json_group_array(json(x)) FROM (SELECT CASE"
+            "   WHEN json_type(n.value,'$.functionCall') = 'object' THEN json_set(n.value,'$.functionCall.id',"
+            "     (SELECT u.id FROM (SELECT json_extract(u.value,'$.id') AS id, row_number() OVER (ORDER BY u.key) AS rn"
+            "      FROM json_each(e.body) u WHERE json_extract(u.value,'$.type') = 'toolCall') u"
+            "      WHERE u.rn = (SELECT count(*) + 1 FROM json_each(e.native) m"
+            "      WHERE m.key < n.key AND json_type(m.value,'$.functionCall') = 'object')))"
+            "   ELSE n.value END AS x FROM json_each(e.native) n ORDER BY n.key))))";
+
 /* The contents array: the user's text; each assistant turn rebuilt from its
  * neutral form; each run of tool results (and instruction updates) as one
  * user turn, ids normalised exactly as their calls were. */
-static char *build_contents(pic_store *s, const pge_state *st, int64_t submission, char *err, size_t errcap) {
+static char *build_contents(pic_store *s, const pge_state *st, int64_t submission, int searching, char *err, size_t errcap) {
     sqlite3_stmt *q = NULL;
     sqlite3_str *out = sqlite3_str_new(s->db);
     int in_results = 0, first = 1, step;
-    if (sqlite3_prepare_v2(
-            s->db,
+    static const char head[] =
             PIC_CONTEXT_CTE "SELECT e.kind, CASE e.kind"
             " WHEN 'user' THEN json_object('role','user','parts',json_array(json_object('text'," PIC_USER_TEXT_SQL("e") ")))"
             " WHEN 'compaction' THEN json_object('role','user','parts',json_array(json_object('text',"
@@ -130,7 +148,8 @@ static char *build_contents(pic_store *s, const pge_state *st, int64_t submissio
             " WHEN 'tool_result' THEN json_object('functionResponse',json_patch(json_object('name',f.tool,'response',"
             "   json_object(iif(f.is_error,'error','output'),e.body)),json_object('id',CASE WHEN ?5 THEN"
             "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
-            "   ELSE pic_norm_id(f.call_id,'google-generative-ai',?2) END END)))"
+            "   ELSE pic_norm_id(f.call_id,'google-generative-ai',?2) END END)))";
+    static const char tail[] =
             " ELSE (SELECT CASE WHEN count(y) = 0 THEN NULL ELSE json_object('role','model','parts',"
             "   json_group_array(json(y)) FILTER (WHERE y IS NOT NULL)) END FROM (SELECT CASE t"
             "     WHEN 'text' THEN CASE WHEN trim(tx, ' ' || char(9,10,13)) = '' AND sig IS NULL THEN NULL"
@@ -149,19 +168,28 @@ static char *build_contents(pic_store *s, const pge_state *st, int64_t submissio
             "       FROM (SELECT b.value AS value, b.key AS key, coalesce(json_extract(b.value,'$.textSignature'),"
             "         json_extract(b.value,'$.signature'),json_extract(b.value,'$.thoughtSignature')) AS sg,"
             "         (v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4) AS same FROM json_each(e.body) b) b)"
-            "     ORDER BY k)) END END"
+            "     ORDER BY k)) END END END"
             " FROM pic_entry e JOIN v ON v.seq = e.seq CROSS JOIN kk LEFT JOIN pic_effect f ON f.id=e.effect_id"
-            " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.kind != 'compaction', e.seq",
-            -1, &q, NULL) != SQLITE_OK) {
+            " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.kind != 'compaction', e.seq";
+    sqlite3_str *qs = sqlite3_str_new(s->db);
+    char *sql;
+    sqlite3_str_appendall(qs, head);
+    sqlite3_str_appendall(qs, native_replay);
+    sqlite3_str_appendall(qs, tail);
+    sql = sqlite3_str_finish(qs);
+    if (!sql || sqlite3_prepare_v2(s->db, sql, -1, &q, NULL) != SQLITE_OK) {
+        sqlite3_free(sql);
         (void)snprintf(err, errcap, "sql: %s", sqlite3_errmsg(s->db));
         sqlite3_free(sqlite3_str_finish(out));
         return NULL;
     }
+    sqlite3_free(sql);
     sqlite3_bind_int64(q, 1, submission);
     sqlite3_bind_text(q, 2, st->model.provider, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 3, st->model.api, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 4, st->model.id, -1, SQLITE_STATIC);
     sqlite3_bind_int(q, 5, requires_id(st->model.id));
+    sqlite3_bind_int(q, 6, searching);
     sqlite3_str_appendall(out, "[");
     while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         /* Tool results and instruction updates are parts of one user turn. */
@@ -200,27 +228,28 @@ static char *build_contents(pic_store *s, const pge_state *st, int64_t submissio
     return sqlite3_str_finish(out);
 }
 
-static char *pge_build_body(pic_store *s, const pge_state *st, const char *level, int64_t submission, const char *contents) {
+/* TOOLS the function tools to declare, NATIVE the provider's search beside them (NULL: none), which
+ * also asks for the server-side tool parts (toolConfig.includeServerSideToolInvocations). */
+static char *pge_build_body(pic_store *s, const pge_state *st, const char *level, int64_t submission, const char *contents,
+                            const char *tools, const char *native) {
     char thinking[160];
     sqlite3_stmt *q = NULL;
-    char *body = NULL, *system_prompt = pic_session_text(s, submission, "system_prompt"),
-         *tools = pic_session_text(s, submission, "tools");
+    char *body = NULL, *system_prompt = pic_session_text(s, submission, "system_prompt");
     thinking_config(&st->model, level, thinking, sizeof thinking);
-    if (!system_prompt || !tools) {
-        free(system_prompt);
-        free(tools);
+    if (!system_prompt) {
         return NULL;
     }
     if (sqlite3_prepare_v2(
             s->db,
-            "SELECT CASE WHEN json_array_length(?3) = 0 THEN json_remove(b,'$.tools') ELSE b END FROM (SELECT json_object('contents',json(?1),'systemInstruction',json_object('parts',json_array(json_object('text',?2))),"
-            "'tools',json_array(json_object('functionDeclarations',json((SELECT json_group_array(json_object('name',"
+            "SELECT CASE WHEN json_array_length(?3) = 0 AND ?6 IS NULL THEN json_remove(b,'$.tools') ELSE b END FROM (SELECT json_patch(json_object('contents',json(?1),'systemInstruction',json_object('parts',json_array(json_object('text',?2))),"
+            "'tools',json((SELECT CASE WHEN ?6 IS NULL THEN a WHEN json_array_length(?3) = 0 THEN json_array(json(?6))"
+            " ELSE json_insert(a,'$[#]',json(?6)) END FROM (SELECT json_array(json_object('functionDeclarations',json((SELECT json_group_array(json_object('name',"
             "json_extract(value,'$.name'),'description',json_extract(value,'$.description'),'parametersJsonSchema',"
-            "json(json_extract(value,'$.input_schema')))) FROM json_each(?3))))),"
-            "'generationConfig',json_patch(json_object('maxOutputTokens',?4),json_object('thinkingConfig',json(nullif(?5,''))))) AS b)",
+            "json(json_extract(value,'$.input_schema')))) FROM json_each(?3))))) AS a))),"
+            "'generationConfig',json_patch(json_object('maxOutputTokens',?4),json_object('thinkingConfig',json(nullif(?5,''))))),"
+            "json_object('toolConfig',CASE WHEN ?6 IS NOT NULL THEN json_object('includeServerSideToolInvocations',json('true')) END)) AS b)",
             -1, &q, NULL) != SQLITE_OK) {
         free(system_prompt);
-        free(tools);
         return NULL;
     }
     sqlite3_bind_text(q, 1, contents, -1, SQLITE_STATIC);
@@ -228,12 +257,14 @@ static char *pge_build_body(pic_store *s, const pge_state *st, const char *level
     sqlite3_bind_text(q, 3, tools, -1, SQLITE_STATIC);
     sqlite3_bind_int64(q, 4, st->model.max_tokens);
     sqlite3_bind_text(q, 5, thinking, -1, SQLITE_STATIC);
+    if (native) {
+        sqlite3_bind_text(q, 6, native, -1, SQLITE_STATIC);
+    }
     if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
         body = pic_strdup((const char *)sqlite3_column_text(q, 0));
     }
     sqlite3_finalize(q);
     free(system_prompt);
-    free(tools);
     return body;
 }
 
@@ -284,9 +315,16 @@ static int gemini_reply(pic_provider *p, pic_store *s, int64_t submission, int64
     memset(&d, 0, sizeof d);
     d.db = s->db;
     d.stream = s;
-    contents = build_contents(s, st, submission, err, errcap);
-    body = contents ? pge_build_body(s, st, p->thinking, submission, contents) : NULL;
-    sqlite3_free(contents);
+    {
+        char *tools = pic_session_text(s, submission, "tools"), *native = NULL,
+             *fn = tools ? pic_websearch_native(s, submission, &st->model, tools, &native) : NULL;
+        contents = tools ? build_contents(s, st, submission, native != NULL, err, errcap) : NULL;
+        body = contents ? pge_build_body(s, st, p->thinking, submission, contents, fn ? fn : tools, native) : NULL;
+        sqlite3_free(contents);
+        free(fn);
+        free(native);
+        free(tools);
+    }
     if (!body) {
         if (!err[0]) {
             (void)snprintf(err, errcap, "could not build the request body");
