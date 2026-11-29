@@ -22,12 +22,17 @@ Changes are also run under [Fil-C](https://fil-c.org), where any memory error is
 `make test-capacity` (part of `make test-pic`) calls each parser and decoder that fills a caller's
 buffer with a heap buffer of exactly the size it needs, and one byte less where the function takes a
 capacity, in the ASan/UBSan build: a sanitizer sees only a write that happens, and a generous stack
-buffer hides an off-by-one. It covers the Noise handshakes, transport records and offer, base64 and
-base64url, Web Push (origin, VAPID header, topic, aes128gcm body), the SSE framer's line, data,
-event and id limits, sqlar, the HTTP response parser's header fields, image sniffing and
-inspection on every prefix of a real header, sealed credential rows, the PKCE and random helpers,
-and the key-health sentences. A new function with an output capacity gets a case in
-`test/pic/test_capacity.c`.
+buffer hides an off-by-one. It covers the Noise handshakes, transport records and offer, base64 and base64url, Web Push
+(origin, VAPID header, topic, aes128gcm body), the SSE framer's line, data, event and id limits,
+sqlar, the HTTP response parser's header fields, image sniffing and inspection on every prefix of a
+real header, sealed credential rows (`pic_cred_seal`, `pic_cred_box` and their openers), the PKCE
+and random helpers, the key-health sentences, the provider helpers (`pic_json_get`,
+`pic_auth_line`, `pic_model_url`, `pic_cost_json`, `pic_sb_add`), the endpoint URL check, an OAuth
+query's percent decoder, the URL splitters of web_fetch and the HTTP client, and the terminal UI's
+parsers and formatters (`mj_parse`, themes and colours, the key list, durations, sizes, the
+settings panel's value, the done signal, the `@file` token). A parser that takes a length is fed
+text of exactly that length with no NUL after it. The fuzz targets are not part of it. A new
+function with an output capacity gets a case in `test/pic/test_capacity.c`.
 
 ## Compilers
 

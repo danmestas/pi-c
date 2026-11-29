@@ -10,15 +10,34 @@
 #include <string.h>
 
 #include "cred.h"
+#include "endpoints.h"
 #include "http.h"
 #include "image.h"
 #include "keyhealth.h"
+#include "models.h"
 #include "noise.h"
 #include "oauth.h"
+#include "prompts.h"
+#include "provider_http.h"
 #include "sqlar.h"
 #include "sqlite3.h"
 #include "sse.h"
+#include "toolreg.h"
+#include "tui/atfile.h"
+#include "tui/keymap.h"
+#include "tui/mjson.h"
+#include "tui/panel.h"
+#include "tui/term.h"
+#include "tui/theme.h"
+#include "tui/view.h"
+#include "webfetch.h"
 #include "webpush.h"
+
+/* provider_http.c waits and tells the journal between tries; nothing here makes a request, so the
+ * journal's side (events.c, and the store under it) is not linked. */
+void pic_ev_retry_wait(pic_store *s, int attempt, int max_attempts, long delay_ms, const char *error) {
+    (void)s, (void)attempt, (void)max_attempts, (void)delay_ms, (void)error;
+}
 
 /* A heap buffer of exactly N bytes (never 0), filled so a short write shows. */
 static unsigned char *hb(size_t n) {
@@ -806,6 +825,583 @@ static void keyhealth(void) {
     puts("ok the key-health sentences (until, phrase, alert, message, headline) at their exact sizes");
 }
 
+/* A function that writes a NUL-terminated string into OUT of CAP bytes: for each CAP from one more than
+ * the string needs down to 0, a heap buffer of exactly CAP bytes. It holds the string when it fits and
+ * the string cut to CAP - 1 bytes, NUL-terminated, when not; at CAP 0 it is not touched. CALL uses
+ * `out` and `cap`; WANT is the whole string. */
+#define SWEEP(want, call) SWEEP_(want, call, 1)
+/* EXACT 0: a cut message may lose the newlines it ends on, so it is only a prefix of the whole. */
+#define SWEEP_(want, call, exactcut)                                                                          \
+    do {                                                                                                      \
+        size_t w_ = strlen(want);                                                                             \
+        for (size_t cap = w_ + 2;; cap--) {                                                                   \
+            char *out = (char *)hb(cap);                                                                      \
+            (call);                                                                                           \
+            if (cap == 0) {                                                                                   \
+                assert((unsigned char)out[0] == 0xa5);                                                        \
+            } else if (cap > w_) {                                                                            \
+                assert(strcmp(out, (want)) == 0);                                                             \
+            } else {                                                                                          \
+                size_t got_ = strlen(out);                                                                    \
+                assert(got_ < cap && memcmp(out, (want), got_) == 0 && (!(exactcut) || got_ == cap - 1));     \
+            }                                                                                                 \
+            free(out);                                                                                        \
+            if (cap == 0) {                                                                                   \
+                break;                                                                                        \
+            }                                                                                                 \
+        }                                                                                                     \
+    } while (0)
+
+/* A heap copy of exactly N bytes of S, with no NUL after them (WITH_NUL: one more, the NUL). */
+static char *exact(const char *s, size_t n, int with_nul) {
+    char *p = (char *)hb(n + (with_nul ? 1 : 0));
+    memcpy(p, s, n);
+    if (with_nul) {
+        p[n] = '\0';
+    }
+    return p;
+}
+
+/* ---- sealed rows of the store, the provider helpers, and the endpoint URL -------------------------- */
+
+static void box_rows(void) {
+    static const char locked[] = "the credential store is locked";
+    char err[64];
+    int created = 0;
+    size_t sizes[] = {0, 1, 15, 16, 17, 200};
+    pic_cred_lock();
+    {
+        unsigned char *out = hb(PIC_CRED_OVERHEAD + 1);
+        char *e = (char *)hb(sizeof locked), *e1 = (char *)hb(sizeof locked - 1);
+        assert(pic_cred_box("aad", "x", 1, out, e, sizeof locked) == -1 && strcmp(e, locked) == 0);
+        assert(pic_cred_box("aad", "x", 1, out, e1, sizeof locked - 1) == -1 && strlen(e1) == sizeof locked - 2);
+        assert(pic_cred_unbox("aad", out, PIC_CRED_OVERHEAD + 1, e, e1, sizeof locked - 1) == -1);
+        free(e1);
+        free(e);
+        free(out);
+    }
+    assert(pic_cred_unlock_with("a pass", 6, &created, err, sizeof err) == 0);
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        size_t n = sizes[i];
+        unsigned char *pt = hb(n), *box = hb(n + PIC_CRED_OVERHEAD), *back = hb(n);
+        seq(pt, n, 7);
+        /* pic_cred_box: N + PIC_CRED_OVERHEAD bytes; pic_cred_unbox: N bytes back */
+        assert(pic_cred_box("aad", pt, n, box, err, sizeof err) == 0);
+        assert(pic_cred_unbox("aad", box, n + PIC_CRED_OVERHEAD, back, err, sizeof err) == 0 &&
+               (n == 0 || memcmp(back, pt, n) == 0));
+        /* another row's aad, or a flipped byte, refused with the message cut to a heap buffer of its size */
+        {
+            const char *msg = "a sealed row does not open under the store's key";
+            char *e = (char *)hb(strlen(msg) + 1), *e1 = (char *)hb(strlen(msg));
+            assert(pic_cred_unbox("other", box, n + PIC_CRED_OVERHEAD, back, e, strlen(msg) + 1) == -1 && strcmp(e, msg) == 0);
+            box[n + PIC_CRED_OVERHEAD - 1] ^= 1;
+            assert(pic_cred_unbox("aad", box, n + PIC_CRED_OVERHEAD, back, e1, strlen(msg)) == -1 &&
+                   strlen(e1) == strlen(msg) - 1);
+            free(e1);
+            free(e);
+        }
+        free(back);
+        free(box);
+        free(pt);
+    }
+    /* a sealed row shorter than its overhead is refused, read from a buffer of exactly that length */
+    for (size_t n = 0; n < PIC_CRED_OVERHEAD; n++) {
+        unsigned char *in = hb(n), *back = hb(1);
+        assert(pic_cred_unbox("aad", in, n, back, err, sizeof err) == -1);
+        free(back);
+        free(in);
+    }
+    pic_cred_lock();
+    puts("ok pic_cred_box and pic_cred_unbox at their exact sizes");
+}
+
+static void provider_helpers(void) {
+    char big[512];
+    pic_model m;
+    pic_cost c = {0.1, 0.25, 1e-7, 123456.789, 1234.5678, 1};
+    pic_sbuf b;
+    const pic_auth_style styles[] = {PIC_AUTH_X_API_KEY, PIC_AUTH_BEARER, PIC_AUTH_X_GOOG_API_KEY, PIC_AUTH_BASIC};
+
+    /* pic_auth_line: every style, the basic one's base64 of user:password included */
+    for (size_t i = 0; i < sizeof styles / sizeof styles[0]; i++) {
+        const char *keys[] = {"k", "sk-ant-api03-abcdefghij", "user:pass", "ab:c"};
+        for (size_t j = 0; j < sizeof keys / sizeof keys[0]; j++) {
+            pic_auth_line(styles[i], keys[j], big, sizeof big);
+            assert(big[0]);
+            SWEEP(big, pic_auth_line(styles[i], keys[j], out, cap));
+        }
+    }
+
+    /* pic_json_get: the scalar as SQLite prints it, cut to the buffer */
+    {
+        const char *json = "{\"a\":{\"b\":\"hello, world\"},\"n\":12345.5,\"t\":true,\"z\":null,\"e\":\"\"}";
+        const char *paths[] = {"$.a.b", "$.n", "$.t", "$.e"};
+        for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
+            assert(pic_json_get(json, paths[i], big, sizeof big) == 0);
+            SWEEP(big, assert(pic_json_get(json, paths[i], out, cap) == 0));
+        }
+        assert(pic_json_get(json, "$.z", big, sizeof big) == -1 && pic_json_get(json, "$.nope", big, sizeof big) == -1 &&
+               pic_json_get("{not json", "$.a", big, sizeof big) == -1);
+    }
+
+    /* pic_model_url and pic_cost_json */
+    memset(&m, 0, sizeof m);
+    snprintf(m.provider, sizeof m.provider, "p");
+    snprintf(m.id, sizeof m.id, "some-model-id");
+    snprintf(m.base_url, sizeof m.base_url, "https://api.example.com/v1");
+    {
+        const char *apis[] = {"anthropic-messages", "openai-completions", "openai-responses", "google-generative-ai"};
+        for (size_t i = 0; i < sizeof apis / sizeof apis[0]; i++) {
+            snprintf(m.api, sizeof m.api, "%s", apis[i]);
+            pic_model_url(&m, big, sizeof big);
+            assert(strncmp(big, m.base_url, strlen(m.base_url)) == 0);
+            SWEEP(big, pic_model_url(&m, out, cap));
+        }
+        /* the longest base URL and id the model holds: the Gemini URL is the one that carries both */
+        memset(m.base_url, 'u', sizeof m.base_url - 1);
+        memset(m.id, 'i', sizeof m.id - 1);
+        pic_model_url(&m, big, sizeof big);
+        SWEEP(big, pic_model_url(&m, out, cap));
+    }
+    pic_cost_json(&c, big, sizeof big);
+    assert(strstr(big, "totalFromProvider"));
+    SWEEP(big, pic_cost_json(&c, out, cap));
+    c.total_from_provider = 0;
+    c.total = 1e300;
+    pic_cost_json(&c, big, sizeof big);
+    SWEEP(big, pic_cost_json(&c, out, cap));
+
+    /* pic_sb_add: the buffer grows by doubling from 64; fill to the last byte it holds, then one more */
+    memset(&b, 0, sizeof b);
+    pic_sb_add(&b, NULL, 0);
+    assert(b.len == 0 && b.buf && b.buf[0] == '\0');
+    memset(big, 'q', sizeof big);
+    pic_sb_add(&b, big, 63); /* 63 + NUL: all 64 */
+    assert(b.len == 63 && b.cap == 64 && b.buf[63] == '\0');
+    pic_sb_add(&b, big, 1); /* 64 + NUL: one more than it holds */
+    assert(b.len == 64 && b.cap == 128 && b.buf[64] == '\0');
+    pic_sb_add(&b, big, 63); /* 127 + NUL: exactly the 128 */
+    assert(b.len == 127 && b.cap == 128 && b.buf[127] == '\0' && !b.oom);
+    pic_sb_add(&b, big, 300);
+    assert(b.len == 427 && strlen(b.buf) == 427);
+    free(b.buf);
+    memset(&b, 0, sizeof b);
+    pic_sb_add(&b, big, 200); /* a first piece larger than the 64 start */
+    assert(b.len == 200 && b.cap == 256 && strlen(b.buf) == 200);
+    {
+        char *t = pic_sb_take(&b);
+        assert(t && strlen(t) == 200);
+        free(t);
+    }
+    puts("ok pic_auth_line, pic_json_get, pic_model_url, pic_cost_json and pic_sb_add at their exact sizes");
+}
+
+static void endpoint_url(void) {
+    char err[256], *e, *out2;
+    const char *url = "https://example.com:8443/v1///";
+    const char *norm = "https://example.com:8443/v1";
+    size_t n = strlen(norm);
+    /* pic_endpoint_url_check: the URL without its trailing slashes and a NUL, or refused at one byte less */
+    out2 = (char *)hb(n + 1);
+    assert(pic_endpoint_url_check(url, out2, n + 1, err, sizeof err) == 0 && strcmp(out2, norm) == 0);
+    free(out2);
+    out2 = (char *)hb(n);
+    memset(out2, 'z', n);
+    assert(pic_endpoint_url_check(url, out2, n, err, sizeof err) == -1 && strstr(err, "longer") && out2[0] == 'z');
+    free(out2);
+    out2 = (char *)hb(1);
+    assert(pic_endpoint_url_check(url, out2, 0, err, sizeof err) == -1);
+    free(out2);
+    /* the limit of the stored URL: PIC_ENDPOINT_URL_CAP - 1 bytes, and one more */
+    for (size_t len = PIC_ENDPOINT_URL_CAP - 2; len <= PIC_ENDPOINT_URL_CAP; len++) {
+        char *in = (char *)hb(len + 1);
+        memset(in, 'a', len);
+        memcpy(in, "https://h.example/", 18);
+        in[len] = '\0';
+        out2 = (char *)hb(PIC_ENDPOINT_URL_CAP);
+        assert(pic_endpoint_url_check(in, out2, PIC_ENDPOINT_URL_CAP, err, sizeof err) == (len < PIC_ENDPOINT_URL_CAP ? 0 : -1));
+        if (len < PIC_ENDPOINT_URL_CAP) {
+            assert(strlen(out2) == len);
+        }
+        free(out2);
+        free(in);
+    }
+    /* its messages, into a heap buffer of exactly their size and one byte less */
+    {
+        const char *bad[] = {"ftp://x", "https://a b/", "https://h/v1?x=1", "https://u:p@h/", "http://example.com/",
+                             "https://:80/"};
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            char big[256], *dst = (char *)hb(300);
+            assert(pic_endpoint_url_check(bad[i], dst, 300, big, sizeof big) == -1);
+            SWEEP(big, assert(pic_endpoint_url_check(bad[i], dst, 300, out, cap) == -1));
+            free(dst);
+        }
+    }
+    e = (char *)hb(1);
+    out2 = (char *)hb(300);
+    assert(pic_endpoint_url_check("ftp://x", out2, 300, e, 0) == -1);
+    free(out2);
+    free(e);
+    puts("ok pic_endpoint_url_check at its exact sizes");
+}
+
+static void oauth_param(void) {
+    static const struct {
+        const char *query, *name, *want;
+    } t[] = {{"code=abc&state=xyz", "code", "abc"},       {"code=abc&state=xyz", "state", "xyz"},
+             {"a=%41%62+c&b=1", "a", "Ab c"},             {"a=%4", "a", "%4"},
+             {"a=%", "a", "%"},                           {"a=%4&b=1", "a", "%4"},
+             {"a=%zz&", "a", "%zz"},                      {"a=&b=1", "a", ""},
+             {"a=1", "b", NULL},                          {"aa=1&a=2", "a", "2"}};
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        char *q = exact(t[i].query, strlen(t[i].query), 1), *got = pic_oauth_param(q, t[i].name);
+        assert(t[i].want ? got && strcmp(got, t[i].want) == 0 : got == NULL);
+        free(got);
+        free(q);
+    }
+    puts("ok pic_oauth_param's percent decoder at the end of its query");
+}
+
+/* ---- the terminal UI's parsers and formatters --------------------------------------------------- */
+
+static void json_inputs(void) {
+    static const char *docs[] = {
+        "{\"a\":[1,2.5,-3e2,true,false,null],\"s\":\"x\\n\\u00e9\\ud83d\\ude00\\ud800\\/\",\"o\":{}}",
+        "\"a string with \\u0041 and \\\\ in it\"",
+        "[\"\\u12\"]",
+        "\xEF\xBB\xBF{\"bom\":1}",
+        "-12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+        "12345678901234567890123456789012345678901234567890123456789012",
+        "123456789012345678901234567890123456789012345678901234567890123",
+        "  [ ] ",
+        "{\"a\":1,}",
+        "[1 2]",
+        "tru",
+        "nul",
+        "fals",
+        "{\"k\"",
+        "\"unterminated\\",
+    };
+    char err[64];
+    for (size_t d = 0; d < sizeof docs / sizeof docs[0]; d++) {
+        size_t n = strlen(docs[d]);
+        /* every prefix of the document, as a heap buffer of exactly that length and no NUL after it */
+        for (size_t k = 0; k <= n; k++) {
+            char *in = exact(docs[d], k, 0);
+            mj *v = mj_parse(in, k, err, sizeof err);
+            if (v) {
+                mj_free(v);
+                assert(err[0] == '\0');
+            } else {
+                assert(err[0] != '\0' && strlen(err) < sizeof err);
+            }
+            free(in);
+        }
+        /* its message into a heap buffer of exactly its size, and one byte less */
+        {
+            size_t cut = n ? n - 1 : 0;
+            char *in = exact(docs[d], cut, 0), big[160];
+            mj *v = mj_parse(in, cut, big, sizeof big);
+            if (!v) {
+                SWEEP(big, mj_free(mj_parse(in, cut, out, cap)));
+            } else {
+                mj_free(v);
+            }
+            free(in);
+        }
+    }
+    /* the whole of the first one is valid */
+    {
+        char *in = exact(docs[0], strlen(docs[0]), 0);
+        mj *v = mj_parse(in, strlen(docs[0]), NULL, 0);
+        assert(v);
+        mj_free(v);
+        free(in);
+    }
+    puts("ok mj_parse on every prefix of its documents, in buffers of exactly that length");
+}
+
+static void theme_inputs(void) {
+    char big[4096];
+    size_t dcap = 4096, n = 0, total = 0;
+    char *doc = malloc(dcap), *in;
+    tui_theme th;
+    tui_color col;
+    const char *colors[] = {"", "#0af", "#00aaff", "#00AAFF", "oklch(62% 0.1 200)", "oklch(0.62 0.1 200)", "okhsl(250 60% 55%)",
+                            "#12", "#gggggg", "oklch(2 0 0)", "oklch(0.5 -1 0)", "okhsl(", "rgb(1,2,3)", "oklch(50% 0.1 200"};
+    assert(doc);
+    /* tui_color_parse: a string with its NUL, and its message cut */
+    for (size_t i = 0; i < sizeof colors / sizeof colors[0]; i++) {
+        in = exact(colors[i], strlen(colors[i]), 1);
+        if (tui_color_parse(in, &col, big, sizeof big) != 0) {
+            assert(big[0]);
+            SWEEP(big, assert(tui_color_parse(in, &col, out, cap) == -1));
+        }
+        (void)tui_color_parse(in, &col, NULL, 0);
+        free(in);
+    }
+    /* tui_theme_parse: a full theme of every token, as text of exactly its length */
+    n += (size_t)snprintf(doc + n, dcap - n, "{\"name\":\"cap\",\"colors\":{");
+    for (int t = 0; t < TUI_T_N; t++) {
+        n += (size_t)snprintf(doc + n, dcap - n, "%s\"%s\":\"#%02x%02x%02x\"", t ? "," : "", tui_token_name((tui_token)t), t, 255 - t, 7);
+        assert(n + 100 < dcap);
+    }
+    n += (size_t)snprintf(doc + n, dcap - n, "}}");
+    total = n;
+    in = exact(doc, total, 0);
+    assert(tui_theme_parse(in, total, "cap", &th, big, sizeof big) == 0);
+    free(in);
+    /* every prefix of it, and the same with each token's value spoiled: the messages in exact buffers */
+    for (size_t k = 0; k < total; k += 7) {
+        in = exact(doc, k, 0);
+        if (tui_theme_parse(in, k, "cap.json", &th, big, sizeof big) != 0) {
+            assert(big[0] && strlen(big) < sizeof big);
+            SWEEP_(big, assert(tui_theme_parse(in, k, "cap.json", &th, out, cap) == -1), 0);
+        }
+        free(in);
+    }
+    free(doc);
+    {
+        /* missing tokens, extras and bad values: the longest of the messages, whole and cut */
+        static const char *bad[] = {"{\"name\":\"a/b\",\"colors\":{}}", "{\"colors\":{\"nope\":1,\"text\":\"red\"},\"x\":1}",
+                                    "[1]", "{\"name\":\"n\",\"appearance\":\"x\",\"vars\":{\"a\":300},\"export\":{\"q\":1},\"colors\":{}}"};
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            size_t bn = strlen(bad[i]);
+            in = exact(bad[i], bn, 0);
+            assert(tui_theme_parse(in, bn, "bad.json", &th, big, sizeof big) == -1 && big[0]);
+            SWEEP_(big, assert(tui_theme_parse(in, bn, "bad.json", &th, out, cap) == -1), 0);
+            free(in);
+        }
+    }
+    puts("ok tui_color_parse and tui_theme_parse, over exact-length input and into exact message buffers");
+}
+
+static void fmt_helpers(void) {
+    char big[64];
+    const long ms[] = {-5, 0, 999, 59999, 60000, 61500, 3599999, 3600000, 86399000, 1000000000L};
+    const long long tok[] = {0, 999, 1000, 9999, 10000, 999999, 1000000, 9999999, 10000000, 123456789012LL};
+    const size_t sz[] = {0, 1023, 1024, 1048575, 1048576, (size_t)1 << 40};
+    for (size_t i = 0; i < sizeof ms / sizeof ms[0]; i++) {
+        tui_fmt_duration(ms[i], big, sizeof big);
+        SWEEP(big, tui_fmt_duration(ms[i], out, cap));
+    }
+    for (size_t i = 0; i < sizeof tok / sizeof tok[0]; i++) {
+        tui_fmt_tokens(tok[i], big, sizeof big);
+        SWEEP(big, tui_fmt_tokens(tok[i], out, cap));
+    }
+    for (size_t i = 0; i < sizeof sz / sizeof sz[0]; i++) {
+        tui_fmt_size(sz[i], big, sizeof big);
+        SWEEP(big, tui_fmt_size(sz[i], out, cap));
+    }
+    puts("ok tui_fmt_duration, tui_fmt_tokens and tui_fmt_size at their exact sizes");
+}
+
+static void setting_shown(void) {
+    char big[128], *values[] = {"a", "b"}, *labels[] = {"Alpha", "Beta, the second"};
+    tui_setting s;
+    memset(&s, 0, sizeof s);
+    s.def_label = "the default, worked out";
+    s.values = values;
+    s.labels = labels;
+    s.nvalues = 2;
+    s.kind = "choice";
+    s.unit = "seconds";
+    for (int v = 0; v < 5; v++) {
+        s.value = v == 0 ? "" : v == 1 ? "a" : v == 2 ? "b" : v == 3 ? "not a choice" : "12";
+        s.kind = v == 4 ? "number" : "choice";
+        s.unit = v == 4 ? "seconds" : NULL;
+        tui_setting_shown(&s, big, sizeof big);
+        assert(big[0]);
+        SWEEP(big, tui_setting_shown(&s, out, cap));
+    }
+    s.kind = "number";
+    s.unit = "ms";
+    s.value = "250";
+    s.nvalues = 0;
+    tui_setting_shown(&s, big, sizeof big);
+    assert(strcmp(big, "250 ms") == 0);
+    SWEEP(big, tui_setting_shown(&s, out, cap));
+    puts("ok tui_setting_shown at its exact sizes");
+}
+
+static void term_and_keys(void) {
+    char big[128];
+    tui_keymap *m = tui_keymap_new();
+    size_t shown = 0;
+    assert(m);
+    /* tui_term_done_signal: the whole sequence or nothing, never a byte past CAP */
+    for (int variant = 0; variant < 2; variant++) {
+        size_t want;
+        if (variant) {
+            setenv("VTE_VERSION", "7000", 1);
+        } else {
+            unsetenv("VTE_VERSION");
+            setenv("TERM", "xterm-256color", 1);
+        }
+        want = tui_term_done_signal(big, sizeof big, 0, 0, "needs you");
+        assert(want > 0 && strlen(big) == want);
+        for (size_t cap = want + 2;; cap--) {
+            char *out = (char *)hb(cap);
+            size_t got = tui_term_done_signal(out, cap, 0, 0, "needs you");
+            if (cap == 0) {
+                assert(got == 0 && (unsigned char)out[0] == 0xa5);
+            } else if (cap > want) {
+                assert(got == want && strcmp(out, big) == 0);
+            } else {
+                assert(got == 0 && strlen(out) < cap);
+            }
+            free(out);
+            if (cap == 0) {
+                break;
+            }
+        }
+        /* no signal at all: nothing written beyond the NUL, in a buffer of one byte */
+        {
+            char *out = (char *)hb(1);
+            assert(tui_term_done_signal(out, 1, 1, 0, "x") == 0 && out[0] == '\0');
+            free(out);
+        }
+    }
+    unsetenv("VTE_VERSION");
+    /* tui_keymap_keys: each action's keys, ", " between them */
+    for (size_t i = 0; i < 400; i++) {
+        tui_keymap_keys(m, i, big, sizeof big);
+        if (big[0]) {
+            shown++;
+        }
+        SWEEP(big, tui_keymap_keys(m, i, out, cap));
+    }
+    assert(shown > 20);
+    tui_keymap_free(m);
+    puts("ok tui_term_done_signal and tui_keymap_keys at their exact sizes");
+}
+
+static void atfile_tokens(void) {
+    static const struct {
+        const char *text;
+        const char *query;
+        int quoted, found;
+        size_t start;
+    } t[] = {{"see @src/ma", "src/ma", 0, 1, 4},     {"@", "", 0, 1, 0},
+             {"x (@a/b", "a/b", 0, 1, 3},            {"look @\"my fi", "my fi", 1, 1, 5},
+             {"@\"", "", 1, 1, 0},                   {"no token here", "", 0, 0, 0},
+             {"a\n@line/two", "line/two", 0, 1, 2},  {"email@host", "", 0, 0, 0}};
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        size_t cursor = strlen(t[i].text), start = 99, qn = strlen(t[i].query);
+        int quoted = -1;
+        /* the text of exactly CURSOR bytes (no NUL after it), the query into exactly its size and one less */
+        char *text = exact(t[i].text, cursor, 0), *q = (char *)hb(qn + 1);
+        assert(atfile_token(text, cursor, &start, q, qn + 1, &quoted) == t[i].found);
+        if (t[i].found) {
+            assert(strcmp(q, t[i].query) == 0 && start == t[i].start && quoted == t[i].quoted);
+            free(q);
+            q = (char *)hb(qn);
+            assert(atfile_token(text, cursor, &start, q, qn, &quoted) == 1);
+            assert(qn == 0 ? (unsigned char)q[0] == 0xa5 : strlen(q) == qn - 1 && memcmp(q, t[i].query, qn - 1) == 0);
+            free(q);
+            q = (char *)hb(1);
+            assert(atfile_token(text, cursor, &start, q, 0, &quoted) == 1 && (unsigned char)q[0] == 0xa5);
+        }
+        /* every cursor position of it */
+        for (size_t c = 0; c <= cursor; c++) {
+            char *tx = exact(t[i].text, c, 0), *qq = (char *)hb(8);
+            (void)atfile_token(tx, c, &start, qq, 8, &quoted);
+            free(qq);
+            free(tx);
+        }
+        free(q);
+        free(text);
+    }
+    puts("ok atfile_token over text of exactly the cursor's length and into exact query buffers");
+}
+
+/* ---- the URL splitters that sit in front of the network -------------------------------------- */
+
+static int wf_started(void *ctx, const char *a, size_t n) {
+    (void)ctx, (void)a, (void)n;
+    return 0;
+}
+
+/* web_fetch's answer to a call whose URL is URL (a JSON string's worth of bytes, none needing escapes). */
+static char *wf_call(const char *url, int *is_error) {
+    pic_tool_args args;
+    pic_tool_hooks h;
+    size_t n = strlen(url) + 64;
+    char *input = (char *)hb(n), *res;
+    memset(&args, 0, sizeof args);
+    memset(&h, 0, sizeof h);
+    snprintf(input, n, "{\"url\":\"%s\"}", url);
+    h.input = input;
+    h.started = wf_started;
+    res = pic_webfetch_tool.run(NULL, ".", "web_fetch", &args, &h, is_error);
+    free(input);
+    return res;
+}
+
+static void url_splitters(void) {
+    /* wf_clean_url keeps a 4096-byte copy: a URL of 4095 bytes fits whole, 4096 does not. A host this
+     * long is refused after that, and on its length, so nothing here reaches the network. */
+    for (size_t len = 4094; len <= 4097; len++) {
+        char *url = (char *)hb(len + 1), *res;
+        int is_err = 0;
+        memset(url, 'a', len);
+        memcpy(url, "http://", 7);
+        url[len] = '\0';
+        res = wf_call(url, &is_err);
+        assert(res && is_err);
+        assert((len >= 4096) == (strstr(res, "control character, or is too long") != NULL));
+        free(res);
+        free(url);
+    }
+    /* bytes at or above 0x80 are written as %XX: three for one, the last of them with the NUL in the
+     * 4096th byte, and one more refused */
+    for (size_t k = 0; k < 3; k++) {
+        size_t plain = 4088 + k; /* the cleaned URL is plain + 6 bytes, and the last needs 3 and the NUL */
+        char *url = (char *)hb(plain + 3), *res;
+        int is_err = 0;
+        memset(url, 'a', plain);
+        memcpy(url, "http://", 7);
+        url[plain] = (char)0xc3;
+        url[plain + 1] = (char)0xa9;
+        url[plain + 2] = '\0';
+        res = wf_call(url, &is_err);
+        assert(res && is_err);
+        assert((plain >= 4090) == (strstr(res, "control character, or is too long") != NULL));
+        free(res);
+        free(url);
+    }
+    /* pic_http_get's URL splitter: refusals come before any connection, with the message into a heap
+     * buffer of exactly its size */
+    {
+        const char *msg = "unsupported URL";
+        char *url;
+        static pic_http_resp r;
+        for (int i = 0; i < 10; i++) {
+            const char *u[] = {"ftp://x/", "http://x", "https://", "https:///x", "http://[::1/", "http://[::1]x/", "http://:80/",
+                               "http://h:99999/", "http://h:8x/", "http://h:0/"};
+            char *e = (char *)hb(strlen(msg) + 1), *e1 = (char *)hb(strlen(msg));
+            url = exact(u[i], strlen(u[i]), 1);
+            assert(pic_http_get(NULL, url, NULL, 0, &r, 1, 1, e, strlen(msg) + 1) == -1 && strcmp(e, msg) == 0);
+            assert(pic_http_get(NULL, url, NULL, 0, &r, 1, 1, e1, strlen(msg)) == -1 && strlen(e1) == strlen(msg) - 1);
+            free(url);
+            free(e1);
+            free(e);
+        }
+        /* a host of 256 bytes and longer, which the 256-byte host buffer cannot hold with its NUL */
+        for (size_t hn = 256; hn <= 399; hn += 143) {
+            char *e = (char *)hb(strlen(msg) + 1);
+            url = (char *)hb(hn + 12);
+            memcpy(url, "https://", 8);
+            memset(url + 8, 'h', hn);
+            memcpy(url + 8 + hn, "/x", 3);
+            assert(pic_http_get(NULL, url, NULL, 0, &r, 1, 1, e, strlen(msg) + 1) == -1 && strcmp(e, msg) == 0);
+            free(url);
+            free(e);
+        }
+    }
+    puts("ok web_fetch's URL cleaner and the HTTP client's URL splitter at their exact sizes");
+}
+
 int main(void) {
     noise_ik();
     noise_prekey();
@@ -819,6 +1415,17 @@ int main(void) {
     image();
     cred();
     keyhealth();
+    box_rows();
+    provider_helpers();
+    endpoint_url();
+    oauth_param();
+    json_inputs();
+    theme_inputs();
+    fmt_helpers();
+    setting_shown();
+    term_and_keys();
+    atfile_tokens();
+    url_splitters();
     puts("ok capacity");
     return 0;
 }

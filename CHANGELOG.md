@@ -5,7 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-29
 
-- The remote-control, Web Push, event-stream, HTTP, image, archive and credential decoders are now tested against buffers of exactly their documented size under the sanitizers (`make test-capacity`); none was found to write past it.
+- The remote-control, Web Push, event-stream, HTTP, image, archive, credential, URL, theme and terminal-UI parsers are now tested against buffers of exactly their documented size under the sanitizers (`make test-capacity`); none was found to write past it.
 - `pic usage --lapse --all` adds up what lapse compaction saved across every workspace pic has opened, with no `--db`; a workspace whose journal is missing or locked is skipped and counted.
 - A test now guards that your email, login name, real name and hostname never reach the model.
 - `/share` now says how big the page is and that it goes to gist.github.com through `gh` before it asks for your yes. Nothing else in pic uploads a conversation, so there is no flag to give in `print` or RPC mode.

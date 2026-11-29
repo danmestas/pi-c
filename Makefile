@@ -422,7 +422,9 @@ test-noise: build/pic/dev/test_noise
 
 # Exact-capacity tests: every parser and decoder that fills a caller's buffer, into a heap buffer of exactly
 # the size it needs, under the sanitizers (docs/dev/testing.md).
-PIC_CAPACITY_UNITS := $(sort src/noise.c src/image.c src/webpush.c src/sse.c src/sqlar.c src/keyhealth.c $(PIC_OAUTH_UNITS) $(PIC_NET))
+# = and not :=, for PIC_TUI_UNITS, which is set further down.
+PIC_CAPACITY_UNITS = $(sort src/noise.c src/image.c src/webpush.c src/sse.c src/sqlar.c src/keyhealth.c $(PIC_OAUTH_UNITS) $(PIC_NET) \
+	src/provider_http.c src/models.c src/endpoints.c src/prompts.c src/catalog.c src/model.c src/webfetch.c src/htmltext.c $(PIC_TUI_UNITS))
 build/pic/dev/test_capacity: test/pic/test_capacity.c $(PIC_CAPACITY_UNITS) $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
 	@mkdir -p $(@D)
 	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_capacity.c $(PIC_CAPACITY_UNITS) \
