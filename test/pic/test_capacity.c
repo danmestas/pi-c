@@ -1028,7 +1028,7 @@ static void endpoint_url(void) {
     }
     /* its messages, into a heap buffer of exactly their size and one byte less */
     {
-        const char *bad[] = {"ftp://x", "https://a b/", "https://h/v1?x=1", "https://u:p@h/", "http://example.com/",
+        const char *bad[] = {"ftp://x", "https://a b/", "https://h/v1?x=1", "https://u:p@h/", "https://", "https:///", "http://", "http://example.com/",
                              "https://:80/"};
         for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
             char big[256], *dst = (char *)hb(300);
