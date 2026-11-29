@@ -3,6 +3,8 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+- A tool result withheld because a required PostToolUse hook did not finish no longer sends its images to the model, and a hook that replaces a result's output replaces its images too (the replacement is text only).
+- The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
 ## 2026-11-29
 
 - A test now guards that your email, login name, real name and hostname never reach the model.

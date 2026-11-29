@@ -81,7 +81,8 @@ then, is not checked again unless you run `--check`; `pic auth status --refresh`
 interface runs. The store's passphrase is never asked for by a background check, so a stored key is
 checked there only once a request has opened the store. Print, JSON and RPC modes never check on
 their own; `check_credentials` over RPC and `pic auth status --check` do when asked. With the
-setting `offline` on nothing checks, `--check` and `check_credentials` included.
+setting `offline` on nothing checks, `--check` and `check_credentials` included; `c` in `/auth` then
+says offline is on and checks are off.
 
 ## In the terminal interface
 
@@ -105,7 +106,9 @@ The key "default" is out of credit. Nothing was lost.
   answered a request, else one a check said is valid, else one never checked; never one whose last
   request failed, so with none left `s` is not offered.
 - `m` stops the request and opens the model picker; send a message to go on.
-- `w`, for a limit, waits until it lifts and goes on.
+- `w`, for a limit that lifts within 30 minutes, waits until it lifts and goes on. For a limit
+  days away (Anthropic's "regain access on 2026-12-01") `w` is not offered; the prompt says when
+  the key is back, so use `s`, `m` or Esc.
 - `l`, for a refused key, opens the login for it; then Enter retries. A refused key offers `m` too.
 - Esc stops the request; its message stays in the conversation. Enter tries the same key again.
 

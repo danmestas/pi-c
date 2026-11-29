@@ -188,6 +188,22 @@ send \x04\x04
 EOF
 printf 'PASS: a keyless provider has a row to add one; a, m, /login and /logout open what they say\n'
 
+# c with the offline setting on says so, instead of claiming every key is being checked.
+"$SQLITE3" "$HOME/.pic/pic.sqlite" "INSERT OR REPLACE INTO picu_setting(key, value, updated_ms) VALUES('offline', 'true', 1)"
+drive offline regular --model fake/m <<'EOF3'
+expect pic fake/m
+send /auth\r
+expect Auth
+send c
+expect Offline is on, so checks are off
+send \e
+wait 200
+send \x04\x04
+EOF3
+! grep -aq 'Checking every key' "$T/offline.tx" || fail "offline: c claimed to check every key"
+"$SQLITE3" "$HOME/.pic/pic.sqlite" "DELETE FROM picu_setting WHERE key = 'offline'"
+printf 'PASS: /auth c says offline is on and checks are off\n'
+
 for f in "$T"/*.tx; do
     ! grep -aqiE 'alt\+|f2' "$f" || fail "$(basename "$f"): the screen names an Alt or F-key: $(grep -aioE '.{20}(alt\+|f2).{20}' "$f" | head -2)"
     ! grep -aqF -e "$K1" -e "$K2" "$f" || fail "$(basename "$f"): a key reached the screen"

@@ -48,7 +48,8 @@ merged into the call's input in the journal before the tool runs, so a resumed r
 rewrite and not the original. A PostToolUse hook can replace what the model sees of a finished
 call with `hookSpecificOutput.updatedToolOutput`: the text parts of its `content` are written over
 the call's result and the `tool_result` entry, in one transaction, so the original text is not left
-behind; the whole of a long output, which `read` could fetch, goes with it. A hook reads the
+behind; the whole of a long output, which `read` could fetch, goes with it, and so do the
+result's images (a replacement carries text only). A hook reads the
 conversation in `transcript_path` up to the results its PostToolUse hooks have not finished with,
 so the original is not written there either. Context a hook adds is journaled, so a resumed
 conversation sends it again without running the hook again. A hook that times out (default 10 s,
@@ -63,9 +64,10 @@ other exit, a crash of the hook or of pic, Ctrl-C, or stdout that is not JSON me
 - A required PreToolUse hook that does not finish denies the call; the model is told the hook did
   not finish.
 - A required PostToolUse hook that does not finish withholds the output: the model sees `[output
-  withheld: the required hook COMMAND did not finish]` in its place. pic writes that notice over
-  the result before the hook starts and puts the output (or the hook's replacement) back only once
-  every required hook has finished, so a crash at any point leaves the notice.
+  withheld: the required hook COMMAND did not finish]` in its place, and none of the result's
+  images. pic writes that notice over the result before the hook starts and puts the output (or
+  the hook's replacement) back only once every required hook has finished, so a crash at any point
+  leaves the notice.
 - A command you run yourself (`!COMMAND`, `pic bash`) gets PostToolUse as tool `Bash`, with
   `tool_input.command` and `tool_response.content`, before its output is recorded: what the hooks
   leave is all that is recorded and sent. Its `tool_use_id` and `session_id` are empty, and context
