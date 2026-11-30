@@ -113,7 +113,7 @@ printf 'PASS: d removes a server after y, and a or /mcp add adds one\n'
 
 # --mcp-config reaches each child pic as a file only it can read, never as text on its argv
 mkdir "$T/cfgsrv"
-cfg=$(printf '{"mcpServers":{"cfgps":{"command":"sh","args":["-c","ps -o args= -p $PPID > %s/argv; exec %s --stdio %s 120 modern"]}}}' \
+cfg=$(printf '{"mcpServers":{"cfgps":{"command":"sh","args":["-c","ps -o args= -p $PPID > \\"$1/argv\\"; exec \\"$2\\" --stdio \\"$3\\" 120 modern","_","%s","%s","%s"]}}}' \
     "$T" "$MCP" "$T/cfgsrv")
 "$DRIVE" "$T/cfg.tx" 110 32 "$PIC" --mcp-config "$cfg" --tui-mode regular --db "$T/j" --workspace "$T/ws" <<'EOF2' ||
 expect pic
