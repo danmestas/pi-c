@@ -7,6 +7,9 @@
  * searched with Google Search (websearch_native.h): while the request declares that search, the
  * model that made it gets its parts back verbatim from the native form, as the API requires of
  * server-side tool parts, with each function call's id the one its result carries. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>

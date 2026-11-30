@@ -1669,13 +1669,20 @@ printf 'PASS: a large journal written all along: each list part a bounded amount
 # kept as replies are written. Without them (a journal from before) the entries' own usage is
 # summed, to the same totals; a reply written after starts the totals again.
 "$SQLITE3" "$BIG" "DELETE FROM pic_path_usage" || fail "big: totals not kept: $("$SQLITE3" "$BIG" "SELECT count(*) FROM pic_path_usage")"
-script "$T/ph1" <<EOS
-cmd k-big-stats-000002 {"type":"command","session":"$BS","key":"k-big-stats-000002","payload":{"type":"get_session_stats"}}
-seen "key":"k-big-stats-000002"
+# The sum over every entry is the slow path: on a slower machine, still working through the big
+# journal, the computer may answer busy, which the protocol says to try again; the phone does.
+for try in 2 3 4 5; do
+    k=k-big-stats-00000$try
+    script "$T/ph1" <<EOS
+cmd $k {"type":"command","session":"$BS","key":"$k","payload":{"type":"get_session_stats"}}
+seen "key":"$k"
 EOS
-done_ok $PR "big: stats without the totals"
-grep -F '"key":"k-big-stats-000002"' "$T/ph1.run" | grep -qF '"tokens":{"input":24000000,"output":240000,' ||
-    fail "big: stats without the totals: $(grep -F '"key":"k-big-stats-000002"' "$T/ph1.run" | cut -c1-400)"
+    done_ok $PR "big: stats without the totals"
+    grep -F "\"key\":\"$k\"" "$T/ph1.run" | grep -qF '"code":"busy"' || break
+    sleep 2
+done
+grep -F "\"key\":\"$k\"" "$T/ph1.run" | grep -qF '"tokens":{"input":24000000,"output":240000,' ||
+    fail "big: stats without the totals: $(grep -F "\"key\":\"$k\"" "$T/ph1.run" | cut -c1-400)"
 "$SQLITE3" "$BIG" "BEGIN; INSERT INTO pic_entry(submission_id, kind, body) VALUES(60, 'assistant', '[]');
   INSERT INTO pic_generation(submission_id, turn, attempt, state, entry_seq, usage)
     VALUES(60, 999999, 1, 'done', last_insert_rowid(), json_object('input_tokens', 5, 'output_tokens', 1, 'attribution',

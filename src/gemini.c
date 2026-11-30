@@ -3,6 +3,9 @@
  * CONTINUATION are length, every other reason fails the stream, as does a
  * stream that ends without one. A call without an id, or with one already
  * used in the reply, gets "name_N". */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

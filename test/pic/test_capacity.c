@@ -497,7 +497,7 @@ static void sqlar(void) {
                 continue;
             }
             assert(sqlite3_prepare_v2(db, "SELECT sqlar_uncompress(?1, ?2)", -1, &q, NULL) == SQLITE_OK);
-            sqlite3_bind_blob64(q, 1, packed, (size_t)bn, SQLITE_STATIC);
+            sqlite3_bind_blob64(q, 1, packed, (sqlite3_uint64)bn, SQLITE_STATIC);
             sqlite3_bind_int64(q, 2, sz);
             if (delta == 0) {
                 assert(sqlite3_step(q) == SQLITE_ROW && sqlite3_column_bytes(q, 0) == (int)n &&
@@ -924,11 +924,11 @@ static void provider_helpers(void) {
 
     /* pic_auth_line: every style, the basic one's base64 of user:password included */
     for (size_t i = 0; i < sizeof styles / sizeof styles[0]; i++) {
-        const char *keys[] = {"k", "sk-ant-api03-abcdefghij", "user:pass", "ab:c"};
-        for (size_t j = 0; j < sizeof keys / sizeof keys[0]; j++) {
-            pic_auth_line(styles[i], keys[j], big, sizeof big);
+        const char *samples[] = {"k", "sk-ant-api03-abcdefghij", "user:pass", "ab:c"};
+        for (size_t j = 0; j < sizeof samples / sizeof samples[0]; j++) {
+            pic_auth_line(styles[i], samples[j], big, sizeof big);
             assert(big[0]);
-            SWEEP(big, pic_auth_line(styles[i], keys[j], out, cap));
+            SWEEP(big, pic_auth_line(styles[i], samples[j], out, cap));
         }
     }
 

@@ -64,6 +64,24 @@ setup
 call write '{"path":"a/b/c.txt","content":"x\ny"}'
 printf 'Successfully wrote to a/b/c.txt\n' | expect 'write: creates parent directories' 0
 [ "$(cat "$WS/a/b/c.txt")" = "$(printf 'x\ny')" ] || fail 'write: content'
+# The flush that makes a write durable: F_FULLFSYNC on macOS (plain fsync there leaves it in the
+# drive's cache), fsync on Linux, where fsync does flush the cache. strace shows it on Linux; macOS
+# has no unprivileged tracer (dtruss needs root), so there the call is only built.
+if [ "$(uname -s)" = Linux ] && command -v strace > /dev/null 2>&1 && strace -o /dev/null true 2> /dev/null; then
+    setup
+    call write '{"path":"a/d.txt","content":"z"}' # the journal and files exist, so only this run is traced
+    printf 'tool raw write {"path":"a/d.txt","content":"zz"}\ntext done\n' > "$T/script"
+    "$PIC" --db "$DB" --workspace "$WS" submit job2 'again' > /dev/null
+    strace -f -y -o "$T/strace" -e trace=fsync,fdatasync "$PIC" --db "$DB" --workspace "$WS" run --script "$T/script" 2> "$T/stderr" ||
+        fail "write: traced run: $(cat "$T/stderr")"
+    R=$(cd "$WS" && pwd -P) J=$(cd "$(dirname "$DB")" && pwd -P)/$(basename "$DB") # strace names real paths
+    grep -q "fsync([0-9]*<$R/a/d.txt.pic-tmp>)" "$T/strace" || fail "write: the new file was not fsynced: $(cat "$T/strace")"
+    grep -q "fsync([0-9]*<$R/a>)" "$T/strace" || fail "write: its directory was not fsynced: $(cat "$T/strace")"
+    grep -qE "f(data)?sync\([0-9]*<$DB(-wal|-journal)?>\)" "$T/strace" || fail "write: the journal was not synced: $(cat "$T/strace")"
+    printf 'PASS: write: on Linux the file, its directory and the journal reach fsync\n'
+else
+    printf 'SKIP: write: the fsync check needs Linux and a working strace (this is %s)\n' "$(uname -s)"
+fi
 setup
 call write '{"path":"f.txt"}'
 printf 'write needs string inputs path and content\n' | expect 'write: missing content' 1
