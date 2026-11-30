@@ -20,7 +20,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/pic-keysrc.XXXXXX")
 T=$(cd "$T" && pwd -P)
 spid= bus=
 cleanup() {
-    [ -n "$spid" ] && kill "$spid" 2>/dev/null
+    [ -n "$spid" ] && { kill "$spid" 2>/dev/null || :; wait "$spid" 2>/dev/null || :; }
     # The keyring daemon of this test's own: found by the sockets in its own runtime folder, never by name.
     if [ -d "$T/xdg/run/keyring" ]; then
         for k in $( (command -v fuser > /dev/null && fuser "$T"/xdg/run/keyring/* 2>/dev/null) ||
@@ -28,7 +28,7 @@ cleanup() {
             kill "$k" 2>/dev/null || :
         done
     fi
-    [ -n "$bus" ] && kill "$bus" 2>/dev/null
+    [ -n "$bus" ] && { kill "$bus" 2>/dev/null || :; }
     rm -rf -- "$T"
 }
 trap cleanup EXIT HUP INT TERM
