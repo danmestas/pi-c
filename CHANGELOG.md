@@ -6,6 +6,10 @@ here with each landing; `/changelog` shows this file.
 ## 2026-11-30
 
 - MCP follow-up fixes: `list_changed` notifications now reset once per request (including across requests in `pic --mode rpc` and past 64 servers), leftover `--mcp-config` rows in `~/.pic/pic.sqlite` are cleaned on every start, `pic mcp add` prints each `!` command a value will run, and `--mcp-config` closes remaining `/dev/fd` handles on error.
+- For maintainers: `sh test/live/websearch-live.sh` checks each web search provider's real reply format with your own keys, one cheap search each (exits 2 under `CI` or when a named source lacks credentials). It is not part of `make test-pic`.
+- With a ChatGPT sign-in, `web_search` now uses OpenAI's own search, as an API key does, since OpenAI allows it for signed-in agents. If your workspace forbids it, `pic settings webSearch brave` switches back to pic's search.
+- Gemini 3 models now search the web with Google Search, their provider's own search, beside pic's tools; searches and their sources show in the transcript and are sent back as they came. Earlier Gemini models keep pic's search.
+- `web_search` now works with no key at all: when the model's provider has no search of its own and no Brave key is set, it searches Stack Overflow through Stack Exchange's free public search (300 searches a day per internet address; results carry CC BY-SA attribution and links), which suits error messages. The tool is now offered to every model.
 
 ## 2026-11-29
 

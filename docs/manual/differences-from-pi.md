@@ -51,9 +51,10 @@ here.
 - `web_fetch` is pic's, not Pi's: it reads a public http or https page and returns its text, with
   HTML turned into markdown. It is on by default beside Pi's four and `send_message`;
   `--exclude-tools web_fetch` or `offline` leaves it out ([tools](tools.md#web-fetch)).
-- `web_search` is pic's too: it searches the web through Brave Search and returns titles, links and
-  snippets. It is offered once a Brave key exists (`pic login brave-search`), and `offline` or
-  `--exclude-tools web_search` leaves it out ([tools](tools.md#web-search)).
+- `web_search` is pic's too: it searches through the model provider's own search, Brave Search
+  (`pic login brave-search`) or, with neither, Stack Overflow, and returns titles, links and
+  snippets. It is on by default; `offline` or `--exclude-tools web_search` leaves it out
+  ([tools](tools.md#web-search)).
 - `write` replaces a file unconditionally in Pi. In pic it is refused once, with the file's current
   text, when another conversation running in the same project changed the file after this one last
   saw it; writing again replaces it ([tools](tools.md#a-file-another-conversation-changed)). It

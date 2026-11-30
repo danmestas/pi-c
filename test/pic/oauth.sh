@@ -110,6 +110,13 @@ grep -a -q 'Authorization: Bearer acc-1-oauth-sentinel' "$T/log/requests" || fai
 [ "$(count responses)" = 1 ] || fail "first: $(count responses) answered"
 printf 'PASS: a request is sent with the access token\n'
 
+# The sign-in may search through OpenAI (its preview-limitations page lists web search as subject to
+# the model's and the workspace's policy, not among the refused tools): the request declares
+# {"type":"web_search"} in place of pic's function.
+grep -a -q '{"type":"web_search"}' "$T/log/requests" || fail "search: the sign-in's request has no web_search tool"
+! grep -a -q '"name":"web_search"' "$T/log/requests" || fail "search: pic's function was declared beside it"
+printf 'PASS: a ChatGPT sign-in searches through OpenAI\n'
+
 # The sign-in beats the provider's environment variable (Pi's order), and auth status says so.
 (OPENAI_API_KEY=pic-oauth-env-key && export OPENAI_API_KEY && pic envwin -p hello < /dev/null) || fail "envwin: $(cat "$T/out/envwin.err")"
 grep -a -q 'Authorization: Bearer acc-1-oauth-sentinel' "$T/log/requests" || fail "envwin: no bearer token"

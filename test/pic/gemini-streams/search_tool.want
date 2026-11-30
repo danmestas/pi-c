@@ -1,0 +1,6 @@
+result: ok
+stop: toolUse
+usage: {"input_tokens":25,"output_tokens":20,"cache_read_input_tokens":0,"reasoning_tokens":0,"total_tokens":45}
+id: resp-st
+native: [{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["c language"]},"id":"t1"},"thoughtSignature":"c2lnLXRj"},{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{"search_suggestions":"<div/>"},"id":"t1"},"thoughtSignature":"c2lnLXRy"},{"text":"Writing it."},{"functionCall":{"name":"write","args":{"path":"notes.txt","content":"hi"}},"thoughtSignature":"c2lnLWNhbGw="}]
+neutral: [{"type":"text","text":"Searched the web for: c language\n"},{"type":"text","text":"Writing it."},{"type":"toolCall","id":"write_1","name":"write","arguments":{"path":"notes.txt","content":"hi"},"thoughtSignature":"c2lnLWNhbGw="}]
