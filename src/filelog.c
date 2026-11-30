@@ -21,6 +21,7 @@
 
 #include "libfossil.h"
 #include "pic.h"
+#include "platform.h"
 #include "userdb.h"
 
 /* Hashing reads this much at a time from a file it does not keep. */
