@@ -2,6 +2,9 @@
  * that touch nothing shared: each holds its own copy of one key and one
  * connection. Everything that reads the credential store or writes health
  * runs on the calling thread. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>

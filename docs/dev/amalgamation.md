@@ -8,7 +8,7 @@ compiler line builds it:
 - `libfossil.c`, `sqlite3.c`, zlib's `.c` and `.h` files, BearSSL's, `qrcodegen.c` and `.h`, and
   QuickJS's, shipped as vendored (the [vendoring](vendoring.md) pins apply), with their licenses in
   `licenses/`;
-- `README`, whose `cc -O2 -fwrapv *.c -o pic -lm -lpthread` line is the build, and `SHA256SUMS`.
+- `README`, whose `cc -O2 -fwrapv -I. *.c -o pic -lm -lpthread` line is the build, and `SHA256SUMS`.
   `-fwrapv` is QuickJS's: it counts on signed overflow wrapping.
 
 There are no `-D` flags. The dependencies are not edited in `vendor/`, but their configuration is
@@ -69,10 +69,11 @@ warning flags is `make pic` and `make pic-dev`.
 ## Each file alone
 
 Every source also compiles by itself, as a project that vendors one builds it (flak vendors `net.c`
-and `noise.c`): with `-std=c11 -pedantic`, the include paths, and none of `PIC_WARN`'s feature-test
-macros. So a file includes every header it uses, rather than leaning on an earlier file of the unit,
-and one that calls what glibc hides under `-std=c11` (`strdup`, `realpath`, `clock_gettime`,
-`getaddrinfo`, `PATH_MAX`, `O_CLOEXEC`) starts, before its first include, with
+and `noise.c`): a plain `cc -std=c11 -pedantic -c` with the include paths and no `-D` flag. So a
+file includes every header it uses, rather than leaning on an earlier file of the unit, and one that
+reaches a header outside C11's own set (`unistd.h`, `sys/socket.h`, `pthread.h`, `strings.h`), or
+calls what glibc hides under `-std=c11` (`strdup`, `realpath`, `clock_gettime`, `getaddrinfo`,
+`PATH_MAX`, `O_CLOEXEC`), starts, before its first include, with
 
 ```c
 #ifndef _DEFAULT_SOURCE
@@ -80,10 +81,17 @@ and one that calls what glibc hides under `-std=c11` (`strdup`, `realpath`, `clo
 #endif
 ```
 
-and `_GNU_SOURCE` the same way when it needs `strptime`. The value is 1, as the Makefile's `-D` and
-the unit's own defines give it, so the three agree. `test/pic/standalone.sh` checks it (`make
-test-standalone`, and `make test-pic`); macOS shows every call whatever the macros, so it is the
-Linux run that catches a missing define, and a missing include fails on either.
+and `_GNU_SOURCE` the same way when it needs `strptime`. glibc and musl both take `_DEFAULT_SOURCE`
+as POSIX 2008 plus the BSD calls, and macOS ignores it. The value is 1, as the Makefile's `-D` and
+the unit's own defines give it, so the three agree.
+
+`test/pic/standalone.sh` checks it (`make test-standalone`, and `make test-pic`):
+
+| Check | Catches | Where it bites |
+|-------|---------|----------------|
+| the compile, with `$CC` | a missing include; on glibc or musl, a missing macro | everywhere; Linux for macros |
+| the macro rule, from `$CC -H`'s header list and a list of POSIX calls in C11 headers | a file that uses POSIX and defines no macro | everywhere, the Mac included |
+| the compile again with `zig cc -target ARCH-linux-gnu.2.39` and `-linux-musl` | glibc's and musl's own hiding | the Mac, when zig is installed |
 
 ## Testing it
 
@@ -97,3 +105,11 @@ Add it to `PIC_SRC` (the amalgamation takes the list from there, and the check f
 is missing), put its internal header's include in the file that needs it, and run `make test-amal`.
 If it reports a duplicate name, rename in the new file. A new vendored source needs its copy line in
 `tools/amalgamation.sh`; two vendored files of the same name fail the bundle.
+
+## A static Linux binary
+
+`make pic-musl` builds the bundle's sources with musl, `-static`: with `musl-gcc` where it is
+installed (Debian and Ubuntu: `musl-tools`), otherwise with `zig cc -target ARCH-linux-musl`, so the
+Mac can build it too. The binary runs on any Linux of its architecture with nothing installed.
+`make test-pic-musl` runs the bundle's slice of the suite (crash, print, tools) against it, on Linux
+only; the nightly Linux run (`ci/linux-nightly.yml`) does both.

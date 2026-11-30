@@ -8,7 +8,7 @@ unexport HTML_PUBLISHER_TOKEN HTML_PUBLISHER_URL
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -136,10 +136,39 @@ test-amal: amalgam-names $(PIC_AMAL_RUNS:%=run-amal-%)
 amalgam-names: src/changelog.inc src/manual.inc
 	@$(PIC_RUN) amal-names sh test/pic/amalgam.sh $(PIC_SRC)
 
-# Each source compiles alone with -std=c11 -pedantic and none of PIC_WARN's feature-test macros, as a
-# project that vendors it builds it (docs/dev/amalgamation.md).
+# Each source compiles alone with -std=c11 -pedantic and no -D flag, as a project that vendors it
+# builds it (docs/dev/amalgamation.md). Where zig is installed (the Mac's Homebrew has it) the same
+# check runs again against glibc's and musl's headers, which hide what macOS's show.
+PIC_ZIG_ARCH := $(shell uname -m | sed 's/arm64/aarch64/; s/amd64/x86_64/')
+PIC_ZIG_ENV := ZIG_GLOBAL_CACHE_DIR="$(CURDIR)/build/pic/zig-cache" ZIG_LOCAL_CACHE_DIR="$(CURDIR)/build/pic/zig-cache"
 test-standalone: src/changelog.inc src/manual.inc
 	@$(PIC_RUN) standalone sh test/pic/standalone.sh
+	@if command -v zig > /dev/null 2>&1; then \
+		$(PIC_RUN) standalone-glibc $(PIC_ZIG_ENV) CC="zig cc -target $(PIC_ZIG_ARCH)-linux-gnu.2.39" sh test/pic/standalone.sh && \
+		$(PIC_RUN) standalone-musl $(PIC_ZIG_ENV) CC="zig cc -target $(PIC_ZIG_ARCH)-linux-musl" sh test/pic/standalone.sh; \
+	else echo "skip standalone-glibc, standalone-musl: no zig here; Linux's own run covers its libc"; fi
+
+# A static Linux binary against musl (#10): the release bundle's own sources, built with musl-gcc
+# where it is installed (Debian and Ubuntu: musl-tools) and with zig cc otherwise, -static. It runs
+# on any Linux of its architecture with nothing installed. test-pic-musl runs the bundle's slice of
+# the suite against it, on Linux only.
+PIC_MUSL_OUT := build/pic/musl
+PIC_MUSL_CC := $(shell if command -v musl-gcc > /dev/null 2>&1; then echo musl-gcc; \
+	elif command -v zig > /dev/null 2>&1; then echo "zig cc -target $(PIC_ZIG_ARCH)-linux-musl"; fi)
+.PHONY: pic-musl test-pic-musl
+pic-musl: $(PIC_AMAL_OUT)/$(PIC_AMAL_NAME).tar.gz
+	@[ -n "$(PIC_MUSL_CC)" ] || { echo "pic-musl: needs musl-gcc (apt install musl-tools) or zig"; exit 1; }
+	rm -rf $(PIC_MUSL_OUT) && mkdir -p $(PIC_MUSL_OUT)
+	tar -C $(PIC_MUSL_OUT) -xzf $<
+	cd $(PIC_MUSL_OUT)/$(PIC_AMAL_NAME) && $(PIC_ZIG_ENV) $(PIC_MUSL_CC) -static -s -O2 -fwrapv -I. *.c -o ../pic -lm -lpthread
+	@ls -l $(PIC_MUSL_OUT)/pic | awk '{print "pic-musl: " $$5 " bytes, static"}'
+
+PIC_MUSL_ENV := PIC="$(CURDIR)/$(PIC_MUSL_OUT)/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive"
+test-pic-musl: build/pic/fake_server build/pic/pty_drive build/pic/sqlite3
+	@if [ "$$(uname -s)" != Linux ]; then echo "skip test-pic-musl: the musl binary runs on Linux only"; \
+	elif [ -z "$(PIC_MUSL_CC)" ]; then echo "skip test-pic-musl: no musl-gcc (apt install musl-tools) and no zig"; \
+	else $(MAKE) pic-musl && { ! command -v file > /dev/null || file $(PIC_MUSL_OUT)/pic | grep -q 'statically linked'; } && \
+		for t in $(PIC_AMAL_RUNS); do $(PIC_RUN) musl-$$t $(PIC_MUSL_ENV) sh test/pic/$$t.sh $$( [ $$t = print ] || echo --no-faults) || exit 1; done; fi
 
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
@@ -599,7 +628,7 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a build/pic/release/
 run-engines: build/pic/release/pic build/pic/inproc/pic build/pic/sqlite3
 	@$(PIC_RUN) engines $(PIC_REL_ENV) PIC_INPROC="$(CURDIR)/build/pic/inproc/pic" sh test/pic/codemode_engines.sh
 
-test-pic-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
+test-pic-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)
@@ -615,6 +644,14 @@ build/pic/dev/test_tui: test/tui/test_tui.c $(PIC_TUI_UNITS) build/pic/dev/vendo
 
 test-tui: build/pic/dev/test_tui
 	build/pic/dev/test_tui
+
+# The clipboard's own commands, with stand-ins on PATH: wl-copy, xclip and xsel on Linux.
+build/pic/dev/test_clipboard: test/tui/test_clipboard.c src/tui/clipboard.c src/tui/clipboard.h src/image.c src/image.h
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc -o $@ test/tui/test_clipboard.c src/tui/clipboard.c src/image.c
+
+test-clipboard: build/pic/dev/test_clipboard
+	build/pic/dev/test_clipboard
 
 build/pic/dev/test_highlight: test/tui/test_highlight.c src/tui/highlight.c src/tui/highlight.h src/tui/width.c src/tui/width.h
 	@mkdir -p $(@D)

@@ -4,6 +4,9 @@
  * Pi does: the model that made a reply gets its thinking and thought
  * signatures back (valid base64 only), any other gets text and tool calls,
  * its thinking dropped as everywhere in pic (transform.c). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>

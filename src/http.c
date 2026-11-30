@@ -2,6 +2,9 @@
  * parser is strict where leniency invites request smuggling or silent
  * corruption: no header folding, no Transfer-Encoding other than chunked,
  * no Content-Length beside chunked, no compressed bodies. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>

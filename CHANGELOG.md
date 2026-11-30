@@ -24,6 +24,11 @@ here with each landing; `/changelog` shows this file.
 - `pic remote` no longer stays deaf after a relay deploy when no phone was open: a connection that has brought nothing for two minutes is opened again quietly, so a phone that opens later is answered, and a message to the relay that gets no answer reconnects at once, without waiting out the 45-second timeout. `pic remote status` says how long ago it last heard from the relay and, apart from that, how long ago a message last came through it.
 - A tool result withheld because a required PostToolUse hook did not finish no longer sends its images to the model, and a hook that replaces a result's output replaces its images too (the replacement is text only).
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
+- pic builds as a single static Linux binary against musl (`make pic-musl`), which runs on any Linux of
+  its architecture with nothing installed; the bundle's build line no longer needs zlib's headers
+  from the system.
+- On Linux, the tests now check the real `secret-tool` keyring, the systemd unit `pic remote install` writes (with `systemd-analyze`), that copy and paste pick `wl-copy`, `xclip` or `xsel` as they should, and that written files reach fsync; a machine without one of those tools says which check it skipped.
+- Every source file now compiles on its own under glibc and musl with a plain `cc -std=c11`, so a project that copies one file (flak copies `net.c` and `noise.c`) needs none of pic's build flags. The footer's "not firing: open pic or turn on remote control" for a loop is no longer cut off after 31 characters.
 - `pic share` now asks before it sends and takes `--yes` and `--to URL`; `/share` uploads to the address it showed you, gives up after 30 seconds, refuses a viewer link that is not https or holds control characters, and `artifactsUrl` falls back to `HTML_PUBLISHER_URL`. `pic help network` lists the programs pic starts.
 - `/share` can publish to your HTML artifact publisher: add its token with `pic login artifacts`, set `artifactsUrl`, and `sessionShareDestination` (auto, gist or artifacts) picks it over the gist once both are there; the yes prompt names where the page goes. A new manual topic, `pic help network`, lists everything pic sends and to whom.
 - `pic endpoints add` no longer reads past the end of a URL that is only `https://`; it says the URL has no host.
@@ -61,7 +66,6 @@ here with each landing; `/changelog` shows this file.
 - Ctrl+P and Ctrl+N change the model for this conversation only: they no longer save it as the model later conversations start on, and the notice names the key that goes back.
 - A phone is no longer told "busy" about a command that went through: when a command takes long, either it finishes and the phone gets its answer, or the phone is told busy and nothing changed.
 - `pic remote` can fork a conversation for a paired phone, from its end or from an earlier message, into a new conversation the phone opens; the phone's page offers it once it is updated.
-- A paired phone can start a conversation in a folder pic has not run in yet: it offers the subfolders of the folders that hold your workspaces, or of the folders `pic settings remote.folders` names, and the first conversation there makes its journal.
 - A paired phone now names the providers `pic remote` has no key for and how to give it one, and `pic remote install` and `pic remote status` name each key you keep only in your shell's environment, which `pic remote` started at login cannot see, with `pic auth import VAR` to store it.
 - A prompt from a paired phone that names a skill (`/skill:NAME`) or a prompt template (`/NAME`) is expanded as at the terminal, instead of reaching the model as typed.
 

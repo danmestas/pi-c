@@ -1,5 +1,8 @@
 /* Images as Pi takes them: mime.ts's detection, image-process.ts's inline
  * types and limit, and base64. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

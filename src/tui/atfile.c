@@ -1,4 +1,7 @@
 /* @file completion; see atfile.h. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "tui/atfile.h"
 
 #include <stdio.h>
