@@ -5,6 +5,9 @@
  * neutral form: thinking is dropped (signatures are bound to the model that
  * made them), and tool-call ids are rewritten to the target's limits by
  * pic_norm_id, applied identically to the calls and to their results. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

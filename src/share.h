@@ -20,6 +20,11 @@ int pic_share_artifacts(void);
  * variable HTML_PUBLISHER_URL; NULL when neither is set. */
 char *pic_share_address(void);
 
+/* Checks that a publisher is configured and valid and, when TO is non-empty, that its origin
+ * (scheme, host, port) matches it. Returns the configured publisher address (malloc'd), or NULL
+ * with ERR set. */
+char *pic_share_check(const char *to, char *err, size_t errcap);
+
 /* Publishes HTML (N bytes) to pic_share_address() and puts the viewer link in URL. When TO is
  * non-empty, its origin (scheme, host, port) must match the configured publisher's before any
  * credential is read or sent. 0, or -1 with the cause in ERR (never the token). */

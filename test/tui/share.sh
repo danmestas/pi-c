@@ -349,6 +349,30 @@ if printf '<p>x</p>' | HTML_PUBLISHER_URL="http://127.0.0.1:$PORT" pic share --y
     fail "origin: --to https://other.example succeeded with HTML_PUBLISHER_URL"
 fi
 grep -q 'does not match the configured publisher' "$T/err" || fail "origin: unexpected error with HTML_PUBLISHER_URL: $(cat "$T/err")"
+# Interactive TTY: mismatched --to fails before asking y/N; same-origin --to shows the configured address.
+cat > "$T/share_bad_tty.sh" <<'SH'
+#!/bin/sh
+exec "$PIC" --db "$T/jshare" --workspace "$T/ws" share --to https://other.example < "$T/page.html"
+SH
+chmod +x "$T/share_bad_tty.sh"
+if "$DRIVE" "$T/ttybad.tx" 100 24 "$T/share_bad_tty.sh" > /dev/null 2>&1 << 'EOS'; then
+    fail "origin: interactive mismatched --to succeeded"
+fi
+grep -q 'does not match the configured publisher' "$T/ttybad.tx" || fail "origin: interactive mismatched error missing: $(cat "$T/ttybad.tx")"
+! grep -q '(y/N)' "$T/ttybad.tx" || fail "origin: interactive mismatched --to prompted y/N before refusing"
+serve "status:201:$T/pub.json"
+pic settings artifactsUrl "http://127.0.0.1:$PORT" > /dev/null
+cat > "$T/share_same_tty.sh" <<SH
+#!/bin/sh
+exec "\$PIC" --db "\$T/jshare" --workspace "\$T/ws" share --to "http://127.0.0.1:$PORT/ignored" < "\$T/page.html"
+SH
+chmod +x "$T/share_same_tty.sh"
+"$DRIVE" "$T/ttysame.tx" 100 24 "$T/share_same_tty.sh" << EOS || fail "origin: interactive same-origin --to failed: $(tail -c 300 "$T/ttysame.tx")"
+expect Send this 1 KB page to http://127.0.0.1:$PORT? (y/N)
+send y\r
+expect https://pub.example/v/abc123
+EOS
+! grep -q '/ignored' "$T/ttysame.tx" || fail "origin: interactive prompt showed --to path instead of configured address"
 kill "$spid2" 2>/dev/null && wait "$spid2" 2>/dev/null || :
 spid2=
 trap cleanup EXIT HUP INT TERM

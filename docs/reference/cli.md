@@ -77,7 +77,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--clear` | | `scoped-models`, `auth use --for` | cycle every model again; remove the rule |
 | `--set` | PATTERN... | `scoped-models` | the models Ctrl+P cycles |
 | `--where` | | `share` | where `/share` goes now: `gist`, or `artifacts` and the publisher's address |
-| `--to` | URL | `share` | the publisher's address to use, instead of the setting |
+| `--to` | URL | `share` | verify the configured publisher's origin matches `URL` before sending |
 | `--yes` | | `share` | send without the y/N prompt |
 | `--list` | | `bug`, `rewind` | the bug reports kept; a conversation's messages to rewind to |
 | `--by-trial` | | `usage` | requests, tokens and cost by trial label, and verdicts passed and failed once there are any |

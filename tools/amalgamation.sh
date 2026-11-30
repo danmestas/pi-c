@@ -63,7 +63,7 @@ files are the vendored dependencies, as vendored but for the #define lines the b
 top of libfossil.c, sqlite3.c, zlib's and QuickJS's .c files. Build with a C11 compiler, libc, libm
 and pthread; nothing else is linked:
 
-    cc -O2 -fwrapv *.c -o pic -lm -lpthread
+    cc -O2 -fwrapv -I. *.c -o pic -lm -lpthread
 
 Those defines are the build configuration: libfossil reads libfossil-config.h and is built without
 iconv, zlib includes unistd.h, and SQLite is built with FTS5, the math functions, no loadable

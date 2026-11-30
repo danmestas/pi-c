@@ -132,20 +132,16 @@ static int share_call(pic_net *net, const char *method, const char *url, const c
     return -1;
 }
 
-int pic_share_publish(const char *to, const char *html, size_t n, char *url, size_t urlcap, char *err, size_t errcap) {
-    char token[PIC_CRED_TOKEN_CAP], neterr[160], *base = share_base(), *u = NULL, *file = NULL, *json = NULL, *link = NULL;
-    pic_net *net = NULL;
-    share_body b = {NULL, 0, 0};
-    int got, rc = -1;
-    token[0] = '\0';
+char *pic_share_check(const char *to, char *err, size_t errcap) {
+    char *base = share_base();
     if (!base) {
         (void)snprintf(err, errcap, "no publisher address is set: pic settings artifactsUrl https://YOUR-PUBLISHER");
-        return -1;
+        return NULL;
     }
     if (!pic_secure_url(base)) {
         (void)snprintf(err, errcap, "the publisher address must be https:// (http:// only to this machine)");
         free(base);
-        return -1;
+        return NULL;
     }
     if (to && *to) {
         char base_origin[320], to_origin[320];
@@ -154,8 +150,20 @@ int pic_share_publish(const char *to, const char *html, size_t n, char *url, siz
             (void)snprintf(err, errcap, "refusing to share to %.200s: it does not match the configured publisher (%s)",
                            to, base);
             free(base);
-            return -1;
+            return NULL;
         }
+    }
+    return base;
+}
+
+int pic_share_publish(const char *to, const char *html, size_t n, char *url, size_t urlcap, char *err, size_t errcap) {
+    char token[PIC_CRED_TOKEN_CAP], neterr[160], *base = pic_share_check(to, err, errcap), *u = NULL, *file = NULL, *json = NULL, *link = NULL;
+    pic_net *net = NULL;
+    share_body b = {NULL, 0, 0};
+    int got, rc = -1;
+    token[0] = '\0';
+    if (!base) {
+        return -1;
     }
     got = pic_cred_get(PIC_SHARE_CRED, "HTML_PUBLISHER_TOKEN", "", token, sizeof token, err, errcap);
     if (got > 0) {
