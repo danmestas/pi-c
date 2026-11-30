@@ -2296,7 +2296,7 @@ static int user_command(int argc, char **argv, const char *workspace) {
                 return 1;
             }
         }
-        if (pic_share_publish(dest, html, n, url, sizeof url, err, sizeof err) != 0) {
+        if (pic_share_publish(to, html, n, url, sizeof url, err, sizeof err) != 0) {
             fprintf(stderr, "pic: share: %s\n", err);
             free(dest);
             free(html);

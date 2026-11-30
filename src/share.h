@@ -20,8 +20,9 @@ int pic_share_artifacts(void);
  * variable HTML_PUBLISHER_URL; NULL when neither is set. */
 char *pic_share_address(void);
 
-/* Publishes HTML (N bytes) to the publisher at TO (NULL or "": pic_share_address) and puts the
- * viewer link in URL. 0, or -1 with the cause in ERR (never the token). */
+/* Publishes HTML (N bytes) to pic_share_address() and puts the viewer link in URL. When TO is
+ * non-empty, its origin (scheme, host, port) must match the configured publisher's before any
+ * credential is read or sent. 0, or -1 with the cause in ERR (never the token). */
 int pic_share_publish(const char *to, const char *html, size_t n, char *url, size_t urlcap, char *err, size_t errcap);
 
 #endif

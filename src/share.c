@@ -15,6 +15,7 @@
 #include "share.h"
 #include "userdb.h"
 #include "webfetch.h"
+#include "webpush.h"
 
 #define SHARE_BLOB_OVER (256 * 1024) /* the publisher keeps a larger text file as a blob */
 #define SHARE_REPLY_MAX (1024 * 1024)
@@ -132,7 +133,7 @@ static int share_call(pic_net *net, const char *method, const char *url, const c
 }
 
 int pic_share_publish(const char *to, const char *html, size_t n, char *url, size_t urlcap, char *err, size_t errcap) {
-    char token[PIC_CRED_TOKEN_CAP], neterr[160], *base = to && *to ? strdup(to) : share_base(), *u = NULL, *file = NULL, *json = NULL, *link = NULL;
+    char token[PIC_CRED_TOKEN_CAP], neterr[160], *base = share_base(), *u = NULL, *file = NULL, *json = NULL, *link = NULL;
     pic_net *net = NULL;
     share_body b = {NULL, 0, 0};
     int got, rc = -1;
@@ -141,13 +142,20 @@ int pic_share_publish(const char *to, const char *html, size_t n, char *url, siz
         (void)snprintf(err, errcap, "no publisher address is set: pic settings artifactsUrl https://YOUR-PUBLISHER");
         return -1;
     }
-    for (size_t m = strlen(base); m > 0 && base[m - 1] == '/'; ) {
-        base[--m] = '\0';
-    }
     if (!pic_secure_url(base)) {
         (void)snprintf(err, errcap, "the publisher address must be https:// (http:// only to this machine)");
         free(base);
         return -1;
+    }
+    if (to && *to) {
+        char base_origin[320], to_origin[320];
+        if (!pic_secure_url(to) || pic_webpush_origin(to, to_origin, sizeof to_origin) < 0 ||
+            pic_webpush_origin(base, base_origin, sizeof base_origin) < 0 || strcmp(to_origin, base_origin) != 0) {
+            (void)snprintf(err, errcap, "refusing to share to %.200s: it does not match the configured publisher (%s)",
+                           to, base);
+            free(base);
+            return -1;
+        }
     }
     got = pic_cred_get(PIC_SHARE_CRED, "HTML_PUBLISHER_TOKEN", "", token, sizeof token, err, errcap);
     if (got > 0) {

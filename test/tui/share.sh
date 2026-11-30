@@ -246,7 +246,7 @@ pic settings artifactsUrl "http://127.0.0.1:$PORT" > /dev/null
 [ -s "$T/log/1.req" ] || fail "consent: --yes sent nothing"
 printf 'PASS: pic share sends nothing without a prompt answered y on the terminal or --yes\n'
 
-# 9. The overlay's destination is the one used, even if the setting changes while it is open.
+# 9. Changing the publisher origin while the overlay is open refuses rather than redirecting the page.
 serve "status:201:$T/pub.json"
 pic settings artifactsUrl "http://127.0.0.1:$PORT" > /dev/null
 rm -f "$T/shown" "$T/changed"
@@ -266,13 +266,13 @@ expect Share this conversation to the artifact publisher
 touch $T/shown
 waitfile $T/changed
 send y
-expect shared to the artifact publisher
+expect could not share
 send \x04\x04
 EOS
 wait "$cpid" || :
-[ -s "$T/log/1.req" ] || fail "pinned: the page did not go to the address the overlay named"
+[ ! -e "$T/log/1.req" ] || fail "pinned: a request went out after the publisher changed"
 pic settings artifactsUrl 2>&1 | grep -q '127.0.0.1:1$' || fail "pinned: the setting did not change"
-printf 'PASS: the confirmed destination is passed to the upload, not read again\n'
+printf 'PASS: changing the publisher origin while the overlay is open refuses instead of redirecting\n'
 
 # 10. The viewer link is shown only when it is https (or this machine) and holds no control character.
 for bad in 'https://pub.example/v/a\u009bb' 'https://pub.example/v/a\u001b[2Jb' 'http://pub.example/v/a' 'https://pub.example/v/a b' 'javascript:alert(1)'; do
@@ -307,3 +307,49 @@ body "$T/log/1.req" | grep -q '<p>env</p>' || fail "env url: the page did not re
 pic settings artifactsUrl "http://127.0.0.1:1" > /dev/null
 [ "$(HTML_PUBLISHER_URL="http://127.0.0.1:$PORT" pic share --where)" = "artifacts http://127.0.0.1:1" ] || fail "env url: the setting must win"
 printf 'PASS: HTML_PUBLISHER_URL is the publisher address when artifactsUrl is unset\n'
+
+# 13. --to verifies the configured publisher origin rather than overriding it, and never sends the token elsewhere.
+serve "status:201:$T/pub.json"
+mkdir -p "$T/log2"
+rm -f "$T/port2"
+"$SERVER" "$T/port2" "$T/log2" 120 "status:201:$T/pub.json" &
+spid2=$!
+i=0
+while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "server2"; sleep 0.05; done
+PORT2=$(cat "$T/port2")
+trap 'kill "$spid2" 2>/dev/null || :; cleanup' EXIT HUP INT TERM
+pic settings artifactsUrl "http://127.0.0.1:$PORT" > /dev/null
+if printf '<p>x</p>' | pic share --yes --to https://other.example > "$T/out" 2> "$T/err"; then
+    fail "origin: --to https://other.example succeeded"
+fi
+grep -q 'does not match the configured publisher' "$T/err" || fail "origin: unexpected error for https://other.example: $(cat "$T/err")"
+! grep -qF "$TOKEN" "$T/err" || fail "origin: token leaked to stderr"
+if printf '<p>x</p>' | pic share --yes --to "http://127.0.0.1:$PORT2" > "$T/out" 2> "$T/err"; then
+    fail "origin: --to different port succeeded"
+fi
+grep -q 'does not match the configured publisher' "$T/err" || fail "origin: unexpected error for different port: $(cat "$T/err")"
+[ ! -e "$T/log2/1.req" ] || fail "origin: request reached another origin"
+if printf '<p>x</p>' | pic share --yes --to "http://localhost:$PORT" > "$T/out" 2> "$T/err"; then
+    fail "origin: --to different host succeeded"
+fi
+grep -q 'does not match the configured publisher' "$T/err" || fail "origin: unexpected error for different host: $(cat "$T/err")"
+# Same-origin --to works (including trailing slash / port normalization) and uses the configured address.
+[ "$(printf '<p>same</p>' | pic share --yes --to "http://127.0.0.1:$PORT/")" = "https://pub.example/v/abc123" ] || fail "origin: same-origin --to failed"
+body "$T/log/1.req" | grep -q '<p>same</p>' || fail "origin: same-origin request missing"
+# With no publisher configured, --to must also refuse without sending the token.
+pic settings --unset artifactsUrl > /dev/null
+if printf '<p>x</p>' | pic share --yes --to "http://127.0.0.1:$PORT2" > "$T/out" 2> "$T/err"; then
+    fail "origin: --to succeeded when no publisher is configured"
+fi
+grep -q 'no publisher address is set' "$T/err" || fail "origin: unexpected error when unconfigured: $(cat "$T/err")"
+[ ! -e "$T/log2/1.req" ] || fail "origin: request sent when unconfigured"
+# With HTML_PUBLISHER_URL instead of artifactsUrl, same-origin --to works and mismatched --to refuses.
+[ "$(printf '<p>envsame</p>' | HTML_PUBLISHER_URL="http://127.0.0.1:$PORT" pic share --yes --to "http://127.0.0.1:$PORT")" = "https://pub.example/v/abc123" ] || fail "origin: env same-origin --to failed"
+if printf '<p>x</p>' | HTML_PUBLISHER_URL="http://127.0.0.1:$PORT" pic share --yes --to https://other.example > "$T/out" 2> "$T/err"; then
+    fail "origin: --to https://other.example succeeded with HTML_PUBLISHER_URL"
+fi
+grep -q 'does not match the configured publisher' "$T/err" || fail "origin: unexpected error with HTML_PUBLISHER_URL: $(cat "$T/err")"
+kill "$spid2" 2>/dev/null && wait "$spid2" 2>/dev/null || :
+spid2=
+trap cleanup EXIT HUP INT TERM
+printf 'PASS: --to verifies the configured publisher origin and refuses mismatched or unconfigured targets\n'
