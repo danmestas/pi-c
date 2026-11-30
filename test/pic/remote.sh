@@ -1855,6 +1855,10 @@ cmd k-helpers-ro-000004 {"type":"command","session":"$DB/$H1","key":"k-helpers-r
 expect "key":"k-helpers-ro-000004","payload":{"code":"bad_command"
 cmd k-helpers-ro-000005 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000005","payload":{"type":"fork_session"}}
 expect "key":"k-helpers-ro-000005","payload":{"code":"bad_command"
+cmd k-helpers-ro-000006 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000006","payload":{"type":"answer","id":"ask-1","value":"yes"}}
+expect "key":"k-helpers-ro-000006","payload":{"code":"bad_command"
+cmd k-helpers-ro-000007 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000007","payload":{"type":"pause_wakes"}}
+expect "key":"k-helpers-ro-000007","payload":{"code":"bad_command"
 EOS
 done_ok $PR "a helper is read-only"
 [ "$(q "SELECT count(*) FROM pic_submission WHERE session_id = '$H1'")" = "$NH1" ] || fail "helpers: a prompt from the phone was taken"
@@ -1988,7 +1992,49 @@ grep -F '"key":"k-changes-00000005"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "
     fail "get_changes: 201 files: $(cl "count(*)") listed, cut $(grep -o '"cut":[a-z]*' "$T/changes.json")"
 printf 'PASS: get_changes lists 200 files at most, and says the list is cut\n'
 
+# A FIFO, an oversized regular file (> 256 MiB), and invalid UTF-8 (surrogates/overlongs) at
+# touched paths: get_changes answers within its budget, never blocks, and classifies each honestly.
+printf 'ok\n' > "$WS/ch-fifo.txt"
+printf 'ok\n' > "$WS/ch-huge.bin"
+printf 'ok\n' > "$WS/ch-badutf8.txt"
+printf '%s\n' "tool write ch-fifo.txt x${TAB}write ch-huge.bin x${TAB}write ch-badutf8.txt x${TAB}write ch-good.txt hi" "text done" > "$T/edge.script"
+pic submit k-edge-files 'edge changes' > /dev/null || fail "edge: submit"
+ESID=$(q "SELECT session_id FROM pic_submission WHERE request_key = 'k-edge-files'")
+pic run --script "$T/edge.script" > /dev/null 2> "$T/edge.err" || fail "edge: run: $(cat "$T/edge.err")"
+rm -f "$WS/ch-fifo.txt"
+mkfifo "$WS/ch-fifo.txt"
+dd if=/dev/zero of="$WS/ch-huge.bin" bs=1048576 count=0 seek=257 2>/dev/null
+printf '\355\240\200\n' > "$WS/ch-badutf8.txt"
+script "$T/ph1" <<EOS
+timed 1500 k-changes-edge-0001 {"type":"command","session":"$DB/$ESID","key":"k-changes-edge-0001","payload":{"type":"get_changes"}}
+expect "key":"k-changes-edge-0001","payload":{"type":"response","command":"get_changes","success":true
+EOS
+done_ok $PR "get_changes, fifo and oversized"
+grep -F '"key":"k-changes-edge-0001"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/changes.json"
+[ "$(cl "group_concat(json_extract(value, '\$.path') || ' ' || coalesce(json_extract(value, '\$.why'), 'diff'), '|')")" = \
+    "ch-badutf8.txt binary|ch-fifo.txt not a file|ch-good.txt diff|ch-huge.bin too large" ] ||
+    fail "get_changes: edge files: $(cat "$T/changes.json")"
+rm -f "$WS/ch-fifo.txt" "$WS/ch-huge.bin"
+printf 'PASS: get_changes handles a FIFO, >256 MiB file, and UTF-8 surrogate without hanging\n'
+
 if [ "$FAULTS" = 1 ]; then
+    # Out of memory in rw_diff is reported as an error, never mislabelled "binary".
+    kill "$RP"
+    gone "$RP"
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_DIFF_OOM=1 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+cmd k-changes-oom-00001 {"type":"command","session":"$DB/$CSID","key":"k-changes-oom-00001","payload":{"type":"get_changes"}}
+expect "key":"k-changes-oom-00001","payload":{"type":"response","command":"get_changes","success":false
+EOS
+    done_ok $PR "get_changes, diff oom"
+    grep -F '"key":"k-changes-oom-00001"' "$T/ph1.run" | tail -1 | grep -qF '"error":"out of memory"' ||
+        fail "get_changes: diff oom: $(grep -F k-changes-oom-00001 "$T/ph1.run")"
+    printf 'PASS: get_changes does not misreport diff OOM as binary\n'
     # Out of time (each file slow to read, a dev build's seam): the files read in time, honestly
     # labelled, and cut, well before the phone would be told busy; the workspace's next command
     # is answered at once.

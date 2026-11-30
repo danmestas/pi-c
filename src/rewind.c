@@ -630,16 +630,21 @@ static long long rw_json_len(const char *t) {
     return n;
 }
 
-/* The unified diff of A and B in OUT, made once. 0, or -1: no diff can be shown (binary, or out
- * of memory). */
+/* The unified diff of A and B in OUT, made once. 0: diff written, 1: binary (invalid UTF-8 or
+ * NUL), -1: out of memory. */
 static int rw_diff(const char *a, size_t na, const char *b, size_t nb, fsl_b *out) {
     fsl_b pa = fsl_b_empty, pb = fsl_b_empty;
     fsl_dibu_opt opt = fsl_dibu_opt_empty;
     fsl_dibu *d = NULL;
     int rc;
     if (!rw_text(a, na) || !rw_text(b, nb)) {
+        return 1;
+    }
+#ifdef PIC_FAULTS
+    if (getenv("PIC_TEST_DIFF_OOM")) {
         return -1;
     }
+#endif
     fsl_b_external(&pa, na ? a : "", (fsl_int_t)na);
     fsl_b_external(&pb, nb ? b : "", (fsl_int_t)nb);
     opt.diffFlags = FSL_DIFF2_NOINDEX;
@@ -780,7 +785,12 @@ char *pic_rewind_changes(pic_store *s, const char *session, const char *workspac
         }
 #endif
         /* past the total there is no diff to send: the file is hashed, not read */
-        pic_file_state_read(path, room > 0 ? RW_CHANGES_KEEP : -1, &now);
+        int rrc = pic_file_state_read_bounded(path, room > 0 ? RW_CHANGES_KEEP : -1, PIC_FILE_KEEP_MAX, stop_ms, &now);
+        if (rrc < 0) {
+            pic_file_state_free(&now);
+            cut = 1; /* out of time while hashing: say no more than is known */
+            break;
+        }
         if (pic_file_state_same(&now, pre_exists, pre_hash ? pre_hash : "")) {
             pic_file_state_free(&now);
             continue; /* as it was: put back, or changed and changed back */
@@ -793,6 +803,8 @@ char *pic_rewind_changes(pic_store *s, const char *session, const char *workspac
         status = !pre_exists ? "added" : !now.exists ? "deleted" : "modified";
         if (pre_exists && (!v[i].pre_kept || !pre_hash)) {
             why = "not kept"; /* too large to keep */
+        } else if (rrc > 0) {
+            why = "too large"; /* over PIC_FILE_KEEP_MAX now */
         } else if (now.exists && !now.kept && !now.hash[0]) {
             why = "not a file";
         } else if (room <= 0 || (now.exists && !now.kept)) {
@@ -805,20 +817,29 @@ char *pic_rewind_changes(pic_store *s, const char *session, const char *workspac
             break;
         } else if (got == 2) {
             why = "too large"; /* over 4 MiB before */
-        } else if (rw_diff(before ? before : "", nbefore, now.data ? now.data : "", now.data ? (size_t)now.size : 0, &diff) != 0) {
-            why = "binary";
         } else {
-            /* the hunks alone: the file is named by path */
-            const char *t;
-            (void)fsl_b_appendch(&diff, '\0');
-            t = diff.mem ? (const char *)diff.mem : "";
-            hunks = strncmp(t, "@@", 2) == 0 ? t : strstr(t, "\n@@");
-            hunks = hunks ? hunks + (*hunks == '\n') : t + strlen(t);
-            esc = rw_json_len(hunks);
-            if (esc > RW_CHANGES_DIFF || esc > room || (long long)sqlite3_str_length(o) + rw_json_len(shown) + esc + 128 > RW_CHANGES_ANSWER) {
-                why = "too large";
+            int drc = rw_diff(before ? before : "", nbefore, now.data ? now.data : "", now.data ? (size_t)now.size : 0, &diff);
+            if (drc > 0) {
+                why = "binary";
+            } else if (drc < 0 || fsl_b_appendch(&diff, '\0') != 0) {
+                fsl_b_clear(&diff);
+                free(before);
+                pic_file_state_free(&now);
+                (void)snprintf(s->err, sizeof s->err, "out of memory");
+                failed = 1;
+                break;
             } else {
-                rw_count(hunks, &added, &removed);
+                /* the hunks alone: the file is named by path */
+                const char *t = diff.mem ? (const char *)diff.mem : "";
+                hunks = strncmp(t, "@@", 2) == 0 ? t : strstr(t, "\n@@");
+                hunks = hunks ? hunks + (*hunks == '\n') : t + strlen(t);
+                esc = rw_json_len(hunks);
+                if (esc > RW_CHANGES_DIFF || esc > room ||
+                    (long long)sqlite3_str_length(o) + rw_json_len(shown) + esc + 128 > RW_CHANGES_ANSWER) {
+                    why = "too large";
+                } else {
+                    rw_count(hunks, &added, &removed);
+                }
             }
         }
         sqlite3_str_appendall(o, nfiles++ ? ",{\"path\":" : "{\"path\":");

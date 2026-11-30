@@ -211,6 +211,13 @@ int main(void) {
     free(buf);
     assert(ex->read(ex->state, file, 2, 0, &buf, &len) == EFBIG);
     assert(ex->read(ex->state, sub, 1024, 0, &buf, &len) == EISDIR);
+    {
+        char fifo[600];
+        (void)snprintf(fifo, sizeof fifo, "%s/sub/pipe", dir);
+        assert(mkfifo(fifo, 0600) == 0);
+        assert(ex->read(ex->state, fifo, 1024, 0, &buf, &len) == EINVAL);
+        assert(unlink(fifo) == 0);
+    }
 
     assert(ex->list(ex->state, sub, count, &n) == 0 && n == 1);
     assert(ex->list(ex->state, sub, stop, NULL) == 42);

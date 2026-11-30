@@ -289,13 +289,28 @@ static char *tl_slurp(const char *path, size_t max, size_t *len, int *err) {
     struct stat st;
     char *buf;
     size_t used = 0;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         *err = errno;
         return NULL;
     }
-    if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode) || (size_t)st.st_size > max) {
-        *err = S_ISDIR(st.st_mode) ? EISDIR : EFBIG;
+    if (fstat(fd, &st) != 0) {
+        *err = errno;
+        close(fd);
+        return NULL;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        *err = EISDIR;
+        close(fd);
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        *err = EINVAL;
+        close(fd);
+        return NULL;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > max) {
+        *err = EFBIG;
         close(fd);
         return NULL;
     }
@@ -305,7 +320,13 @@ static char *tl_slurp(const char *path, size_t max, size_t *len, int *err) {
         if (n < 0 && errno == EINTR) {
             continue;
         }
-        if (n <= 0) {
+        if (n < 0) {
+            *err = errno;
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        if (n == 0) {
             break;
         }
         used += (size_t)n;
