@@ -2011,6 +2011,7 @@ static int rmt_tally_due(rmt_tally *t) {
  * statement is interrupted and the phone is told busy. */
 #define RMT_MESSAGE_STEPS 50000000LL
 #define RMT_MESSAGE_MS 2000
+#define RMT_CHANGES_SPARE_MS 500 /* get_changes stops this long before its budget ends */
 #define RMT_PURGE_MS 30000 /* a purge is one transaction under the conversation's lease: let it finish */
 
 typedef struct rmt_state rmt_state;
@@ -3520,6 +3521,32 @@ static int rmt_conv_is(pic_store *s, const char *conv) {
     return found;
 }
 
+/* Whether CONV is a helper: started by another conversation's tool call or hook, so followed from
+ * a phone, never driven; a journal with no record of origins has none. */
+static int rmt_conv_helper(pic_store *s, const char *conv) {
+    sqlite3_stmt *q = NULL;
+    int found = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT 1 FROM pic_session_origin WHERE session_id = ? AND parent IS NOT NULL", -1, &q, NULL) ==
+        SQLITE_OK) {
+        sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
+        found = sqlite3_step(q) == SQLITE_ROW;
+    }
+    sqlite3_finalize(q);
+    return found;
+}
+
+/* Whether command T drives its conversation: what a helper refuses. */
+static int rmt_drives(const char *t) {
+    static const char *const drive[] = {"prompt", "steer", "follow_up", "abort", "compact", "set_model", "set_session_name",
+                                        "set_credential", "set_thinking_level", "set_permission_mode"};
+    for (size_t i = 0; i < sizeof drive / sizeof drive[0]; i++) {
+        if (strcmp(t, drive[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Whether journal I is shown: read now, or worth a line, with its directory and file still there. */
 static int rmt_shown(rmt_state *st, int i) { return !st->js[i]->hidden && !rmt_gone(st->js[i]->workspace, st->js[i]->path); }
 
@@ -3714,12 +3741,17 @@ static int rmt_list_build(rmt_journal *j, int i, size_t most, long long budget_m
      * helpers */
     if (rc == 0 &&
         sqlite3_prepare_v2(j->s.db,
-                           "SELECT o.parent, c.id, " PIC_TITLE_SQL("c") ","
+                           /* which run, for the order (an index seek each); the title and the last
+                            * outcome only for the ones kept */
+                           "WITH h AS (SELECT o.parent, c.id,"
                            " EXISTS (SELECT 1 FROM pic_submission u WHERE u.session_id = c.id AND u.status = 'admitted') AS r,"
-                           " coalesce((SELECT u.status = 'failed' AND coalesce(u.error, '') != 'cancelled' FROM pic_submission u"
-                           " WHERE u.session_id = c.id ORDER BY u.id DESC LIMIT 1), 0), c.updated_ms, c.created_ms"
+                           " c.updated_ms, c.created_ms"
                            " FROM pic_session_origin o JOIN pic_session c ON c.id = o.session_id"
-                           " WHERE o.parent IS NOT NULL AND " PIC_LISTED_SQL("c") " ORDER BY r DESC, c.updated_ms DESC LIMIT ?",
+                           " WHERE o.parent IS NOT NULL AND " PIC_LISTED_SQL("c") " ORDER BY r DESC, c.updated_ms DESC LIMIT ?)"
+                           " SELECT h.parent, h.id, " PIC_TITLE_SQL("c") ", h.r,"
+                           " coalesce((SELECT u.status = 'failed' AND coalesce(u.error, '') != 'cancelled' FROM pic_submission u"
+                           " WHERE u.session_id = h.id ORDER BY u.id DESC LIMIT 1), 0), h.updated_ms, h.created_ms"
+                           " FROM h JOIN pic_session c ON c.id = h.id ORDER BY h.r DESC, h.updated_ms DESC",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_int(q, 1, RMT_HELPERS);
         while ((step = sqlite3_step(q)) == SQLITE_ROW) {
@@ -5882,7 +5914,9 @@ static int rmt_folder_open(rmt_job *jb, rmt_journal *j) {
 /* get_changes, pic's own: the files the conversation's write and edit calls changed, each with its
  * diff from before the first of them to now (rewind.h), answered from the journal and the files. */
 static void rmt_changes(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
-    char *data = pic_rewind_changes(&j->s, c->conv, j->workspace), *line;
+    /* it stops short of the job's deadline, with what it has: the deadline would make it busy */
+    long long stop = rmt_budget_now && rmt_budget_now->deadline ? rmt_budget_now->deadline - RMT_CHANGES_SPARE_MS : 0;
+    char *data = pic_rewind_changes(&j->s, c->conv, j->workspace, stop), *line;
     line = rmt_pi_response(c->e.payload, c->e.ptype, data != NULL, data, data ? NULL : rmt_busy(&j->s) ? RMT_BUSY_TEXT : j->s.err);
     rmt_out_response(jb, c->e.key, line);
     free(line);
@@ -5920,6 +5954,8 @@ static void rmt_cmd_run(rmt_job *jb) {
     }
     if (!rmt_conv_is(&j->s, c->conv)) {
         rmt_out_error(jb, c->e.key, "no_session", "no such conversation");
+    } else if (rmt_drives(t) && rmt_conv_helper(&j->s, c->conv)) {
+        rmt_out_error(jb, c->e.key, "bad_command", "a helper is followed, not driven: the conversation that started it drives it");
     } else if (strcmp(t, "get_state") == 0 || strcmp(t, "get_messages") == 0) {
         rmt_query(jb, j, c);
     } else if (strcmp(t, "steer") == 0 || strcmp(t, "follow_up") == 0 || strcmp(t, "abort") == 0) {

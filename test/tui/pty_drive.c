@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -119,6 +120,9 @@ static int pump(int ms) {
         return 1;
     }
     n = read(master, buf, sizeof buf);
+    if (n < 0 && errno == EAGAIN) {
+        return 1;
+    }
     if (n <= 0) {
         return 0;
     }
@@ -218,6 +222,68 @@ static int contains(const char *want) {
     return hit != NULL;
 }
 
+/* Reads the next script line from stdin, draining the pty meanwhile so the
+ * program never blocks on a full terminal buffer while the script pauses on a
+ * FIFO (a terminal always reads). 1 with a line in LINE, 0 at EOF. */
+static int next_line(char *line, size_t cap) {
+    static char buf[4096];
+    static size_t pos, len;
+    static int pty_eof;
+    size_t out = 0;
+    for (;;) {
+        while (pos < len) {
+            char c = buf[pos++];
+            if (c == '\n') {
+                line[out] = '\0';
+                return 1;
+            }
+            if (out + 1 < cap) {
+                line[out++] = c;
+            }
+        }
+        fd_set rs;
+        int nfds = STDIN_FILENO;
+        FD_ZERO(&rs);
+        FD_SET(STDIN_FILENO, &rs);
+        if (!pty_eof && master < FD_SETSIZE) {
+            FD_SET(master, &rs);
+            if (master > nfds) {
+                nfds = master;
+            }
+        }
+        /* select rather than poll: macOS poll() does not report EOF on a FIFO. */
+        if (select(nfds + 1, &rs, NULL, NULL, NULL) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return 0;
+        }
+        if (!pty_eof && master < FD_SETSIZE && FD_ISSET(master, &rs)) {
+            if (!pump(0)) {
+                pty_eof = 1;
+            }
+        }
+        if (FD_ISSET(STDIN_FILENO, &rs)) {
+            ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return 0;
+            }
+            if (n == 0) {
+                if (out) {
+                    line[out] = '\0';
+                    return 1;
+                }
+                return 0;
+            }
+            pos = 0;
+            len = (size_t)n;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     struct winsize ws;
     char line[4096], out[4096];
@@ -261,8 +327,7 @@ int main(int argc, char **argv) {
     }
     (void)fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK); /* send_all never blocks on a full input */
     (void)alarm(120); /* the whole run, however it goes */
-    while (fgets(line, sizeof line, stdin)) {
-        line[strcspn(line, "\n")] = '\0';
+    while (next_line(line, sizeof line)) {
         if (strncmp(line, "send ", 5) == 0) {
             size_t n = unescape(line + 5, out);
             if (send_all(out, n) != 0) {

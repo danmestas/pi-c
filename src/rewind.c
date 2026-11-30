@@ -10,9 +10,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "libfossil.h"
 #include "pic.h"
+#include "platform.h"
 #include "rewind.h"
 
 /* ?1 is the conversation: p is every entry on its path. */
@@ -577,11 +579,25 @@ static int rw_answer(pic_rpc_call *c) {
 const pic_rpc_command pic_rewind_rpc = {"rewind", "go back to an earlier user message: the conversation, the files or both",
                                         0, rw_answer};
 
-/* What a conversation changed in files, for a phone's Changes view. */
+/* What a conversation changed in files, for a phone's Changes view. Every limit counts the bytes
+ * as they go out (JSON-escaped), so the answer always fits a remote message (4 MiB). */
 #define RW_CHANGES_FILES 200
-#define RW_CHANGES_KEEP (4LL << 20)    /* a file read whole to be compared */
+#define RW_CHANGES_KEEP (4LL << 20)    /* a file read whole to be compared, either side */
 #define RW_CHANGES_DIFF (256LL << 10)  /* one file's diff text, at most */
 #define RW_CHANGES_TOTAL (1LL << 20)   /* every file's diff text, at most */
+#define RW_CHANGES_ANSWER (3LL << 20)  /* the whole answer, paths and all */
+
+/* ?1 is the conversation: p is every entry on its path, and on the paths of the helpers it
+ * started in this journal (pic_session_origin.parent ends in its id), theirs included. */
+#define RW_PATH_HELPERS                                                                                                \
+    "WITH RECURSIVE k(id) AS (SELECT ?1 UNION SELECT o.session_id FROM pic_session_origin o JOIN k"                   \
+    " ON substr(o.parent, -length(k.id) - 1) = '/' || k.id),"                                                          \
+    " p(seq) AS (SELECT head_seq FROM pic_session WHERE id IN k"                                                       \
+    " UNION SELECT e.parent_seq FROM pic_entry e JOIN p ON e.seq = p.seq WHERE e.parent_seq IS NOT NULL) "
+
+#define RW_CHANGES_SELECT                                                                                              \
+    "SELECT c.path, min(c.id), c.pre_exists, c.pre_hash, c.pre_kept FROM pic_file_change c JOIN " RW_CALLS            \
+    " f ON f.id = c.effect_id WHERE f.entry_seq IN p GROUP BY c.path ORDER BY c.path"
 
 /* Whether the N bytes at T are UTF-8 text with no NUL: what a diff can show. */
 static int rw_text(const char *t, size_t n) {
@@ -602,13 +618,22 @@ static int rw_text(const char *t, size_t n) {
     return 1;
 }
 
-/* The unified diff of A and B, its hunks alone, in OUT, and the lines added and removed. 0, or -1:
- * no diff can be shown (binary, or out of memory). */
-static int rw_diff(const char *a, size_t na, const char *b, size_t nb, fsl_b *out, long long *added, long long *removed) {
+/* How many bytes T takes as rw_json_string writes it, quotes included. */
+static long long rw_json_len(const char *t) {
+    long long n = 2;
+    for (const unsigned char *c = (const unsigned char *)t; c && *c; c++) {
+        n += *c == '"' || *c == '\\' || *c == '\n' || *c == '\t' ? 2 : *c < 0x20 ? 6 : 1;
+    }
+    return n;
+}
+
+/* The unified diff of A and B in OUT, made once. 0, or -1: no diff can be shown (binary, or out
+ * of memory). */
+static int rw_diff(const char *a, size_t na, const char *b, size_t nb, fsl_b *out) {
     fsl_b pa = fsl_b_empty, pb = fsl_b_empty;
     fsl_dibu_opt opt = fsl_dibu_opt_empty;
     fsl_dibu *d = NULL;
-    int *raw = NULL, rc;
+    int rc;
     if (!rw_text(a, na) || !rw_text(b, nb)) {
         return -1;
     }
@@ -616,15 +641,6 @@ static int rw_diff(const char *a, size_t na, const char *b, size_t nb, fsl_b *ou
     fsl_b_external(&pb, nb ? b : "", (fsl_int_t)nb);
     opt.diffFlags = FSL_DIFF2_NOINDEX;
     opt.contextLines = 3;
-    if (fsl_diff_v2_raw(&pa, &pb, &opt, &raw) != 0) {
-        return -1;
-    }
-    *added = *removed = 0;
-    for (int k = 0; raw[k] || raw[k + 1] || raw[k + 2]; k += 3) {
-        *removed += raw[k + 1];
-        *added += raw[k + 2];
-    }
-    fsl_free(raw);
     opt.out = fsl_output_f_b;
     opt.outState = out;
     if (fsl_dibu_factory(FSL_DIBU_UNIFIED_TEXT, &d) != 0) {
@@ -636,107 +652,190 @@ static int rw_diff(const char *a, size_t na, const char *b, size_t nb, fsl_b *ou
     return rc == 0 ? 0 : -1;
 }
 
-/* Bytes stored for a file's earlier state (malloc'd, NUL after them), or NULL: none kept. */
-static char *rw_blob(pic_store *s, const char *hash, size_t *len) {
-    sqlite3_stmt *q = NULL;
-    char *out = NULL;
-    if (sqlite3_prepare_v2(s->db, "SELECT sqlar_uncompress(data, sz) FROM pic_blob WHERE hash = ?", -1, &q, NULL) != SQLITE_OK) {
-        return NULL;
+/* The lines HUNKS (a unified diff's hunks) adds and removes. */
+static void rw_count(const char *hunks, long long *added, long long *removed) {
+    *added = *removed = 0;
+    for (const char *l = hunks; l && *l; l = strchr(l, '\n'), l = l ? l + 1 : NULL) {
+        *added += *l == '+';
+        *removed += *l == '-';
     }
-    sqlite3_bind_text(q, 1, hash, -1, SQLITE_STATIC);
-    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) != SQLITE_NULL) {
-        size_t n = (size_t)sqlite3_column_bytes(q, 0);
-        if ((out = malloc(n + 1))) {
-            memcpy(out, n ? sqlite3_column_blob(q, 0) : "", n);
-            out[n] = '\0';
-            *len = n;
-        }
-    }
-    sqlite3_finalize(q);
-    return out;
 }
 
-char *pic_rewind_changes(pic_store *s, const char *session, const char *workspace) {
+/* A file's earlier bytes (malloc'd, NUL after them) in *OUT: 0; 1: none kept (pruned, or never);
+ * 2: kept but over RW_CHANGES_KEEP; -1: the read failed (out of time). */
+static int rw_blob(pic_store *s, const char *hash, char **out, size_t *len) {
+    sqlite3_stmt *q = NULL;
+    int rc = 1, step;
+    *out = NULL;
+    if (sqlite3_prepare_v2(s->db, "SELECT sz, CASE WHEN sz <= ?2 THEN sqlar_uncompress(data, sz) END FROM pic_blob WHERE hash = ?1",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(q, 1, hash, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 2, RW_CHANGES_KEEP);
+    if ((step = sqlite3_step(q)) == SQLITE_ROW) {
+        if (sqlite3_column_int64(q, 0) > RW_CHANGES_KEEP) {
+            rc = 2;
+        } else if (sqlite3_column_type(q, 1) != SQLITE_NULL) {
+            size_t n = (size_t)sqlite3_column_bytes(q, 1);
+            if ((*out = malloc(n + 1))) {
+                memcpy(*out, n ? sqlite3_column_blob(q, 1) : "", n);
+                (*out)[n] = '\0';
+                *len = n;
+                rc = 0;
+            } else {
+                rc = -1;
+            }
+        }
+    } else if (step != SQLITE_DONE) {
+        rc = -1;
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+static long long rw_now_ms(void) { return (long long)(pic_platform_get()->mono_ns() / 1000000); }
+
+typedef struct {
+    char *path, *pre_hash;
+    int pre_exists, pre_kept;
+} rw_change;
+
+char *pic_rewind_changes(pic_store *s, const char *session, const char *workspace, long long stop_ms) {
     sqlite3_stmt *q = NULL;
     sqlite3_str *o;
+    rw_change *v = NULL;
+    size_t nv = 0, cap = 0;
     char sid[64];
     long long total = 0;
-    int nfiles = 0, cut = 0, step;
+    int nfiles = 0, cut = 0, step, failed = 0;
     if (pic_session_resolve(s, session, sid, sizeof sid) != 0) {
         return NULL;
     }
-    /* each file's first change on the path: what it was before this conversation (and the ones it
-     * was forked from) touched it */
-    if (sqlite3_prepare_v2(s->db,
-                           RW_PATH "SELECT c.path, min(c.id), c.pre_exists, c.pre_hash, c.pre_kept FROM pic_file_change c JOIN " RW_CALLS
-                                   " f ON f.id = c.effect_id WHERE f.entry_seq IN p GROUP BY c.path ORDER BY c.path",
-                           -1, &q, NULL) != SQLITE_OK) {
-        o = sqlite3_str_new(NULL); /* a journal from before file history has no changes to show */
+    /* each file's first change on the path: what it was before this conversation (the ones it was
+     * forked from, and its helpers) touched it; a journal with no record of origins has no
+     * helpers, and one from before file history no changes */
+    if (sqlite3_prepare_v2(s->db, RW_PATH_HELPERS RW_CHANGES_SELECT, -1, &q, NULL) != SQLITE_OK &&
+        sqlite3_prepare_v2(s->db, RW_PATH RW_CHANGES_SELECT, -1, &q, NULL) != SQLITE_OK) {
+        o = sqlite3_str_new(NULL);
         sqlite3_str_appendall(o, "{\"files\":[]}");
         return sqlite3_str_finish(o);
     }
     sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+        const char *pre_hash = (const char *)sqlite3_column_text(q, 3);
+        if (nv == cap) {
+            rw_change *g = realloc(v, (cap = cap ? cap * 2 : 32) * sizeof *g);
+            if (!g) {
+                failed = 1;
+                break;
+            }
+            v = g;
+        }
+        v[nv].path = strdup((const char *)sqlite3_column_text(q, 0));
+        v[nv].pre_hash = pre_hash ? strdup(pre_hash) : NULL;
+        v[nv].pre_exists = sqlite3_column_int(q, 2);
+        v[nv].pre_kept = sqlite3_column_int(q, 4);
+        if (!v[nv++].path || (pre_hash && !v[nv - 1].pre_hash)) {
+            failed = 1;
+            break;
+        }
+    }
+    if (failed) {
+        (void)snprintf(s->err, sizeof s->err, "out of memory");
+    }
+    if (!failed && step != SQLITE_DONE) {
+        (void)rw_fail(s);
+        failed = 1;
+    }
+    sqlite3_finalize(q);
     o = sqlite3_str_new(NULL);
     sqlite3_str_appendall(o, "{\"files\":[");
-    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
-        const char *path = (const char *)sqlite3_column_text(q, 0), *pre_hash = (const char *)sqlite3_column_text(q, 3);
-        int pre_exists = sqlite3_column_int(q, 2), pre_kept = sqlite3_column_int(q, 4);
+    for (size_t i = 0; !failed && i < nv; i++) {
+        const char *path = v[i].path, *pre_hash = v[i].pre_hash, *why = NULL, *status, *shown = rw_shown(path, workspace);
+        int pre_exists = v[i].pre_exists, got = 1;
+        long long room = RW_CHANGES_TOTAL - total, added = 0, removed = 0, esc = 0;
         pic_file_state now;
         char *before = NULL;
         size_t nbefore = 0;
-        const char *why = NULL, *status;
-        long long added = -1, removed = -1;
         fsl_b diff = fsl_b_empty;
-        pic_file_state_read(path, RW_CHANGES_KEEP, &now);
+        const char *hunks = NULL;
+        if (stop_ms && rw_now_ms() > stop_ms) {
+            cut = 1; /* out of time: what is listed is right, and the rest is not */
+            break;
+        }
+#ifdef PIC_FAULTS
+        if (getenv("PIC_TEST_CHANGES_FILE_MS")) { /* the tests' seam: each file slow to read and diff */
+            long long ms = atoll(getenv("PIC_TEST_CHANGES_FILE_MS"));
+            struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
+            (void)nanosleep(&ts, NULL);
+        }
+#endif
+        /* past the total there is no diff to send: the file is hashed, not read */
+        pic_file_state_read(path, room > 0 ? RW_CHANGES_KEEP : -1, &now);
         if (pic_file_state_same(&now, pre_exists, pre_hash ? pre_hash : "")) {
             pic_file_state_free(&now);
             continue; /* as it was: put back, or changed and changed back */
         }
-        if (nfiles == RW_CHANGES_FILES) {
+        if (nfiles == RW_CHANGES_FILES || (long long)sqlite3_str_length(o) + rw_json_len(shown) + 128 > RW_CHANGES_ANSWER) {
             pic_file_state_free(&now);
             cut = 1;
             break;
         }
         status = !pre_exists ? "added" : !now.exists ? "deleted" : "modified";
-        if (pre_exists && (!pre_kept || !pre_hash || !(before = rw_blob(s, pre_hash, &nbefore)))) {
-            why = "not kept"; /* too large to keep, or pruned since */
-        } else if (now.exists && !now.kept) {
-            why = now.hash[0] ? "too large" : "not a file";
-        } else if (rw_diff(before ? before : "", nbefore, now.data ? now.data : "", now.data ? (size_t)now.size : 0, &diff, &added,
-                           &removed) != 0) {
+        if (pre_exists && (!v[i].pre_kept || !pre_hash)) {
+            why = "not kept"; /* too large to keep */
+        } else if (now.exists && !now.kept && !now.hash[0]) {
+            why = "not a file";
+        } else if (room <= 0 || (now.exists && !now.kept)) {
+            why = "too large"; /* over 4 MiB now, or the diffs together are at their most */
+        } else if (pre_exists && (got = rw_blob(s, pre_hash, &before, &nbefore)) == 1) {
+            why = "not kept"; /* pruned since */
+        } else if (got < 0) {
+            pic_file_state_free(&now);
+            cut = 1; /* the read was cut short: say no more than is known */
+            break;
+        } else if (got == 2) {
+            why = "too large"; /* over 4 MiB before */
+        } else if (rw_diff(before ? before : "", nbefore, now.data ? now.data : "", now.data ? (size_t)now.size : 0, &diff) != 0) {
             why = "binary";
-        } else if ((long long)diff.used > RW_CHANGES_DIFF || total + (long long)diff.used > RW_CHANGES_TOTAL) {
-            why = "too large";
+        } else {
+            /* the hunks alone: the file is named by path */
+            const char *t;
+            (void)fsl_b_appendch(&diff, '\0');
+            t = diff.mem ? (const char *)diff.mem : "";
+            hunks = strncmp(t, "@@", 2) == 0 ? t : strstr(t, "\n@@");
+            hunks = hunks ? hunks + (*hunks == '\n') : t + strlen(t);
+            esc = rw_json_len(hunks);
+            if (esc > RW_CHANGES_DIFF || esc > room || (long long)sqlite3_str_length(o) + rw_json_len(shown) + esc + 128 > RW_CHANGES_ANSWER) {
+                why = "too large";
+            } else {
+                rw_count(hunks, &added, &removed);
+            }
         }
         sqlite3_str_appendall(o, nfiles++ ? ",{\"path\":" : "{\"path\":");
-        rw_json_string(o, rw_shown(path, workspace));
+        rw_json_string(o, shown);
         sqlite3_str_appendf(o, ",\"status\":\"%s\"", status);
-        if (added >= 0) {
-            sqlite3_str_appendf(o, ",\"added\":%lld,\"removed\":%lld", added, removed);
-        }
         if (why) {
             sqlite3_str_appendf(o, ",\"why\":\"%s\"", why);
         } else {
-            /* the hunks alone: the file is named by path */
-            const char *t, *at;
-            (void)fsl_b_appendch(&diff, '\0');
-            t = diff.mem ? (const char *)diff.mem : "";
-            at = strncmp(t, "@@", 2) == 0 ? t : strstr(t, "\n@@");
-            at = at ? at + (*at == '\n') : t + strlen(t);
-            total += (long long)strlen(at);
-            sqlite3_str_appendall(o, ",\"diff\":");
-            rw_json_string(o, at);
+            sqlite3_str_appendf(o, ",\"added\":%lld,\"removed\":%lld,\"diff\":", added, removed);
+            rw_json_string(o, hunks);
+            total += esc;
         }
         sqlite3_str_appendall(o, "}");
         fsl_b_clear(&diff);
         free(before);
         pic_file_state_free(&now);
     }
-    sqlite3_finalize(q);
+    for (size_t i = 0; i < nv; i++) {
+        free(v[i].path);
+        free(v[i].pre_hash);
+    }
+    free(v);
     sqlite3_str_appendf(o, "]%s}", cut ? ",\"cut\":true" : "");
-    if (step != SQLITE_ROW && step != SQLITE_DONE) {
+    if (failed) {
         sqlite3_free(sqlite3_str_finish(o));
-        (void)rw_fail(s);
         return NULL;
     }
     return sqlite3_str_finish(o);

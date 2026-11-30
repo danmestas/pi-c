@@ -1834,6 +1834,17 @@ EOS
 done_ok $PR "get_state's helpers after"
 grep -F '"key":"k-helpers-0000000003"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/helpers.json"
 [ "$(hl "count(*)")" = 3 ] && [ "$(hl "max(json_extract(value, '\$.running'))")" = 0 ] || fail "get_state's helpers: after they ended: $(cat "$T/helpers.json")"
+# A helper is followed, not driven: pic remote refuses what would drive it, whatever the page shows.
+NH1=$(q "SELECT count(*) FROM pic_submission WHERE session_id = '$H1'")
+script "$T/ph1" <<EOS
+cmd k-helpers-ro-000001 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000001","payload":{"type":"prompt","message":"go on"}}
+expect "key":"k-helpers-ro-000001","payload":{"code":"bad_command"
+cmd k-helpers-ro-000002 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000002","payload":{"type":"abort"}}
+expect "key":"k-helpers-ro-000002","payload":{"code":"bad_command"
+EOS
+done_ok $PR "a helper is read-only"
+[ "$(q "SELECT count(*) FROM pic_submission WHERE session_id = '$H1'")" = "$NH1" ] || fail "helpers: a prompt from the phone was taken"
+printf 'PASS: pic remote refuses a prompt or abort to a helper\n'
 # A journal only older pics have opened has no record of origins: its conversations are a person's.
 q "DROP TABLE pic_session_origin"
 script "$T/ph1" <<EOS
@@ -1898,6 +1909,99 @@ expect "key":"k-changes-00000003","payload":{"type":"response","command":"get_ch
 EOS
 done_ok $PR "get_changes, a fork"
 printf 'PASS: get_changes lists the files a conversation changed with their diffs, leaving out what was put back; a fork shows its origin'"'"'s\n'
+
+# The limits, each counted as the bytes go out (JSON-escaped), so the answer fits a message: a
+# file over 4 MiB now is too large; one whose earlier bytes were over rewindMaxBytes is not kept;
+# a diff of control bytes (escaped six times over) over 256 KiB is too large, as are the diffs
+# past 1 MiB together; none of these says lines added or removed. A helper the conversation
+# started in this journal has its edits shown with the conversation's.
+head -c 1572864 /dev/zero | tr '\0' 'o' > "$WS/ch-notkept.txt"
+for f in big a b c d e f g h; do printf 'x\n' > "$WS/ch-esc-$f.txt"; done
+printf '%s\n' "tool write ch-notkept.txt small${TAB}write ch-esc-big.txt y${TAB}write ch-esc-a.txt y${TAB}write ch-esc-b.txt y${TAB}write ch-esc-c.txt y${TAB}write ch-esc-d.txt y${TAB}write ch-esc-e.txt y${TAB}write ch-esc-f.txt y${TAB}write ch-esc-g.txt y${TAB}write ch-esc-h.txt y" \
+    "text done" > "$T/limits.script"
+pic submit k-limits-1 'change big files' > /dev/null || fail "limits: submit"
+LSID=$(q "SELECT session_id FROM pic_submission WHERE request_key = 'k-limits-1'")
+pic run --script "$T/limits.script" > /dev/null 2> "$T/limits.err" || fail "limits: run: $(cat "$T/limits.err")"
+head -c 5242880 /dev/zero | tr '\0' 'z' > "$WS/ch-esc-big.txt"
+esc() { awk -v n="$1" 'BEGIN { for (i = 0; i < n; i++) { for (j = 0; j < 29; j++) printf "\033"; printf "\n" } }'; }
+esc 1800 > "$WS/ch-esc-a.txt" # 52 KiB, over 300 KiB escaped
+for f in b c d e f g h; do esc 1024 > "$WS/ch-esc-$f.txt"; done # 30 KiB, about 177 KiB escaped each
+LRDB="$(cd "$(dirname "$DB")" && pwd -P)/$(basename "$DB")"
+printf '%s\n' "tool write ch-helper.txt h1" "text done" > "$T/helper.script"
+env PIC_ORIGIN=agent PIC_PARENT="$LRDB/$LSID" "$PIC" --db "$DB" --workspace "$WS" --model fake/m submit k-limits-h 'a helper' > /dev/null || fail "limits: helper submit"
+pic run --script "$T/helper.script" > /dev/null 2> "$T/helper.err" || fail "limits: helper run: $(cat "$T/helper.err")"
+[ "$(q "SELECT parent FROM pic_session_origin WHERE session_id = (SELECT session_id FROM pic_submission WHERE request_key = 'k-limits-h')")" = "$LRDB/$LSID" ] ||
+    fail "limits: the helper's origin: $(q "SELECT * FROM pic_session_origin")"
+script "$T/ph1" <<EOS
+cmd k-changes-00000004 {"type":"command","session":"$DB/$LSID","key":"k-changes-00000004","payload":{"type":"get_changes"}}
+expect "key":"k-changes-00000004","payload":{"type":"response","command":"get_changes","success":true
+EOS
+done_ok $PR "get_changes, limits"
+grep -F '"key":"k-changes-00000004"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/changes.json"
+[ "$(wc -c < "$T/changes.json")" -lt 2097152 ] || fail "get_changes: limits: the answer is $(wc -c < "$T/changes.json") bytes"
+[ "$(cl "group_concat(json_extract(value, '\$.path') || ' ' || coalesce(json_extract(value, '\$.why'), 'diff') ||
+    coalesce(' ' || json_extract(value, '\$.added'), ''), '|')")" = \
+    "ch-esc-a.txt too large|ch-esc-b.txt diff 1024|ch-esc-big.txt too large|ch-esc-c.txt diff 1024|ch-esc-d.txt diff 1024|ch-esc-e.txt diff 1024|ch-esc-f.txt diff 1024|ch-esc-g.txt too large|ch-esc-h.txt too large|ch-helper.txt diff 1|ch-notkept.txt not kept" ] ||
+    fail "get_changes: limits: $(cl "group_concat(json_extract(value, '\$.path') || ' ' || coalesce(json_extract(value, '\$.why'), length(json_extract(value, '\$.diff'))), '|')")"
+grep -qF '"cut"' "$T/changes.json" && fail "get_changes: limits: cut"
+printf 'PASS: get_changes keeps to its limits as the bytes go out: too large and not kept, with no counts; a helper'"'"'s edits shown with its conversation'"'"'s\n'
+
+# Past 200 files the list is cut, and says so.
+i=0 calls=
+: > "$T/many.script"
+while [ $i -lt 201 ]; do # ten calls a turn
+    calls="$calls${calls:+$TAB}write many/f$i.txt n$i"
+    i=$((i + 1))
+    if [ $((i % 10)) = 0 ] || [ $i = 201 ]; then
+        printf 'tool %s\n' "$calls" >> "$T/many.script"
+        calls=
+    fi
+done
+printf 'text done\n' >> "$T/many.script"
+pic submit k-many-files 'write many files' > /dev/null || fail "many: submit"
+MSID=$(q "SELECT session_id FROM pic_submission WHERE request_key = 'k-many-files'")
+pic run --script "$T/many.script" > /dev/null 2> "$T/many.err" || fail "many: run: $(cat "$T/many.err")"
+script "$T/ph1" <<EOS
+cmd k-changes-00000005 {"type":"command","session":"$DB/$MSID","key":"k-changes-00000005","payload":{"type":"get_changes"}}
+expect "key":"k-changes-00000005","payload":{"type":"response","command":"get_changes","success":true
+EOS
+done_ok $PR "get_changes, 201 files"
+grep -F '"key":"k-changes-00000005"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/changes.json"
+[ "$(cl "count(*)")" = 200 ] && [ "$("$SQLITE3" :memory: "SELECT json_extract(CAST(readfile('$T/changes.json') AS TEXT), '\$.payload.data.cut')")" = 1 ] ||
+    fail "get_changes: 201 files: $(cl "count(*)") listed, cut $(grep -o '"cut":[a-z]*' "$T/changes.json")"
+printf 'PASS: get_changes lists 200 files at most, and says the list is cut\n'
+
+if [ "$FAULTS" = 1 ]; then
+    # Out of time (each file slow to read, a dev build's seam): the files read in time, honestly
+    # labelled, and cut, well before the phone would be told busy; the workspace's next command
+    # is answered at once.
+    kill "$RP"
+    gone "$RP"
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_CHANGES_FILE_MS=100 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+cmd k-changes-00000006 {"type":"command","session":"$DB/$MSID","key":"k-changes-00000006","payload":{"type":"get_changes"}}
+expect "key":"k-changes-00000006","payload":{"type":"response","command":"get_changes","success":true
+timed 1000 k-changes-00000007 {"type":"command","session":"$DB/$MSID","key":"k-changes-00000007","payload":{"type":"get_state"}}
+expect "key":"k-changes-00000007","payload":{"type":"response","command":"get_state","success":true
+EOS
+    done_ok $PR "get_changes, out of time"
+    grep -F '"key":"k-changes-00000006"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/changes.json"
+    n6=$(cl "count(*)")
+    [ "$n6" -gt 0 ] && [ "$n6" -lt 200 ] && [ "$(cl "count(*)" "WHERE json_extract(value, '\$.diff') IS NULL")" = 0 ] &&
+        [ "$("$SQLITE3" :memory: "SELECT json_extract(CAST(readfile('$T/changes.json') AS TEXT), '\$.payload.data.cut')")" = 1 ] ||
+        fail "get_changes: out of time: $n6 listed: $(head -c 600 "$T/changes.json")"
+    grep -q '^answered k-changes-00000007 in [0-9]* ms$' "$T/ph1.run" || fail "get_changes: out of time: the next command waited: $(grep -F k-changes-00000007 "$T/ph1.run")"
+    grep -F 'k-changes-0000000' "$T/ph1.run" | grep -qF '"busy"' && fail "get_changes: out of time: told busy: $(grep -F busy "$T/ph1.run")"
+    printf 'PASS: get_changes out of time answers the files read so far, cut, and never holds the workspace past its budget\n'
+    kill "$RP"
+    gone "$RP"
+    remote
+fi
 
 # The reply as it streams: live values while it runs, rev rising, each the reply's text from its
 # offset (the last 8 KiB of it), none after the committed reply, which carries the text once.

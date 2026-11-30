@@ -9,8 +9,8 @@ here with each landing; `/changelog` shows this file.
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
 ## 2026-11-29
 
-- A paired phone shows a conversation's helpers (the conversations its tools or hooks started), running or ended, and opens one to watch it read-only.
-- A paired phone's conversation menu has Changes: the files the conversation's edits and writes changed, each with its diff from before the conversation touched it. Changes made by `bash` are not recorded, so they are not shown.
+- A paired phone shows a conversation's helpers (the conversations its tools or hooks started), running or ended, and opens one to watch it read-only; `pic remote` refuses a message, stop or setting change sent to a helper.
+- A paired phone's conversation menu has Changes: the files the conversation's edits and writes changed (its helpers' in the same folder too), each with its diff from before the conversation touched it. Changes made by `bash` are not recorded, so they are not shown. A long answer stops at about 1.5 seconds or 3 MB and says the list is not complete.
 - `pic endpoints add` no longer reads past the end of a URL that is only `https://`; it says the URL has no host.
 - The remote-control, Web Push, event-stream, HTTP, image, archive, credential, URL, theme and terminal-UI parsers are now tested against buffers of exactly their documented size under the sanitizers (`make test-capacity`); none was found to write past it.
 - `pic usage --lapse --all` adds up what lapse compaction saved across every workspace pic has opened, with no `--db`; a workspace whose journal is missing or locked is skipped and counted.

@@ -1485,28 +1485,37 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     lists it. A page shows a conversation's helpers on a line over its message box ("2 helpers · 1
     running"), asks for the state again when the list's `helpers` count changes (a request's end
     asks already), and opens a helper read-only: no message box and no menu, Back going to the
-    conversation that started it.
+    conversation that started it. `pic remote` holds to that whatever the page does: a `prompt`,
+    `steer`, `follow_up`, `abort`, `compact` or `set_*` to a helper is answered `error`
+    `bad_command`, and nothing is written.
   - Tier: client. Clock: none. Record: none (`pic_session_origin`, as the list reads it).
     Default: on.
 - Changes (2026-11-29): pic's own command `get_changes`, to a `W/C`, answers with the files the
-  conversation's write and edit calls changed along its path (a fork's origin's included), each
-  from before the first of those calls touched it to what it holds now, from the file history
-  (`pic_file_change`, `pic_blob`) and the file on disk: `data.files`,
+  conversation's write and edit calls changed along its path (a fork's origin's included, and
+  those of the helpers it started in the same journal, theirs too), each from before the first of
+  those calls touched it to what it holds now, from the file history (`pic_file_change`,
+  `pic_blob`) and the file on disk: `data.files`,
   `[{"path","status","added","removed","diff","why"}]` in the order of `path`, and `"cut":true`
-  when only the first 200 are listed.
+  when the list stops short: past 200 files, 500 ms before the command's 2 s budget ends (what is
+  listed is right; the rest is not read), or where one more file would take the answer past 3
+  MiB. Every size counts the bytes as they go out, JSON-escaped, so the answer always fits a
+  message.
   - `path` is relative to the workspace when inside it. `status` is `added` (there was no file),
     `deleted` (there is none now) or `modified`. A file that holds what it held before (put back
     by a rewind, or changed and changed back) is left out.
   - `diff` is a unified diff's hunks alone, three lines of context, no file header; `added` and
     `removed` count its lines. In place of `diff`, `why` says why there is none: `binary` (either
     side is not UTF-8 text), `not kept` (the earlier bytes were over `rewindMaxBytes` or were
-    pruned), `too large` (the file is over 4 MiB now, its diff over 256 KiB, or all the diffs
-    together over 1 MiB), `not a file`; `added` and `removed` are absent when there is no diff.
-  - Changes made by `bash` or outside pic are not in the file history and are not shown. Nothing
-    is written.
+    pruned), `too large` (the file is over 4 MiB now or was before, its diff over 256 KiB, or all
+    the diffs together over 1 MiB), `not a file`; `added` and `removed` are absent when there is
+    no diff.
+  - Changes made by `bash` or outside pic are not in the file history and are not shown, nor are
+    those of helpers in another workspace, nor the edits of messages a conversation-only rewind
+    took off the path (they stay on disk). Nothing is written.
   - A page offers Changes in the conversation's menu: a sheet with the totals ("3 files · +12 −4")
-    and each file folded with its diff. An older pic answers `error` `not_available`, and the
-    sheet says the computer's pic can't show changes yet.
+    and each file folded with its diff, 400 lines at a time, and a note of what is not shown. An
+    older pic answers `error` `not_available`, and the sheet says the computer's pic can't show
+    changes yet.
   - Tier: client. Clock: none. Record: none (the file history, as `pic rewind` reads it).
     Default: on.
 
