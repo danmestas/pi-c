@@ -80,6 +80,7 @@ lacks "left today" "se: plenty of quota"
 R=$(head -1 "$T/log/1.req")
 case $R in "GET /2.3/search/excerpts?order=desc&sort=relevance&site=stackoverflow&pagesize=3&q=segmentation%20fault%20c HTTP/1.1"*) ;; *) fail "se: request line: $R" ;; esac
 grep -qi "^Accept-Encoding: gzip" "$T/log/1.req" || fail "se: no Accept-Encoding"
+[ "$(grep -ci "^Accept-Encoding:" "$T/log/1.req")" = 1 ] || fail "se: duplicate Accept-Encoding: $(grep -i "^Accept-Encoding:" "$T/log/1.req")"
 ! grep -qi "^X-Subscription-Token" "$T/log/1.req" || fail "se: a Brave token header was sent"
 [ "$("$(dirname "$SERVER")/sqlite3" "$DB" "SELECT replay_safe FROM pic_effect")" = 1 ] || fail "se: not replay-safe"
 printf 'PASS: with no Brave key, Stack Overflow answers through a gzip reply\n'
@@ -105,6 +106,17 @@ has "pic login brave-search" "se backoff"
 "$(dirname "$SERVER")/sqlite3" "$HOME/.pic/pic.sqlite" "DELETE FROM picu_meta WHERE key = 'stackexchange_backoff_until'"
 search '{"query":"x"}'
 has "1. What is a" "se after backoff"
+# Slow response: backoff is measured from when the reply arrived, not before the request started.
+"$(dirname "$SERVER")/sqlite3" "$HOME/.pic/pic.sqlite" "DELETE FROM picu_meta WHERE key = 'stackexchange_backoff_until'"
+printf '{"items":[{"title":"Slow Q","question_id":1,"score":1,"is_answered":false,"excerpt":"                                                                                                    "}],"quota_remaining":295,"backoff":2}\n' > "$T/se-slow.json"
+serve "slow:$T/se-slow.json:1100"
+search '{"query":"x"}'
+has "1. Slow Q" "se slow backoff reply"
+serve "head:200:$T/se.json.gz:$SE_HDRS"
+search '{"query":"x"}'
+has "Stack Exchange asked for a pause; try again in" "se slow backoff"
+[ ! -e "$T/log/1.req" ] || fail "se slow backoff: the server was reached"
+"$(dirname "$SERVER")/sqlite3" "$HOME/.pic/pic.sqlite" "DELETE FROM picu_meta WHERE key = 'stackexchange_backoff_until'"
 printf 'PASS: a backoff is kept and honoured\n'
 
 # Errors: the day's quota (throttle_violation), another error, bad gzip, not JSON.

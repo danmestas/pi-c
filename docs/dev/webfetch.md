@@ -126,7 +126,7 @@ search "remains subject to model and account/workspace policy". The Codex CLI, w
 to a different endpoint, declares the same tool for every sign-in (`create_web_search_tool` in
 `codex-rs/core/src/tools/hosted_spec.rs`, with `external_web_access`; no check of the sign-in kind).
 Not checked against the live service from here; `test/live/websearch-live.sh` does. A search
-the provider runs the provider runs is not a call pic makes: hooks, the secret guard and the
+the provider runs is not a call pic makes: hooks, the secret guard and the
 permission gate never see it.
 
 Anthropic's tool version: the docs list `web_search_20250305` (basic), `web_search_20260209` (adds

@@ -196,6 +196,16 @@ grep -qF '{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{"search_su
 grep -q '"functionResponse":{"name":"write","response":{"output":"[^"]*"},"id":"write_1"}' "$T/log/2.req" || fail "gemini tool: the result's id: $(grep -o '"functionResponse".\{0,200\}' "$T/log/2.req")"
 printf 'PASS: gemini: a function call beside a search keeps its id\n'
 
+# Same with a models/gemini-3-* model id: functionCall.id and functionResponse.id must match.
+fresh
+serve "sse:$G/search_tool.sse" "sse:$G/text.sse"
+pic submit job 'write notes' > /dev/null
+pic run --model google/models/gemini-3-flash-preview --api-url "$URL$GP" > /dev/null 2>&1 || fail "gemini models/ prefix tool: run failed"
+grep -qF '{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{"search_suggestions":"<div/>"},"id":"t1"},"thoughtSignature":"c2lnLXRy"},{"text":"Writing it."},{"functionCall":{"name":"write","args":{"path":"notes.txt","content":"hi"},"id":"write_1"},"thoughtSignature":"c2lnLWNhbGw="}' "$T/log/2.req" ||
+    fail "gemini models/ prefix tool: parts: $(grep -o '"role":"model".\{0,250\}' "$T/log/2.req")"
+grep -q '"functionResponse":{"name":"write","response":{"output":"[^"]*"},"id":"write_1"}' "$T/log/2.req" || fail "gemini models/ prefix tool: the result's id: $(grep -o '"functionResponse".\{0,200\}' "$T/log/2.req")"
+printf 'PASS: gemini: models/gemini-3-* keeps matching functionCall/functionResponse ids\n'
+
 # A native functionCall with no matching neutral toolCall is left untouched (never "id":null).
 fresh
 serve "sse:$G/search.sse"

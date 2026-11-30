@@ -357,7 +357,7 @@ static int request(pic_net *net, const char *method, const char *url, const char
                    char *err, size_t errcap) {
     char host[256], hostline[300], *req, buf[16384];
     const char *path;
-    int tls, port, rc = -1, typed = 0;
+    int tls, port, rc = -1, typed = 0, encoded = 0;
     size_t cap = 512 + strlen(url), len;
     if (parse_url(url, &tls, host, sizeof host, &port, &path) != 0) {
         (void)snprintf(err, errcap, "unsupported URL");
@@ -379,14 +379,16 @@ static int request(pic_net *net, const char *method, const char *url, const char
     }
     for (size_t i = 0; i < nheaders; i++) {
         typed = typed || strncasecmp(headers[i], "Content-Type:", 13) == 0;
+        encoded = encoded || strncasecmp(headers[i], "Accept-Encoding:", 16) == 0;
     }
     len = body_bytes ? (size_t)snprintf(req, cap,
                                         "%s %s HTTP/1.1\r\nHost: %s\r\n%s"
-                                        "Content-Length: %zu\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-                                        method, path, hostline, typed ? "" : "Content-Type: application/json\r\n", body_len)
+                                        "Content-Length: %zu\r\n%sConnection: close\r\n",
+                                        method, path, hostline, typed ? "" : "Content-Type: application/json\r\n", body_len,
+                                        encoded ? "" : "Accept-Encoding: identity\r\n")
                      : (size_t)snprintf(req, cap,
-                                        "%s %s HTTP/1.1\r\nHost: %s\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-                                        method, path, hostline);
+                                        "%s %s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n",
+                                        method, path, hostline, encoded ? "" : "Accept-Encoding: identity\r\n");
     for (size_t i = 0; i < nheaders; i++) {
         size_t hl = strlen(headers[i]);
         memcpy(req + len, headers[i], hl);
