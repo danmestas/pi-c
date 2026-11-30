@@ -1,5 +1,8 @@
 /* pic's Fossil sync transport: libfossil's stream channel (it writes the
  * HTTP request and parses the reply) over a pic_stream, net.c's by default. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

@@ -1,4 +1,7 @@
 /* Key decoding and raw mode; see term.h. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "tui/term.h"
 
 #include "tui/width.h"

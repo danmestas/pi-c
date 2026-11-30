@@ -7457,7 +7457,7 @@ static void wk_mark(const app *a, char *out, size_t cap) {
     const struct app_wake *next = NULL;
     double cost = 0;
     int active = 0;
-    char when[32];
+    char when[64]; /* whole: "not firing: open pic or turn on remote control" */
     out[0] = '\0';
     for (int i = 0; i < a->wk_n; i++) {
         cost += a->wk[i].cost;
@@ -12422,7 +12422,7 @@ static void on_key(app *a, tui_key *k) {
             int trash = a->pick_trash;
             pick_close(a);
             if (id && ws) { /* another folder's: this pic is bound to its own */
-                notice(a, DIM, "That conversation is in %s: cd there and run  pic tui --session %s", ws, id);
+                notice(a, DIM, "That conversation is in %s: cd there and run\n  pic tui --session %s", ws, id);
             } else if (id && trash) {
                 trash_restore(a, id);
             } else if (id) {

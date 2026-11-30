@@ -1,5 +1,8 @@
 /* Syntax highlighting: one table-driven lexer for the C-like languages plus
  * small line lexers for diff and markdown. See highlight.h. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "tui/highlight.h"
 
 #include <ctype.h>
