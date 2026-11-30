@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-30
+
+- MCP follow-up fixes: `list_changed` notifications now reset once per request (including across requests in `pic --mode rpc` and past 64 servers), leftover `--mcp-config` rows in `~/.pic/pic.sqlite` are cleaned on every start, `pic mcp add` prints each `!` command a value will run, and `--mcp-config` closes remaining `/dev/fd` handles on error.
+
 ## 2026-11-29
 
 - MCP fixes: a `headersHelper` now runs on a server with no fixed headers too, and is stopped after 10 seconds even when it has closed its output; a leading `!` runs a command only in values given to `pic mcp add` or in `.pic/mcp.json`, as Pi's format has it, and stays literal in Claude Code's JSON and in values saved before; `--mcp-config` servers, secrets included, are never written to `~/.pic` and reach the terminal's requests as a file rather than on their command line; the servers' instructions take 32 KB of the prompt at most; a server is listed again once per request at most; `pic mcp serve` refuses flags it would ignore.

@@ -112,13 +112,16 @@ pic mcp get hh | grep -q "headers helper: printf" || fail "get hh: $(pic mcp get
 pic mcp add-json hh2 '{"type":"stdio","command":"true","headersHelper":"echo {}"}' 2> "$T/e" && fail "a stdio server took a headersHelper"
 grep -q "headersHelper is for an HTTP server" "$T/e" || fail "stdio helper refusal: $(cat "$T/e")"
 serve bang modern
-pic mcp add bang --url "$url" -H 'X-Cmd: !printf "cmd-%s" ok' > /dev/null 2> "$T/e" || fail "add bang: $(cat "$T/e")"
+pic mcp add bang --url "$url" -H 'X-Cmd: !printf "cmd-%s" ok' > "$T/o" 2> "$T/e" || fail "add bang: $(cat "$T/e")"
+grep -qF 'X-Cmd runs: printf "cmd-%s" ok' "$T/o" || fail "add bang did not print its !command: $(cat "$T/o")"
 grep -qi '^X-Cmd: cmd-ok' "$T/bang/1.req" || fail "the !command header: $(cat "$T/bang/1.req")"
-pic mcp add bad --url "$url" -H 'X-Bad: !exit 3' > /dev/null 2> "$T/e" && fail "a failing !command was reached"
+pic mcp add bad --url "$url" -H 'X-Bad: !exit 3' > "$T/o" 2> "$T/e" && fail "a failing !command was reached"
+grep -qF 'X-Bad runs: exit 3' "$T/o" || fail "add bad did not print its !command: $(cat "$T/o")"
 grep -q "X-Bad.*command failed" "$T/e" || fail "the failing command: $(cat "$T/e")"
 mkdir "$T/sb"
-pic mcp add sbang --env 'FAKE_MCP_TOKEN=!printf tok-from-cmd' -- "$MCP" --stdio "$T/sb" 120 modern > /dev/null 2> "$T/e" ||
+pic mcp add sbang --env 'FAKE_MCP_TOKEN=!printf tok-from-cmd' -- "$MCP" --stdio "$T/sb" 120 modern > "$T/o" 2> "$T/e" ||
     fail "add sbang: $(cat "$T/e")"
+grep -qF 'FAKE_MCP_TOKEN runs: printf tok-from-cmd' "$T/o" || fail "add sbang did not print its !command: $(cat "$T/o")"
 grep -qx tok-from-cmd "$T/sb/env" || fail "the !command environment value: $(cat "$T/sb/env" 2>/dev/null)"
 # a headersHelper alone, nothing sealed: Claude Code's usual shape
 serve hho modern
@@ -135,10 +138,12 @@ grep -q "headersHelper: the command did not finish within 10 seconds" "$T/e" || 
 # a leading ! is a command only in Pi's format (pic mcp add's flags, .pic/mcp.json); in Claude
 # Code's JSON (add-json, a snippet, Claude Desktop's, .mcp.json, --mcp-config) it is the value
 serve lit modern
-pic mcp add-json lit "{\"type\":\"http\",\"url\":\"$url\",\"headers\":{\"X-Lit\":\"!printf ran\"}}" > /dev/null 2> "$T/e" ||
+pic mcp add-json lit "{\"type\":\"http\",\"url\":\"$url\",\"headers\":{\"X-Lit\":\"!printf ran\"}}" > "$T/o" 2> "$T/e" ||
     fail "add lit: $(cat "$T/e")"
+grep -q 'runs:' "$T/o" && fail "add-json said a literal ! would run: $(cat "$T/o")"
 cat "$T/lit/"*.req | grep -qi '^X-Lit: !printf ran' || fail "add-json ran a ! value: $(cat "$T/lit/1.req")"
-pic mcp add esc --url "$url" -H 'X-Esc: $!kept' > /dev/null 2> "$T/e" || fail "add esc: $(cat "$T/e")"
+pic mcp add esc --url "$url" -H 'X-Esc: $!kept' > "$T/o" 2> "$T/e" || fail "add esc: $(cat "$T/e")"
+grep -q 'runs:' "$T/o" && fail "escaped \$! said a command would run: $(cat "$T/o")"
 cat "$T/lit/"*.req | grep -qi '^X-Esc: !kept' || fail "\$! did not give a literal !"
 mkdir -p "$T/pw/.pic"
 printf '{"mcpServers":{"plit":{"url":"%s","headers":{"X-P1":"!printf ran"}}}}\n' "$url" > "$T/pw/.mcp.json"
@@ -210,6 +215,12 @@ pic --mcp-config "$T/cfgs.json" submit job 'secret' > /dev/null
 pic --mcp-config "$T/cfgs.json" run --script "$T/done" > /dev/null 2> "$T/e" || fail "run cfgs: $(cat "$T/e")"
 grep -q 'X-Secret: cfg-secret-4242' "$T/cfgsrv/"*.req || fail "the config's header was not sent"
 cat "$HOME/.pic/pic.sqlite"* "$DB" "$DB-wal" 2> /dev/null | grep -q cfg-secret-4242 && fail "a --mcp-config secret was written to a database"
+# A leftover --mcp-config row from an older build is cleaned on any plain start (no --mcp-config).
+"$SQLITE3" "$HOME/.pic/pic.sqlite" \
+    "INSERT OR REPLACE INTO picu_mcp_project(workspace, name, entry) VALUES('--mcp-config', 'stale', '{\"url\":\"http://127.0.0.1:1/mcp\",\"headers\":{\"X-Old\":\"old-secret-9999\"}}')"
+pic mcp list > /dev/null 2>&1 || :
+[ "$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_mcp_project WHERE workspace = '--mcp-config'")" = 0 ] ||
+    fail "a plain start without --mcp-config left a stale --mcp-config row in pic.sqlite"
 printf 'PASS: --mcp-config adds servers from files and JSON for one run; --strict-mcp-config uses only them\n'
 
 # ---- a model server for pic ask: each request's body in $T/llm/k.req ----------------------------
@@ -282,6 +293,57 @@ fresh
 pic submit job 'after the change' > /dev/null
 pic run --script "$T/done" > /dev/null 2>&1 || fail "run after change"
 declared | grep -q 'mcp__chg__added' || fail "the next request did not declare the new tool: $(declared)"
+# Two requests in one RPC process, each with a list_changed notification on the kept connection:
+# both relist (once per request, not once per process).
+cat > "$T/call_chg.sse" <<'EOF'
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"stop_reason":null,"usage":{"input_tokens":25,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_chg1","name":"mcp__chg__change","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":10}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+EOF
+sed 's/toolu_chg1/toolu_chg2/' "$T/call_chg.sse" > "$T/call_chg2.sse"
+mkdir "$T/rpc_llm"
+"$SERVER" "$T/rpc_llm.port" "$T/rpc_llm" 120 "sse:$T/call_chg.sse" "sse:$S/text.sse" \
+    "sse:$T/call_chg2.sse" "sse:$S/text.sse" &
+pids="$pids $!"
+i=0
+while [ ! -s "$T/rpc_llm.port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc model server"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m"}]}}}' \
+    "$(cat "$T/rpc_llm.port")" > "$T/rpc_models.json"
+fresh
+mkfifo "$T/rpc.in"
+lists=$(grep -c '"method":"tools/list"' "$T/sg/stdio.log" || :)
+PIC_MODELS_FILE="$T/rpc_models.json" pic --model fake/m --mode rpc < "$T/rpc.in" > "$T/rpc.ev" 2> "$T/rpc.err" &
+rpc_pid=$!
+exec 3>"$T/rpc.in"
+printf '%s\n' '{"id":"p1","type":"prompt","message":"first"}' >&3
+i=0
+while [ "$(grep -c '"type":"agent_settled"' "$T/rpc.ev" 2>/dev/null || :)" -lt 1 ]; do
+    i=$((i + 1)); [ "$i" -lt 400 ] || fail "rpc prompt 1: $(cat "$T/rpc.ev") $(cat "$T/rpc.err")"; sleep 0.05
+done
+printf '%s\n' '{"id":"p2","type":"prompt","message":"second"}' >&3
+i=0
+while [ "$(grep -c '"type":"agent_settled"' "$T/rpc.ev" 2>/dev/null || :)" -lt 2 ]; do
+    i=$((i + 1)); [ "$i" -lt 400 ] || fail "rpc prompt 2: $(cat "$T/rpc.ev") $(cat "$T/rpc.err")"; sleep 0.05
+done
+exec 3>&-
+wait "$rpc_pid" || fail "rpc exit: $(cat "$T/rpc.err")"
+lists=$(($(grep -c '"method":"tools/list"' "$T/sg/stdio.log") - lists))
+[ "$lists" = 4 ] || fail "two RPC requests in one process listed the tools $lists times, not once each (4 pages)"
 pic mcp remove chg > /dev/null
 mkdir "$T/sgb"
 pic mcp add chb -- env FAKE_MCP_CHANGE=bare "$MCP" --stdio "$T/sgb" 120 modern > /dev/null 2>&1 || fail "add chb"
@@ -296,6 +358,32 @@ pic mcp get chgh | grep -q 'mcp__chgh__added' && fail "chgh had the new tool bef
 pic mcp call chgh change > "$T/c" 2>&1 || fail "call chgh: $(cat "$T/c")"
 pic mcp get chgh | grep -q 'mcp__chgh__added' || fail "an SSE stream's tools/list_changed: $(pic mcp get chgh)"
 pic mcp remove chgh > /dev/null
+# The once-per-request relist cap holds beyond 64 servers too (65 servers; s65 called twice).
+{
+    printf '{"mcpServers":{'
+    k=1
+    while [ "$k" -le 65 ]; do
+        [ "$k" -gt 1 ] && printf ','
+        printf '"s%02d":{"type":"http","url":"%s","toolExposure":{"*":"hidden","change":"direct"}}' "$k" "$url"
+        k=$((k + 1))
+    done
+    printf '}}\n'
+} > "$T/many65.json"
+{
+    k=1
+    while [ "$k" -le 65 ]; do
+        printf 'tool raw mcp__s%02d__change {}\n' "$k"
+        k=$((k + 1))
+    done
+    printf 'tool raw mcp__s65__change {}\ntext done\n'
+} > "$T/s65"
+fresh
+pic --strict-mcp-config --mcp-config "$T/many65.json" submit job '65 servers' > /dev/null
+lists=$(grep -c '"method":"tools/list"' "$T/chgh/"*.req 2>/dev/null | awk -F: '{s+=$2} END{print s+0}')
+pic --strict-mcp-config --mcp-config "$T/many65.json" run --script "$T/s65" > /dev/null 2> "$T/e" || fail "run 65: $(cat "$T/e")"
+lists=$(($(grep -c '"method":"tools/list"' "$T/chgh/"*.req 2>/dev/null | awk -F: '{s+=$2} END{print s+0}') - lists))
+# 65 initial listings (130 pages) + 65 single relists (130 pages) = 260; a second relist of s65 would be 262.
+[ "$lists" = 260 ] || fail "65 servers in one request listed tools $lists times, expected 260 (s65 relisted more than once)"
 printf 'PASS: list_changed notifications list a server'"'"'s tools and prompts again, for the next request\n'
 
 # ---- pic mcp serve: pic's own tools to an MCP client over stdio, as claude mcp serve ------------

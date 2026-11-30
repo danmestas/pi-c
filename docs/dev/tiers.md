@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 61 |
-| bundled | 93 |
+| bundled | 95 |
 | client | 40 |
 | root | 1 |
 | data | 6 |

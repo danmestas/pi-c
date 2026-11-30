@@ -269,15 +269,33 @@ static int add_columns(sqlite3 *db, const char *table, const char *const (*cols)
     return 0;
 }
 
-/* MCP tables made before resources, single tools' exposure, server instructions and headersHelper. */
+/* MCP tables made before resources, single tools' exposure, server instructions and headersHelper,
+ * plus cleanup of any --mcp-config rows earlier builds wrote to picu_mcp_project (plain-text secrets). */
 static int mcp_columns(sqlite3 *db) {
     static const char *const server[][2] = {
         {"resources", "INTEGER NOT NULL DEFAULT 0"}, {"tool_exposure", "TEXT"}, {"instructions", "TEXT"},
         {"headers_helper", "TEXT"}, {"prompts", "TEXT"}};
     static const char *const project[][2] = {
         {"resources", "INTEGER NOT NULL DEFAULT 0"}, {"instructions", "TEXT"}, {"prompts", "TEXT"}};
-    return add_columns(db, "picu_mcp_server", server, 5) == 0 && add_columns(db, "picu_mcp_project", project, 3) == 0 ? 0
-                                                                                                                   : -1;
+    sqlite3_stmt *q = NULL;
+    int leftover = 0;
+    if (add_columns(db, "picu_mcp_server", server, 5) != 0 || add_columns(db, "picu_mcp_project", project, 3) != 0) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM picu_mcp_project WHERE workspace = '--mcp-config' LIMIT 1", -1, &q, NULL) ==
+        SQLITE_OK) {
+        leftover = sqlite3_step(q) == SQLITE_ROW;
+    }
+    sqlite3_finalize(q);
+    if (leftover &&
+        sqlite3_exec(db,
+                     "PRAGMA secure_delete = ON;"
+                     "DELETE FROM picu_mcp_project WHERE workspace = '--mcp-config';"
+                     "PRAGMA secure_delete = OFF;",
+                     NULL, NULL, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    return 0;
 }
 
 /* A picu_credential_health made before free checks has no unit (what

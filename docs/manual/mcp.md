@@ -29,11 +29,12 @@ never printed: `pic mcp list` and `pic mcp get` name them and say they are seale
 a variable as `${NAME}`, read when the server is called; `--bearer-token-env-var NAME` is
 `Authorization: Bearer ${NAME}`. As in Pi, a value given to `pic mcp add`'s flags that starts
 with `!` is a shell command, run each time the server is reached, and what it prints (trimmed) is
-the value: `-H 'Authorization: !vault read -field=token mcp/docs'`. It has 10 seconds, and one that
-fails or prints nothing stops the call; `$!` at the start is a literal `!`. Pi's rule holds where
-Pi's format is used, `pic mcp add`'s flags and a project's `.pic/mcp.json`. In Claude Code's JSON
-(a snippet, `add-json`, Claude Desktop's servers, `.mcp.json` and `--mcp-config`) a leading `!` is
-part of the value, as there, and so is one in a value saved by a pic older than this rule.
+the value: `-H 'Authorization: !vault read -field=token mcp/docs'`. `pic mcp add` prints each
+command such a value will run. It has 10 seconds, and one that fails or prints nothing stops the
+call; `$!` at the start is a literal `!`. Pi's rule holds where Pi's format is used, `pic mcp
+add`'s flags and a project's `.pic/mcp.json`. In Claude Code's JSON (a snippet, `add-json`,
+Claude Desktop's servers, `.mcp.json` and `--mcp-config`) a leading `!` is part of the value, as
+there, and so is one in a value saved by a pic older than this rule.
 
 Claude Code's `headersHelper`, in a snippet, `add-json` or a project's file, is a command that
 prints a JSON object of headers when pic connects: `{"type": "http", "url": "...",
@@ -228,14 +229,14 @@ and `pic mcp get` names the file and the server. An entry with no `command`, `ur
 only your server of its name: `"enabled": false` turns it off in this project (it cannot turn on one
 you turned off), and `exposure` and `toolExposure` narrow how its tools are offered
 ([exposure](#exposure)); when both files have such an entry, each narrows. An entry of that kind
-naming none of your servers (nor one defined above it) changes nothing, and a third one for the same server is dropped; both get
-a warning. `readOnlyTools` covers your own servers only, never a project's. A file that is not valid
-JSON, or a `toolExposure` that is not an object (which leaves that server's tools out), gets a
-warning from `pic mcp list` and `pic mcp get`, which also says when a project narrowed a tool and in
-which file. pic never writes these files, and its own commands cannot remove or turn off a project's
-server: change the file. Their headers and environment are the file's, so keep secrets out of them
-with `${NAME}` references, read when the server is called. In a workspace that is not trusted they
-are ignored.
+naming none of your servers (nor one defined above it) changes nothing, and a third one for the
+same server is dropped; both get a warning. `readOnlyTools` covers your own servers only, never a
+project's. A file that is not valid JSON, or a `toolExposure` that is not an object (which leaves
+that server's tools out), gets a warning from `pic mcp list` and `pic mcp get`, which also says
+when a project narrowed a tool and in which file. pic never writes these files, and its own
+commands cannot remove or turn off a project's server: change the file. Their headers and
+environment are the file's, so keep secrets out of them with `${NAME}` references, read when the
+server is called. In a workspace that is not trusted they are ignored.
 
 A project's server is listed, and its tools saved for that workspace, by `pic mcp list` or `r` in
 `/mcp`; until then, and again after its entry changes, its tools are not offered.
@@ -245,10 +246,13 @@ A project's server is listed, and its tools saved for that workspace, by `pic mc
 As in Claude Code, `--mcp-config FILE` (or the JSON itself, `--mcp-config '{"mcpServers": {...}}'`)
 adds servers for one run, beside yours; give it again for more. A server there replaces one of
 yours of the same name for that run, and its values are used as written. Nothing of it is saved,
-its tool list included, so a run lists it when it starts. With `--strict-mcp-config`, only those
-servers are used: not yours, and not a project's. `pic --mcp-config FILE mcp list` shows them,
-marked `config`; the terminal interface passes both flags to each of its requests, the servers as
-a file only that request can read, not on its command line, where other programs could see them.
+its tool list included, so a run lists each server when it starts. With `--strict-mcp-config`,
+only those servers are used: not yours, and not a project's. `pic --mcp-config FILE mcp list`
+shows them, marked `config`. The terminal interface passes both flags to each request it starts,
+the servers as a file only that request can read, not on its command line, where other programs
+could see them; because each request runs in its own process and nothing of `--mcp-config` is
+saved, every turn in the terminal interface lists those servers again (use `pic mcp add` for
+servers you want cached across turns).
 
 ## The /mcp screen
 

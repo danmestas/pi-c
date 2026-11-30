@@ -1075,39 +1075,49 @@ static int mcp_config_merge(const char *only, mcp_row **rows, size_t *n) {
     return 0;
 }
 
-int pic_mcp_configs(const char *const *values, size_t n, int strict, char *err, size_t errcap) {
-    sqlite3 *udb = n ? pic_userdb(NULL, 0) : NULL;
-    mcp_cfg_strict = strict;
-    if (udb) { /* what builds that kept --mcp-config's entries in the database left there */
-        (void)sqlite3_exec(udb, "DELETE FROM picu_mcp_project WHERE workspace = '" MCP_CONFIG_KEY "'", NULL, NULL, NULL);
+static void mcp_close_devfd(const char *v) {
+    char *end = NULL;
+    long fd = strncmp(v, "/dev/fd/", 8) == 0 && v[8] ? strtol(v + 8, &end, 10) : -1;
+    if (fd > 2 && end && !*end) { /* the interface's handoff (tui/app.c): read once, then nothing else may */
+        (void)close((int)fd);
     }
+}
+
+int pic_mcp_configs(const char *const *values, size_t n, int strict, char *err, size_t errcap) {
+    int rc = 0;
+    mcp_cfg_strict = strict;
     for (size_t i = 0; i < n; i++) {
         const char *v = values[i];
-        char *text = v[0] == '{' ? strdup(v) : mcp_slurp(v), **grown, *end = NULL;
-        long fd = strncmp(v, "/dev/fd/", 8) == 0 ? strtol(v + 8, &end, 10) : -1;
-        if (fd > 2 && !*end) { /* the interface's handoff (tui/app.c): read once, then nothing else may */
-            (void)close((int)fd);
+        char *text, **grown;
+        if (rc != 0) {
+            mcp_close_devfd(v);
+            continue;
         }
+        text = v[0] == '{' ? strdup(v) : mcp_slurp(v);
+        mcp_close_devfd(v);
         if (!text) {
             (void)snprintf(err, errcap, "--mcp-config %.200s: %s", v, v[0] == '{' ? "out of memory" : "cannot read the file");
-            return -1;
+            rc = -1;
+            continue;
         }
         if (mcp_jint("SELECT json_valid(?1) AND json_type(?1) = 'object' AND"
                      " coalesce(json_type(?1, '$.mcpServers'), 'object') = 'object'",
                      text, NULL, 0) != 1) {
             (void)snprintf(err, errcap, "--mcp-config %.200s: not a JSON object of mcpServers", v[0] == '{' ? "(JSON)" : v);
             free(text);
-            return -1;
+            rc = -1;
+            continue;
         }
         if (!(grown = realloc(mcp_cfg_texts, (mcp_cfg_n + 1) * sizeof *grown))) {
             free(text);
             (void)snprintf(err, errcap, "out of memory");
-            return -1;
+            rc = -1;
+            continue;
         }
         mcp_cfg_texts = grown;
         mcp_cfg_texts[mcp_cfg_n++] = text;
     }
-    return 0;
+    return rc;
 }
 
 const char *const *pic_mcp_config_texts(size_t *n) {
@@ -1914,16 +1924,26 @@ static void mcp_kept_drop(mcp_kept *k) {
     k->row = NULL;
 }
 
+/* The servers listed again in this request: one relist each, however often they say their lists
+ * changed. Cleared at the start of each request (pic_tool_on_request). */
+static char **mcp_relisted;
+static size_t mcp_nrelisted;
+
+static void mcp_relist_reset(void) {
+    for (size_t i = 0; i < mcp_nrelisted; i++) {
+        free(mcp_relisted[i]);
+    }
+    free(mcp_relisted);
+    mcp_relisted = NULL;
+    mcp_nrelisted = 0;
+}
+
 static void mcp_kept_stop(void) {
     for (size_t i = 0; i < mcp_nkept; i++) {
         mcp_kept_drop(&mcp_kept_conns[i]);
     }
+    mcp_relist_reset();
 }
-
-/* The servers listed again in this process (a request): one relist each, however often they
- * say their lists changed. */
-static char *mcp_relisted[64];
-static size_t mcp_nrelisted;
 
 /* What the list_changed notifications C brought (CHANGED, PIC_MCP_*_CHANGED) say of R, listed
  * again on C and recorded in its row: the tools and the prompts, and resources when the server
@@ -1937,8 +1957,14 @@ static void mcp_row_relist(const mcp_row *r, pic_mcp_conn *c, int changed) {
             return;
         }
     }
-    if (mcp_nrelisted < sizeof mcp_relisted / sizeof mcp_relisted[0] && (mcp_relisted[mcp_nrelisted] = strdup(r->name))) {
-        mcp_nrelisted++;
+    {
+        char *copy = strdup(r->name), **grown = copy ? realloc(mcp_relisted, (mcp_nrelisted + 1) * sizeof *grown) : NULL;
+        if (!grown) {
+            free(copy);
+            return;
+        }
+        mcp_relisted = grown;
+        mcp_relisted[mcp_nrelisted++] = copy;
     }
     if (changed & PIC_MCP_TOOLS_CHANGED) {
         tools = pic_mcp_list_tools(c, err, sizeof err);
@@ -2647,6 +2673,7 @@ int pic_mcp_register(const char *workspace) {
     if (mcp_rows_load(workspace, NULL, &mcp_reg_rows, &mcp_reg_nrows) != 0) {
         return -1;
     }
+    (void)pic_tool_on_request(mcp_relist_reset);
     for (size_t i = 0; i < mcp_reg_nrows; i++) { /* a --mcp-config server not listed yet: list it now */
         mcp_row *r = &mcp_reg_rows[i], again;
         char err[PIC_ERR_CAP] = "", era[32];
@@ -3148,6 +3175,28 @@ static int mcp_add_quiet(mcp_spec *s, int *count, char *era, size_t eracap, int 
     return *count < 0 ? (*count = 0, 1) : 0;
 }
 
+/* Prints each !command value S will run when connecting (Pi's rule, pic mcp add's flags only),
+ * so a pasted value starting with ! is visible. */
+static void mcp_say_bang_commands(const mcp_spec *s) {
+    if (!s->bang) {
+        return;
+    }
+    for (size_t i = 0; i < s->nheaders; i++) {
+        size_t n = strcspn(s->headers[i], ":");
+        const char *v = s->headers[i] + n + 2;
+        if (v[0] == '!') {
+            printf("  %.*s runs: %s\n", (int)n, s->headers[i], v + 1);
+        }
+    }
+    for (size_t i = 0; i < s->nenv; i++) {
+        size_t n = strcspn(s->env[i], "=");
+        const char *v = s->env[i] + n + 1;
+        if (v[0] == '!') {
+            printf("  %.*s runs: %s\n", (int)n, s->env[i], v + 1);
+        }
+    }
+}
+
 /* Saves S, connects and lists its tools, and says so. The exit status. */
 static int mcp_add_spec(mcp_spec *s) {
     char err[PIC_ERR_CAP] = "", era[32];
@@ -3161,6 +3210,7 @@ static int mcp_add_spec(mcp_spec *s) {
     if (rc > 0) {
         printf("Added %s (%s).%s\n", s->name, s->url ? s->url : "stdio",
                !sealed ? "" : s->url ? " Its headers are sealed." : " Its environment is sealed.");
+        mcp_say_bang_commands(s);
         fprintf(stderr, "pic: %s could not be reached, so it has no tools yet: %s (pic mcp list tries again)\n", s->name, err);
         return 1;
     }
@@ -3170,6 +3220,7 @@ static int mcp_add_spec(mcp_spec *s) {
     printf("Added %s (%s): %d tool%s%s%s, MCP %s.%s\n", s->name, s->url ? s->url : "stdio", count, count == 1 ? "" : "s",
            resources ? (nprompts ? ", resources" : " and resources") : "", extra, era,
            !sealed ? "" : s->url ? " Its headers are sealed in the credential store." : " Its environment is sealed in the credential store.");
+    mcp_say_bang_commands(s);
     return 0;
 }
 
