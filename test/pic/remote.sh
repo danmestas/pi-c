@@ -1841,17 +1841,27 @@ EOS
 done_ok $PR "get_state's helpers after"
 grep -F '"key":"k-helpers-0000000003"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/helpers.json"
 [ "$(hl "count(*)")" = 3 ] && [ "$(hl "max(json_extract(value, '\$.running'))")" = 0 ] || fail "get_state's helpers: after they ended: $(cat "$T/helpers.json")"
-# A helper is followed, not driven: pic remote refuses what would drive it, whatever the page shows.
+# A helper is followed, not driven: pic remote allows only read-only get_* commands on it.
 NH1=$(q "SELECT count(*) FROM pic_submission WHERE session_id = '$H1'")
+NSES=$(q "SELECT count(*) FROM pic_session")
 script "$T/ph1" <<EOS
 cmd k-helpers-ro-000001 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000001","payload":{"type":"prompt","message":"go on"}}
 expect "key":"k-helpers-ro-000001","payload":{"code":"bad_command"
 cmd k-helpers-ro-000002 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000002","payload":{"type":"abort"}}
 expect "key":"k-helpers-ro-000002","payload":{"code":"bad_command"
+cmd k-helpers-ro-000003 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000003","payload":{"type":"archive_session"}}
+expect "key":"k-helpers-ro-000003","payload":{"code":"bad_command"
+cmd k-helpers-ro-000004 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000004","payload":{"type":"delete_session"}}
+expect "key":"k-helpers-ro-000004","payload":{"code":"bad_command"
+cmd k-helpers-ro-000005 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000005","payload":{"type":"fork_session"}}
+expect "key":"k-helpers-ro-000005","payload":{"code":"bad_command"
 EOS
 done_ok $PR "a helper is read-only"
 [ "$(q "SELECT count(*) FROM pic_submission WHERE session_id = '$H1'")" = "$NH1" ] || fail "helpers: a prompt from the phone was taken"
-printf 'PASS: pic remote refuses a prompt or abort to a helper\n'
+[ "$(q "SELECT count(*) FROM pic_archive WHERE session_id = '$H1'")" = 0 ] || fail "helpers: archived"
+[ "$(q "SELECT count(*) FROM pic_trash WHERE session_id = '$H1'")" = 0 ] || fail "helpers: deleted"
+[ "$(q "SELECT count(*) FROM pic_session")" = "$NSES" ] || fail "helpers: forked"
+printf 'PASS: pic remote refuses mutating commands (prompt, abort, archive, delete, fork) on a helper\n'
 # A journal only older pics have opened has no record of origins: its conversations are a person's.
 q "DROP TABLE pic_session_origin"
 script "$T/ph1" <<EOS

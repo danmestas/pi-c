@@ -3521,26 +3521,37 @@ static int rmt_conv_is(pic_store *s, const char *conv) {
     return found;
 }
 
-/* Whether CONV is a helper: started by another conversation's tool call or hook, so followed from
- * a phone, never driven; a journal with no record of origins has none. */
+/* Whether CONV is a helper: 1 yes, 0 no (including a journal with no pic_session_origin table),
+ * -1 on a database error (busy, interrupted, etc.): callers fail closed. */
 static int rmt_conv_helper(pic_store *s, const char *conv) {
     sqlite3_stmt *q = NULL;
-    int found = 0;
-    if (sqlite3_prepare_v2(s->db, "SELECT 1 FROM pic_session_origin WHERE session_id = ? AND parent IS NOT NULL", -1, &q, NULL) ==
-        SQLITE_OK) {
-        sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
-        found = sqlite3_step(q) == SQLITE_ROW;
+    int rc = sqlite3_prepare_v2(s->db, "SELECT 1 FROM pic_session_origin WHERE session_id = ? AND parent IS NOT NULL", -1, &q, NULL);
+    if (rc != SQLITE_OK) {
+        sqlite3_finalize(q);
+        q = NULL;
+        if (rc == SQLITE_ERROR &&
+            sqlite3_prepare_v2(s->db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pic_session_origin'", -1, &q, NULL) ==
+                SQLITE_OK) {
+            int step = sqlite3_step(q);
+            sqlite3_finalize(q);
+            return step == SQLITE_DONE ? 0 : -1;
+        }
+        sqlite3_finalize(q);
+        return -1;
     }
+    sqlite3_bind_text(q, 1, conv, -1, SQLITE_STATIC);
+    rc = sqlite3_step(q);
     sqlite3_finalize(q);
-    return found;
+    return rc == SQLITE_ROW ? 1 : rc == SQLITE_DONE ? 0 : -1;
 }
 
-/* Whether command T drives its conversation: what a helper refuses. */
-static int rmt_drives(const char *t) {
-    static const char *const drive[] = {"prompt", "steer", "follow_up", "abort", "compact", "set_model", "set_session_name",
-                                        "set_credential", "set_thinking_level", "set_permission_mode"};
-    for (size_t i = 0; i < sizeof drive / sizeof drive[0]; i++) {
-        if (strcmp(t, drive[i]) == 0) {
+/* Whether command T only reads its conversation: the only commands a helper allows. */
+static int rmt_helper_reads(const char *t) {
+    static const char *const reads[] = {"get_state", "get_messages", "get_changes", "get_wakes", "get_session_stats",
+                                        "get_available_thinking_levels", "get_available_models", "get_credentials",
+                                        "get_profiles", "get_commands"};
+    for (size_t i = 0; i < sizeof reads / sizeof reads[0]; i++) {
+        if (strcmp(t, reads[i]) == 0) {
             return 1;
         }
     }
@@ -5954,9 +5965,21 @@ static void rmt_cmd_run(rmt_job *jb) {
     }
     if (!rmt_conv_is(&j->s, c->conv)) {
         rmt_out_error(jb, c->e.key, "no_session", "no such conversation");
-    } else if (rmt_drives(t) && rmt_conv_helper(&j->s, c->conv)) {
-        rmt_out_error(jb, c->e.key, "bad_command", "a helper is followed, not driven: the conversation that started it drives it");
-    } else if (strcmp(t, "get_state") == 0 || strcmp(t, "get_messages") == 0) {
+        return;
+    }
+    if (!rmt_helper_reads(t)) {
+        int helper = rmt_conv_helper(&j->s, c->conv);
+        if (helper > 0) {
+            rmt_out_error(jb, c->e.key, "bad_command", "a helper is followed, not driven: the conversation that started it drives it");
+            return;
+        }
+        if (helper < 0) {
+            rmt_out_error(jb, c->e.key, rmt_busy(&j->s) ? "busy" : "failed",
+                          rmt_busy(&j->s) ? RMT_BUSY_TEXT : sqlite3_errmsg(j->s.db));
+            return;
+        }
+    }
+    if (strcmp(t, "get_state") == 0 || strcmp(t, "get_messages") == 0) {
         rmt_query(jb, j, c);
     } else if (strcmp(t, "steer") == 0 || strcmp(t, "follow_up") == 0 || strcmp(t, "abort") == 0) {
         rmt_inbox(jb, j, c, c->e.payload);
@@ -6355,10 +6378,15 @@ static int rmt_folder_hold(rmt_state *st, const char *f) {
     return -1;
 }
 
+typedef struct {
+    const rmt_helpers *hp;
+    const char *path;
+} rmt_helper_ref;
+
 /* A command from D, on the loop: what needs no journal is answered here; the rest is a job on its
  * journal's lane, one per key at a time (a repeat while it is in hand joins it). */
 static int rmt_helper_cmp(const void *a, const void *b) {
-    const rmt_helpers *x = *(rmt_helpers *const *)a, *y = *(rmt_helpers *const *)b;
+    const rmt_helpers *x = ((const rmt_helper_ref *)a)->hp, *y = ((const rmt_helper_ref *)b)->hp;
     return x->ms < y->ms ? 1 : x->ms > y->ms ? -1 : 0;
 }
 
@@ -6366,23 +6394,29 @@ static int rmt_helper_cmp(const void *a, const void *b) {
  * every journal served, newest first, at most RMT_LIST, from each journal's part of the list (its
  * tick jobs build it): a JSON array (malloc'd), get_state's helpers. On the loop. */
 static char *rmt_helpers_json(rmt_state *st, int jx, const char *conv) {
-    rmt_helpers **v = NULL;
+    rmt_helper_ref *v = NULL;
     size_t n = 0, cap = 0;
+    int oom = 0;
     rmt_buf b = {NULL, 0, 0};
-    for (int h = 0; h < st->njs; h++) {
+    for (int h = 0; h < st->njs && !oom; h++) {
         for (size_t k = 0; st->js[h]->open && k < st->js[h]->nlh; k++) {
-            rmt_helpers *hp = &st->js[h]->lh[k];
+            const rmt_helpers *hp = &st->js[h]->lh[k];
             if (!rmt_helper_of(hp, st->js[jx]->real, conv)) {
                 continue;
             }
             if (n == cap) {
-                rmt_helpers **grown = realloc(v, (cap = cap ? cap * 2 : 16) * sizeof *grown);
+                size_t ncap = cap ? cap * 2 : 16;
+                rmt_helper_ref *grown = realloc(v, ncap * sizeof *grown);
                 if (!grown) {
+                    oom = 1;
                     break;
                 }
                 v = grown;
+                cap = ncap;
             }
-            v[n++] = hp;
+            v[n].hp = hp;
+            v[n].path = st->js[h]->path;
+            n++;
         }
     }
     if (n > 1) {
@@ -6390,23 +6424,19 @@ static char *rmt_helpers_json(rmt_state *st, int jx, const char *conv) {
     }
     (void)rmt_buf_add(&b, "[", 1);
     for (size_t i = 0; i < n && i < RMT_LIST; i++) {
-        const char *path = NULL;
+        const rmt_helpers *hp = v[i].hp;
+        const char *path = v[i].path;
         char ms[32], started[32], *sess = NULL, *one;
-        for (int h = 0; h < st->njs && !path; h++) {
-            if (st->js[h]->open && v[i] >= st->js[h]->lh && v[i] < st->js[h]->lh + st->js[h]->nlh) {
-                path = st->js[h]->path;
-            }
-        }
-        size_t pn = strlen(path) + strlen(v[i]->id) + 2;
+        size_t pn = strlen(path) + strlen(hp->id) + 2;
         if ((sess = malloc(pn))) {
-            (void)snprintf(sess, pn, "%s/%s", path, v[i]->id);
+            (void)snprintf(sess, pn, "%s/%s", path, hp->id);
         }
-        (void)snprintf(ms, sizeof ms, "%lld", v[i]->ms);
-        (void)snprintf(started, sizeof started, "%lld", v[i]->started);
+        (void)snprintf(ms, sizeof ms, "%lld", hp->ms);
+        (void)snprintf(started, sizeof started, "%lld", hp->started);
         one = rmt_q("SELECT json_patch(json_object('session', ?1, 'state', ?2, 'running', json(?3), 'startedMs', CAST(?4 AS"
                     " INTEGER), 'lastMs', CAST(?5 AS INTEGER)), json_object('title', ?6))",
-                    6, sess, v[i]->running ? "running" : v[i]->attention ? "attention" : "idle", v[i]->running ? "true" : "false",
-                    started, ms, v[i]->title);
+                    6, sess, hp->running ? "running" : hp->attention ? "attention" : "idle", hp->running ? "true" : "false",
+                    started, ms, hp->title);
         if (one) {
             if (b.len > 1) {
                 (void)rmt_buf_add(&b, ",", 1);

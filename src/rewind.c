@@ -597,15 +597,18 @@ const pic_rpc_command pic_rewind_rpc = {"rewind", "go back to an earlier user me
 
 #define RW_CHANGES_SELECT                                                                                              \
     "SELECT c.path, min(c.id), c.pre_exists, c.pre_hash, c.pre_kept FROM pic_file_change c JOIN " RW_CALLS            \
-    " f ON f.id = c.effect_id WHERE f.entry_seq IN p GROUP BY c.path ORDER BY c.path"
+    " f ON f.id = c.effect_id WHERE f.entry_seq IN p AND c.path != '' GROUP BY c.path ORDER BY c.path"
 
-/* Whether the N bytes at T are UTF-8 text with no NUL: what a diff can show. */
+/* Whether the N bytes at T are valid UTF-8 text with no NUL: what a diff can show. */
 static int rw_text(const char *t, size_t n) {
     const unsigned char *p = (const unsigned char *)t, *end = p + n;
     while (p < end) {
         unsigned c = *p++;
-        int more = c < 0x80 ? 0 : (c & 0xe0) == 0xc0 && c >= 0xc2 ? 1 : (c & 0xf0) == 0xe0 ? 2 : (c & 0xf8) == 0xf0 && c <= 0xf4 ? 3 : -1;
+        int more = c < 0x80 ? 0 : c >= 0xc2 && c <= 0xdf ? 1 : c >= 0xe0 && c <= 0xef ? 2 : c >= 0xf0 && c <= 0xf4 ? 3 : -1;
         if (c == 0 || more < 0 || end - p < more) {
+            return 0;
+        }
+        if ((c == 0xe0 && p[0] < 0xa0) || (c == 0xed && p[0] > 0x9f) || (c == 0xf0 && p[0] < 0x90) || (c == 0xf4 && p[0] > 0x8f)) {
             return 0;
         }
         for (int k = 0; k < more; k++) {
@@ -677,11 +680,16 @@ static int rw_blob(pic_store *s, const char *hash, char **out, size_t *len) {
         if (sqlite3_column_int64(q, 0) > RW_CHANGES_KEEP) {
             rc = 2;
         } else if (sqlite3_column_type(q, 1) != SQLITE_NULL) {
-            size_t n = (size_t)sqlite3_column_bytes(q, 1);
-            if ((*out = malloc(n + 1))) {
-                memcpy(*out, n ? sqlite3_column_blob(q, 1) : "", n);
-                (*out)[n] = '\0';
-                *len = n;
+            const void *p = sqlite3_column_blob(q, 1);
+            int nb = sqlite3_column_bytes(q, 1);
+            if (nb < 0 || (nb > 0 && !p)) {
+                rc = -1;
+            } else if ((*out = malloc((size_t)nb + 1))) {
+                if (nb > 0) {
+                    memcpy(*out, p, (size_t)nb);
+                }
+                (*out)[nb] = '\0';
+                *len = (size_t)nb;
                 rc = 0;
             } else {
                 rc = -1;

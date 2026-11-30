@@ -1485,9 +1485,9 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     lists it. A page shows a conversation's helpers on a line over its message box ("2 helpers · 1
     running"), asks for the state again when the list's `helpers` count changes (a request's end
     asks already), and opens a helper read-only: no message box and no menu, Back going to the
-    conversation that started it. `pic remote` holds to that whatever the page does: a `prompt`,
-    `steer`, `follow_up`, `abort`, `compact` or `set_*` to a helper is answered `error`
-    `bad_command`, and nothing is written.
+    conversation that started it. `pic remote` holds to that whatever the page does: only read-only
+    `get_*` commands are answered for a helper; any other command is answered `error` `bad_command`,
+    and nothing is written.
   - Tier: client. Clock: none. Record: none (`pic_session_origin`, as the list reads it).
     Default: on.
 - Changes (2026-11-29): pic's own command `get_changes`, to a `W/C`, answers with the files the
