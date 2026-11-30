@@ -3,25 +3,27 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-30
+
+- For maintainers: `sh test/live/websearch-live.sh` checks each web search provider's real reply format with your own keys, one cheap search each (exits 2 under `CI` or when a named source lacks credentials). It is not part of `make test-pic`.
+- With a ChatGPT sign-in, `web_search` now uses OpenAI's own search, as an API key does, since OpenAI allows it for signed-in agents. If your workspace forbids it, `pic settings webSearch brave` switches back to pic's search.
+- Gemini 3 models now search the web with Google Search, their provider's own search, beside pic's tools; searches and their sources show in the transcript and are sent back as they came. Earlier Gemini models keep pic's search.
+- `web_search` now works with no key at all: when the model's provider has no search of its own and no Brave key is set, it searches Stack Overflow through Stack Exchange's free public search (300 searches a day per internet address; results carry CC BY-SA attribution and links), which suits error messages. The tool is now offered to every model.
+
+## 2026-11-29
+
 - A paired phone's token and cost totals now cover the whole conversation, however long, without pic remote reading it all: pic keeps running totals as each reply is written. A ping or an answer to a phone is no longer held up behind a long page of history going to the same phone, and an OpenAI reply's usage is stored without its per-item breakdown (about 50 KB a reply), keeping only what pic reads.
 - `pic remote` no longer stays deaf after a relay deploy when no phone was open: a connection that has brought nothing for two minutes is opened again quietly, so a phone that opens later is answered, and a message to the relay that gets no answer reconnects at once, without waiting out the 45-second timeout. `pic remote status` says how long ago it last heard from the relay and, apart from that, how long ago a message last came through it.
 - A tool result withheld because a required PostToolUse hook did not finish no longer sends its images to the model, and a hook that replaces a result's output replaces its images too (the replacement is text only).
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
-## 2026-11-29
-
-- For maintainers: `sh test/live/websearch-live.sh` checks each web search provider's real reply format with your own keys, one cheap search each. It is not part of `make test-pic`.
-- With a ChatGPT sign-in, `web_search` now uses OpenAI's own search, as an API key does, since OpenAI allows it for signed-in agents. If your workspace forbids it, `pic settings webSearch brave` switches back to pic's search.
-- Gemini 3 models now search the web with Google Search, their provider's own search, beside pic's tools; searches and their sources show in the transcript and are sent back as they came. Earlier Gemini models keep pic's search.
-- `web_search` now works with no key at all: when the model's provider has no search of its own and no Brave key is set, it searches Stack Overflow through Stack Exchange's free public search (300 searches a day per internet address), which suits error messages. The tool is now offered to every model.
+- `pic share` now asks before it sends and takes `--yes` and `--to URL`; `/share` uploads to the address it showed you, gives up after 30 seconds, refuses a viewer link that is not https or holds control characters, and `artifactsUrl` falls back to `HTML_PUBLISHER_URL`. `pic help network` lists the programs pic starts.
+- `/share` can publish to your HTML artifact publisher: add its token with `pic login artifacts`, set `artifactsUrl`, and `sessionShareDestination` (auto, gist or artifacts) picks it over the gist once both are there; the yes prompt names where the page goes. A new manual topic, `pic help network`, lists everything pic sends and to whom.
 - `pic endpoints add` no longer reads past the end of a URL that is only `https://`; it says the URL has no host.
 - The remote-control, Web Push, event-stream, HTTP, image, archive, credential, URL, theme and terminal-UI parsers are now tested against buffers of exactly their documented size under the sanitizers (`make test-capacity`); none was found to write past it.
 - `pic usage --lapse --all` adds up what lapse compaction saved across every workspace pic has opened, with no `--db`; a workspace whose journal is missing or locked is skipped and counted.
 - In terminals that group emoji into clusters (Ghostty, kitty, WezTerm, iTerm2, foot), skin tones, families, flags, keycaps and emoji-selector symbols now measure as the two columns the terminal draws, so wrapping and the cursor stay right and the arrow keys and Backspace move over a whole emoji. In terminals with the kitty keyboard protocol pic turns on its first level, so Escape and Ctrl and Alt keys arrive unambiguously. A letter followed by an emoji selector or skin tone keeps its width, a mode answer that arrives late redraws the screen, search finds a whole emoji, and Ctrl+_ and Ctrl+/ still undo.
 - A test now guards that your email, login name, real name and hostname never reach the model.
 - `/share` now says how big the page is and that it goes to gist.github.com through `gh` before it asks for your yes. Nothing else in pic uploads a conversation, so there is no flag to give in `print` or RPC mode.
-
-## 2026-11-29
-
 - Quitting the terminal while a request is stopping no longer waits for a slow disk: pic leaves after a couple of seconds and the request finishes recording its cancel on its own. A SessionEnd hook then runs once it has, and a request that will not stop is ended after 10 and 20 seconds.
 - A terminal sitting idle on a conversation now counts as open there: a message sent with wake off says "open in a terminal", and the marker goes when the terminal exits or crashes; a message that wakes the conversation is drawn in that terminal.
 

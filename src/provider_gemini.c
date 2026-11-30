@@ -121,13 +121,14 @@ static const char native_replay[] =
             " ELSE CASE WHEN ?6 AND v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4"
             "   AND json_valid(e.native) AND EXISTS (SELECT 1 FROM json_each(e.native) n WHERE json_type(n.value,'$.toolCall') = 'object'"
             "   OR json_type(n.value,'$.toolResponse') = 'object')"
-            " THEN json_object('role','model','parts',json((SELECT json_group_array(json(x)) FROM (SELECT CASE"
-            "   WHEN json_type(n.value,'$.functionCall') = 'object' THEN json_set(n.value,'$.functionCall.id',"
-            "     (SELECT u.id FROM (SELECT json_extract(u.value,'$.id') AS id, row_number() OVER (ORDER BY u.key) AS rn"
-            "      FROM json_each(e.body) u WHERE json_extract(u.value,'$.type') = 'toolCall') u"
-            "      WHERE u.rn = (SELECT count(*) + 1 FROM json_each(e.native) m"
-            "      WHERE m.key < n.key AND json_type(m.value,'$.functionCall') = 'object')))"
-            "   ELSE n.value END AS x FROM json_each(e.native) n ORDER BY n.key))))";
+            " THEN json_object('role','model','parts',json((SELECT json_group_array(json(x)) FROM ("
+            "   SELECT CASE WHEN cid IS NOT NULL THEN json_set(val,'$.functionCall.id',cid) ELSE val END AS x FROM ("
+            "     SELECT n.key AS k, n.value AS val, CASE WHEN json_type(n.value,'$.functionCall') = 'object' THEN"
+            "       (SELECT u.id FROM (SELECT json_extract(u.value,'$.id') AS id, row_number() OVER (ORDER BY u.key) AS rn"
+            "        FROM json_each(e.body) u WHERE json_extract(u.value,'$.type') = 'toolCall') u"
+            "        WHERE u.rn = (SELECT count(*) + 1 FROM json_each(e.native) m"
+            "        WHERE m.key < n.key AND json_type(m.value,'$.functionCall') = 'object'))"
+            "     END AS cid FROM json_each(e.native) n) ORDER BY k))))";
 
 /* The contents array: the user's text; each assistant turn rebuilt from its
  * neutral form; each run of tool results (and instruction updates) as one

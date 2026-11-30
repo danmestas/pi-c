@@ -73,6 +73,7 @@ has "2. Segmentation fault (core dumped) in C" "se"
 has "   https://stackoverflow.com/q/777" "se"
 has "   Question, has answers, score 5: I get Segmentation fault (core dumped) when I run it" "se"
 has "3. Third question" "se"
+has "Source: Stack Overflow (Stack Exchange), user contributions under CC BY-SA; see each link for its author and license." "se attribution"
 lacks "<span" "se"
 lacks "left today" "se: plenty of quota"
 ! LC_ALL=C grep -q "$(printf '[\001-\010\013-\037\177]')" "$T/out" || fail "se: a control byte reached the output"
@@ -121,6 +122,12 @@ printf 'not gzip' > "$T/se-notgz"
 serve "head:200:$T/se-notgz:$SE_HDRS"
 search '{"query":"x"}'
 has "bad gzip" "se bad gzip"
+# A gzip bomb: small on the wire, over the 2 MB cap once inflated.
+head -c 3000000 /dev/zero | tr '\0' a | gzip -9 > "$T/se-bomb.gz"
+[ "$(wc -c < "$T/se-bomb.gz")" -lt 50000 ] || fail "se bomb: not compressed"
+serve "head:200:$T/se-bomb.gz:$SE_HDRS"
+search '{"query":"x"}'
+has "too large (over 2 MB)" "se gzip bomb"
 printf '{"items":[],"quota_remaining":200}' | gzip -c > "$T/se-none.gz"
 serve "head:200:$T/se-none.gz:$SE_HDRS"
 search '{"query":"x"}'

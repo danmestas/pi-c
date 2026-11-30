@@ -53,8 +53,8 @@ they are run by hand, never by `make`, and they cost money. `sh test/live/websea
 asks one search of each source whose key is in the environment (Anthropic, OpenAI, xAI,
 OpenRouter, Gemini, Brave, keyless Stack Exchange, and the ChatGPT sign-in with `--chatgpt`) on
 its smallest model, plus a one-word follow-up that sends the search back, and checks the journal
-holds the parts each decoder reads ([web search](webfetch.md)). It prints one line per source and
-exits 1 if any failed.
+holds the parts each decoder reads ([web search](webfetch.md)). It prints one line per source,
+exits 1 if any failed, and exits 2 when `CI` is set or a named source lacks its key or sign-in.
 
 ## Generated files
 

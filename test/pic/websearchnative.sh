@@ -196,6 +196,19 @@ grep -qF '{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{"search_su
 grep -q '"functionResponse":{"name":"write","response":{"output":"[^"]*"},"id":"write_1"}' "$T/log/2.req" || fail "gemini tool: the result's id: $(grep -o '"functionResponse".\{0,200\}' "$T/log/2.req")"
 printf 'PASS: gemini: a function call beside a search keeps its id\n'
 
+# A native functionCall with no matching neutral toolCall is left untouched (never "id":null).
+fresh
+serve "sse:$G/search.sse"
+pic submit job 'what is C' > /dev/null
+pic run --model google/gemini-3-flash-preview --api-url "$URL$GP" > /dev/null 2>&1 || fail "gemini null id: turn 1"
+"$(dirname "$SERVER")/sqlite3" "$DB" "UPDATE pic_entry SET native = json_insert(native,'\$[#]',json('{\"functionCall\":{\"name\":\"write\",\"args\":{\"path\":\"notes.txt\",\"content\":\"hi\"}},\"thoughtSignature\":\"c2lnLWNhbGw=\"}')) WHERE kind = 'answer'"
+serve "sse:$G/text.sse"
+pic submit job2 'continue' --session latest > /dev/null
+pic run --model google/gemini-3-flash-preview --api-url "$URL$GP" > /dev/null 2>&1 || fail "gemini null id: turn 2"
+! grep -q '"id":null' "$T/log/1.req" || fail "gemini null id: wrote id:null: $(grep -o '"functionCall".\{0,120\}' "$T/log/1.req")"
+grep -qF '"functionCall":{"name":"write","args":{"path":"notes.txt","content":"hi"}}' "$T/log/1.req" || fail "gemini null id: functionCall altered"
+printf 'PASS: gemini: unmatched native functionCall never gets id:null\n'
+
 # webSearch brave after a Gemini search: the function is declared and the search goes back as text.
 export BRAVE_API_KEY=brave-test-key
 API_PATH=$GP ask google/gemini-3-flash-preview "sse:$G/search.sse" "sse:$G/text.sse"

@@ -14,8 +14,13 @@
 # is set. A model can be changed with LIVE_MODEL_<SOURCE>, such as LIVE_MODEL_OPENAI=gpt-5-mini.
 #
 # PIC (default build/pic/release/pic) and SQLITE3 (default build/pic/sqlite3) name the binaries.
-# Exit 0 when every source checked passed, 1 when one failed.
+# Exit 0 when every source checked passed, 1 when one failed, 2 when refused (CI set, unknown
+# source, missing binary or missing credentials for a named source / --chatgpt).
 set -u
+if [ -n "${CI:-}" ]; then
+    echo "websearch-live: refusing to run under CI (unset CI to run by hand)" >&2
+    exit 2
+fi
 here=$(cd "$(dirname "$0")/../.." && pwd)
 PIC=${PIC:-$here/build/pic/release/pic}
 SQLITE3=${SQLITE3:-$here/build/pic/sqlite3}
@@ -120,6 +125,7 @@ tool() { # tool SOURCE ENV...: pic's own web_search, called by a scripted reply 
     if [ "$src" = stackexchange ]; then
         printf '%s\n' "$out" | grep -q '^Stack Overflow results' || { bad "$src" "not labelled as Stack Overflow"; return; }
         printf '%s\n' "$out" | grep -q 'https://stackoverflow.com/[aq]/[0-9]' || { bad "$src" "no question or answer link"; return; }
+        printf '%s\n' "$out" | grep -q 'CC BY-SA' || { bad "$src" "no CC BY-SA attribution line"; return; }
     fi
     say "$src" "ok"
 }
@@ -132,6 +138,41 @@ want() { # want SOURCE: whether SOURCE was asked for (or, with none named, wheth
 }
 ONLY="$*"
 key() { eval "v=\${$1:-}"; [ -n "$v" ]; }
+has_chatgpt_oauth() {
+    [ -r "$REALHOME/.pic/pic.sqlite" ] || return 1
+    [ "$("$SQLITE3" -readonly "$REALHOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_credential WHERE (name = 'openai' OR name LIKE 'openai:%') AND kind = 'oauth'" 2>/dev/null)" != 0 ]
+}
+refused=0
+for s in $ONLY; do
+    case $s in
+    anthropic) var=ANTHROPIC_API_KEY ;;
+    openai) var=OPENAI_API_KEY ;;
+    xai) var=XAI_API_KEY ;;
+    openrouter) var=OPENROUTER_API_KEY ;;
+    gemini) var=GEMINI_API_KEY ;;
+    brave) var=BRAVE_API_KEY ;;
+    stackexchange) var='' ;;
+    chatgpt)
+        if [ "$CHATGPT" != yes ]; then
+            say chatgpt "refused: needs --chatgpt (it uses your real ~/.pic sign-in)" >&2
+            refused=2
+        elif ! has_chatgpt_oauth; then
+            say chatgpt "refused: no ChatGPT sign-in (oauth) stored in ~/.pic" >&2
+            refused=2
+        fi
+        continue ;;
+    *) echo "websearch-live: unknown source '$s'" >&2; exit 2 ;;
+    esac
+    if [ -n "$var" ] && ! key "$var"; then
+        say "$s" "refused: $var is not set" >&2
+        refused=2
+    fi
+done
+if [ "$CHATGPT" = yes ] && [ -z "$ONLY" ] && ! has_chatgpt_oauth; then
+    say chatgpt "refused: no ChatGPT sign-in (oauth) stored in ~/.pic" >&2
+    refused=2
+fi
+[ "$refused" = 0 ] || exit 2
 for src in anthropic openai xai openrouter gemini brave stackexchange chatgpt; do
     want "$src" || continue
     case $src in
@@ -148,13 +189,10 @@ for src in anthropic openai xai openrouter gemini brave stackexchange chatgpt; d
         if [ "$CHATGPT" = yes ]; then
             # The stored sign-in wins over OPENAI_API_KEY (pic's order); unset it so a key cannot stand in.
             (unset OPENAI_API_KEY; check chatgpt "$model" "$REALHOME"; exit "$failed") || failed=1
-        elif [ -n "$ONLY" ]; then
-            say chatgpt "skipped: needs --chatgpt (it uses your real ~/.pic sign-in)"
         fi
         continue
     fi
     if [ -n "$var" ] && ! key "$var"; then
-        [ -n "$ONLY" ] && say "$src" "skipped: $var is not set"
         continue
     fi
     case $src in

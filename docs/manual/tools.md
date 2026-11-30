@@ -66,7 +66,10 @@ removes the tool altogether; `offline` refuses it.
 - **Brave Search**, otherwise: pic's own function (below), when a Brave key is set.
 - **Stack Overflow**, when there is neither: the same function asks Stack Exchange's public search,
   which needs no key ([below](#stack-overflow)). It finds questions and answers, not the web, so it
-  suits an error message or a programming question.
+  suits an error message or a programming question. Because `web_search` is on by default, any
+  model without its own search and without a Brave key sends model-written queries to Stack
+  Exchange (`api.stackexchange.com`) with no opt-in; `--exclude-tools web_search` or `offline`
+  turns it off.
 - With a ChatGPT sign-in, OpenAI lets a model or a workspace's policy turn web search off; if
   requests then fail, `pic settings webSearch brave` uses pic's search instead.
 
@@ -116,10 +119,13 @@ provider's own searches are not calls pic runs, so hooks do not see them).
 
 ### Stack Overflow
 
-With no Brave key, pic's `web_search` asks [Stack Exchange's search](https://api.stackexchange.com/)
-of Stack Overflow, with no key and nothing to set up. The answer says it searched Stack Overflow
-only, and lists each question or answer with its address, whether it was answered or accepted, its
-score and a short excerpt; the model reads one with `web_fetch`.
+With no Brave key (and no provider search), pic's default-on `web_search` sends model-written
+queries to [Stack Exchange's search](https://api.stackexchange.com/) of Stack Overflow, with no key
+and nothing to set up. Use `--exclude-tools web_search` (or `offline`) to stop it. The answer says
+it searched Stack Overflow only, lists each question or answer with its address, whether it was
+answered or accepted, its score and a short excerpt, and notes that Stack Overflow content is
+user-contributed under CC BY-SA (follow each link for its author and license); the model reads one
+with `web_fetch`.
 
 - Stack Exchange allows 300 searches a day from one internet address without a key, shared by
   everything on that address. When few are left the result says how many; when none are, it says

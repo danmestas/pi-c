@@ -393,8 +393,11 @@ static char *ws_stackexchange(const char *enc, long count, int *is_error) {
             }
         }
         sqlite3_finalize(q);
-        if (rows > 0 && left >= 0 && left <= WS_SE_LOW_QUOTA) {
-            sqlite3_str_appendf(o, "(%ld Stack Exchange searches left today from this address; %s.)\n", left, WS_NO_KEY_HINT);
+        if (rows > 0) {
+            sqlite3_str_appendall(o, "Source: Stack Overflow (Stack Exchange), user contributions under CC BY-SA; see each link for its author and license.\n");
+            if (left >= 0 && left <= WS_SE_LOW_QUOTA) {
+                sqlite3_str_appendf(o, "(%ld Stack Exchange searches left today from this address; %s.)\n", left, WS_NO_KEY_HINT);
+            }
         }
         if (o && sqlite3_str_errcode(o) == SQLITE_OK && rows > 0) {
             char *text = sqlite3_str_value(o);
