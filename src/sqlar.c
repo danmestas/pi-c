@@ -6,6 +6,9 @@
  *                           its length (stored raw)
  * A row keeps sz = the original length beside the data, so sz = length(data)
  * marks raw content. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <limits.h>
 #include <stdlib.h>
 

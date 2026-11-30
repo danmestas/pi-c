@@ -1,6 +1,9 @@
 /* Chat Completions adapter (OpenAI, OpenRouter, OpenAI-compatible servers):
  * the request built from the journal as Pi's openai-completions adapter
  * builds it, streamed through the shared POST and the chunk decoder. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

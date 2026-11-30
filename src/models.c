@@ -3,6 +3,9 @@
  * URL as Pi's detectCompat does; the user's models file adds providers (a
  * local server, say) and models, and overrides any field. JSON is read with
  * SQLite's JSON functions on a private in-memory connection. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

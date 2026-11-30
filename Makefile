@@ -2,10 +2,13 @@
 CC ?= cc
 PYTHON ?= python3
 export CC
+# A developer's own publisher credentials never reach a test or a build: /share would default to the real
+# publisher (docs/dev/share.md).
+unexport HTML_PUBLISHER_TOKEN HTML_PUBLISHER_URL
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-xfer test-prompts test-skills test-provider fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -80,7 +83,7 @@ help:
 
 # ---- pic: the harness ------------------------------------------------------
 # Release has no test code and no fault hooks; dev adds ASan/UBSan and crash points.
-PIC_SRC := src/store.c src/prune.c src/trash.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/listings.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/rpc_core.c src/settings.c src/inbox.c src/ask.c src/perm.c src/wake.c src/monitor.c src/goal.c src/attach.c src/peer.c src/noise.c src/remote.c src/doctor.c src/folder.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/tui/panel.c src/tui/modelpanel.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/toolreg.c src/search.c src/htmltext.c src/webfetch.c src/websearch.c src/websearch_native.c src/bash.c src/context.c src/prompts.c src/verify.c src/update.c \
+PIC_SRC := src/store.c src/prune.c src/trash.c src/image.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/listings.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/rpc_core.c src/settings.c src/inbox.c src/ask.c src/perm.c src/wake.c src/monitor.c src/goal.c src/attach.c src/peer.c src/noise.c src/remote.c src/doctor.c src/folder.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/tui/panel.c src/tui/modelpanel.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/toolreg.c src/search.c src/htmltext.c src/webfetch.c src/websearch.c src/websearch_native.c src/share.c src/bash.c src/context.c src/prompts.c src/verify.c src/update.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/gemini.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/xfer.c src/cred.c src/keyhealth.c src/keyprobe.c src/oauth.c src/oauth_openai.c src/oauth_openrouter.c src/webpush.c \
 	src/model.c src/models.c src/endpoints.c src/endpoints_fetch.c src/mcp.c src/mcp_wire.c src/mcp_stdio.c src/codemode.c src/jsengine_quickjs.c src/toolsearch.c src/transform.c src/help.c src/main.c
@@ -133,10 +136,39 @@ test-amal: amalgam-names $(PIC_AMAL_RUNS:%=run-amal-%)
 amalgam-names: src/changelog.inc src/manual.inc
 	@$(PIC_RUN) amal-names sh test/pic/amalgam.sh $(PIC_SRC)
 
-# Each source compiles alone with -std=c11 -pedantic and none of PIC_WARN's feature-test macros, as a
-# project that vendors it builds it (docs/dev/amalgamation.md).
+# Each source compiles alone with -std=c11 -pedantic and no -D flag, as a project that vendors it
+# builds it (docs/dev/amalgamation.md). Where zig is installed (the Mac's Homebrew has it) the same
+# check runs again against glibc's and musl's headers, which hide what macOS's show.
+PIC_ZIG_ARCH := $(shell uname -m | sed 's/arm64/aarch64/; s/amd64/x86_64/')
+PIC_ZIG_ENV := ZIG_GLOBAL_CACHE_DIR="$(CURDIR)/build/pic/zig-cache" ZIG_LOCAL_CACHE_DIR="$(CURDIR)/build/pic/zig-cache"
 test-standalone: src/changelog.inc src/manual.inc
 	@$(PIC_RUN) standalone sh test/pic/standalone.sh
+	@if command -v zig > /dev/null 2>&1; then \
+		$(PIC_RUN) standalone-glibc $(PIC_ZIG_ENV) CC="zig cc -target $(PIC_ZIG_ARCH)-linux-gnu.2.39" sh test/pic/standalone.sh && \
+		$(PIC_RUN) standalone-musl $(PIC_ZIG_ENV) CC="zig cc -target $(PIC_ZIG_ARCH)-linux-musl" sh test/pic/standalone.sh; \
+	else echo "skip standalone-glibc, standalone-musl: no zig here; Linux's own run covers its libc"; fi
+
+# A static Linux binary against musl (#10): the release bundle's own sources, built with musl-gcc
+# where it is installed (Debian and Ubuntu: musl-tools) and with zig cc otherwise, -static. It runs
+# on any Linux of its architecture with nothing installed. test-pic-musl runs the bundle's slice of
+# the suite against it, on Linux only.
+PIC_MUSL_OUT := build/pic/musl
+PIC_MUSL_CC := $(shell if command -v musl-gcc > /dev/null 2>&1; then echo musl-gcc; \
+	elif command -v zig > /dev/null 2>&1; then echo "zig cc -target $(PIC_ZIG_ARCH)-linux-musl"; fi)
+.PHONY: pic-musl test-pic-musl
+pic-musl: $(PIC_AMAL_OUT)/$(PIC_AMAL_NAME).tar.gz
+	@[ -n "$(PIC_MUSL_CC)" ] || { echo "pic-musl: needs musl-gcc (apt install musl-tools) or zig"; exit 1; }
+	rm -rf $(PIC_MUSL_OUT) && mkdir -p $(PIC_MUSL_OUT)
+	tar -C $(PIC_MUSL_OUT) -xzf $<
+	cd $(PIC_MUSL_OUT)/$(PIC_AMAL_NAME) && $(PIC_ZIG_ENV) $(PIC_MUSL_CC) -static -s -O2 -fwrapv -I. *.c -o ../pic -lm -lpthread
+	@ls -l $(PIC_MUSL_OUT)/pic | awk '{print "pic-musl: " $$5 " bytes, static"}'
+
+PIC_MUSL_ENV := PIC="$(CURDIR)/$(PIC_MUSL_OUT)/pic" SERVER="$(CURDIR)/build/pic/fake_server" DRIVE="$(CURDIR)/build/pic/pty_drive"
+test-pic-musl: build/pic/fake_server build/pic/pty_drive build/pic/sqlite3
+	@if [ "$$(uname -s)" != Linux ]; then echo "skip test-pic-musl: the musl binary runs on Linux only"; \
+	elif [ -z "$(PIC_MUSL_CC)" ]; then echo "skip test-pic-musl: no musl-gcc (apt install musl-tools) and no zig"; \
+	else $(MAKE) pic-musl && { ! command -v file > /dev/null || file $(PIC_MUSL_OUT)/pic | grep -q 'statically linked'; } && \
+		for t in $(PIC_AMAL_RUNS); do $(PIC_RUN) musl-$$t $(PIC_MUSL_ENV) sh test/pic/$$t.sh $$( [ $$t = print ] || echo --no-faults) || exit 1; done; fi
 
 PIC_VENDOR := vendor/libfossil
 # Dependencies are vendored and compiled in (vendor/*/SHA256SUMS); the binary
@@ -537,7 +569,7 @@ PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pi
 	events:test/pic/events.sh interrupt:test/pic/interrupt.sh steer:test/pic/steer.sh \
 	bash:test/pic/bash.sh chat:test/pic/chat.sh export_pi:test/pic/export_pi.sh import_claude:test/pic/import_claude.sh \
 	catalog:test/pic/catalog.sh cost:test/pic/cost.sh slash:test/pic/slash.sh identity!:test/pic/identity.sh projects:test/pic/projects.sh \
-	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh guard!:test/pic/guard.sh tui!:test/tui/tui.sh paste:test/tui/paste.sh themes:test/tui/themes.sh search:test/tui/search.sh settings:test/tui/settings.sh replies:test/tui/replies.sh mouse!:test/tui/mouse.sh links!:test/tui/links.sh \
+	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh guard!:test/pic/guard.sh tui!:test/tui/tui.sh paste:test/tui/paste.sh themes:test/tui/themes.sh search:test/tui/search.sh settings:test/tui/settings.sh replies:test/tui/replies.sh mouse!:test/tui/mouse.sh links!:test/tui/links.sh share:test/tui/share.sh \
 	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh modelchoice:test/pic/modelchoice.sh sessionmodel:test/pic/sessionmodel.sh authcmd!:test/pic/authcmd.sh keyexpiry!:test/pic/keyexpiry.sh endpoints!:test/pic/endpoints.sh toolset:test/pic/toolset.sh codemode!:test/pic/codemode.sh \
 	creds!:test/pic/creds.sh keysource!:test/pic/keysource.sh keys!:test/pic/keys.sh probes!:test/pic/probes.sh footerclick!:test/tui/footerclick.sh keyprompt!:test/tui/keyprompt.sh auth!:test/tui/auth.sh mcptui:test/tui/mcp.sh keyprobe:test/tui/keyprobe.sh modelpick:test/tui/modelchoice.sh lastmodel:test/tui/lastmodel.sh oauth!:test/pic/oauth.sh rpc:test/pic/rpc.sh help:test/pic/help.sh parallel!:test/pic/parallel.sh shared!:test/pic/shared.sh \
 	rewind!:test/pic/rewind.sh registry!:test/pic/registry.sh mcp!:test/pic/mcp.sh mcpreach:test/pic/mcp_reach.sh toolsearch!:test/pic/toolsearch.sh grapevine!:test/pic/grapevine.sh remote!:test/pic/remote.sh agent!:test/pic/remote-agent.sh rc!:test/tui/rc.sh wake!:test/pic/wake.sh webfetch!:test/pic/webfetch.sh websearch!:test/pic/websearch.sh websearchnative!:test/pic/websearchnative.sh monitor!:test/pic/monitor.sh goal!:test/pic/goal.sh ask!:test/pic/ask.sh perms!:test/pic/permissions.sh permtui:test/tui/permissions.sh loop!:test/tui/loop.sh update!:test/tui/update.sh ergo!:test/tui/ergo.sh autoupdate:test/pic/autoupdate.sh
@@ -588,7 +620,7 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a build/pic/release/
 run-engines: build/pic/release/pic build/pic/inproc/pic build/pic/sqlite3
 	@$(PIC_RUN) engines $(PIC_REL_ENV) PIC_INPROC="$(CURDIR)/build/pic/inproc/pic" sh test/pic/codemode_engines.sh
 
-test-pic-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
+test-pic-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)
@@ -604,6 +636,14 @@ build/pic/dev/test_tui: test/tui/test_tui.c $(PIC_TUI_UNITS) build/pic/dev/vendo
 
 test-tui: build/pic/dev/test_tui
 	build/pic/dev/test_tui
+
+# The clipboard's own commands, with stand-ins on PATH: wl-copy, xclip and xsel on Linux.
+build/pic/dev/test_clipboard: test/tui/test_clipboard.c src/tui/clipboard.c src/tui/clipboard.h src/image.c src/image.h
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -Isrc -o $@ test/tui/test_clipboard.c src/tui/clipboard.c src/image.c
+
+test-clipboard: build/pic/dev/test_clipboard
+	build/pic/dev/test_clipboard
 
 build/pic/dev/test_highlight: test/tui/test_highlight.c src/tui/highlight.c src/tui/highlight.h src/tui/width.c src/tui/width.h
 	@mkdir -p $(@D)

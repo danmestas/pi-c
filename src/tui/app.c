@@ -344,6 +344,8 @@ typedef struct {
     size_t *ov_order, ov_m;
     int ov_n, ov_sel;
     int rw_undone; /* the messages the chosen rewind undoes (this one and the newer ones) */
+    int ov_artifacts; /* /share: the page goes to the artifact publisher, not a gist */
+    char *ov_dest; /* /share: the publisher's address the overlay named */
     char *ov_data; /* /share: the page waiting for a yes; the login choice: its provider */
     /* /login in place: the step, its provider and method, the masked field, and the sign-in child */
     int lg, lg_oauth;
@@ -5283,6 +5285,8 @@ static void ov_free(app *a) {
     free(a->ov_on);
     free(a->ov_order);
     free(a->ov_data);
+    free(a->ov_dest);
+    a->ov_dest = NULL;
     a->ov_label = a->ov_id = NULL;
     a->ov_on = NULL;
     a->ov_order = NULL;
@@ -6135,12 +6139,13 @@ static void trust_save(app *a, int trusted) {
 
 /* Pipes INPUT to the command ARGV (found on PATH); its stdout in *out. 0 when
  * it ran and exited 0. */
-static int run_piped(const char *const *argv, const char *input, char **out) {
+static int run_piped(const char *const *argv, const char *input, char **out, int err_too, int limit) {
     int in[2], o[2];
     pid_t pid;
     app_text got = {NULL, 0, 0};
     size_t sent = 0, total = strlen(input);
-    int status = 0;
+    int status = 0, timed_out = 0;
+    time_t stop = limit > 0 ? time(NULL) + limit : 0;
     *out = NULL;
     if (pipe(in) != 0) {
         return -1;
@@ -6155,7 +6160,9 @@ static int run_piped(const char *const *argv, const char *input, char **out) {
         int null = open("/dev/null", O_WRONLY);
         (void)dup2(in[0], STDIN_FILENO);
         (void)dup2(o[1], STDOUT_FILENO);
-        if (null >= 0) {
+        if (err_too) {
+            (void)dup2(o[1], STDERR_FILENO);
+        } else if (null >= 0) {
             (void)dup2(null, STDERR_FILENO);
         }
         close(in[0]);
@@ -6174,9 +6181,15 @@ static int run_piped(const char *const *argv, const char *input, char **out) {
         return -1;
     }
     (void)fcntl(in[1], F_SETFL, fcntl(in[1], F_GETFL) | O_NONBLOCK);
-    for (int in_open = 1, out_open = 1; in_open || out_open;) {
+    int in_open = 1, out_open = 1;
+    for (; in_open || out_open;) {
         struct pollfd p[2] = {{in_open ? in[1] : -1, POLLOUT, 0}, {out_open ? o[0] : -1, POLLIN, 0}};
         (void)poll(p, 2, 200);
+        if (stop && time(NULL) >= stop) { /* too long: end the child, and what it said is the cause */
+            (void)kill(pid, SIGTERM);
+            timed_out = 1;
+            break;
+        }
         if (in_open && (p[0].revents & (POLLOUT | POLLERR | POLLHUP))) {
             ssize_t w = sent < total ? write(in[1], input + sent, total - sent) : 0;
             if (w > 0) {
@@ -6198,9 +6211,20 @@ static int run_piped(const char *const *argv, const char *input, char **out) {
             }
         }
     }
+    if (in_open) {
+        close(in[1]);
+    }
+    if (out_open) {
+        close(o[0]);
+    }
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     *out = got.buf ? got.buf : strdup("");
+    if (timed_out) {
+        free(*out);
+        *out = strdup("pic: share: the publisher took more than 30 seconds; nothing is known to have been shared");
+        return -1;
+    }
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
@@ -7433,7 +7457,7 @@ static void wk_mark(const app *a, char *out, size_t cap) {
     const struct app_wake *next = NULL;
     double cost = 0;
     int active = 0;
-    char when[32];
+    char when[64]; /* whole: "not firing: open pic or turn on remote control" */
     out[0] = '\0';
     for (int i = 0; i < a->wk_n; i++) {
         cost += a->wk[i].cost;
@@ -7800,7 +7824,7 @@ static void rc_pair_key(app *a, char c) {
     }
 }
 
-/* /share: the page goes to a secret gist, after a yes. */
+/* /share: the page goes to the artifact publisher or a secret gist (share.h), after a yes. */
 static void share_confirm(app *a) {
     const char *args[] = {"export", "--html", a->conversation, "-", NULL};
     char *html = NULL;
@@ -7816,23 +7840,62 @@ static void share_confirm(app *a) {
     } else {
         (void)snprintf(what, sizeof what, "%zu KB", (n + 1023) / 1024);
     }
-    char msg[512];
-    (void)snprintf(msg, sizeof msg,
-                   "The whole conversation, %s as one HTML page, leaves this machine for gist.github.com through the gh command. Nothing is sent unless you say yes.",
-                   what);
-    ov_open(a, OV_SHARE, "Share this conversation as a secret GitHub gist?  (y/N)", msg);
+    char msg[640], *where = NULL, *dest = NULL;
+    const char *where_args[] = {"share", "--where", NULL};
+    int artifacts = 0;
+    if (run_sync(a, where_args, &where) == 0 && where && strncmp(where, "artifacts", 9) == 0) {
+        artifacts = 1;
+    }
+    if (artifacts) {
+        where[strcspn(where, "\n")] = '\0';
+        if (where[9] == ' ' && where[10]) {
+            dest = strdup(where + 10);
+        }
+        (void)snprintf(msg, sizeof msg,
+                       "The whole conversation, %s as one HTML page, leaves this machine for the artifact publisher at %s. Nothing is sent unless you say yes.",
+                       what, dest ? dest : "(no address set: pic settings artifactsUrl)");
+    } else {
+        (void)snprintf(msg, sizeof msg,
+                       "The whole conversation, %s as one HTML page, leaves this machine for gist.github.com through the gh command. Nothing is sent unless you say yes.",
+                       what);
+    }
+    free(where);
+    ov_open(a, OV_SHARE, artifacts ? "Share this conversation to the artifact publisher?  (y/N)" : "Share this conversation as a secret GitHub gist?  (y/N)", msg);
     ov_add(a, "No, keep it here", "no", 0);
-    ov_add(a, "Yes, create the gist", "yes", 0);
+    ov_add(a, artifacts ? "Yes, publish it" : "Yes, create the gist", "yes", 0);
     ov_refilter(a);
     a->ov_data = html;
+    a->ov_artifacts = artifacts;
+    free(a->ov_dest); /* what the overlay named is what the upload uses */
+    a->ov_dest = dest;
 }
 
 static void share_run(app *a) {
     const char *argv[] = {"gh", "gist", "create", "-", NULL};
-    char *html = a->ov_data, *out = NULL;
+    char *html = a->ov_data, *out = NULL, *dest = a->ov_dest;
+    int artifacts = a->ov_artifacts;
     a->ov_data = NULL;
+    a->ov_dest = NULL;
     ov_free(a);
-    if (run_piped(argv, html, &out) == 0 && out && *out) {
+    if (artifacts) {
+        const char *share[] = {a->o->self, "share", "--to", dest ? dest : "", "--yes", NULL};
+        notice(a, DIM, "Sharing to %s ... (gives up after 30 seconds)", dest ? dest : "the artifact publisher");
+        draw(a);
+        if (run_piped(share, html, &out, 1, 30) == 0 && out && *out) {
+            out[strcspn(out, "\n")] = '\0';
+            notice(a, DIM, "shared to the artifact publisher: %s", out);
+        } else {
+            out = out ? out : strdup("");
+            out[strcspn(out, "\n")] = '\0';
+            notice(a, RED, "could not share: %s", out && *out ? out + (strncmp(out, "pic: share: ", 12) == 0 ? 12 : 0) : "pic share failed");
+        }
+        free(out);
+        free(html);
+        free(dest);
+        return;
+    }
+    free(dest);
+    if (run_piped(argv, html, &out, 0, 0) == 0 && out && *out) {
         out[strcspn(out, "\n")] = '\0';
         notice(a, DIM, "shared as a secret gist (only people with the link can open it): %s", out);
     } else {
@@ -8328,7 +8391,7 @@ static const struct {
     {"copy", "", "copy the last reply"},
     {"export", "[FILE.html | DIR]", "write this conversation as a web page (or Pi session files into DIR)"},
     {"import", "FILE", "import a Pi session file as a conversation"},
-    {"share", "", "share this conversation as a secret gist"},
+    {"share", "", "share this conversation as a secret gist or an artifact"},
     {"loop", "[EVERY] PROMPT", "send PROMPT now and every 5m, 1h, ... (10m when not given); alone: the list"},
     {"monitor", "[--done] COMMAND", "each new line of COMMAND's output wakes this conversation (--done: once, when it exits)"},
     {"goal", "CONDITION [--check CMD]", "work in rounds until CONDITION is true (CMD exits 0, or the model says so); pause, resume, clear"},
@@ -12359,7 +12422,7 @@ static void on_key(app *a, tui_key *k) {
             int trash = a->pick_trash;
             pick_close(a);
             if (id && ws) { /* another folder's: this pic is bound to its own */
-                notice(a, DIM, "That conversation is in %s: cd there and run  pic tui --session %s", ws, id);
+                notice(a, DIM, "That conversation is in %s: cd there and run\n  pic tui --session %s", ws, id);
             } else if (id && trash) {
                 trash_restore(a, id);
             } else if (id) {

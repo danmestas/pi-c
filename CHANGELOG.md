@@ -3,12 +3,19 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-11-29
+
 - A paired phone's token and cost totals now cover the whole conversation, however long, without pic remote reading it all: pic keeps running totals as each reply is written. A ping or an answer to a phone is no longer held up behind a long page of history going to the same phone, and an OpenAI reply's usage is stored without its per-item breakdown (about 50 KB a reply), keeping only what pic reads.
 - `pic remote` no longer stays deaf after a relay deploy when no phone was open: a connection that has brought nothing for two minutes is opened again quietly, so a phone that opens later is answered, and a message to the relay that gets no answer reconnects at once, without waiting out the 45-second timeout. `pic remote status` says how long ago it last heard from the relay and, apart from that, how long ago a message last came through it.
 - A tool result withheld because a required PostToolUse hook did not finish no longer sends its images to the model, and a hook that replaces a result's output replaces its images too (the replacement is text only).
 - The key prompt offers `w` (wait and continue) only when a limit lifts within 30 minutes; for one days away it says when the key is back (for example 2026-12-01). `/auth` then `c` with offline on says checks are off instead of "Checking every key".
-## 2026-11-29
-
+- pic builds as a single static Linux binary against musl (`make pic-musl`), which runs on any Linux of
+  its architecture with nothing installed; the bundle's build line no longer needs zlib's headers
+  from the system.
+- On Linux, the tests now check the real `secret-tool` keyring, the systemd unit `pic remote install` writes (with `systemd-analyze`), that copy and paste pick `wl-copy`, `xclip` or `xsel` as they should, and that written files reach fsync; a machine without one of those tools says which check it skipped.
+- Every source file now compiles on its own under glibc and musl with a plain `cc -std=c11`, so a project that copies one file (flak copies `net.c` and `noise.c`) needs none of pic's build flags. The footer's "not firing: open pic or turn on remote control" for a loop is no longer cut off after 31 characters.
+- `pic share` now asks before it sends and takes `--yes` and `--to URL`; `/share` uploads to the address it showed you, gives up after 30 seconds, refuses a viewer link that is not https or holds control characters, and `artifactsUrl` falls back to `HTML_PUBLISHER_URL`. `pic help network` lists the programs pic starts.
+- `/share` can publish to your HTML artifact publisher: add its token with `pic login artifacts`, set `artifactsUrl`, and `sessionShareDestination` (auto, gist or artifacts) picks it over the gist once both are there; the yes prompt names where the page goes. A new manual topic, `pic help network`, lists everything pic sends and to whom.
 - A paired phone shows a conversation's helpers (the conversations its tools or hooks started), running or ended, and opens one to watch it read-only; `pic remote` refuses a message, stop or setting change sent to a helper.
 - A paired phone's conversation menu has Changes: the files the conversation's edits and writes changed (its helpers' in the same folder too), each with its diff from before the conversation touched it. Changes made by `bash` are not recorded, so they are not shown. A long answer stops at about 1.5 seconds or 3 MB and says the list is not complete.
 - `pic endpoints add` no longer reads past the end of a URL that is only `https://`; it says the URL has no host.
@@ -17,9 +24,6 @@ here with each landing; `/changelog` shows this file.
 - In terminals that group emoji into clusters (Ghostty, kitty, WezTerm, iTerm2, foot), skin tones, families, flags, keycaps and emoji-selector symbols now measure as the two columns the terminal draws, so wrapping and the cursor stay right and the arrow keys and Backspace move over a whole emoji. In terminals with the kitty keyboard protocol pic turns on its first level, so Escape and Ctrl and Alt keys arrive unambiguously. A letter followed by an emoji selector or skin tone keeps its width, a mode answer that arrives late redraws the screen, search finds a whole emoji, and Ctrl+_ and Ctrl+/ still undo.
 - A test now guards that your email, login name, real name and hostname never reach the model.
 - `/share` now says how big the page is and that it goes to gist.github.com through `gh` before it asks for your yes. Nothing else in pic uploads a conversation, so there is no flag to give in `print` or RPC mode.
-
-## 2026-11-29
-
 - Quitting the terminal while a request is stopping no longer waits for a slow disk: pic leaves after a couple of seconds and the request finishes recording its cancel on its own. A SessionEnd hook then runs once it has, and a request that will not stop is ended after 10 and 20 seconds.
 - A terminal sitting idle on a conversation now counts as open there: a message sent with wake off says "open in a terminal", and the marker goes when the terminal exits or crashes; a message that wakes the conversation is drawn in that terminal.
 

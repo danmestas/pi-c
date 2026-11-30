@@ -1,6 +1,6 @@
 # pic verified on Linux (gcc and glibc): the full suite nightly and on demand, reported but not
 # required; the Mac's ci/test.yml stays the landing check. quarry_pool sends it to the Linux runner
-# only. The musl build joins it with #10.
+# only. A static musl build follows, and its slice of the suite (make test-pic-musl).
 quarry_pool: linux
 on:
   schedule:
@@ -13,5 +13,8 @@ jobs:
       - name: environment
         run: |
           uname -a; cc --version | head -1; ldd --version 2>&1 | head -1; nproc; ulimit -a
+          command -v musl-gcc || echo 'musl-gcc: absent (apt install musl-tools)'
       - name: suite (sanitizer and release builds; each source compiled alone)
         run: make test-pic
+      - name: static musl binary and its slice of the suite
+        run: make test-pic-musl

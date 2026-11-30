@@ -3,6 +3,9 @@
  * the item decoder. Reasoning items go back whole, encrypted_content
  * included, so a reasoning model keeps its reasoning with store:false. The
  * API takes 50MB a request, over pic.h's request image budget. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

@@ -145,6 +145,14 @@ run sd1 remote install
 grep -qxF "ExecStart=\"$PIC\" \"remote\" \"--login\"" "$UN" || fail "systemd: unit: $(cat "$UN")"
 grep -qxF 'Restart=on-failure' "$UN" && grep -qxF 'WantedBy=default.target' "$UN" || fail "systemd: unit: $(cat "$UN")"
 grep -qxF "StandardOutput=append:$HOME/.pic/remote.log" "$UN" || fail "systemd: unit log: $(cat "$UN")"
+# systemd's own reading of the unit, where this machine has systemd (launchd's plist is linted above).
+if command -v systemd-analyze > /dev/null 2>&1; then
+    mkdir -m 700 "$T/run" # --user wants a runtime directory; a CI job has none of its own
+    XDG_RUNTIME_DIR="$T/run" systemd-analyze --user verify "$UN" > "$T/sdv.out" 2>&1 || fail "systemd: systemd-analyze rejects the unit: $(cat "$T/sdv.out")"
+    printf 'PASS: systemd: systemd-analyze verify accepts the unit\n'
+else
+    printf 'SKIP: systemd: no systemd-analyze on this machine, so the unit is checked by its lines only\n'
+fi
 grep -qxF 'systemctl --user daemon-reload' "$T/calls" && grep -qxF 'systemctl --user enable --now pic-remote.service' "$T/calls" ||
     fail "systemd: calls: $(cat "$T/calls")"
 run st3 remote status
