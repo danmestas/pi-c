@@ -270,7 +270,7 @@ Generated; do not edit between the markers.
 | `src/webfetch.h` | bundled | tool | taste | web_fetch registration |
 | `src/websearch_native.c` | bundled | tool | vendor | the provider's own web search: when a request declares its server tool in place of web_search, and the control-character filter for what comes back |
 | `src/websearch_native.h` | bundled | tool | vendor | provider-native search interface |
-| `src/websearch.c` | bundled | tool | vendor | the web_search tool: Brave's Search API as title, URL and snippet text, the key from the credential store, reply and time caps |
+| `src/websearch.c` | bundled | tool | vendor | the web_search tool: Brave's Search API as title, URL and snippet text, the key from the credential store, reply and time caps; with no key, Stack Exchange's keyless search of Stack Overflow (gzip, backoff kept) |
 | `src/websearch.h` | bundled | tool | vendor | web_search registration |
 | `src/webpush.c` | bundled | - | vendor | Web Push to a phone: the VAPID token and the request on noise.c's cryptography, and its outcome (pic remote) |
 | `src/webpush.h` | bundled | - | vendor | Web Push interface |

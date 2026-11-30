@@ -45,6 +45,17 @@ clipped error or display string is the intended outcome there.
 `make fuzz-decode`, `fuzz-http`, `fuzz-chat` and `fuzz-responses` need an LLVM clang with libFuzzer;
 `FUZZ_SECONDS` bounds a run. CI runs each for 30 seconds when the runner has one.
 
+## Live checks
+
+Every suite uses fake servers, so nothing in `make test-pic` notices a provider changing the shape
+of what it sends. `test/live/` holds scripts that do, against the real services with real keys;
+they are run by hand, never by `make`, and they cost money. `sh test/live/websearch-live.sh`
+asks one search of each source whose key is in the environment (Anthropic, OpenAI, xAI,
+OpenRouter, Gemini, Brave, keyless Stack Exchange, and the ChatGPT sign-in with `--chatgpt`) on
+its smallest model, plus a one-word follow-up that sends the search back, and checks the journal
+holds the parts each decoder reads ([web search](webfetch.md)). It prints one line per source,
+exits 1 if any failed, and exits 2 when `CI` is set or a named source lacks its key or sign-in.
+
 ## Generated files
 
 `src/changelog.inc` is built from `CHANGELOG.md` by `tools/changelog-inc.sh`, and `src/manual.inc`

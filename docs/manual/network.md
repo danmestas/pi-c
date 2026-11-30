@@ -70,7 +70,7 @@ A tool the model calls reaches the network only as far as the tool lets it:
 | Tool | Host | Notes |
 |---|---|---|
 | `web_fetch` | the address the model chose | a GET of a public page; refused for addresses on this machine or its network, and while `offline` is on ([web fetch](tools.md#web-fetch)) |
-| `web_search` | api.search.brave.com | the query the model wrote, with your Brave key; only when that key exists, and not while `offline` is on |
+| `web_search` | api.search.brave.com, or api.stackexchange.com | on by default; sends model-written queries to Brave with your Brave key, or to Stack Exchange (Stack Overflow, no key needed; results note CC BY-SA attribution and link to each post) when neither a provider search nor a Brave key is configured; off with `--exclude-tools web_search` or `offline` ([web search](tools.md#web-search)) |
 | an MCP server over HTTP | the server's address in your configuration | each call the model makes to one of its tools ([MCP servers](mcp.md)) |
 | `bash` | whatever the command contacts | see the next section |
 

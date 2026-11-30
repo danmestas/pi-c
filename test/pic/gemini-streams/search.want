@@ -1,0 +1,6 @@
+result: ok
+stop: stop
+usage: {"input_tokens":30,"output_tokens":8,"cache_read_input_tokens":0,"reasoning_tokens":0,"total_tokens":38}
+id: resp-search
+native: [{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["c language","c standard"]},"id":"a7b3k9p2"},"thoughtSignature":"c2lnLXRj"},{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{"search_suggestions":"<div class=\"chips\">c language</div>"},"id":"a7b3k9p2"},"thoughtSignature":"c2lnLXRy"},{"text":"C is a language.","thoughtSignature":"c2lnLXR4"}]
+neutral: [{"type":"text","text":"Searched the web for: c language, c standard\n"},{"type":"text","text":"C is a language.","textSignature":"c2lnLXR4"},{"type":"text","text":"Sources:\n1. The C]8;;http://evil language\n   https://example.org/c\n2. ISO C\n   https://example.net/iso\n\n"}]

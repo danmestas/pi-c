@@ -55,28 +55,34 @@ by default. `pic settings webSearch brave` makes every search Brave's, which spe
 provider's meter; `--exclude-tools web_search` (or `-web_search`, or the same in `defaultTools`)
 removes the tool altogether; `offline` refuses it.
 
-- **The provider's own search**, for Anthropic, OpenAI (with an API key), xAI and OpenRouter models.
+- **The provider's own search**, for Anthropic, OpenAI (an API key or a ChatGPT sign-in), xAI,
+  OpenRouter and Gemini 3 and later (Google Search grounding; earlier Geminis cannot mix it with
+  pic's tools).
   pic declares the provider's search tool in place of its own, the provider runs the searches, and
   its answer carries them with their sources. The search and its citations are kept in the
   conversation as they came, so a resumed conversation sends them back and a crash never searches
   twice for a reply that was recorded. The transcript shows the query and a list of sources, with
   control characters dropped.
 - **Brave Search**, otherwise: pic's own function (below), when a Brave key is set.
-- A ChatGPT sign-in is not known to allow the provider's search, and Gemini's needs more than pic
-  sends today, so both use Brave.
+- **Stack Overflow**, when there is neither: the same function asks Stack Exchange's public search,
+  which needs no key ([below](#stack-overflow)). It finds questions and answers, not the web, so it
+  suits an error message or a programming question. Because `web_search` is on by default, any
+  model without its own search and without a Brave key sends model-written queries to Stack
+  Exchange (`api.stackexchange.com`) with no opt-in; `--exclude-tools web_search` or `offline`
+  turns it off.
+- With a ChatGPT sign-in, OpenAI lets a model or a workspace's policy turn web search off; if
+  requests then fail, `pic settings webSearch brave` uses pic's search instead.
 
-The tool is offered when a Brave key exists or the model in use can search through its provider;
-`--tools +web_search` offers it regardless (without either it says how to add a key). A conversation
-fixes its tools at its first request, so which model it started on decides this for good: switching
-model later neither adds `web_search` nor takes it away (after a switch it is whichever of the
-provider's search or Brave's function the new model can use). Before the first request, `/tools`
-and the RPC tool list do not show `web_search` for a provider's search; it appears once the first
-request has been made.
+The tool is offered to every model, since one of the three can always answer. A conversation fixes
+its tools at its first request; after a switch of model `web_search` is whichever of the provider's
+search or pic's function the new model can use. Before the first request, `/tools` and the RPC tool
+list do not show `web_search` for a provider's search; it appears once the first request has been
+made.
 
 The provider's search is used only when pic can decide beforehand: in `ask-all` and `read-only` the
-call is Brave's, which [permission modes](permissions.md) ask about or refuse as they do
-`web_fetch`, since pic cannot ask before a call the provider makes itself. **Under those two modes
-search therefore needs a Brave key**; with none, the tool says so and the model has no search. If
+call is pic's own (Brave's, or Stack Overflow's with no key), which [permission
+modes](permissions.md) ask about or refuse as they do `web_fetch`, since pic cannot ask before a
+call the provider makes itself. If
 the mode, the setting or `offline` changes in a conversation that already searched through its
 provider, those searches are sent back as plain text (the query and the sources), and a reply
 that also called a tool is sent as another model would be sent it, without its reasoning.
@@ -95,9 +101,8 @@ list: a title, the address and a short snippet for each result. The model reads 
 
 - It needs a Brave Search API key. Add it once with `pic login brave-search` (or
   `/login brave-search`), which seals it as it does any key ([credentials](credentials.md)), or
-  set `BRAVE_API_KEY`. With neither, the tool is offered only when a provider's own search can serve it. pic reads the key stored under its
-  default name, so a key saved only with `--as NAME` leaves the tool out. A conversation already
-  open keeps the tools it started with: a key added meanwhile counts from the next conversation.
+  set `BRAVE_API_KEY`. With neither, searches go to [Stack Overflow](#stack-overflow). pic reads
+  the key stored under its default name, so a key saved only with `--as NAME` is not used.
   The key is sent to Brave only, as a header, and is never shown to the model or written to the
   journal.
 - `count` is how many results, 5 by default and at most 10. The query is at most 400 characters.
@@ -111,6 +116,24 @@ The query leaves your machine for Brave, so [permission modes](permissions.md) c
 change: `ask-all` asks, `read-only` refuses. A call that had started runs again after a crash.
 PreToolUse hooks and the secret guard see it like any tool call (the hook name is `WebSearch`; the
 provider's own searches are not calls pic runs, so hooks do not see them).
+
+### Stack Overflow
+
+With no Brave key (and no provider search), pic's default-on `web_search` sends model-written
+queries to [Stack Exchange's search](https://api.stackexchange.com/) of Stack Overflow, with no key
+and nothing to set up. Use `--exclude-tools web_search` (or `offline`) to stop it. The answer says
+it searched Stack Overflow only, lists each question or answer with its address, whether it was
+answered or accepted, its score and a short excerpt, and notes that Stack Overflow content is
+user-contributed under CC BY-SA (follow each link for its author and license); the model reads one
+with `web_fetch`.
+
+- Stack Exchange allows 300 searches a day from one internet address without a key, shared by
+  everything on that address. When few are left the result says how many; when none are, it says
+  so and how to add a Brave key.
+- When Stack Exchange asks for a pause, pic keeps that time and answers searches before it without
+  asking, saying how long to wait.
+- `count`, the query limit, the 2 MB and 20 second caps, the cleaning of titles and excerpts,
+  `offline`, permission modes and hooks are as for Brave.
 
 ## Search ignores nothing
 

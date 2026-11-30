@@ -36,6 +36,10 @@ struct pic_http_resp {
      * its value in wanted (MCP's Mcp-Session-Id). */
     const char *want;
     char wanted[2048];
+    /* Set after pic_http_resp_init by a caller that sent Accept-Encoding: gzip and inflates the body
+     * itself: Content-Encoding gzip is then taken (gzip set) rather than refused. The body bytes
+     * reach on_body still compressed. */
+    int gzip_ok, gzip;
     void *ctx;
     char line[8192];
     size_t line_len;

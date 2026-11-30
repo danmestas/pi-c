@@ -82,3 +82,4 @@ PIC_TEST_RC_NO_POSTER test seam: no poster thread starts, so pic remote posts to
 PIC_TEST_WEB_LOOPBACK test seam: the one loopback port web_fetch may reach, so its tests can use the fake server (dev builds only)
 PIC_TEST_WEB_DEADLINE test seam: seconds web_fetch's whole call may take instead of 30 (dev builds only)
 PIC_TEST_WEB_SEARCH_URL test seam: the endpoint web_search calls, so its tests can use the fake server (dev builds only)
+PIC_TEST_STACKEXCHANGE_URL test seam: the Stack Exchange endpoint web_search calls with no Brave key, so its tests can use the fake server (dev builds only)

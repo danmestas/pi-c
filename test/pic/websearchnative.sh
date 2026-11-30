@@ -104,7 +104,8 @@ printf 'PASS: modes that ask or refuse changes get the function, which pic gates
 
 "$PIC" settings webSearch brave > /dev/null
 ask anthropic/test-model "sse:$N/anthropic.sse"
-! declared 'web_search' || fail "webSearch brave with no Brave key: offered"
+! declared '"type":"web_search_20250305"' || fail "webSearch brave with no Brave key: the provider's search was declared"
+declared '"name":"web_search","description"' || fail "webSearch brave with no Brave key: no function (Stack Overflow answers it)"
 export BRAVE_API_KEY=brave-test-key
 ask anthropic/test-model "sse:$N/anthropic.sse"
 ! declared '"type":"web_search_20250305"' || fail "webSearch brave: declared"
@@ -161,14 +162,74 @@ pic run --model openrouter/test/model --api-url "$URL/chat/completions" > /dev/n
 grep -q '"role":"assistant","content":"C is a language."' "$T/log/2.req" || fail "openrouter: the answer was not replayed as it came"
 printf 'PASS: openrouter searches natively, sources shown\n'
 
+# Gemini 3 (Google Search grounding): googleSearch beside the function declarations, with the
+# server-side tool parts asked for; the search and its sources are shown as text; the next request
+# sends every part back as it came (ids and thought signatures), and the function call's id is the
+# one its result carries.
+G=$(dirname "$N")/gemini-streams
+GP=/models/gemini-3-flash-preview:streamGenerateContent
+API_PATH=$GP ask google/gemini-3-flash-preview "sse:$G/search.sse" "sse:$G/text.sse"
+grep -q '"tools":\[{"functionDeclarations":\[{"name":"read"' "$T/log/1.req" || fail "gemini: the function tools went missing: $(grep -o '"tools".\{0,200\}' "$T/log/1.req")"
+grep -q '{"googleSearch":{}}\]' "$T/log/1.req" || fail "gemini: no googleSearch: $(grep -o '"tools".\{0,200\}' "$T/log/1.req")"
+grep -q '"toolConfig":{"includeServerSideToolInvocations":true}' "$T/log/1.req" || fail "gemini: server-side tool parts not asked for"
+! grep -q '"name":"web_search"' "$T/log/1.req" || fail "gemini: the function was declared too"
+D=$(pic dump)
+printf '%s\n' "$D" | grep -qF 'Searched the web for: c language, c standard' || fail "gemini: no search line in the transcript"
+printf '%s\n' "$D" | grep -qF 'C is a language.' || fail "gemini: no answer text"
+printf '%s\n' "$D" | grep -qF 'https://example.net/iso' || fail "gemini: no source in the transcript"
+clean "$D" gemini
+clean "$(decoded)" "gemini (decoded)"
+pic submit job2 'and more' --session latest > /dev/null
+pic run --model google/gemini-3-flash-preview --api-url "$URL$GP" > /dev/null 2>&1 || fail "gemini: the second request failed"
+grep -qF '{"role":"model","parts":[{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["c language","c standard"]},"id":"a7b3k9p2"},"thoughtSignature":"c2lnLXRj"},{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{"search_suggestions":"<div class=\"chips\">c language</div>"},"id":"a7b3k9p2"},"thoughtSignature":"c2lnLXRy"},{"text":"C is a language.","thoughtSignature":"c2lnLXR4"}]}' "$T/log/2.req" ||
+    fail "gemini: the parts were not sent back as they came: $(grep -o '"role":"model".\{0,250\}' "$T/log/2.req")"
+! grep -q 'Searched the web for' "$T/log/2.req" || fail "gemini: the search went back as text too"
+printf 'PASS: gemini 3 searches with Google Search, parts kept and replayed\n'
+
+# A search, then a function call without an id: the call goes back with the id its result carries.
+fresh
+serve "sse:$G/search_tool.sse" "sse:$G/text.sse"
+pic submit job 'write notes' > /dev/null
+pic run --model google/gemini-3-flash-preview --api-url "$URL$GP" > /dev/null 2>&1 || fail "gemini tool: run failed"
+grep -qF '{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{"search_suggestions":"<div/>"},"id":"t1"},"thoughtSignature":"c2lnLXRy"},{"text":"Writing it."},{"functionCall":{"name":"write","args":{"path":"notes.txt","content":"hi"},"id":"write_1"},"thoughtSignature":"c2lnLWNhbGw="}' "$T/log/2.req" ||
+    fail "gemini tool: parts: $(grep -o '"role":"model".\{0,250\}' "$T/log/2.req")"
+grep -q '"functionResponse":{"name":"write","response":{"output":"[^"]*"},"id":"write_1"}' "$T/log/2.req" || fail "gemini tool: the result's id: $(grep -o '"functionResponse".\{0,200\}' "$T/log/2.req")"
+printf 'PASS: gemini: a function call beside a search keeps its id\n'
+
+# A native functionCall with no matching neutral toolCall is left untouched (never "id":null).
+fresh
+serve "sse:$G/search.sse"
+pic submit job 'what is C' > /dev/null
+pic run --model google/gemini-3-flash-preview --api-url "$URL$GP" > /dev/null 2>&1 || fail "gemini null id: turn 1"
+"$(dirname "$SERVER")/sqlite3" "$DB" "UPDATE pic_entry SET native = json_insert(native,'\$[#]',json('{\"functionCall\":{\"name\":\"write\",\"args\":{\"path\":\"notes.txt\",\"content\":\"hi\"}},\"thoughtSignature\":\"c2lnLWNhbGw=\"}')) WHERE kind = 'answer'"
+serve "sse:$G/text.sse"
+pic submit job2 'continue' --session latest > /dev/null
+pic run --model google/gemini-3-flash-preview --api-url "$URL$GP" > /dev/null 2>&1 || fail "gemini null id: turn 2"
+! grep -q '"id":null' "$T/log/1.req" || fail "gemini null id: wrote id:null: $(grep -o '"functionCall".\{0,120\}' "$T/log/1.req")"
+grep -qF '"functionCall":{"name":"write","args":{"path":"notes.txt","content":"hi"}}' "$T/log/1.req" || fail "gemini null id: functionCall altered"
+printf 'PASS: gemini: unmatched native functionCall never gets id:null\n'
+
+# webSearch brave after a Gemini search: the function is declared and the search goes back as text.
+export BRAVE_API_KEY=brave-test-key
+API_PATH=$GP ask google/gemini-3-flash-preview "sse:$G/search.sse" "sse:$G/text.sse"
+pic submit job2 'and more' --session latest > /dev/null
+"$PIC" settings webSearch brave > /dev/null
+pic run --model google/gemini-3-flash-preview --api-url "$URL$GP" > /dev/null 2>&1 || fail "gemini brave: the second request failed"
+"$PIC" settings --unset webSearch > /dev/null
+! grep -q 'googleSearch\|toolCall\|toolResponse\|includeServerSideToolInvocations' "$T/log/2.req" || fail "gemini brave: server-side parts or the search were sent"
+grep -q '"name":"web_search"' "$T/log/2.req" || fail "gemini brave: no function"
+grep -q 'Searched the web for: c language' "$T/log/2.req" || fail "gemini brave: the query is not in the history"
+unset BRAVE_API_KEY
+printf 'PASS: gemini: with the search off, past searches go back as text\n'
+
 # A search call may carry the queries it made as a list instead of one query.
 sed 's/"query":"c language"/"queries":["c language","c standard"]/g' "$N/responses.sse" > "$T/queries.sse"
 API_PATH=/responses ask openai/test-model "sse:$T/queries.sse"
 pic dump | grep -qF 'Searched the web for: c language, c standard' || fail "queries: $(pic dump | head -5 | cut -c1-200)"
 printf 'PASS: responses: a list of queries is shown\n'
 
-# The tool is offered for the model that can use it, not for any provider key: a model with no
-# search of its own and no Brave key is not offered a tool that could only fail.
+# The tool is offered for every model: one with no search of its own and no Brave key gets the
+# function, which Stack Overflow answers.
 for m in groq/test-model anthropic/test-model; do
     fresh
     serve "sse:$(dirname "$N")/chat-streams/text.sse"
@@ -176,16 +237,13 @@ for m in groq/test-model anthropic/test-model; do
     case $m in groq/*) P=/chat/completions ;; *) P=/messages ;; esac
     pic run --model "$m" --api-url "$URL$P" > /dev/null 2>&1 || :
     OFFERED=$("$(dirname "$SERVER")/sqlite3" "$DB" "SELECT group_concat(json_extract(value,'\$.name'),' ') FROM pic_session, json_each(tools)")
-    case $m in
-    groq/*) ! printf '%s' "$OFFERED" | grep -qw web_search || fail "$m with no Brave key: offered web_search" ;;
-    *) printf '%s' "$OFFERED" | grep -qw web_search || fail "$m: web_search not offered" ;;
-    esac
+    printf '%s' "$OFFERED" | grep -qw web_search || fail "$m: web_search not offered"
 done
 printf 'PASS: web_search is offered for a model that can use it\n'
 
-# Gemini and providers with no search of their own get the function, not a server tool.
+# Gemini before 3 and providers with no search of their own get the function, not a server tool.
 export BRAVE_API_KEY=brave-test-key # the function is offered to a model with no search of its own only with a key
-for m in google/gemini-3-flash-preview groq/test-model; do
+for m in google/gemini-2.5-flash groq/test-model; do
     case $m in google/*) P=/models/x:streamGenerateContent ;; *) P=/chat/completions ;; esac
     fresh
     serve "sse:$(dirname "$N")/chat-streams/text.sse"

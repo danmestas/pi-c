@@ -6,7 +6,14 @@
  * signature is kept as the last non-empty one the block saw, and every
  * functionCall is a tool call of its own. Neutral blocks carry Pi's field
  * names: textSignature on text, signature on thinking, thoughtSignature on
- * toolCall. Usage is reported in the field names pic's loop reads. */
+ * toolCall. Usage is reported in the field names pic's loop reads.
+ *
+ * A server-side tool's parts (toolCall and toolResponse, which Gemini 3 sends for Google Search
+ * when the request sets includeServerSideToolInvocations) are kept verbatim in the native list,
+ * thought signature and id included, since the API wants every part back as it came; the neutral
+ * list gets a "Searched the web for" text block for each search call, and the candidate's
+ * groundingMetadata sources become a "Sources" text block at the end. The two lists are then no
+ * longer one-for-one. */
 #ifndef PIC_GEMINI_H
 #define PIC_GEMINI_H
 
@@ -29,6 +36,7 @@ typedef struct {
     char *usage;                   /* JSON, in input_tokens ... names */
     char *response_id;
     char *error;                   /* an error event, or a blocked prompt */
+    char *sources;                 /* the "Sources" text of the last groundingMetadata, if any */
     size_t total;
     int failed, flushed;
     char err[256];
