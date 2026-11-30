@@ -2278,12 +2278,17 @@ static int user_command(int argc, char **argv, const char *workspace) {
             free(html);
             return 1;
         }
-        dest = to && *to ? strdup(to) : pic_share_address();
+        dest = pic_share_check(to, err, sizeof err);
+        if (!dest) {
+            fprintf(stderr, "pic: share: %s\n", err);
+            free(html);
+            return 1;
+        }
         if (!yes) { /* the person's yes: a prompt on the terminal, never on stdin (that is the page) */
             FILE *tty = isatty(STDERR_FILENO) ? fopen("/dev/tty", "r+") : NULL;
             char line[16] = "";
             if (tty) {
-                (void)fprintf(tty, "Send this %zu KB page to %s? (y/N) ", (n + 1023) / 1024, dest ? dest : "(no address set)");
+                (void)fprintf(tty, "Send this %zu KB page to %s? (y/N) ", (n + 1023) / 1024, dest);
                 (void)fflush(tty);
                 if (!fgets(line, sizeof line, tty)) {
                     line[0] = '\0';
@@ -2297,7 +2302,7 @@ static int user_command(int argc, char **argv, const char *workspace) {
                 return 1;
             }
         }
-        if (pic_share_publish(dest, html, n, url, sizeof url, err, sizeof err) != 0) {
+        if (pic_share_publish(to, html, n, url, sizeof url, err, sizeof err) != 0) {
             fprintf(stderr, "pic: share: %s\n", err);
             free(dest);
             free(html);

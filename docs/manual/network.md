@@ -46,11 +46,11 @@ pic itself starts a few programs, which reach the network or the network's setti
 ### What `pic share` is
 
 `pic share` is the command `/share` runs after the yes. It sends the page on its standard input to
-the publisher, so a command the model runs with `bash` could pipe a conversation to it. It
-therefore sends nothing unless you answer `y` at a prompt on the terminal, or the call carries
-`--yes`. `--yes` is what a model's `bash` call would need to send anything, so the
-[permission mode](permissions.md) is what governs it: in `ask-edits`, `ask-all` and `read-only`
-you are asked before that command runs.
+the configured publisher (`artifactsUrl`, else `HTML_PUBLISHER_URL`, which `--to` verifies rather
+than overrides), so a command the model runs with `bash` could pipe a conversation to that
+publisher. It therefore sends nothing unless you answer `y` at a prompt on the terminal, or the
+call carries `--yes`. The [permission mode](permissions.md) governs `bash`: `ask-all` asks before
+`bash` runs and `read-only` refuses `bash`, while `ask-edits` only asks on `write` and `edit`.
 
 ## The conversation
 
