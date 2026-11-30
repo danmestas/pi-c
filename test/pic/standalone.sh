@@ -20,6 +20,9 @@ set -eu
 cd "$(dirname "$0")/../.."
 CC=${CC:-cc}
 [ $# -gt 0 ] || set -- src/*.c src/tui/*.c
+# zig cc ignores -o /dev/null and drops <basename>.o in the working directory; write to a temp file.
+T=$(mktemp -d "${TMPDIR:-/tmp}/pic-standalone.XXXXXX")
+trap 'rm -rf -- "$T"' EXIT HUP INT TERM
 INC="-Isrc -isystem vendor/libfossil -isystem vendor/zlib -isystem vendor/qrcodegen -isystem vendor/quickjs -isystem vendor/bearssl/inc"
 C11="assert complex ctype errno fenv float inttypes iso646 limits locale math setjmp signal stdalign stdarg stdatomic"
 C11="$C11 stdbool stddef stdint stdio stdlib stdnoreturn string tgmath threads time uchar wchar wctype"
@@ -46,7 +49,7 @@ for f in "$@"; do
 	# shellcheck disable=SC2086
 	# -Wno-format-truncation as pic's own build has it (Makefile, PIC_WARN): gcc's warning fires on
 	# snprintf into fixed buffers, where a clipped message is meant; both compilers accept the flag.
-	if ! out=$($CC -std=c11 -pedantic -Wall -Werror -Wno-format-truncation -c -o /dev/null $INC "$f" 2>&1); then
+	if ! out=$($CC -std=c11 -pedantic -Wall -Werror -Wno-format-truncation -c -o "$T/out.o" $INC "$f" 2>&1); then
 		echo "standalone: $f does not compile alone:"
 		printf '%s\n' "$out" | grep -E 'error' | head -3 | sed 's/^/  /'
 		rc=1
