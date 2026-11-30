@@ -782,14 +782,169 @@ char *pic_rpc_session_stats(pic_store *s, const char *session, const char *model
     return pic_rpc_session_stats_recent(s, session, model, 0);
 }
 
+/* Single-pass JSON usage parser matching PIC_REPLY_USAGE_SELECT so summing a long journal without
+ * pic_path_usage does not parse every reply's usage string 12+ times in SQLite. */
+static const char *u_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+static const char *u_skip_str(const char *p) {
+    if (*p != '"') return NULL;
+    p++;
+    while (*p && *p != '"') {
+        if (*p == '\\') {
+            p++;
+            if (!*p) return NULL;
+        }
+        p++;
+    }
+    return *p == '"' ? p + 1 : NULL;
+}
+
+static const char *u_skip_val(const char *p, int depth) {
+    if (depth > 64) return NULL;
+    p = u_ws(p);
+    if (*p == '"') return u_skip_str(p);
+    if (*p == '{' || *p == '[') {
+        char close = *p == '{' ? '}' : ']';
+        p = u_ws(p + 1);
+        if (*p == close) return p + 1;
+        for (;;) {
+            if (close == '}') {
+                p = u_skip_str(u_ws(p));
+                if (!p) return NULL;
+                p = u_ws(p);
+                if (*p != ':') return NULL;
+                p++;
+            }
+            p = u_skip_val(p, depth + 1);
+            if (!p) return NULL;
+            p = u_ws(p);
+            if (*p == close) return p + 1;
+            if (*p != ',') return NULL;
+            p++;
+        }
+    }
+    if (strncmp(p, "true", 4) == 0) return p + 4;
+    if (strncmp(p, "false", 5) == 0) return p + 5;
+    if (strncmp(p, "null", 4) == 0) return p + 4;
+    if (*p == '-' || (*p >= '0' && *p <= '9')) {
+        if (*p == '-') p++;
+        if (*p < '0' || *p > '9') return NULL;
+        while (*p >= '0' && *p <= '9') p++;
+        if (*p == '.') {
+            p++;
+            if (*p < '0' || *p > '9') return NULL;
+            while (*p >= '0' && *p <= '9') p++;
+        }
+        if (*p == 'e' || *p == 'E') {
+            p++;
+            if (*p == '+' || *p == '-') p++;
+            if (*p < '0' || *p > '9') return NULL;
+            while (*p >= '0' && *p <= '9') p++;
+        }
+        return p;
+    }
+    return NULL;
+}
+
+static int u_num(const char *p, const char **endp, int64_t *iv, double *dv) {
+    const char *e = u_skip_val(p, 0);
+    if (!e || (*p != '-' && (*p < '0' || *p > '9'))) return 0;
+    if (iv) *iv = (int64_t)strtod(p, NULL);
+    if (dv) *dv = strtod(p, NULL);
+    *endp = e;
+    return 1;
+}
+
+static int u_key_eq(const char *ks, size_t kn, const char *lit) {
+    return strlen(lit) == kn && memcmp(ks, lit, kn) == 0;
+}
+
+/* Parses one reply's usage JSON into *in, *out, *cr, *cw, *cost (added on valid JSON only). */
+static void add_reply_usage(const char *json, int64_t *in_t, int64_t *out_t, int64_t *cr_t, int64_t *cw_t, double *cost_t) {
+    int64_t v_in[3] = {0}, v_out[3] = {0}, v_cr[4] = {0}, v_cw[2] = {0};
+    int h_in[3] = {0}, h_out[3] = {0}, h_cr[4] = {0}, h_cw[2] = {0}, h_cost = 0;
+    double v_cost = 0.0;
+    const char *p = json ? u_ws(json) : NULL;
+    if (!p || *p != '{') return;
+    p = u_ws(p + 1);
+    if (*p != '}') {
+        for (;;) {
+            const char *ks = p + 1, *ke = u_skip_str(p);
+            size_t kn;
+            if (!ke) return;
+            kn = (size_t)(ke - ks - 1);
+            p = u_ws(ke);
+            if (*p != ':') return;
+            p = u_ws(p + 1);
+            if (u_key_eq(ks, kn, "input_tokens") && u_num(p, &p, &v_in[1], NULL)) h_in[1] = 1;
+            else if (u_key_eq(ks, kn, "prompt_tokens") && u_num(p, &p, &v_in[2], NULL)) h_in[2] = 1;
+            else if (u_key_eq(ks, kn, "output_tokens") && u_num(p, &p, &v_out[1], NULL)) h_out[1] = 1;
+            else if (u_key_eq(ks, kn, "completion_tokens") && u_num(p, &p, &v_out[2], NULL)) h_out[2] = 1;
+            else if (u_key_eq(ks, kn, "cache_read_input_tokens") && u_num(p, &p, &v_cr[1], NULL)) h_cr[1] = 1;
+            else if (u_key_eq(ks, kn, "cache_creation_input_tokens") && u_num(p, &p, &v_cw[1], NULL)) h_cw[1] = 1;
+            else if (*p == '{' && (u_key_eq(ks, kn, "pic_tokens") || u_key_eq(ks, kn, "prompt_tokens_details") ||
+                                   u_key_eq(ks, kn, "input_tokens_details") || u_key_eq(ks, kn, "pic_cost"))) {
+                int sub = u_key_eq(ks, kn, "pic_tokens") ? 1 : u_key_eq(ks, kn, "prompt_tokens_details") ? 2
+                        : u_key_eq(ks, kn, "input_tokens_details") ? 3 : 4;
+                p = u_ws(p + 1);
+                if (*p != '}') {
+                    for (;;) {
+                        const char *sks = p + 1, *ske = u_skip_str(p);
+                        size_t skn;
+                        if (!ske) return;
+                        skn = (size_t)(ske - sks - 1);
+                        p = u_ws(ske);
+                        if (*p != ':') return;
+                        p = u_ws(p + 1);
+                        if (sub == 1 && u_key_eq(sks, skn, "input") && u_num(p, &p, &v_in[0], NULL)) h_in[0] = 1;
+                        else if (sub == 1 && u_key_eq(sks, skn, "output") && u_num(p, &p, &v_out[0], NULL)) h_out[0] = 1;
+                        else if (sub == 1 && u_key_eq(sks, skn, "cacheRead") && u_num(p, &p, &v_cr[0], NULL)) h_cr[0] = 1;
+                        else if (sub == 1 && u_key_eq(sks, skn, "cacheWrite") && u_num(p, &p, &v_cw[0], NULL)) h_cw[0] = 1;
+                        else if (sub == 2 && u_key_eq(sks, skn, "cached_tokens") && u_num(p, &p, &v_cr[2], NULL)) h_cr[2] = 1;
+                        else if (sub == 3 && u_key_eq(sks, skn, "cached_tokens") && u_num(p, &p, &v_cr[3], NULL)) h_cr[3] = 1;
+                        else if (sub == 4 && u_key_eq(sks, skn, "total") && u_num(p, &p, NULL, &v_cost)) h_cost = 1;
+                        else if (!(p = u_skip_val(p, 1))) return;
+                        p = u_ws(p);
+                        if (*p == '}') { p++; break; }
+                        if (*p != ',') return;
+                        p = u_ws(p + 1);
+                    }
+                } else {
+                    p++;
+                }
+            } else if (!(p = u_skip_val(p, 0))) {
+                return;
+            }
+            p = u_ws(p);
+            if (*p == '}') { p++; break; }
+            if (*p != ',') return;
+            p = u_ws(p + 1);
+        }
+    } else {
+        p++;
+    }
+    if (*u_ws(p) != '\0') return;
+    *in_t += h_in[0] ? v_in[0] : h_in[1] ? v_in[1] : h_in[2] ? v_in[2] : 0;
+    *out_t += h_out[0] ? v_out[0] : h_out[1] ? v_out[1] : h_out[2] ? v_out[2] : 0;
+    *cr_t += h_cr[0] ? v_cr[0] : h_cr[1] ? v_cr[1] : h_cr[2] ? v_cr[2] : h_cr[3] ? v_cr[3] : 0;
+    *cw_t += h_cw[0] ? v_cw[0] : h_cw[1] ? v_cw[1] : 0;
+    if (h_cost) *cost_t += v_cost;
+}
+
 /* Pi's tokens and cost over SESSION's path, as get_session_stats has them, from the totals kept as
  * replies are written (pic_path_usage, store.c): a row, not the conversation. A journal no pic of
- * this version has opened yet has neither the table nor its view; this connection's own stand in,
- * an empty table, so the entries' own usage is summed. Malloc'd JSON {"tokens":{...},"cost":N}, or NULL. */
+ * this version has opened yet has no pic_path_usage table; this connection's own empty table stands
+ * in, so the entries' own usage is summed in C in one pass per reply. Malloc'd JSON
+ * {"tokens":{...},"cost":N}, or NULL. */
 static char *path_totals(pic_store *s, const char *session) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
-    int has = 1;
+    int has = 1, rc;
+    int64_t in_t = 0, out_t = 0, cr_t = 0, cw_t = 0;
+    double cost_t = 0.0;
     if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'pic_path_usage'", -1, &q,
                            NULL) == SQLITE_OK &&
         sqlite3_step(q) == SQLITE_ROW) {
@@ -800,16 +955,52 @@ static char *path_totals(pic_store *s, const char *session) {
     if (!has) {
         (void)sqlite3_exec(s->db,
                            "CREATE TEMP TABLE IF NOT EXISTS pic_path_usage(seq INTEGER PRIMARY KEY, input, output, cache_read,"
-                           " cache_write, cost);"
-                           "CREATE TEMP VIEW IF NOT EXISTS pic_reply_usage AS " PIC_REPLY_USAGE_SELECT,
+                           " cache_write, cost);",
                            NULL, NULL, NULL);
     }
     if (sqlite3_prepare_v2(s->db,
-                           "SELECT json_object('tokens', json_object('input', input, 'output', output, 'cacheRead', cache_read,"
-                           " 'cacheWrite', cache_write, 'total', input + output + cache_read + cache_write), 'cost', cost) FROM ("
-                           PIC_PATH_TOTALS_SQL("(SELECT head_seq FROM pic_session WHERE id = ?1)") ")",
+                           "WITH RECURSIVE w(seq, pseq, kind) AS ("
+                           "  SELECT e.seq, e.parent_seq, e.kind FROM pic_entry e"
+                           "   WHERE e.seq = (SELECT head_seq FROM pic_session WHERE id = ?1)"
+                           "  UNION ALL"
+                           "  SELECT e.seq, e.parent_seq, e.kind FROM w JOIN pic_entry e ON e.seq = w.pseq"
+                           "   WHERE w.pseq IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pic_path_usage t WHERE t.seq = w.seq)"
+                           ")"
+                           " SELECT u.seq IS NOT NULL, coalesce(u.input, 0), coalesce(u.output, 0),"
+                           "  coalesce(u.cache_read, 0), coalesce(u.cache_write, 0), coalesce(u.cost, 0.0), g.usage"
+                           " FROM w"
+                           " LEFT JOIN pic_path_usage u ON u.seq = w.seq"
+                           " LEFT JOIN pic_generation g ON g.entry_seq = w.seq AND u.seq IS NULL"
+                           "  AND w.kind IN ('assistant','answer','branch_summary') AND g.state = 'done'"
+                           " WHERE u.seq IS NOT NULL OR g.usage IS NOT NULL",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+    while ((rc = sqlite3_step(q)) == SQLITE_ROW) {
+        if (sqlite3_column_int(q, 0)) {
+            in_t += sqlite3_column_int64(q, 1);
+            out_t += sqlite3_column_int64(q, 2);
+            cr_t += sqlite3_column_int64(q, 3);
+            cw_t += sqlite3_column_int64(q, 4);
+            cost_t += sqlite3_column_double(q, 5);
+        } else {
+            const unsigned char *u = sqlite3_column_text(q, 6);
+            if (u) add_reply_usage((const char *)u, &in_t, &out_t, &cr_t, &cw_t, &cost_t);
+        }
+    }
+    sqlite3_finalize(q);
+    if (rc != SQLITE_DONE) return NULL;
+    q = NULL;
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT json_object('tokens', json_object('input', ?1, 'output', ?2, 'cacheRead', ?3,"
+                           " 'cacheWrite', ?4, 'total', ?1 + ?2 + ?3 + ?4), 'cost', ?5)",
                            -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 1, in_t);
+        sqlite3_bind_int64(q, 2, out_t);
+        sqlite3_bind_int64(q, 3, cr_t);
+        sqlite3_bind_int64(q, 4, cw_t);
+        sqlite3_bind_double(q, 5, cost_t);
         if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
             out = strdup((const char *)sqlite3_column_text(q, 0));
         }

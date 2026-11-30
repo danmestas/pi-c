@@ -662,14 +662,17 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column);
  * cost) that pic_open makes (store.c). */
 #define PIC_REPLY_USAGE_SELECT                                                                                           \
     "SELECT g.entry_seq AS seq,"                                                                                         \
-    " " PIC_USAGE_X("g.usage", "pic_tokens.input", "input_tokens", "prompt_tokens", "pic_tokens.input") " AS input,"     \
-    " " PIC_USAGE_X("g.usage", "pic_tokens.output", "output_tokens", "completion_tokens", "pic_tokens.output") " AS output," \
-    " " PIC_USAGE_X("g.usage", "pic_tokens.cacheRead", "cache_read_input_tokens", "prompt_tokens_details.cached_tokens",  \
-                    "input_tokens_details.cached_tokens") " AS cache_read,"                                              \
-    " " PIC_USAGE_X("g.usage", "pic_tokens.cacheWrite", "cache_creation_input_tokens", "pic_tokens.cacheWrite",          \
-                    "pic_tokens.cacheWrite") " AS cache_write,"                                                          \
-    " " PIC_USAGE_X("g.usage", "pic_cost.total", "pic_cost.total", "pic_cost.total", "pic_cost.total") " AS cost"        \
-    " FROM pic_generation g WHERE g.state = 'done'" /* one table, so a join to it looks it up by its entry */           \
+    " coalesce(json_extract(g.usage,'$.pic_tokens.input'), json_extract(g.usage,'$.input_tokens'),"                      \
+    "  json_extract(g.usage,'$.prompt_tokens'), 0) AS input,"                                                            \
+    " coalesce(json_extract(g.usage,'$.pic_tokens.output'), json_extract(g.usage,'$.output_tokens'),"                    \
+    "  json_extract(g.usage,'$.completion_tokens'), 0) AS output,"                                                       \
+    " coalesce(json_extract(g.usage,'$.pic_tokens.cacheRead'), json_extract(g.usage,'$.cache_read_input_tokens'),"       \
+    "  json_extract(g.usage,'$.prompt_tokens_details.cached_tokens'),"                                                   \
+    "  json_extract(g.usage,'$.input_tokens_details.cached_tokens'), 0) AS cache_read,"                                  \
+    " coalesce(json_extract(g.usage,'$.pic_tokens.cacheWrite'), json_extract(g.usage,'$.cache_creation_input_tokens'),"  \
+    "  0) AS cache_write,"                                                                                               \
+    " coalesce(json_extract(g.usage,'$.pic_cost.total'), 0) AS cost"                                                     \
+    " FROM pic_generation g WHERE g.state = 'done' AND json_valid(g.usage)" /* one table, looked up by its entry */      \
     " AND (SELECT x.kind FROM pic_entry x WHERE x.seq = g.entry_seq) IN ('assistant','answer','branch_summary')"
 /* Pi's token and cost totals over a conversation's path ending at entry START (an SQL expression;
  * NULL: none), as columns input, output, cache_read, cache_write, cost: pic_path_usage's row for
