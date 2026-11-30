@@ -200,6 +200,8 @@ Generated; do not edit between the markers.
 | `src/search.h` | bundled | tool | pi | the grep, find and ls registrations |
 | `src/settings.c` | core | - | pi | the settings list: what each setting is and allows |
 | `src/settings.h` | core | - | pi | the settings list: what each setting is and allows |
+| `src/share.c` | bundled | - | vendor | /share to the HTML artifact publisher: one POST of the page (a blob first when large) under a token from the credential store |
+| `src/share.h` | bundled | - | vendor | /share publisher interface |
 | `src/skills.c` | bundled | - | pi | skill discovery and expansion |
 | `src/skills.h` | bundled | - | pi | skill interface |
 | `src/rpc_core.c` | core | rpc-command | pi | core's own commands for a client: settings, trust, the model scope, recent models, bug reports, phones, hooks, process records |
