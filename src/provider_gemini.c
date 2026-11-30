@@ -27,15 +27,19 @@ typedef struct {
     pic_net *net;
 } pge_state;
 
+static const char *strip_models(const char *id) { return strncmp(id, "models/", 7) == 0 ? id + 7 : id; }
+
 /* Pi's getGeminiMajorVersion: N of "gemini-N..." or "gemini-live-N...", else 0. */
 static int major_version(const char *id) {
-    const char *p = strncmp(id, "gemini-live-", 12) == 0 ? id + 12 : strncmp(id, "gemini-", 7) == 0 ? id + 7 : NULL;
+    const char *base = strip_models(id);
+    const char *p = strncmp(base, "gemini-live-", 12) == 0 ? base + 12 : strncmp(base, "gemini-", 7) == 0 ? base + 7 : NULL;
     return p && isdigit((unsigned char)*p) ? atoi(p) : 0;
 }
 
 /* Pi's requiresToolCallId: ids travel in function calls and responses. */
 static int requires_id(const char *id) {
-    return strncmp(id, "claude-", 7) == 0 || strncmp(id, "gpt-oss-", 8) == 0 || major_version(id) >= 3;
+    const char *base = strip_models(id);
+    return strncmp(base, "claude-", 7) == 0 || strncmp(base, "gpt-oss-", 8) == 0 || major_version(base) >= 3;
 }
 
 /* Pi's usesGoogleThinkingLevel: discrete levels rather than a token budget. */

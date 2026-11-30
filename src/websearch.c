@@ -328,7 +328,7 @@ static char *ws_stackexchange(const char *enc, long count, int *is_error) {
     /* backoff: seconds before this method may be called again, in any reply */
     if ((field = pic_web_json("SELECT cast(json_extract(?1,'$.backoff') as integer)", json)) && atoll(field) > 0) {
         long long wait = atoll(field);
-        ws_se_backoff_set(now + (wait > 86400 ? 86400 : wait));
+        ws_se_backoff_set((long long)time(NULL) + (wait > 86400 ? 86400 : wait));
     }
     free(field);
     field = NULL;
