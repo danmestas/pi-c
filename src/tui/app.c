@@ -12422,7 +12422,7 @@ static void on_key(app *a, tui_key *k) {
             int trash = a->pick_trash;
             pick_close(a);
             if (id && ws) { /* another folder's: this pic is bound to its own */
-                notice(a, DIM, "That conversation is in %s: cd there and run  pic tui --session %s", ws, id);
+                notice(a, DIM, "That conversation is in %s: cd there and run\n  pic tui --session %s", ws, id);
             } else if (id && trash) {
                 trash_restore(a, id);
             } else if (id) {

@@ -13,6 +13,7 @@
 #endif
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -850,10 +851,31 @@ static const char *u_skip_val(const char *p, int depth) {
 }
 
 static int u_num(const char *p, const char **endp, int64_t *iv, double *dv) {
-    const char *e = u_skip_val(p, 0);
-    if (!e || (*p != '-' && (*p < '0' || *p > '9'))) return 0;
-    if (iv) *iv = (int64_t)strtod(p, NULL);
-    if (dv) *dv = strtod(p, NULL);
+    const char *e, *c;
+    int is_float = 0;
+    if (*p != '-' && (*p < '0' || *p > '9')) return 0;
+    e = u_skip_val(p, 0);
+    if (!e) return 0;
+    for (c = p; c < e; c++) {
+        if (*c == '.' || *c == 'e' || *c == 'E') {
+            is_float = 1;
+            break;
+        }
+    }
+    if (iv) {
+        if (!is_float) {
+            errno = 0;
+            long long v = strtoll(p, NULL, 10);
+            *iv = errno == ERANGE ? 0 : (int64_t)v;
+        } else {
+            double d = strtod(p, NULL);
+            *iv = (isfinite(d) && d >= -9223372036854775808.0 && d < 9223372036854775808.0) ? (int64_t)d : 0;
+        }
+    }
+    if (dv) {
+        double d = strtod(p, NULL);
+        *dv = isfinite(d) ? d : 0.0;
+    }
     *endp = e;
     return 1;
 }
@@ -872,9 +894,10 @@ static void add_reply_usage(const char *json, int64_t *in_t, int64_t *out_t, int
     p = u_ws(p + 1);
     if (*p != '}') {
         for (;;) {
-            const char *ks = p + 1, *ke = u_skip_str(p);
+            const char *ks, *ke = u_skip_str(p);
             size_t kn;
             if (!ke) return;
+            ks = p + 1;
             kn = (size_t)(ke - ks - 1);
             p = u_ws(ke);
             if (*p != ':') return;
@@ -892,9 +915,10 @@ static void add_reply_usage(const char *json, int64_t *in_t, int64_t *out_t, int
                 p = u_ws(p + 1);
                 if (*p != '}') {
                     for (;;) {
-                        const char *sks = p + 1, *ske = u_skip_str(p);
+                        const char *sks, *ske = u_skip_str(p);
                         size_t skn;
                         if (!ske) return;
+                        sks = p + 1;
                         skn = (size_t)(ske - sks - 1);
                         p = u_ws(ske);
                         if (*p != ':') return;

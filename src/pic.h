@@ -652,11 +652,6 @@ char *pic_session_text(pic_store *s, int64_t submission, const char *column);
     " v(seq, fresh) AS (SELECT x.seq, x.seq > kk.cseq FROM pic_entry x JOIN p ON p.seq = x.seq, kk" \
     "   WHERE x.seq = kk.cseq OR (x.kind != 'compaction' AND x.seq >= kk.kept AND NOT EXISTS" \
     "   (SELECT 1 FROM pic_bash b WHERE b.entry_seq = x.seq AND b.exclude))) "
-/* Pi's usage of a done generation's usage JSON U, one field (export_pi's PI_USAGE): 0 for one that
- * is not JSON. */
-#define PIC_USAGE_X(U, A, B, C, D)                                                                                       \
-    "(CASE WHEN json_valid(" U ") THEN coalesce(json_extract(" U ",'$." A "'), json_extract(" U ",'$." B "'),"           \
-    " json_extract(" U ",'$." C "'), json_extract(" U ",'$." D "'), 0) ELSE 0 END)"
 /* Each reply entry's own usage as Pi's session stats count it (replies and branch summaries;
  * compactions do not count): the view pic_reply_usage(seq, input, output, cache_read, cache_write,
  * cost) that pic_open makes (store.c). */

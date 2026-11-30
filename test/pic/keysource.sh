@@ -25,7 +25,7 @@ cleanup() {
     if [ -d "$T/xdg/run/keyring" ]; then
         for k in $( (command -v fuser > /dev/null && fuser "$T"/xdg/run/keyring/* 2>/dev/null) ||
             (command -v lsof > /dev/null && lsof -t "$T"/xdg/run/keyring/* 2>/dev/null) ); do
-            kill "$k" 2>/dev/null
+            kill "$k" 2>/dev/null || :
         done
     fi
     [ -n "$bus" ] && kill "$bus" 2>/dev/null
