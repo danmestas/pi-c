@@ -105,7 +105,8 @@ here.
   are read in place of Pi's `.pi/mcp.json`; a project server's tools are offered once it has been
   listed. A server's exposure is `direct` unless you set one, where Pi's default is `codemode`.
   A resource's binary content other than an image is named, not saved to a file for the model.
-  Not yet: sign-in (OAuth) ([MCP servers](mcp.md)). Exposure `deferred` works with Pi's
+  OAuth sign-in (`pic mcp login`, `/mcp login`) seals tokens and client secrets in pic's credential
+  store rather than a JSON file ([MCP servers](mcp.md)). Exposure `deferred` works with Pi's
   `tool_search`, which ranks as Pi does but splits words at ASCII boundaries only and does not
   search a server's description ([deferred tools](mcp.md#deferred-tools)).
 - Codemode's input is `{"script": ...}` JSON, where Pi takes the raw source. It is off until the

@@ -13,12 +13,27 @@
 
 #define PIC_MCP_CURRENT "2026-07-28"
 
+/* Optional OAuth hook for streamable HTTP (filled by mcp_oauth.c; mcp_wire.c stays credential-free).
+ * bearer: writes the current access token into OUT (CAP bytes), proactively refreshing if near expiry,
+ *   never launching a browser. Returns 1 with a token, 0 when none is stored, -1 with err.
+ * on_unauth: called once after HTTP 401 or HTTP 403 with error="insufficient_scope", with STATUS,
+ *   WWW_AUTH (may be ""), and the STALE token sent (may be NULL). Writes a fresh token into OUT and
+ *   returns 1 to retry once; 0 when interactive sign-in is required (optionally setting err); -1 with
+ *   err on hard failure. */
+typedef struct {
+    int (*bearer)(void *ctx, char *out, size_t cap, char *err, size_t errcap);
+    int (*on_unauth)(void *ctx, int status, const char *www_auth, const char *stale, char *out, size_t cap, char *err,
+                     size_t errcap);
+    void *ctx;
+} pic_mcp_auth;
+
 typedef struct {
     const char *name; /* the server's name, for messages */
     /* streamable HTTP: the endpoint, https:// or http:// to loopback; NULL for stdio */
     const char *url;
     const char *const *headers; /* "Name: value", secrets opened */
     size_t nheaders;
+    pic_mcp_auth auth; /* optional OAuth bearer/refresh callbacks (used when no Authorization header) */
     /* stdio: the program and its arguments (argv[0] is the program), "NAME=VALUE" strings added
      * to pic's environment, and the directory it starts in (NULL: the workspace's) */
     const char *const *argv;

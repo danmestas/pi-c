@@ -241,18 +241,23 @@ process; the interface never links mcp.c.
   that worked, `error` the last failure's reason. The key is `picu_credential`'s row named for
   the endpoint. models.c resolves `NAME/MODEL` to the URL (`openai-completions`) only when no
   built-in or models-file provider has the name.
-- MCP servers (mcp.c): `picu_mcp_server(name, transport, url, command, cwd, header_names, env_names,
-  sealed, description, exposure, timeout, enabled, era, tools, added_ms, listed_ms, error,
-  resources, tool_exposure)` in `~/.pic/pic.sqlite`; `tool_exposure` is Pi's `toolExposure`, a JSON
-  object of tool names or patterns to exposures, and `resources` whether the last listing's
-  capabilities named resources. `command` is the stdio argv as a JSON array; `header_names` and
+- MCP servers (mcp.c, mcp_oauth.c): `picu_mcp_server(name, transport, url, command, cwd,
+  header_names, env_names, sealed, description, exposure, timeout, enabled, era, tools, added_ms,
+  listed_ms, error, resources, tool_exposure, oauth_json)` in `~/.pic/pic.sqlite`; `tool_exposure`
+  is Pi's `toolExposure`, a JSON object of tool names or patterns to exposures, `resources` whether
+  the last listing's capabilities named resources, and `oauth_json` the non-secret per-server OAuth
+  settings (`clientId`, `callbackPort`, `callbackUrl`, `scope`, `clientName`,
+  `authServerMetadataUrl`). `command` is the stdio argv as a JSON array; `header_names` and
   `env_names` are JSON arrays of names only. `sealed` is one JSON object, `{"origin", "headers":
-  [[name, value]], "env": [[name, value]]}`, sealed under the AAD `mcp-server:NAME`; `pic auth
-  rekey` reseals it and `pic auth reset` clears it. `tools` is the last `tools/list` as given, `era`
-  the revision spoken. A trusted project's servers are read from its files each time and their
-  listings kept in `picu_mcp_project(workspace, name, entry, era, tools, listed_ms, error,
-  resources)`, keyed by the workspace's real path; the cached `tools` count only while `entry` (the
-  file's entry, as `json()` normalises it) is unchanged.
+  [[name, value]], "env": [[name, value]]}`, sealed under the AAD `mcp-server:NAME`. OAuth state
+  (tokens, discovery cache, dynamic client registration and sealed `clientSecret`) lives in
+  `picu_mcp_oauth(server_key, sealed, updated_ms)` keyed by `normalized_name|normalized_url` and
+  sealed under `mcp-oauth:SERVER_KEY`; `pic auth rekey` reseals both tables and `pic auth reset`
+  clears them. `tools` is the last `tools/list` as given, `era` the revision spoken. A trusted
+  project's servers are read from its files each time and their listings kept in
+  `picu_mcp_project(workspace, name, entry, era, tools, listed_ms, error, resources)`, keyed by the
+  workspace's real path; the cached `tools` count only while `entry` (the file's entry, as `json()`
+  normalises it) is unchanged.
 - Skill use, for ranking the skill list under its budget: `picu_skill_use(name, path, uses,
   last_ms)` in `~/.pic/pic.sqlite`, keyed by the skill's name and the path it was discovered at.
   skills.c adds a row on `/skill:NAME` and, through the tools' read observer
