@@ -6,6 +6,9 @@ here with each landing; `/changelog` shows this file.
 ## 2026-12-01
 
 - `pic remote` now sends a `hello` message with its wire protocol version and build date first on every confirmed phone session so the phone page can detect version mismatches (remote vectors SHA-256 `d1c28f315ddc8e9148d877eee9c88cf759ddfaa7fbc2c9da7b9309ac2f1c19fd`).
+- `edit` now falls back to fuzzy matching when exact text is not found (ignoring trailing
+  horizontal whitespace and matching curly quotes, Unicode dashes and Unicode spaces to ASCII)
+  and preserves mixed LF and CRLF line endings per line instead of converting the whole file.
 - MCP servers over Streamable HTTP now support OAuth sign-in (`pic mcp login NAME`, `pic mcp logout NAME`, `/mcp login`, `/mcp logout`, and `l`/`o` in `/mcp`): metadata discovery, dynamic client registration or pre-registered clients, PKCE browser or pasted sign-in, step-up scope re-authorization, and silent locked token refresh, with all tokens and client secrets sealed in the credential store.
 
 ## 2026-11-30
