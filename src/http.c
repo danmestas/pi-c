@@ -64,8 +64,12 @@ static int parse_status(pic_http_resp *r, const char *l, size_t n) {
 
 static int is_tchar(char c) { return isalnum((unsigned char)c) || (c != '\0' && strchr("!#$%&'*+-.^_`|~", c)); }
 
-/* Whether a header's name has "ratelimit" in it (any case). */
+/* Whether a header's name carries rate-limit or quota information ("ratelimit"
+ * anywhere or an "x-codex-" prefix, any case). */
 static int has_ratelimit(const char *name, size_t n) {
+    if (n >= 8 && strncasecmp(name, "x-codex-", 8) == 0) {
+        return 1;
+    }
     for (size_t i = 0; i + 9 <= n; i++) {
         if (strncasecmp(name + i, "ratelimit", 9) == 0) {
             return 1;

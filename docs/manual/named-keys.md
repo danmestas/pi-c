@@ -72,7 +72,31 @@ deepseek     env*       DEEPSEEK_API_KEY       ¥110.00 left
 - A check sends the key only to the address your requests to that provider use, and nothing of any
   conversation. A provider that does not answer in time, or answers with a status that says nothing
   about the key (a 404, a server error), changes nothing: the row shows `check failed`.
-- A subscription sign-in is never checked this way.
+- A subscription sign-in is never checked automatically during `--refresh`. Running an explicit
+  `pic auth status --check` (or pressing `c` in `/auth`) checks OpenAI ChatGPT usage windows when
+  supported and degrades silently without marking the sign-in invalid if the endpoint declines.
+
+## Quotas and local spend
+
+Every provider reply carries rate-limit or rolling quota headers when the upstream sends them
+(Anthropic RPM/ITPM/OTPM and unified 5h/7d headers, OpenAI/xAI/Groq/Together/Mistral RPM/TPM and
+monthly token limits, and ChatGPT `x-codex-*` 5h/7d headers). pic saves the latest snapshot per key
+alongside its observation age so `/auth`, `pic auth status` and RPC `get_credentials` show remaining
+headroom and reset times without extra network calls.
+
+Because standard Anthropic, OpenAI, Google and similar API keys expose no dollar balance API, pic
+also sums recorded spend and turns per credential across your workspace journals and supports an
+optional local spend cap:
+
+```sh
+pic auth budget anthropic default 50 --period monthly
+pic auth budget openai:payg 100 --period total
+pic auth budget anthropic none
+```
+
+In `/auth`, each row shows inline remaining meters alongside balance or cap progress, and the footer
+expands the selected credential's window reset times and 30-day pic spend. Press `u` to set or clear
+a cap from the list.
 
 pic never checks on its own except in the terminal interface: at start it checks the key in use
 (waiting at most two seconds, in the background), and opening `/auth` checks the rest, the rows

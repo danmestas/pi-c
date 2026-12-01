@@ -17,6 +17,7 @@ PIC_TEST_KEYCHAIN test seam: a program standing in for the keystore (security on
 cred.offer internal setting: "declined" once the offer to stop asking for the passphrase was answered no
 PIC_TEST_OPENAI_AUTH test seam: Sign in with ChatGPT's authorization server (dev builds only)
 PIC_TEST_OPENAI_API test seam: where a Sign in with ChatGPT token may be sent (dev builds only)
+PIC_TEST_OPENAI_USAGE test seam: where an explicit ChatGPT sign-in usage check goes (dev builds only)
 PIC_TEST_OPENROUTER_SITE test seam: OpenRouter's sign-in site (dev builds only)
 PIC_TEST_OAUTH_PORT test seam: the sign-in's callback port, 0 for a free one (dev builds only)
 --pipe internal: the terminal interface runs pic auth login through pipes (JSON lines out, a pasted redirect in)

@@ -204,6 +204,34 @@ EOF3
 "$SQLITE3" "$HOME/.pic/pic.sqlite" "DELETE FROM picu_setting WHERE key = 'offline'"
 printf 'PASS: /auth c says offline is on and checks are off\n'
 
+# Direction B inline quota meters, detail drawer reset times, and u budget cap keybinding.
+now_ms=$(($(date +%s) * 1000))
+reset_ms=$((now_ms + 7200000))
+"$SQLITE3" "$HOME/.pic/pic.sqlite" "INSERT OR REPLACE INTO picu_credential_health(name, state, status, checked_ms, valid_ms, windows_json)
+    VALUES('fake:second', 'ok', 200, $now_ms, $now_ms, '[{\"label\":\"5h\",\"used_pct\":28.0,\"remaining\":null,\"limit\":null,\"unit\":\"pct\",\"reset_ms\":$reset_ms,\"observed_ms\":$now_ms,\"source\":\"header\"}]')"
+drive quota regular --model fake/m <<'EOFQ'
+expect pic fake/m
+send /auth\r
+expect Auth
+expect 5h 
+expect 72%
+expect 5h: 72% left
+send u
+expect budget: _
+send 50 monthly\r
+expect cap 
+expect $0.00/$50.00 monthly cap.
+expect Budget cap for "second" set to $50.00 monthly.
+send u
+expect budget: _
+send none\r
+expect Budget cap cleared for "second".
+send \e
+wait 200
+send \x04\x04
+EOFQ
+printf 'PASS: /auth shows inline quota meters, detail drawer reset times, and u sets/clears budget caps\n'
+
 for f in "$T"/*.tx; do
     ! grep -aqiE 'alt\+|f2' "$f" || fail "$(basename "$f"): the screen names an Alt or F-key: $(grep -aioE '.{20}(alt\+|f2).{20}' "$f" | head -2)"
     ! grep -aqF -e "$K1" -e "$K2" "$f" || fail "$(basename "$f"): a key reached the screen"

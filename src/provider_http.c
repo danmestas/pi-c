@@ -149,13 +149,18 @@ static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, con
     return h.state == PIC_KEY_TRANSIENT;
 }
 
-/* A reply came back: the key works. */
-static void key_answered(pic_store *s) {
+/* A reply came back: the key works; persist any rate-limit or quota window headers it carried. */
+static void key_answered(pic_store *s, const pic_model *m, const pic_http_resp *resp) {
     pic_key_health h;
     memset(&h, 0, sizeof h);
     h.state = PIC_KEY_OK;
     h.status = 200;
     h.answered_ms = phttp_now_ms();
+    if (resp && resp->ratelimit[0] &&
+        pic_cred_parse_windows(m ? m->provider : "", resp->ratelimit, "header", h.answered_ms, h.windows_json,
+                               sizeof h.windows_json) > 0) {
+        h.has_windows = 1;
+    }
     if (s->credential[0]) {
         (void)pic_cred_health_note(s->credential, &h);
     }
@@ -556,7 +561,7 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
                            (fin = dec->finish(dec->ctx, why, sizeof why)) == 0;
             pic_sse_free(&sse);
             if (complete) {
-                key_answered(s);
+                key_answered(s, m, &resp);
                 if (request_id_cap) {
                     (void)snprintf(request_id, request_id_cap, "%s", resp.request_id);
                 }
@@ -676,7 +681,7 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
         post = pic_http_post(net, url, headers, nheaders, send_body, send_len, &resp, idle_seconds(), DEADLINE_SECONDS,
                              err, errcap);
         if (post == 0 && resp.status == 200 && g.buf) {
-            key_answered(s);
+            key_answered(s, m, &resp);
             *out = g.buf;
             rc = 0;
             break;

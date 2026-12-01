@@ -187,6 +187,45 @@ pic p7 profiles remove work --json || fail "remove: $(cat "$T/out/p7.err")"
 grep -qxF '{"profile":"work","removed":true}' "$T/out/p7.out" || fail "remove: $(cat "$T/out/p7.out")"
 printf 'PASS: profiles name a model, key and thinking level for --model, RPC set_model and get_profiles\n'
 
+# Quota headers on 200 OK, local spend aggregation, and budget caps (CLI + RPC).
+kill "$spid" 2>/dev/null || :
+wait "$spid" 2>/dev/null || :
+rm -f "$T/port"
+"$SERVER" "$T/port" "$T/log" 120 \
+    "head:200:$S/text.sse:Content-Type: text/event-stream|anthropic-ratelimit-requests-limit: 50|anthropic-ratelimit-requests-remaining: 48|anthropic-ratelimit-input-tokens-limit: 200000|anthropic-ratelimit-input-tokens-remaining: 182000|anthropic-ratelimit-unified-5h-utilization: 0.28|anthropic-ratelimit-unified-5h-reset: 2099-01-01T00:00:00Z" \
+    "sse:$S/text.sse" &
+spid=$!
+i=0
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "quota server"; sleep 0.05; done
+port=$(cat "$T/port")
+cat > "$T/models.json" <<EOM
+{"providers":{"fake":{"baseUrl":"http://127.0.0.1:$port","api":"anthropic-messages","apiKey":"\$FAKE_API_KEY","models":[
+  {"id":"m","contextWindow":200000},{"id":"n","contextWindow":200000,"reasoning":true}]}}}
+EOM
+pic q1 --model fake/m -p 'quota capture' || fail "q1: $(cat "$T/out/q1.err")"
+pic q2 --model fake/m -p 'preserve snapshot' || fail "q2: $(cat "$T/out/q2.err")"
+pic qb1 auth budget fake default 50 --period monthly --json || fail "qb1: $(cat "$T/out/qb1.err")"
+grep -qxF '{"provider":"fake","label":"default","amount":50.00,"period":"monthly"}' "$T/out/qb1.out" || fail "qb1: $(cat "$T/out/qb1.out")"
+pic qb2 auth budget fake:second 100 --period total --json || fail "qb2: $(cat "$T/out/qb2.err")"
+grep -qxF '{"provider":"fake","label":"second","amount":100.00,"period":"total"}' "$T/out/qb2.out" || fail "qb2: $(cat "$T/out/qb2.out")"
+pic qst auth status --json fake || fail "qst: $(cat "$T/out/qst.err")"
+grep -qF '"label":"5h","used_pct":28.0' "$T/out/qst.out" || fail "qst windows 5h: $(cat "$T/out/qst.out")"
+grep -qF '"label":"rpm","used_pct":4.0,"remaining":48,"limit":50' "$T/out/qst.out" || fail "qst windows rpm: $(cat "$T/out/qst.out")"
+grep -qF '"budget":{"amount":50.00,"period":"monthly"' "$T/out/qst.out" || fail "qst budget: $(cat "$T/out/qst.out")"
+grep -qF '"spend":{' "$T/out/qst.out" || fail "qst spend: $(cat "$T/out/qst.out")"
+pic qtxt auth status fake || fail "qtxt: $(cat "$T/out/qtxt.err")"
+grep -qF '5h 72%' "$T/out/qtxt.out" && grep -qF '48/50 rpm' "$T/out/qtxt.out" && grep -qF '$50.00 mo cap' "$T/out/qtxt.out" ||
+    fail "qtxt: $(cat "$T/out/qtxt.out")"
+rpc qrpc '{"id":"b1","type":"set_credential_budget","provider":"fake","label":"default","amount":75,"period":"total"}' \
+    '{"id":"b2","type":"set_credential_budget","provider":"fake","label":"default","amount":null}' \
+    '{"id":"b3","type":"set_credential_budget","provider":"fake","label":"default","amount":50,"period":"bogus"}'
+reply qrpc b1 | grep -qF '"data":{"provider":"fake","label":"default","amount":75.00,"period":"total"}' || fail "qrpc b1: $(cat "$T/out/qrpc.out")"
+reply qrpc b2 | grep -qF '"data":{"provider":"fake","label":"default","amount":null}' || fail "qrpc b2: $(cat "$T/out/qrpc.out")"
+reply qrpc b3 | grep -qF '"success":false' || fail "qrpc b3: $(cat "$T/out/qrpc.out")"
+pic qb3 auth budget fake:second none --json || fail "qb3: $(cat "$T/out/qb3.err")"
+grep -qxF '{"provider":"fake","label":"second","amount":null}' "$T/out/qb3.out" || fail "qb3: $(cat "$T/out/qb3.out")"
+printf 'PASS: passive 200 OK quota headers, snapshot preservation, local spend and budget caps (CLI + RPC)\n'
+
 # Remove a key: logout with label, and pic auth logout --json; twice says removed false.
 rpc out '{"id":"o","type":"logout","provider":"fake","label":"second"}' '{"id":"q","type":"logout","provider":"fake","label":"second"}'
 reply out o | grep -qF '"data":{"removed":true}' || fail "logout: $(cat "$T/out/out.out")"
