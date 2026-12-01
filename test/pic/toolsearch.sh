@@ -232,6 +232,9 @@ search_stream "$T/s-definitions.sse" "postal_code destination"
 search_stream "$T/s-cycle.sse" "tree_label peer_tag"
 search_stream "$T/s-depth-ok.sse" "shallow_marker"
 search_stream "$T/s-depth-far.sse" "abyss_cutoff"
+search_stream "$T/s-trail-root.sse" "orphan_sibling_xyz"
+search_stream "$T/s-trail-child.sse" "holder_parent_uvw"
+search_stream "$T/s-trail-empty.sse" "empty_key_hit"
 
 case_ "sse:$T/s-desc.sse" "sse:$STREAMS/text.sse"
 pic submit job 'desc' > /dev/null
@@ -284,3 +287,19 @@ pic submit job 'depth-far' > /dev/null
 run > /dev/null || fail "run depth-far: $(cat "$T/stderr")"
 pic dump | grep -q 'No matching tools found' || fail "\$ref chain past depth limit should not match: $(pic dump | grep '^effect')"
 printf 'PASS: cyclic $ref and deep $ref chains terminate safely under the depth guard\n'
+
+case_ "sse:$T/s-trail-root.sse" "sse:$STREAMS/text.sse"
+pic submit job 'trail-root' > /dev/null
+run > /dev/null || fail "run trail-root: $(cat "$T/stderr")"
+pic dump | grep -q 'No matching tools found' || fail "trailing / in #/\$defs/ leaked sibling defs: $(pic dump | grep '^effect')"
+
+case_ "sse:$T/s-trail-child.sse" "sse:$STREAMS/text.sse"
+pic submit job 'trail-child' > /dev/null
+run > /dev/null || fail "run trail-child: $(cat "$T/stderr")"
+pic dump | grep -q 'No matching tools found' || fail "trailing / in #/\$defs/Holder/ resolved Holder: $(pic dump | grep '^effect')"
+
+case_ "sse:$T/s-trail-empty.sse" "sse:$STREAMS/text.sse"
+pic submit job 'trail-empty' > /dev/null
+run > /dev/null || fail "run trail-empty: $(cat "$T/stderr")"
+has 2 mcp__refs__trailing_slash || fail "RFC 6901 trailing / did not resolve empty key: $(names 2)"
+printf 'PASS: RFC 6901 trailing / resolves empty key without leaking parent objects\n'

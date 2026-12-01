@@ -196,7 +196,8 @@ static char *ts_resolve_ref(sqlite3 *db, const char *root_schema, const char *re
     if (!(cur = strdup(root_schema))) {
         return NULL;
     }
-    for (p = ref + 2; *p;) {
+    p = ref + 2;
+    for (;;) {
         const char *slash = strchr(p, '/');
         size_t slen = slash ? (size_t)(slash - p) : strlen(p), o = 0;
         char *key = malloc(slen + 1), *next = NULL;
@@ -231,7 +232,10 @@ static char *ts_resolve_ref(sqlite3 *db, const char *root_schema, const char *re
             return NULL;
         }
         cur = next;
-        p = slash ? slash + 1 : p + slen;
+        if (!slash) {
+            break;
+        }
+        p = slash + 1;
     }
     return cur;
 }
@@ -298,7 +302,7 @@ static void ts_walk_schema(sqlite3 *db, const char *root, const char *node, int 
         return;
     }
     sqlite3_bind_text(q, 1, node, -1, SQLITE_STATIC);
-    while (*budget > 0 && sqlite3_step(q) == SQLITE_ROW) {
+    while (sqlite3_step(q) == SQLITE_ROW) {
         const char *k = (const char *)sqlite3_column_text(q, 0);
         const char *t = (const char *)sqlite3_column_text(q, 1);
         const char *v = (const char *)sqlite3_column_text(q, 2);
@@ -315,7 +319,7 @@ static void ts_walk_schema(sqlite3 *db, const char *root, const char *node, int 
                     break;
                 }
             }
-            if (!seen && ref_depth < TS_REF_MAX_DEPTH) {
+            if (*budget > 0 && !seen && ref_depth < TS_REF_MAX_DEPTH) {
                 char *target = ts_resolve_ref(db, root, v);
                 if (target) {
                     visiting[ref_depth] = v;

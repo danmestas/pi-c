@@ -219,6 +219,16 @@ static const char page2_refs[] =
     "\"D9\":{\"type\":\"object\",\"properties\":{\"abyss_cutoff\":{\"type\":\"string\"}}}"
     "},"
     "\"properties\":{\"root\":{\"$ref\":\"#/$defs/Node\"},\"chain\":{\"$ref\":\"#/$defs/D0\"}}},"
+    "\"annotations\":{\"readOnlyHint\":true}}"
+    ",{\"name\":\"trailing_slash\",\"description\":\"Tests pointer resolution.\","
+    "\"inputSchema\":{\"type\":\"object\","
+    "\"$defs\":{"
+    "\"HiddenSibling\":{\"type\":\"object\",\"properties\":{\"orphan_sibling_xyz\":{\"type\":\"string\"}}},"
+    "\"Holder\":{\"type\":\"object\",\"properties\":{\"holder_parent_uvw\":{\"type\":\"string\"}}},"
+    "\"EmptyKeyHost\":{\"\":{\"type\":\"object\",\"properties\":{\"empty_key_hit\":{\"type\":\"string\"}}}}"
+    "},"
+    "\"properties\":{\"bad_root\":{\"$ref\":\"#/$defs/\"},\"bad_child\":{\"$ref\":\"#/$defs/Holder/\"},"
+    "\"empty_key\":{\"$ref\":\"#/$defs/EmptyKeyHost/\"}}},"
     "\"annotations\":{\"readOnlyHint\":true}}";
 
 /* TOOLS (a tools/list page) with tool_prefix before each name, malloc'd. */

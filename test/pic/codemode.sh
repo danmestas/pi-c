@@ -259,11 +259,12 @@ printf 'PASS: a killed pic leaves the script unknown, its inner calls listed, no
 
 # Multi-image forwarding: nested tool calls returning multiple images all attach in order
 # (subject to pic's standard image attachment count/byte limits).
+b64dec() { printf '%s' "$1" | base64 -d 2>/dev/null || printf '%s' "$1" | base64 -D; }
 fresh multiimg
 # Three distinct valid 1x1 images (two PNGs with different pixels, one GIF).
-printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' | base64 -d > "$WS/a.png"
-printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' | base64 -d > "$WS/b.png"
-printf 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' | base64 -d > "$WS/c.gif"
+b64dec 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' > "$WS/a.png"
+b64dec 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' > "$WS/b.png"
+b64dec 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' > "$WS/c.gif"
 script multiimg '{"script":"const [a, b, c] = parallel([() => tools.read({path: \"a.png\"}), () => tools.read({path: \"b.png\"}), () => tools.read({path: \"c.gif\"})]); image(a); image(b); image(c); return \"three\";"}'
 pic submit job-1 'go' > /dev/null
 pic --json run --script "$T/multiimg.script" > "$T/multiimg.out" 2> "$T/multiimg.err" || fail "multiimg: run: $(cat "$T/multiimg.err")"
@@ -278,7 +279,7 @@ pic check > /dev/null || fail "multiimg: integrity"
 
 # Image count limit (PIC_REQUEST_IMAGES = 20): emitting 25 images attaches at most 20 cleanly.
 fresh imgcap
-printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' | base64 -d > "$WS/a.png"
+b64dec 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' > "$WS/a.png"
 script imgcap '{"script":"const a = tools.read({path: \"a.png\"}); for (let i = 0; i < 25; i++) image(a); return \"capped\";"}'
 pic submit job-1 'go' > /dev/null
 pic run --script "$T/imgcap.script" 2> "$T/imgcap.err" || fail "imgcap: run: $(cat "$T/imgcap.err")"

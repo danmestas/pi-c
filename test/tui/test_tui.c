@@ -3454,6 +3454,53 @@ static void test_search(void)
     check_int("long query head width", (long)tui_width(box.lines[1], strlen(box.lines[1])), 32);
     fs_has("the head of the query shows when cursor at 0", box.lines[1], "\xe2\x94\x82 \x1b[7ma\x1b[27m very long query");
     tui_lines_clear(&box);
+
+    /* zero-width cursor (combining mark & ZWSP with clusters off) keeps exact box width */
+    tui_width_clusters(0);
+    (void)tui_search_box("a\xcc\x81" "b", 1, 0, 1, "Shift+Enter", "Enter", 40, &box, NULL);
+    check_int("combining mark cursor row width", (long)tui_width(box.lines[1], strlen(box.lines[1])), 40);
+    fs_has("combining mark cursor has visible space", box.lines[1], "\x1b[7m \xcc\x81\x1b[27m");
+    tui_lines_clear(&box);
+    (void)tui_search_box("a\xe2\x80\x8b" "b", 1, 0, 1, "Shift+Enter", "Enter", 40, &box, NULL);
+    check_int("zwsp cursor row width", (long)tui_width(box.lines[1], strlen(box.lines[1])), 40);
+    fs_has("zwsp cursor has visible space", box.lines[1], "\x1b[7m \xe2\x80\x8b\x1b[27m");
+    tui_lines_clear(&box);
+
+    /* mid-cluster cursor snapping and cluster-boundary cap truncation with clusters on */
+    {
+        char buf[16];
+        size_t cur;
+        tui_key k;
+        tui_width_clusters(1);
+        (void)tui_search_box("e\xcc\x81x", 1, 0, 1, "Shift+Enter", "Enter", 40, &box, NULL);
+        check_int("snapped cluster row width", (long)tui_width(box.lines[1], strlen(box.lines[1])), 40);
+        fs_has("mid-cluster cursor snaps to cluster start", box.lines[1], "\x1b[7me\xcc\x81\x1b[27mx");
+        tui_lines_clear(&box);
+
+        /* tui_search_edit snaps mid-cluster cursor before deleting */
+        (void)snprintf(buf, sizeof buf, "e\xcc\x81x");
+        cur = 1;
+        k = (tui_key){.kind = TUI_KEY_DELETE};
+        check_int("mid-cluster delete", tui_search_edit(buf, sizeof buf, &cur, &k), 1);
+        check_str("mid-cluster delete removes whole cluster", buf, "x");
+        check_int("mid-cluster delete cursor 0", (long)cur, 0);
+
+        /* cap truncation never splits a grapheme cluster */
+        buf[0] = '\0';
+        cur = 0;
+        k = (tui_key){.kind = TUI_KEY_PASTE, .paste = "e\xcc\x81", .paste_len = 3};
+        check_int("cluster cap truncation", tui_search_edit(buf, 3, &cur, &k), 1);
+        check_str("cluster not split at cap", buf, "");
+        check_int("cursor stays 0", (long)cur, 0);
+
+        /* C0 controls (ESC, BEL, NUL) and DEL are stripped on paste; \n/\t/\r become spaces */
+        buf[0] = '\0';
+        cur = 0;
+        k = (tui_key){.kind = TUI_KEY_PASTE, .paste = "a\x1b[31m\x07\x7f\nb\tc\rd", .paste_len = 14};
+        check_int("control strip paste", tui_search_edit(buf, sizeof buf, &cur, &k), 1);
+        check_str("controls stripped", buf, "a[31m b c d");
+        tui_width_clusters(0);
+    }
     pass("search: reveal");
 }
 

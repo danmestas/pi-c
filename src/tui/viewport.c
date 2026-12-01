@@ -843,6 +843,23 @@ static void rule(sbuf *b, size_t n)
         sb_str(b, "\xe2\x94\x80");
 }
 
+static size_t srch_snap_cluster(const char *s, size_t len, size_t cur)
+{
+    size_t i = 0;
+    if (cur >= len)
+        return len;
+    while (i < len) {
+        int w = 0;
+        size_t step = tui_cluster_at(s + i, len - i, &w);
+        if (!step)
+            step = 1;
+        if (i + step > cur)
+            return i;
+        i += step;
+    }
+    return len;
+}
+
 int tui_search_box(const char *query, size_t cursor, long idx, size_t count, const char *prev_key, const char *next_key,
                    size_t width, tui_lines *out, tui_search_hit_cols *hits)
 {
@@ -859,10 +876,7 @@ int tui_search_box(const char *query, size_t cursor, long idx, size_t count, con
         return rc ? -1 : 0;
     }
     qlen = strlen(query);
-    if (cursor > qlen)
-        cursor = qlen;
-    while (cursor > 0 && ((unsigned char)query[cursor] & 0xC0) == 0x80)
-        cursor--;
+    cursor = srch_snap_cluster(query, qlen, cursor);
     inner = width - 2;
     if (!*query)
         result[0] = '\0';
@@ -897,11 +911,11 @@ int tui_search_box(const char *query, size_t cursor, long idx, size_t count, con
             for (; used < avail; used++)
                 sb_add(&mid, " ", 1);
         } else if (avail > 0) {
+            int cur_cw = 0;
             size_t before_w = tui_width(query, cursor), cur_bytes = 0, cur_w = 1, need, start, limit, col = 0, used = 0, i = 0;
             if (cursor < qlen) {
-                int cw = 0;
-                cur_bytes = tui_cluster_at(query + cursor, qlen - cursor, &cw);
-                cur_w = cw > 0 ? (size_t)cw : 1;
+                cur_bytes = tui_cluster_at(query + cursor, qlen - cursor, &cur_cw);
+                cur_w = cur_cw > 0 ? (size_t)cur_cw : 1;
             }
             need = cur_w <= avail ? cur_w : avail;
             start = before_w + need > avail ? before_w + need - avail : 0;
@@ -919,10 +933,15 @@ int tui_search_box(const char *query, size_t cursor, long idx, size_t count, con
             }
             if (cur_w <= avail - used) {
                 sb_str(&mid, "\x1b[7m");
-                if (cursor < qlen)
+                if (cursor < qlen && cur_cw > 0) {
                     sb_add(&mid, query + cursor, cur_bytes);
-                else
+                } else if (cursor < qlen) {
+                    /* zero-width cluster: emit a visible space so cursor cell is 1 column wide */
                     sb_add(&mid, " ", 1);
+                    sb_add(&mid, query + cursor, cur_bytes);
+                } else {
+                    sb_add(&mid, " ", 1);
+                }
                 sb_str(&mid, "\x1b[27m");
                 used += cur_w;
             } else if (used < avail) {
@@ -1044,32 +1063,45 @@ static size_t srch_word_right(const char *s, size_t len, size_t cur)
 
 static void srch_insert(char *buf, size_t cap, size_t *cur, const char *t, size_t tlen)
 {
-    size_t len = strlen(buf), room, ins = 0;
+    size_t len = strlen(buf), room, clen = 0, ins = 0;
+    char *clean;
     if (cap <= 1 || len >= cap - 1 || !t || tlen == 0)
         return;
     room = cap - 1 - len;
-    while (ins < tlen) {
-        uint32_t cp;
-        size_t step = tui_utf8_decode(t + ins, tlen - ins, &cp);
+    clean = malloc(tlen + 1);
+    if (!clean)
+        return;
+    for (size_t i = 0; i < tlen; i++) {
+        unsigned char c = (unsigned char)t[i];
+        if (c == '\n' || c == '\t' || c == '\r')
+            clean[clen++] = ' ';
+        else if (c < 0x20 || c == 0x7f)
+            continue;
+        else
+            clean[clen++] = (char)c;
+    }
+    clean[clen] = '\0';
+    while (ins < clen) {
+        int w = 0;
+        size_t step = tui_cluster_at(clean + ins, clen - ins, &w);
+        if (!step)
+            step = 1;
         if (ins + step > room)
             break;
         ins += step;
     }
-    if (ins == 0)
-        return;
-    memmove(buf + *cur + ins, buf + *cur, len - *cur + 1);
-    for (size_t i = 0; i < ins; i++)
-        buf[*cur + i] = t[i] == '\n' || t[i] == '\t' || t[i] == '\r' ? ' ' : t[i];
-    *cur += ins;
+    if (ins > 0) {
+        memmove(buf + *cur + ins, buf + *cur, len - *cur + 1);
+        memcpy(buf + *cur, clean, ins);
+        *cur += ins;
+    }
+    free(clean);
 }
 
 int tui_search_edit(char *buf, size_t cap, size_t *cur, const tui_key *k)
 {
     size_t len = strlen(buf);
-    if (*cur > len)
-        *cur = len;
-    while (*cur > 0 && ((unsigned char)buf[*cur] & 0xC0) == 0x80)
-        (*cur)--;
+    *cur = srch_snap_cluster(buf, len, *cur);
     switch (k->kind) {
     case TUI_KEY_CHAR:
         srch_insert(buf, cap, cur, k->text, strlen(k->text));
