@@ -108,10 +108,13 @@ search '{"query":"x"}'
 has "1. What is a" "se after backoff"
 # Slow response: backoff is measured from when the reply arrived, not before the request started.
 "$(dirname "$SERVER")/sqlite3" "$HOME/.pic/pic.sqlite" "DELETE FROM picu_meta WHERE key = 'stackexchange_backoff_until'"
-printf '{"items":[{"title":"Slow Q","question_id":1,"score":1,"is_answered":false,"excerpt":"                                                                                                    "}],"quota_remaining":295,"backoff":2}\n' > "$T/se-slow.json"
-serve "slow:$T/se-slow.json:1100"
+printf '{"items":[{"title":"Slow Q","question_id":1,"score":1,"is_answered":false,"excerpt":"                                                                                                    "}],"quota_remaining":295,"backoff":8}\n' > "$T/se-slow.json"
+serve "slow:$T/se-slow.json:1500"
+before=$(date +%s)
 search '{"query":"x"}'
 has "1. Slow Q" "se slow backoff reply"
+until=$("$(dirname "$SERVER")/sqlite3" "$HOME/.pic/pic.sqlite" "SELECT cast(value AS integer) FROM picu_meta WHERE key = 'stackexchange_backoff_until'")
+[ -n "$until" ] && [ "$until" -ge $((before + 9)) ] || fail "se slow backoff: until=$until before=$before"
 serve "head:200:$T/se.json.gz:$SE_HDRS"
 search '{"query":"x"}'
 has "Stack Exchange asked for a pause; try again in" "se slow backoff"

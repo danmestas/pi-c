@@ -66,16 +66,22 @@ wait 1500
 send !echo out-three\r
 expect out-three
 wait 1500
+send \x0f
+expect tools expanded
+wait 200
 send \x03
 wait 100
 send \x03
 EOT
 perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/bang.tx" > "$T/bang.txt"
 ! grep -q 'from elsewhere' "$T/bang.txt" || fail "bang: a false notice of a request from elsewhere"
-n1=$(grep -cFx '$ echo out-one' "$T/bang.txt")
-[ "$n1" -ge 1 ] || fail "bang: the first command's block was not seen"
-for w in two three; do
-    [ "$(grep -cFx "\$ echo out-$w" "$T/bang.txt")" = "$n1" ] || fail "bang: out-$w drawn more often than the first command's output"
+perl -0777 -ne '$i = rindex($_, "\e[3J"); exit 1 if $i < 0; $_ = substr($_, $i + 4); s/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g; print' "$T/bang.tx" > "$T/bang.tr" ||
+    fail "bang: no transcript redraw"
+for w in one two three; do
+    [ "$(grep -cFx "\$ echo out-$w" "$T/bang.tr")" = 1 ] ||
+        fail "bang: out-$w command appeared $(grep -cFx "\$ echo out-$w" "$T/bang.tr") times in transcript"
+    [ "$(grep -cFx "out-$w" "$T/bang.tr")" = 1 ] ||
+        fail "bang: out-$w output appeared $(grep -cFx "out-$w" "$T/bang.tr") times in transcript"
 done
 printf 'PASS: a ! command after the first shows no notice and prints once\n'
 

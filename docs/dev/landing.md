@@ -15,21 +15,26 @@ accept` is not used: it merges locally and skips the forge's gates.
 
 ## The changelog
 
-Add an entry under today's date in `CHANGELOG.md` with each landing, in words a user would use;
-`make` regenerates `src/changelog.inc`, which is not committed.
+Add a one-line fragment under `changelog.d/YYYY-MM-DD-<slug>.md` under today's date (UTC) with
+each landing (or an entry in `CHANGELOG.md`), in words a user would use; `make` merges the
+fragments into `src/changelog.inc`, which is not committed.
 
 Commit messages, landing messages and documents carry no attribution to an AI tool or model.
 
 ## CI
 
-`ci/test.yml` runs on every push and landing: `make test-pic` (sanitizer and release builds, every
-suite), then a 30-second fuzz pass per target when the runner has an LLVM clang. Fil-C runs
-separately on hetzner-hel (`tools/remote/run.sh … pic`). Results show on each check-in's page at
-zeitforge; trunk's required check, `test`, makes landings wait for a pass.
+`ci/test.yml` runs on every landing: `make test-pic-ci-changed` (universal core plus the `-dev`
+subsystems matched by `QUARRY_CHANGED` via `tools/ci-select.sh`, falling back to `make test-pic-ci`
+on core or unmapped paths), then a 20-second parallel fuzz pass when parser, network, provider, TUI
+or core paths changed and the runner has an LLVM clang. Fil-C runs separately on hetzner-hel
+(`tools/remote/run.sh … pic`). Results show on each check-in's page at zeitforge; trunk's required
+check, `test`, makes landings wait for a pass.
 
+`ci/mac-nightly.yml` runs the complete `make test-pic` matrix (`-dev` and `-rel`) plus fuzz smoke
+checks on the Mac mini each night at 03:47 UTC and on demand (`workflow_dispatch`).
 `ci/linux-nightly.yml` runs the same `make test-pic` on Linux (gcc and glibc) each night at 03:17
-UTC and on demand (`workflow_dispatch`). It is reported, not required, and names no host: Quarry
-routes it to the Linux runner. A run takes two to three hours there.
+UTC and on demand (`workflow_dispatch`). Both nightly runs are reported, not required; Quarry
+routes `ci/linux-nightly.yml` to the Linux runner, where a run takes two to three hours.
 
 ### The runner
 

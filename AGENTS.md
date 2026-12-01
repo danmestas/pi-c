@@ -13,8 +13,10 @@ pic is a durable coding agent in C11. Read [the architecture notes](docs/dev/arc
    [landing](docs/dev/landing.md).
 3. **Test before landing.** `make test-pic` runs every suite, `make test-docs` included. Tests use
    a private `HOME`; never point a test at the real `~/.pic`.
-4. **Add one line to CHANGELOG.md** under today's date (UTC) with each landing, in words a user
-   would use. `make` regenerates `src/changelog.inc` and `src/manual.inc`, which are not committed.
+4. **Add a one-line changelog fragment** as `changelog.d/YYYY-MM-DD-<slug>.md` under today's date
+   (UTC) with each landing (or a line in `CHANGELOG.md`), in words a user would use, to avoid
+   merge conflicts across parallel branches. `make` merges `changelog.d/*.md` into
+   `src/changelog.inc` and regenerates `src/manual.inc`, which are not committed.
 5. **Dependencies stay vendored.** Re-vendor libfossil and SQLite with `tools/vendor-libfossil.sh`
    ([vendoring](docs/dev/vendoring.md)); the binary links only libc, libm and pthread.
 6. **Every capability carries a tier line.** A ticket or design note that adds one says

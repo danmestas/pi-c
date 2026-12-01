@@ -335,8 +335,8 @@ by `pic remote` itself does not change its own `data_version`, so it reads the t
 ## Tests
 
 - `test/pic/fake_relay.c` is a loopback relay implementing protocol section 6 without limits;
-  `test/pic/fake_phone.c` plays the phone with the dev build's initiator. `test/pic/remote.sh` runs
-  `pic remote` against them, including kill-and-restart crash cases.
+  `test/pic/fake_phone.c` plays the phone with the dev build's initiator. `test/pic/remote_*.sh`
+  runs `pic remote` against them, including kill-and-restart crash cases.
 - `test/pic/remote-interop.sh` runs the real Worker from `~/pic-relay` under `wrangler dev` with the
   page's protocol module driven from Node, which also holds a push subscription at a loopback push
   service, watches a slow reply's live text grow and clear when the reply is committed, and gets one
@@ -357,16 +357,16 @@ by `pic remote` itself does not change its own `data_version`, so it reads the t
   between notifications; `fake_phone pushkeys` subscribes and `fake_phone pushread` decrypts a push
   as the browser would.
 - The test relay's `/_test/slow?BPS` takes and answers each post to a down lane as over a link of
-  BPS bytes a second. `remote.sh` pages back a 5,000-entry conversation through it, a replay from
+  BPS bytes a second. `test/pic/remote_stream.sh` pages back a 5,000-entry conversation through it, a replay from
   `earlier` and five fetches, while a second phone pings every quarter second, each answered within
-  a second; checks each page holds exactly the entries before its `before`, a limit over 200 is
+  a second (2500 ms under ASan); checks each page holds exactly the entries before its `before`, a limit over 200 is
   held to 200, entries of 200 KB go about ten a page, a fetch without a key is refused, the first
-  page says there is no more, and with no poster thread the loop posts; and, after phone-started requests, that
-  `pic remote` has no defunct child.
+  page says there is no more, and with no poster thread the loop posts; and `test/pic/remote_ops.sh`
+  checks, after phone-started requests, that `pic remote` has no defunct child.
 - `PIC_TEST_RC_JOB_MS="TEXT:MS"` sleeps MS in every job whose name has TEXT (a slow disk),
   `PIC_TEST_RC_JOB_AFTER_MS` the same after the job's work (a worker held up after its commit), and
-  `PIC_TEST_RC_SLOW_PHASE` sleeps once in a job as in a loop phase. `remote.sh` queues 200
-  commands behind slow jobs and checks that pings are answered within a second, each command once
-  and in order, and that a command whose job overruns is answered busy; and has one phone ask
-  `get_state` of 20 conversations at once while a second phone's ping and `get_state` are each answered within a
+  `PIC_TEST_RC_SLOW_PHASE` sleeps once in a job as in a loop phase. `test/pic/remote_ops.sh` queues
+  200 commands behind slow jobs and checks that pings are answered within a second, each command once
+  and in order, and that a command whose job overruns is answered busy; and `test/pic/remote_files.sh`
+  has one phone ask `get_state` of 20 conversations at once while a second phone's ping and `get_state` are each answered within a
   second (`fake_phone`'s `timed`).
