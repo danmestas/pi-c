@@ -70,8 +70,40 @@ through `npx` or `uvx` goes too. While it runs, `pic ps` lists it. The calls of 
 server run one after another, since they share its pipe. A build of pic that cannot start programs
 refuses stdio servers.
 
-pic does not sign in to servers (OAuth) itself yet. A server that answers 401 needs a token given
-as a header; the message says so.
+## OAuth sign-in
+
+Streamable HTTP servers that require OAuth sign-in can be added with `pic mcp add NAME URL` and
+signed into with `pic mcp login NAME`:
+
+```sh
+pic mcp add linear https://mcp.linear.app/mcp
+pic mcp login linear
+```
+
+When `pic mcp add` gets HTTP 401 with no explicit `Authorization` header, it saves the server and
+tells you to run `pic mcp login NAME`. `pic mcp login` discovers the server's Protected Resource
+Metadata (RFC 9728) and Authorization Server Metadata (RFC 8414 or OpenID Connect), registers a
+native public client with Dynamic Client Registration (RFC 7591) when no pre-registered client is
+configured, and opens the browser with S256 PKCE and a loopback redirect. `--no-browser` prints the
+sign-in URL and accepts a pasted redirect URL on stdin; `--timeout SECONDS` sets how long to wait
+(default 300). After sign-in completes, pic refreshes the server's tools and prints the count.
+
+Tokens, client registrations and any configured OAuth client secret are sealed in the [credential
+store](credentials.md), bound to the server's name and URL, and never printed in `pic mcp get`,
+`pic mcp list`, RPC answers, journals or logs. When a token is within 30 seconds of expiry or a
+server answers HTTP 401, pic refreshes it silently under a per-server lockfile so concurrent
+processes do not double-spend rotating refresh tokens; it never opens a browser outside `pic mcp
+login`. If a server asks for additional scopes (`HTTP 403 insufficient_scope`), run `pic mcp login
+NAME` to grant the union of your existing, configured and requested scopes. `pic mcp logout NAME`
+removes the stored OAuth tokens for a server.
+
+Pre-registered OAuth clients and custom settings can be passed to `pic mcp add` with
+`--oauth-client-id ID`, `--oauth-client-secret SECRET`, `--oauth-callback-port PORT`,
+`--oauth-callback-url URL`, `--oauth-scope SCOPE`, `--oauth-client-name NAME` and
+`--oauth-auth-server-metadata-url URL`, or as an `"oauth"` object in `add-json`, pasted snippets,
+`.mcp.json`, `.pic/mcp.json` or `--mcp-config`. All remote OAuth endpoints must use `https://`
+(`http://` is allowed only on loopback). `pic mcp login` and `pic mcp logout` work for user,
+project and `--mcp-config` HTTP servers alike.
 
 ## Tools
 
@@ -256,14 +288,15 @@ servers you want cached across turns).
 
 ## The /mcp screen
 
-`/mcp` in the terminal interface shows the servers in the settings panel's frame: those that need
-attention first, then the connected ones with their tool count and MCP revision, then those turned
-off. Opening it connects to each server again in the background, and the rows change as they
-answer. Enter lists the selected server's tools with their exposure, where `e` leaves one out or
-offers it again and Esc goes back; `r` reconnects every server, `e` turns one off or on (its tools
-leave or join requests from the next one), `d` removes one after `y`, and `a` (or the last row) puts
-`/mcp add ` in the editor: `/mcp add` takes the same arguments as `pic mcp add` and waits while it
-connects.
+`/mcp` in the terminal interface shows the servers in the settings panel's frame: those needing
+sign-in first, then those with other errors, then the connected ones with their tool count and MCP
+revision, then those turned off. Opening it connects to each server again in the background, and
+the rows change as they answer. Enter lists the selected server's tools with their exposure, where
+`e` leaves one out or offers it again and Esc goes back; `l` signs in to an HTTP server in place
+(with browser redirect or pasted URL), `o` signs out, `r` reconnects every server, `e` turns one
+off or on (its tools leave or join requests from the next one), `d` removes one after `y`, and `a`
+(or the last row) puts `/mcp add ` in the editor. `/mcp add`, `/mcp login NAME` and `/mcp logout
+NAME` work directly from the editor as well.
 
 ## UTCP manuals (experimental)
 
@@ -308,6 +341,9 @@ pic mcp add self -- pic --workspace ~/src/app mcp serve
   exposure of its own.
 - `pic mcp exposure SERVER [TOOL] EXPOSURE` sets a server's exposure or one tool's, and `pic mcp
   exposure --unset SERVER [TOOL]` takes it back; a project's server is set in its file.
+- `pic mcp login NAME [--no-browser] [--timeout S]` signs in to an OAuth-protected HTTP server,
+  seals its tokens and refreshes its tools.
+- `pic mcp logout NAME` removes the stored OAuth tokens for an HTTP server.
 - `pic mcp remove NAME` forgets a server and its sealed values.
 - `pic mcp call SERVER TOOL '{"arg":...}'` calls a tool directly and prints its result, to try a
   server out. It is not journaled.

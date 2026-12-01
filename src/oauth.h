@@ -54,6 +54,15 @@ char *pic_oauth_form(const char *const *pairs);
  * at most 1 MB) whatever the status; -1 with err on a transport failure. The
  * caller wipes the form, which holds codes and tokens. */
 int pic_oauth_post(const char *url, const char *form, int json, int *status, char **body, char *err, size_t errcap);
+/* POSTs BODY_IN with CONTENT_TYPE (NULL: application/x-www-form-urlencoded), Accept: application/json,
+ * and optional EXTRA_HEADERS ("Name: value", NEXTRA entries), 15 s timeout: 0 with status and body
+ * (malloc'd, at most 1 MB); -1 with err on transport failure. */
+int pic_oauth_post_ex(const char *url, const char *body_in, const char *content_type, const char *const *extra_headers,
+                      size_t nextra, int *status, char **body, char *err, size_t errcap);
+/* GETs URL with Accept: application/json and optional EXTRA_HEADERS ("Name: value", NEXTRA entries),
+ * 15 s timeout: 0 with status and body (malloc'd, at most 1 MB); -1 with err on transport failure. */
+int pic_oauth_get(const char *url, const char *const *extra_headers, size_t nextra, int *status, char **body, char *err,
+                  size_t errcap);
 /* A token endpoint's error, as "error: description" from its JSON body
  * (never the body itself, which could echo what was sent), into err. */
 void pic_oauth_error(int status, const char *body, char *err, size_t errcap);
@@ -62,15 +71,19 @@ char *pic_oauth_json_text(const char *json, const char *path);
 /* PATH's number in JSON, or -1 when it is not a positive number. */
 double pic_oauth_json_number(const char *json, const char *path);
 
-/* The loopback redirect: one listening socket on 127.0.0.1 only. */
+/* The loopback redirect: one listening socket on 127.0.0.1 or [::1] only. */
 typedef struct {
     int fd, port;
-    char path[64];
+    char path[256];
     const char *state;
 } pic_oauth_callback;
 /* Listens on 127.0.0.1:PORT (0: any free port) for GET PATH. 0; -2 with err
  * when the port is taken; -1 with err otherwise. */
 int pic_oauth_listen(pic_oauth_callback *c, int port, const char *path, const char *state, char *err, size_t errcap);
+/* Listens on loopback HOST ("::1" / "[::1]" for IPv6 loopback, else 127.0.0.1):PORT for GET PATH.
+ * Rejects PATH >= sizeof(c->path). 0; -2 when taken; -1 otherwise. */
+int pic_oauth_listen_host(pic_oauth_callback *c, const char *host, int port, const char *path, const char *state,
+                          char *err, size_t errcap);
 /* Waits up to TIMEOUT seconds for the browser's redirect to C, or for a
  * pasted line on IO's terminal, whichever comes first. A redirect is taken
  * once: to PATH, with C's state (compared in constant time), carrying code

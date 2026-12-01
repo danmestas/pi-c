@@ -3,6 +3,10 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-12-01
+
+- MCP servers over Streamable HTTP now support OAuth sign-in (`pic mcp login NAME`, `pic mcp logout NAME`, `/mcp login`, `/mcp logout`, and `l`/`o` in `/mcp`): metadata discovery, dynamic client registration or pre-registered clients, PKCE browser or pasted sign-in, step-up scope re-authorization, and silent locked token refresh, with all tokens and client secrets sealed in the credential store.
+
 ## 2026-11-30
 
 - MCP follow-up fixes: `list_changed` notifications now reset once per request (including across requests in `pic --mode rpc` and past 64 servers), leftover `--mcp-config` rows in `~/.pic/pic.sqlite` are cleaned on every start, `pic mcp add` prints each `!` command a value will run, and `--mcp-config` closes remaining `/dev/fd` handles on error.

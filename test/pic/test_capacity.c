@@ -14,6 +14,7 @@
 #include "http.h"
 #include "image.h"
 #include "keyhealth.h"
+#include "mcp_oauth.h"
 #include "models.h"
 #include "noise.h"
 #include "oauth.h"
@@ -562,6 +563,7 @@ static char *f_ctype(pic_http_resp *r) { return r->content_type; }
 static char *f_etag(pic_http_resp *r) { return r->etag; }
 static char *f_lastmod(pic_http_resp *r) { return r->last_modified; }
 static char *f_peer(pic_http_resp *r) { return r->peer; }
+static char *f_wwwauth(pic_http_resp *r) { return r->www_authenticate; }
 static char *f_wanted(pic_http_resp *r) { return r->wanted; }
 
 static void http(void) {
@@ -575,6 +577,7 @@ static void http(void) {
              {"ETag", sizeof((pic_http_resp *)0)->etag, f_etag},
              {"Last-Modified", sizeof((pic_http_resp *)0)->last_modified, f_lastmod},
              {"Pic-Peer", sizeof((pic_http_resp *)0)->peer, f_peer},
+             {"WWW-Authenticate", sizeof((pic_http_resp *)0)->www_authenticate, f_wwwauth},
              {"X-Want", sizeof((pic_http_resp *)0)->wanted, f_wanted}};
     for (size_t i = 0; i < sizeof f / sizeof f[0]; i++) {
         /* a value one short of the field, exactly the field, one over: always a NUL inside it */
@@ -1410,6 +1413,75 @@ static void url_splitters(void) {
     puts("ok web_fetch's URL cleaner and the HTTP client's URL splitter at their exact sizes");
 }
 
+static void mcp_oauth_parsers(void) {
+    char big[512], *out;
+    int n;
+
+    /* pic_mcp_oauth_server_key: exact length + 1 succeeds, exact length refused without touching past cap */
+    n = pic_mcp_oauth_server_key("My-Server", "HTTPS://Example.COM:443/mcp/", big, sizeof big);
+    assert(n > 0);
+    out = (char *)hb((size_t)n + 1);
+    assert(pic_mcp_oauth_server_key("My-Server", "HTTPS://Example.COM:443/mcp/", out, (size_t)n + 1) == n &&
+           out[n] == '\0' && strcmp(out, big) == 0);
+    free(out);
+    out = (char *)hb((size_t)n);
+    assert(pic_mcp_oauth_server_key("My-Server", "HTTPS://Example.COM:443/mcp/", out, (size_t)n) == -1);
+    free(out);
+
+    /* pic_mcp_oauth_step_up_scope: exact length + 1 succeeds, exact length refused */
+    n = pic_mcp_oauth_step_up_scope("a b", "b c", "c d", big, sizeof big);
+    assert(n == 7 && strcmp(big, "a b c d") == 0);
+    out = (char *)hb((size_t)n + 1);
+    assert(pic_mcp_oauth_step_up_scope("a b", "b c", "c d", out, (size_t)n + 1) == n && strcmp(out, "a b c d") == 0);
+    free(out);
+    out = (char *)hb((size_t)n);
+    assert(pic_mcp_oauth_step_up_scope("a b", "b c", "c d", out, (size_t)n) == -1);
+    free(out);
+
+    /* pic_mcp_oauth_parse_www_auth: overlong values clamped cleanly on exact-length heap input */
+    {
+        pic_mcp_oauth_challenge ch;
+        size_t vlen = 1200;
+        char *hdr = malloc(vlen * 2 + 128), *exact;
+        size_t hn;
+        assert(hdr);
+        hn = (size_t)snprintf(hdr, 64, "Bearer resource_metadata=\"https://x.test/");
+        memset(hdr + hn, 'a', vlen);
+        hn += vlen;
+        hn += (size_t)snprintf(hdr + hn, 64, "\", scope=\"");
+        memset(hdr + hn, 's', 600);
+        hn += 600;
+        hn += (size_t)snprintf(hdr + hn, 64, "\", error=\"");
+        memset(hdr + hn, 'e', 200);
+        hn += 200;
+        hn += (size_t)snprintf(hdr + hn, 64, "\", error_description=\"");
+        memset(hdr + hn, 'd', 300);
+        hn += 300;
+        hdr[hn++] = '"';
+        hdr[hn] = '\0';
+        exact = (char *)hb(hn + 1);
+        memcpy(exact, hdr, hn + 1);
+        free(hdr);
+        pic_mcp_oauth_parse_www_auth(exact, &ch);
+        assert(ch.is_oauth == 1);
+        assert(strlen(ch.resource_metadata) < sizeof ch.resource_metadata);
+        assert(strlen(ch.scope) < sizeof ch.scope);
+        assert(strlen(ch.error) < sizeof ch.error);
+        assert(strlen(ch.error_description) < sizeof ch.error_description);
+        free(exact);
+    }
+
+    /* pic_mcp_oauth_url_allowed, resource_matches, check_iss with tiny error buffers */
+    for (size_t cap = 1; cap <= 32; cap *= 2) {
+        char *e = (char *)hb(cap);
+        assert(pic_mcp_oauth_url_allowed("http://remote.example/t", e, cap) == -1 && strlen(e) < cap);
+        assert(pic_mcp_oauth_resource_matches("https://a.test/x", "https://b.test/x", e, cap) == -1 && strlen(e) < cap);
+        assert(pic_mcp_oauth_check_iss("https://evil.test", "https://good.test", 1, e, cap) == -1 && strlen(e) < cap);
+        free(e);
+    }
+    puts("ok pic_mcp_oauth parsers at their exact sizes");
+}
+
 int main(void) {
     noise_ik();
     noise_prekey();
@@ -1434,6 +1506,7 @@ int main(void) {
     term_and_keys();
     atfile_tokens();
     url_splitters();
+    mcp_oauth_parsers();
     puts("ok capacity");
     return 0;
 }
