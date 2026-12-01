@@ -5434,11 +5434,33 @@ static char *theme_setting(const app *a) {
     return a->theme_cli[0] ? strdup(a->theme_cli) : cl_setting("theme");
 }
 
+static int app_rgb_eq(tui_rgb a, tui_rgb b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+
+static int app_palette_eq(const tui_term_palette *a, const tui_term_palette *b) {
+    if (a->has_fg != b->has_fg || a->has_bg != b->has_bg || a->ansi_mask != b->ansi_mask) {
+        return 0;
+    }
+    if (a->has_fg && !app_rgb_eq(a->fg, b->fg)) {
+        return 0;
+    }
+    if (a->has_bg && !app_rgb_eq(a->bg, b->bg)) {
+        return 0;
+    }
+    for (int i = 0; i < 16; i++) {
+        if ((a->ansi_mask & (1u << (unsigned)i)) && !app_rgb_eq(a->ansi[i], b->ansi[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* Rebuilds the generated system theme when the terminal's probed palette changes. Returns 1 when it did. */
 static int system_theme_refresh(app *a) {
     const tui_term_replies *r = tui_keys_replies(a->keys);
     tui_theme gen;
-    if (memcmp(&a->last_palette, &r->palette, sizeof a->last_palette) == 0) {
+    if (app_palette_eq(&a->last_palette, &r->palette)) {
         return 0;
     }
     a->last_palette = r->palette;

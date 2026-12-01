@@ -256,7 +256,7 @@ void tui_okhsl_to_rgb(double h, double s, double l, int *r, int *g, int *b)
     double cl = !isfinite(l) || l < 0.0 ? 0.0 : l > 1.0 ? 1.0 : l;
     double cs = !isfinite(s) || s < 0.0 ? 0.0 : s > 1.0 ? 1.0 : s;
     double L = okhsl_to_oklab_l(cl), lab[3] = {L, 0, 0}, lin[3];
-    if (L > 0 && L < 1 && cs > 0 && isfinite(h)) {
+    if (L > 1e-9 && L < 1.0 - 1e-9 && cs > 0 && isfinite(h)) {
         double deg = fmod(fmod(h, 360) + 360, 360), angle = (2 * M_PI * deg) / 360, a = cos(angle), bb = sin(angle), st[3], chroma;
         chroma_stops(L, a, bb, st);
         if (cs < 0.8) {
@@ -287,7 +287,7 @@ static void th_rgb_to_okhsl(tui_rgb c, double *h, double *s, double *l)
     th_rgb_to_oklab(c, lab);
     double chroma = hypot(lab[1], lab[2]);
     double lightness = th_oklab_to_okhsl_l(lab[0]);
-    if (chroma < 1e-9 || lightness <= 0.0 || lightness >= 1.0 || lab[0] <= 0.0 || lab[0] >= 1.0) {
+    if (chroma < 1e-9 || lightness <= 0.0 || lightness >= 1.0 || lab[0] <= 1e-9 || lab[0] >= 1.0 - 1e-9) {
         *h = 0.0;
         *s = 0.0;
         *l = lightness < 0.0 ? 0.0 : lightness > 1.0 ? 1.0 : lightness;

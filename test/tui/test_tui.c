@@ -3570,6 +3570,14 @@ static void test_theme(void)
     check_int("okhsl(233 41% 24%) b", b, 73);
     tui_okhsl_to_rgb(0, 0, 0.5, &r, &g, &b);
     check_int("okhsl gray r=g", r == g && g == b, 1);
+    tui_okhsl_to_rgb(120, 0.8, 1e-100, &r, &g, &b);
+    check_int("okhsl extreme low L=1e-100", r == 0 && g == 0 && b == 0, 1);
+    tui_okhsl_to_rgb(120, 0.8, 1.0 - 1e-100, &r, &g, &b);
+    check_int("okhsl extreme high L=1-1e-100", r == 255 && g == 255 && b == 255, 1);
+    tui_okhsl_to_rgb(120, 0.8, 1e-12, &r, &g, &b);
+    check_int("okhsl near-zero L=1e-12", r == 0 && g == 0 && b == 0, 1);
+    tui_okhsl_to_rgb(120, 0.8, 1.0 - 1e-12, &r, &g, &b);
+    check_int("okhsl near-one L=1-1e-12", r == 255 && g == 255 && b == 255, 1);
     pass("theme: okhsl conversion");
 
     if (tui_theme_builtin("dark", &dark) != 0 || tui_theme_builtin("light", &light) != 0)
