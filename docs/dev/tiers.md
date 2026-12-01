@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 61 |
-| bundled | 95 |
+| bundled | 97 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -145,6 +145,8 @@ Generated; do not edit between the markers.
 | `src/main.c` | root | - | durability | composition root: the one place allowed to name everything |
 | `src/mcp.c` | bundled | tool | vendor | the MCP client: servers as rows with sealed values, their tools in the registry, pic mcp |
 | `src/mcp.h` | bundled | tool | vendor | MCP client interface |
+| `src/mcp_oauth.c` | bundled | tool | vendor | MCP OAuth sign-in for Streamable HTTP servers: discovery, DCR, PKCE, sealed tokens and locked refresh |
+| `src/mcp_oauth.h` | bundled | tool | vendor | MCP OAuth interface |
 | `src/mcp_serve.c` | bundled | tool | vendor | pic mcp serve: pic's own tools offered to an MCP client over stdio, not journaled |
 | `src/mcp_serve.h` | bundled | tool | vendor | pic mcp serve interface |
 | `src/mcp_stdio.c` | bundled | tool | os | the MCP stdio transport on a host: a server program in its own process group, lines on its pipes |

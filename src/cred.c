@@ -516,7 +516,7 @@ typedef struct {
     int table;
     unsigned char *id;
     int idn;
-    char aad[sizeof KEY_AAD + PIC_CRED_NAME_CAP + 64];
+    char *aad;
     unsigned char *sealed;
     int n;
 } sealed_row;
@@ -530,11 +530,14 @@ static const struct {
     {"SELECT id, sealed FROM picu_remote_device", "UPDATE picu_remote_device SET sealed = ?2 WHERE id = ?1", "remote-device:", 1},
     {"SELECT name, sealed FROM picu_mcp_server WHERE sealed IS NOT NULL",
      "UPDATE picu_mcp_server SET sealed = ?2 WHERE name = ?1", "mcp-server:", 0},
+    {"SELECT server_key, sealed FROM picu_mcp_oauth",
+     "UPDATE picu_mcp_oauth SET sealed = ?2 WHERE server_key = ?1", "mcp-oauth:", 0},
 };
 
 static void rows_free(sealed_row *rows, size_t n) {
     for (size_t i = 0; i < n; i++) {
         free(rows[i].id);
+        free(rows[i].aad);
         free(rows[i].sealed);
     }
     free(rows);
@@ -568,22 +571,28 @@ static int rows_load(sqlite3 *db, sealed_row **out, size_t *count) {
             r->n = sn;
             r->id = malloc((size_t)idn + 1);
             r->sealed = malloc(sn ? (size_t)sn : 1);
-            if (!r->id || !r->sealed) {
-                free(r->id);
-                free(r->sealed);
-                break;
-            }
-            n++;
-            memcpy(r->id, sqlite3_column_blob(q, 0), (size_t)idn);
-            r->id[idn] = '\0';
-            memcpy(r->sealed, sqlite3_column_blob(q, 1), (size_t)sn);
-            if (sealed_tables[t].hex) {
-                int k = snprintf(r->aad, sizeof r->aad, "%s", sealed_tables[t].prefix);
-                for (int i = 0; i < idn && k + 3 < (int)sizeof r->aad; i++) {
-                    k += snprintf(r->aad + k, sizeof r->aad - (size_t)k, "%02x", r->id[i]);
+            {
+                size_t plen = strlen(sealed_tables[t].prefix);
+                size_t acap = plen + (sealed_tables[t].hex ? (size_t)idn * 2 : (size_t)idn) + 1;
+                r->aad = malloc(acap);
+                if (!r->id || !r->sealed || !r->aad) {
+                    free(r->id);
+                    free(r->aad);
+                    free(r->sealed);
+                    break;
                 }
-            } else {
-                (void)snprintf(r->aad, sizeof r->aad, "%s%s", sealed_tables[t].prefix, (const char *)r->id);
+                n++;
+                memcpy(r->id, sqlite3_column_blob(q, 0), (size_t)idn);
+                r->id[idn] = '\0';
+                memcpy(r->sealed, sqlite3_column_blob(q, 1), (size_t)sn);
+                if (sealed_tables[t].hex) {
+                    size_t k = (size_t)snprintf(r->aad, acap, "%s", sealed_tables[t].prefix);
+                    for (int i = 0; i < idn && k + 2 < acap; i++) {
+                        k += (size_t)snprintf(r->aad + k, acap - k, "%02x", r->id[i]);
+                    }
+                } else {
+                    (void)snprintf(r->aad, acap, "%s%s", sealed_tables[t].prefix, (const char *)r->id);
+                }
             }
         }
         sqlite3_finalize(q);
@@ -809,16 +818,19 @@ int pic_cred_reset(char *err, size_t errcap) {
         return -1;
     }
     if (sqlite3_exec(db,
+                     "PRAGMA secure_delete = ON;"
                      "DELETE FROM picu_credential;"
                      "DELETE FROM picu_credential_health WHERE name NOT LIKE 'env:%';"
                      "DELETE FROM picu_setting WHERE key LIKE 'activeKey:%' AND value NOT IN ('env', 'file');"
                      "DELETE FROM picu_setting WHERE key = 'cred.offer';"
                      "DELETE FROM picu_remote_key;"
                      "DELETE FROM picu_remote_device;"
-                     "UPDATE picu_mcp_server SET sealed = NULL WHERE sealed IS NOT NULL;",
+                     "UPDATE picu_mcp_server SET sealed = NULL WHERE sealed IS NOT NULL;"
+                     "DELETE FROM picu_mcp_oauth;"
+                     "PRAGMA secure_delete = OFF;",
                      NULL, NULL, NULL) != SQLITE_OK) {
         (void)snprintf(err, errcap, "the credential store: %s", sqlite3_errmsg(db));
-        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        (void)sqlite3_exec(db, "ROLLBACK; PRAGMA secure_delete = OFF;", NULL, NULL, NULL);
         return -1;
     }
     if (sqlite3_exec(db, "DELETE FROM picu_credential_key; COMMIT", NULL, NULL, NULL) != SQLITE_OK) {

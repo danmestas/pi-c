@@ -150,6 +150,17 @@ static int parse_header(pic_http_resp *r, const char *l, size_t n) {
         }
     } else if (IS("pic-peer")) {
         copy_value(r->peer, sizeof r->peer, v, vn);
+    } else if (IS("www-authenticate")) {
+        if (!r->www_authenticate[0]) {
+            copy_value(r->www_authenticate, sizeof r->www_authenticate, v, vn);
+        } else {
+            size_t have = strlen(r->www_authenticate);
+            if (have + 2 < sizeof r->www_authenticate) {
+                r->www_authenticate[have++] = ',';
+                r->www_authenticate[have++] = ' ';
+                copy_value(r->www_authenticate + have, sizeof r->www_authenticate - have, v, vn);
+            }
+        }
     } else if (r->want && name_len == strlen(r->want) && strncasecmp(l, r->want, name_len) == 0) {
         copy_value(r->wanted, sizeof r->wanted, v, vn);
     }
@@ -307,11 +318,15 @@ static void wipe(char *p, size_t n) {
     }
 }
 
-/* Splits https://host[:port]/path (host may be a bracketed IPv6 address, kept without the
- * brackets). 0 or -1. */
+/* Splits https://host[:port]/path or https://host[:port]?query (host may be a bracketed IPv6
+ * address, kept without the brackets). Rejects fragments (#), userinfo (@) and invalid hosts.
+ * 0 or -1. */
 static int parse_url(const char *url, int *tls, char *host, size_t hcap, int *port, const char **path) {
     const char *h, *end, *colon;
     size_t hn;
+    if (strchr(url, '#')) {
+        return -1;
+    }
     if (strncmp(url, "https://", 8) == 0) {
         *tls = 1, *port = 443, h = url + 8;
     } else if (strncmp(url, "http://", 7) == 0) {
@@ -319,19 +334,36 @@ static int parse_url(const char *url, int *tls, char *host, size_t hcap, int *po
     } else {
         return -1;
     }
-    end = strchr(h, '/');
-    if (!end) {
+    end = h + strcspn(h, "/?");
+    if (*end == '\0') {
+        return -1;
+    }
+    if (memchr(h, '@', (size_t)(end - h)) || memchr(h, '\\', (size_t)(end - h))) {
         return -1;
     }
     if (*h == '[') {
-        const char *close = memchr(h, ']', (size_t)(end - h));
-        if (!close || (close[1] != ':' && close + 1 != end)) {
+        const char *close = memchr(h + 1, ']', (size_t)(end - h - 1));
+        int has_colon = 0;
+        if (!close || close == h + 1 || (close[1] != ':' && close + 1 != end)) {
+            return -1;
+        }
+        for (const char *c = h + 1; c < close; c++) {
+            if (*c == ':') {
+                has_colon = 1;
+            } else if (!isxdigit((unsigned char)*c) && *c != '.') {
+                return -1;
+            }
+        }
+        if (!has_colon) {
             return -1;
         }
         colon = close[1] == ':' ? close + 1 : NULL;
         hn = (size_t)(close - h - 1);
         h++;
     } else {
+        if (memchr(h, '[', (size_t)(end - h)) || memchr(h, ']', (size_t)(end - h))) {
+            return -1;
+        }
         colon = memchr(h, ':', (size_t)(end - h));
         hn = (size_t)((colon ? colon : end) - h);
     }
@@ -342,7 +374,11 @@ static int parse_url(const char *url, int *tls, char *host, size_t hcap, int *po
     host[hn] = '\0';
     if (colon) {
         char *stop;
-        long p = strtol(colon + 1, &stop, 10);
+        long p;
+        if (colon + 1 == end || !isdigit((unsigned char)colon[1])) {
+            return -1;
+        }
+        p = strtol(colon + 1, &stop, 10);
         if (stop != end || p < 1 || p > 65535) {
             return -1;
         }
@@ -356,13 +392,14 @@ static int request(pic_net *net, const char *method, const char *url, const char
                    const char *body_bytes, size_t body_len, pic_http_resp *r, int idle_seconds, int deadline_seconds,
                    char *err, size_t errcap) {
     char host[256], hostline[300], *req, buf[16384];
-    const char *path;
+    const char *path, *slash;
     int tls, port, rc = -1, typed = 0, encoded = 0;
-    size_t cap = 512 + strlen(url), len;
+    size_t cap = 514 + strlen(url), len;
     if (parse_url(url, &tls, host, sizeof host, &port, &path) != 0) {
         (void)snprintf(err, errcap, "unsupported URL");
         return -1;
     }
+    slash = path[0] == '?' ? "/" : "";
     /* The Host header: the name as the URL had it, with the port when it is not the scheme's own. */
     (void)snprintf(hostline, sizeof hostline, strchr(host, ':') ? "[%s]" : "%s", host);
     if (port != (tls ? 443 : 80)) {
@@ -382,13 +419,13 @@ static int request(pic_net *net, const char *method, const char *url, const char
         encoded = encoded || strncasecmp(headers[i], "Accept-Encoding:", 16) == 0;
     }
     len = body_bytes ? (size_t)snprintf(req, cap,
-                                        "%s %s HTTP/1.1\r\nHost: %s\r\n%s"
+                                        "%s %s%s HTTP/1.1\r\nHost: %s\r\n%s"
                                         "Content-Length: %zu\r\n%sConnection: close\r\n",
-                                        method, path, hostline, typed ? "" : "Content-Type: application/json\r\n", body_len,
-                                        encoded ? "" : "Accept-Encoding: identity\r\n")
+                                        method, slash, path, hostline, typed ? "" : "Content-Type: application/json\r\n",
+                                        body_len, encoded ? "" : "Accept-Encoding: identity\r\n")
                      : (size_t)snprintf(req, cap,
-                                        "%s %s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n",
-                                        method, path, hostline, encoded ? "" : "Accept-Encoding: identity\r\n");
+                                        "%s %s%s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n",
+                                        method, slash, path, hostline, encoded ? "" : "Accept-Encoding: identity\r\n");
     for (size_t i = 0; i < nheaders; i++) {
         size_t hl = strlen(headers[i]);
         memcpy(req + len, headers[i], hl);

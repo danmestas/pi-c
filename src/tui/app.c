@@ -348,8 +348,8 @@ typedef struct {
     char *ov_dest; /* /share: the publisher's address the overlay named */
     char *ov_data; /* /share: the page waiting for a yes; the login choice: its provider */
     /* /login in place: the step, its provider and method, the masked field, and the sign-in child */
-    int lg, lg_oauth;
-    char lg_provider[64], lg_field[2048], lg_key[1024], lg_pass[512];
+    int lg, lg_oauth, lg_mcp, lg_mcp_nobrowser;
+    char lg_provider[128], lg_field[2048], lg_key[1024], lg_pass[512];
     char lg_label[PIC_CRED_LABEL_CAP]; /* the swap prompt's l: the refused key's label, stored again under it; "": the provider's own */
     size_t lg_len;
     char lg_url[2048], lg_code[64], lg_msg[256], lg_err[256];
@@ -8455,7 +8455,8 @@ static const struct {
     {"login", "[PROVIDER]", "sign in or store an API key for PROVIDER; without one, choose the provider (/auth's a)"},
     {"logout", "[PROVIDER]", "remove PROVIDER's stored sign-in or API key; without one, /auth"},
     {"key", "", "the same as /auth"},
-    {"mcp", "[add ARGS]", "the MCP servers, their state and tools; add takes pic mcp add's arguments"},
+    {"mcp", "[add ARGS | login NAME | logout NAME]",
+     "the MCP servers, their state, sign-in and tools; add takes pic mcp add's arguments"},
     {"codemode", "[on|off]", "switch the codemode tool (scripts that call the other tools) for this session"},
     {"permissions", "[MODE]", "which tool calls ask you first: allow, ask-edits, ask-all or read-only, for this conversation"},
     {"mouse", "[on|off]", "capture the mouse in fullscreen or leave it to the terminal, for this session (alt+m)"},
@@ -9888,12 +9889,14 @@ static void mc_build_tools(app *a, const char *data) {
     a->mc.at = now_ms();
 }
 
+static void login_store_then(app *a, int key_step);
+
 /* The rows again from get_mcp_servers; the selected row stays. */
 static void mc_build(app *a) {
     char *data = cl_ask("get_mcp_servers", "", NULL, 0);
     sqlite3_stmt *q = NULL;
     size_t cap = 0;
-    int servers = 0, tools = 0, bad = 0;
+    int servers = 0, tools = 0, bad = 0, need_auth = 0;
     tui_settings_free(&a->mc.l);
     if (a->mc.server[0]) {
         mc_build_tools(a, data);
@@ -9906,18 +9909,27 @@ static void mc_build(app *a) {
                                             " coalesce(json_extract(value, '$.url'), json_extract(value, '$.command'), ''),"
                                             " json_extract(value, '$.enabled'), json_extract(value, '$.error'),"
                                             " coalesce(json_extract(value, '$.era'), ''), json_array_length(value, '$.tools'),"
-                                            " json_extract(value, '$.description')"
+                                            " json_extract(value, '$.description'),"
+                                            " coalesce(json_extract(value, '$.auth'), 'none')"
                                             " FROM json_each(?1, '$.servers')"
-                                            " ORDER BY CASE WHEN json_extract(value, '$.enabled') AND json_extract(value, '$.error')"
-                                            " IS NOT NULL THEN 0 WHEN json_extract(value, '$.enabled') THEN 1 ELSE 2 END,"
+                                            " ORDER BY CASE WHEN json_extract(value, '$.enabled')"
+                                            "  AND json_extract(value, '$.auth') = 'needs_auth' THEN 0"
+                                            " WHEN json_extract(value, '$.enabled') AND json_extract(value, '$.error')"
+                                            "  IS NOT NULL THEN 1"
+                                            " WHEN json_extract(value, '$.enabled') THEN 2 ELSE 3 END,"
                                             " json_extract(value, '$.name')",
                                             -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
         while (sqlite3_step(q) == SQLITE_ROW) {
             const char *name = (const char *)sqlite3_column_text(q, 0), *source = (const char *)sqlite3_column_text(q, 1),
+                       *transport = (const char *)sqlite3_column_text(q, 2),
                        *where = (const char *)sqlite3_column_text(q, 3), *error = (const char *)sqlite3_column_text(q, 5),
-                       *era = (const char *)sqlite3_column_text(q, 6), *desc = (const char *)sqlite3_column_text(q, 8);
-            int on = sqlite3_column_int(q, 4), n = sqlite3_column_int(q, 7), project = source && strcmp(source, "user") != 0;
+                       *era = (const char *)sqlite3_column_text(q, 6), *desc = (const char *)sqlite3_column_text(q, 8),
+                       *auth = (const char *)sqlite3_column_text(q, 9);
+            int on = sqlite3_column_int(q, 4), n = sqlite3_column_int(q, 7), project = source && strcmp(source, "user") != 0,
+                is_http = transport && strcmp(transport, "http") == 0,
+                needs_auth = auth && strcmp(auth, "needs_auth") == 0,
+                signed_in = auth && strcmp(auth, "signed_in") == 0;
             char buf[700];
             tui_setting *row;
             if (!name) {
@@ -9938,28 +9950,55 @@ static void mc_build(app *a) {
             row->key = strdup("");
             row->kind = strdup("info");
             row->def = strdup("");
-            row->def_label = strdup("");
-            row->group = strdup(on && error ? "Needs attention" : on ? "Servers" : "Turned off");
+            row->def_label = strdup(is_http ? "http" : "stdio");
+            row->group = strdup(on && needs_auth ? "Needs sign-in" : on && error ? "Needs attention" : on ? "Servers" : "Turned off");
             (void)snprintf(buf, sizeof buf, "%s%s", name, project ? "  (project)" : "");
             row->name = strdup(buf);
             if (!on) {
                 (void)snprintf(buf, sizeof buf, "off \xc2\xb7 %d tool%s", n, n == 1 ? "" : "s");
+            } else if (needs_auth) {
+                if (n > 0) {
+                    (void)snprintf(buf, sizeof buf, "! needs sign-in \xc2\xb7 %d tool%s saved", n, n == 1 ? "" : "s");
+                } else {
+                    (void)snprintf(buf, sizeof buf, "! needs sign-in");
+                }
             } else if (error) {
                 (void)snprintf(buf, sizeof buf, "! not connected \xc2\xb7 %d tool%s saved", n, n == 1 ? "" : "s");
+            } else if (signed_in) {
+                (void)snprintf(buf, sizeof buf, "%d tool%s \xc2\xb7 MCP %s \xc2\xb7 signed in", n, n == 1 ? "" : "s",
+                               era[0] ? era : "?");
             } else {
                 (void)snprintf(buf, sizeof buf, "%d tool%s \xc2\xb7 MCP %s", n, n == 1 ? "" : "s", era[0] ? era : "?");
             }
             row->value = strdup(buf);
-            row->valid = !(on && error);
+            row->valid = !(on && (error || needs_auth));
             (void)snprintf(buf, sizeof buf, "%s%s%s%s%s", where, error && on ? ": " : desc ? ": " : "",
                            error && on ? error : desc ? desc : "", project ? " From " : "", project ? source : "");
             row->description = strdup(buf);
-            row->applies = strdup(project ? "enter: its tools \xc2\xb7 r: reconnect (the project's file decides the rest)"
-                                          : on ? "enter: its tools \xc2\xb7 r: reconnect \xc2\xb7 e: turn off \xc2\xb7 d: remove"
-                                               : "e: turn on \xc2\xb7 d: remove");
+            if (is_http && needs_auth) {
+                row->applies = strdup(project ? "l: sign in \xc2\xb7 enter: its tools \xc2\xb7 r: reconnect (the project's file decides the rest)"
+                                      : on    ? "l: sign in \xc2\xb7 enter: its tools \xc2\xb7 r: reconnect \xc2\xb7 e: turn off \xc2\xb7 d: remove"
+                                              : "e: turn on \xc2\xb7 l: sign in \xc2\xb7 d: remove");
+            } else if (is_http && signed_in) {
+                row->applies = strdup(project ? "enter: its tools \xc2\xb7 o: sign out \xc2\xb7 r: reconnect (the project's file decides the rest)"
+                                      : on    ? "enter: its tools \xc2\xb7 o: sign out \xc2\xb7 r: reconnect \xc2\xb7 e: turn off \xc2\xb7 d: remove"
+                                              : "e: turn on \xc2\xb7 o: sign out \xc2\xb7 d: remove");
+            } else if (is_http) {
+                row->applies = strdup(project ? "enter: its tools \xc2\xb7 l: sign in \xc2\xb7 r: reconnect (the project's file decides the rest)"
+                                      : on    ? "enter: its tools \xc2\xb7 l: sign in \xc2\xb7 r: reconnect \xc2\xb7 e: turn off \xc2\xb7 d: remove"
+                                              : "e: turn on \xc2\xb7 d: remove");
+            } else {
+                row->applies = strdup(project ? "enter: its tools \xc2\xb7 r: reconnect (the project's file decides the rest)"
+                                      : on    ? "enter: its tools \xc2\xb7 r: reconnect \xc2\xb7 e: turn off \xc2\xb7 d: remove"
+                                              : "e: turn on \xc2\xb7 d: remove");
+            }
             servers++;
             tools += on ? n : 0;
-            bad += on && error;
+            if (on && needs_auth) {
+                need_auth++;
+            } else if (on && error) {
+                bad++;
+            }
         }
     }
     sqlite3_finalize(q);
@@ -9987,12 +10026,15 @@ static void mc_build(app *a) {
         row->applies = strdup("enter: type /mcp add ...");
     }
     {
-        char bad_s[48] = "";
+        char auth_s[48] = "", bad_s[48] = "";
+        if (need_auth) {
+            (void)snprintf(auth_s, sizeof auth_s, " \xc2\xb7 %d need%s sign-in", need_auth, need_auth == 1 ? "s" : "");
+        }
         if (bad) {
             (void)snprintf(bad_s, sizeof bad_s, " \xc2\xb7 %d not connected", bad);
         }
-        (void)snprintf(a->mc.head, sizeof a->mc.head, "%d server%s \xc2\xb7 %d tool%s%s%s", servers,
-                       servers == 1 ? "" : "s", tools, tools == 1 ? "" : "s", bad_s,
+        (void)snprintf(a->mc.head, sizeof a->mc.head, "%d server%s \xc2\xb7 %d tool%s%s%s%s", servers,
+                       servers == 1 ? "" : "s", tools, tools == 1 ? "" : "s", auth_s, bad_s,
                        a->mc.busy ? " \xc2\xb7 connecting\xe2\x80\xa6" : "");
     }
     a->mc.at = now_ms();
@@ -10017,7 +10059,7 @@ static void mc_close(app *a) {
     tui_settings_free(&a->mc.l);
 }
 
-static const char mc_hint[] = "enter: tools \xc2\xb7 r: reconnect \xc2\xb7 e: on/off \xc2\xb7 d: remove \xc2\xb7 a: add";
+static const char mc_hint[] = "l/o: sign in/out \xc2\xb7 r: reconnect \xc2\xb7 e: on/off \xc2\xb7 d: remove \xc2\xb7 a: add";
 
 /* Into a server's tools (NAME), or back to the servers (NULL) with that server selected. */
 static void mc_view(app *a, const char *name) {
@@ -10123,6 +10165,42 @@ static void mc_add(app *a, const char *args) {
     }
 }
 
+static void mc_login_begin(app *a, const char *name, int no_browser) {
+    if (a->mc.on) {
+        mc_close(a);
+    }
+    login_end(a);
+    (void)snprintf(a->lg_provider, sizeof a->lg_provider, "%s", name);
+    a->lg_oauth = 1;
+    a->lg_mcp = 1;
+    a->lg_mcp_nobrowser = no_browser;
+    login_store_then(a, 0);
+}
+
+static void mc_logout(app *a, const char *name, int in_panel) {
+    char err[PIC_ERR_CAP] = "", *m = cl_member("name", name), *data = NULL;
+    data = m ? cl_ask("logout_mcp_server", m, err, sizeof err) : NULL;
+    free(m);
+    if (!data) {
+        if (in_panel) {
+            mc_note(a, 1, "%s%s", err[0] ? err : "pic could not answer", "");
+        } else {
+            notice(a, RED, "pic: %s", err[0] ? err : "pic could not answer");
+        }
+    } else {
+        int removed = jnum(a, data, "$.removed") > 0 || strstr(data, "\"removed\":true") != NULL;
+        if (in_panel) {
+            mc_note(a, 0, removed ? "Signed out of %s.%s" : "No OAuth sign-in is stored for %s.%s", name, "");
+        } else {
+            notice(a, DIM, removed ? "Signed out of MCP server %s." : "No OAuth sign-in is stored for %s.", name);
+        }
+    }
+    free(data);
+    if (a->mc.on) {
+        mc_build(a);
+    }
+}
+
 static void mc_command(app *a, const char *arg) {
     if (strncmp(arg, "add", 3) == 0 && (arg[3] == ' ' || arg[3] == '\0')) {
         if (!arg[3] || !arg[4 + strspn(arg + 4, " ")]) {
@@ -10132,8 +10210,48 @@ static void mc_command(app *a, const char *arg) {
         mc_add(a, arg + 4);
         return;
     }
+    if (strncmp(arg, "login", 5) == 0 && (arg[5] == ' ' || arg[5] == '\0')) {
+        const char *p = arg + 5;
+        char name[128] = "";
+        int no_browser = 0;
+        while (*p) {
+            size_t n;
+            p += strspn(p, " \t");
+            if (!*p) {
+                break;
+            }
+            n = strcspn(p, " \t");
+            if (n == 12 && strncmp(p, "--no-browser", 12) == 0) {
+                no_browser = 1;
+            } else if (!name[0] && n < sizeof name) {
+                (void)snprintf(name, sizeof name, "%.*s", (int)n, p);
+            } else {
+                notice(a, RED, "/mcp login NAME [--no-browser]");
+                return;
+            }
+            p += n;
+        }
+        if (!name[0]) {
+            notice(a, RED, "/mcp login NAME [--no-browser]");
+            return;
+        }
+        mc_login_begin(a, name, no_browser);
+        return;
+    }
+    if (strncmp(arg, "logout", 6) == 0 && (arg[6] == ' ' || arg[6] == '\0')) {
+        const char *p = arg + 6;
+        char name[128] = "";
+        p += strspn(p, " \t");
+        if (!*p || strcspn(p, " \t") >= sizeof name) {
+            notice(a, RED, "/mcp logout NAME");
+            return;
+        }
+        (void)snprintf(name, sizeof name, "%.*s", (int)strcspn(p, " \t"), p);
+        mc_logout(a, name, 0);
+        return;
+    }
     if (*arg) {
-        notice(a, RED, "/mcp opens the MCP servers; /mcp add NAME URL adds one");
+        notice(a, RED, "/mcp opens the MCP servers; /mcp add NAME URL, /mcp login NAME, /mcp logout NAME");
         return;
     }
     mc_open(a);
@@ -10385,6 +10503,26 @@ static void mc_key(app *a, const tui_key *k) {
     if (c == 'a') {
         mc_close(a);
         tui_editor_set(a->ed, "/mcp add ");
+    } else if (c == 'l') {
+        const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
+        if (!row || strcmp(row->id, "+") == 0) {
+            mc_note(a, 0, "%s%sChoose a server to sign in to.", "", "");
+        } else if (!row->def_label || strcmp(row->def_label, "http") != 0) {
+            mc_note(a, 1, "%s is a stdio server and does not use OAuth.%s", row->id, "");
+        } else {
+            char name[128];
+            (void)snprintf(name, sizeof name, "%s", row->id);
+            mc_login_begin(a, name, 0);
+        }
+    } else if (c == 'o') {
+        const tui_setting *row = tui_settings_get(&a->mc.l, a->mc.p.sel);
+        if (!row || strcmp(row->id, "+") == 0) {
+            mc_note(a, 0, "%s%sChoose a server to sign out of.", "", "");
+        } else {
+            char name[128];
+            (void)snprintf(name, sizeof name, "%s", row->id);
+            mc_logout(a, name, 1);
+        }
     } else if (c == 'd') {
         mc_remove(a, 0);
     } else if (c == 'e') {
@@ -10650,6 +10788,8 @@ static void login_end(app *a) {
     pic_cred_wipe(a->lg_pass, sizeof a->lg_pass);
     a->lg_len = 0;
     a->lg = LG_NONE;
+    a->lg_mcp = 0;
+    a->lg_mcp_nobrowser = 0;
     a->lg_url[0] = a->lg_code[0] = a->lg_msg[0] = a->lg_err[0] = '\0';
     a->lg_label[0] = '\0';
     a->lg_cancel_ms = 0;
@@ -10715,7 +10855,24 @@ static void login_save_key(app *a) {
 }
 
 static void login_start(app *a) {
-    const char *args[] = {"auth", "login", a->lg_provider, "--pipe", NULL};
+    const char *args[6];
+    int n = 0;
+    if (a->lg_mcp) {
+        args[n++] = "mcp";
+        args[n++] = "login";
+        args[n++] = a->lg_provider;
+        args[n++] = "--pipe";
+        if (a->lg_mcp_nobrowser) {
+            args[n++] = "--no-browser";
+        }
+        args[n] = NULL;
+    } else {
+        args[n++] = "auth";
+        args[n++] = "login";
+        args[n++] = a->lg_provider;
+        args[n++] = "--pipe";
+        args[n] = NULL;
+    }
     if (spawn_in(a, &a->lg_child, args, 1) != 0) {
         notice(a, RED, "pic: could not start the sign-in");
         login_end(a);
@@ -11051,8 +11208,12 @@ static void login_pump(app *a) {
     if (a->lg_cancel_ms) {
         notice(a, DIM, "Sign-in cancelled.");
     } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        notice(a, DIM, "Signed in to %s (%s), sealed in ~/.pic/pic.sqlite.", a->lg_provider,
-               pic_cred_oauth_label(a->lg_provider));
+        if (a->lg_mcp) {
+            notice(a, DIM, "Signed in to MCP server %s. Its tools reach requests from the next one.", a->lg_provider);
+        } else {
+            notice(a, DIM, "Signed in to %s (%s), sealed in ~/.pic/pic.sqlite.", a->lg_provider,
+                   pic_cred_oauth_label(a->lg_provider));
+        }
     } else {
         char *e = c->errbuf.buf ? c->errbuf.buf : "", *last = e;
         for (char *p = e; *p; p++) { /* the last line it wrote */
@@ -11077,7 +11238,11 @@ static void login_lines(app *a, tui_lines *tail) {
     const char *label = pic_cred_oauth_label(a->lg_provider);
     int w = a->cols > 8 ? a->cols - 2 : 8;
     if (a->lg == LG_WAIT) {
-        (void)snprintf(line, sizeof line, "%s for %s  (esc: cancel)", label ? label : "Sign in", a->lg_provider);
+        if (a->lg_mcp) {
+            (void)snprintf(line, sizeof line, "Sign in to MCP server %s  (esc: cancel)", a->lg_provider);
+        } else {
+            (void)snprintf(line, sizeof line, "%s for %s  (esc: cancel)", label ? label : "Sign in", a->lg_provider);
+        }
         add_fit(tail, BOLD, line, a->cols);
         if (a->lg_code[0]) {
             (void)snprintf(line, sizeof line, "Open the page below and enter the code %s", a->lg_code);
