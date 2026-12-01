@@ -17,7 +17,7 @@
 #include "models.h"
 #include "websearch_native.h"
 
-#define API_VERSION "2026-10-21"
+#define API_VERSION PIC_ANTHROPIC_VERSION
 #define MAX_TOKENS 64000
 
 typedef struct {
@@ -453,8 +453,9 @@ static const pic_content_shape anthropic_shapes[] = {
 /* A free check: the models list says the key is valid or refused. No balance
  * endpoint exists for an ordinary key, so credit shows only after a failure. */
 static void anthropic_probe_request(const pic_model *m, pic_probe_request *req) {
-    (void)m;
-    (void)snprintf(req->path, sizeof req->path, "/v1/models");
+    size_t n = strlen(m->base_url);
+    int has_v1 = n >= 3 && strcmp(m->base_url + n - 3, "/v1") == 0;
+    (void)snprintf(req->path, sizeof req->path, "%s", has_v1 ? "/models" : "/v1/models");
     req->auth = PIC_AUTH_X_API_KEY;
     req->extra[0] = "anthropic-version: " API_VERSION;
     req->nextra = 1;

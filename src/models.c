@@ -78,8 +78,13 @@ void pic_model_url(const pic_model *m, char *out, size_t cap) {
         (void)snprintf(out, cap, "%s/models/%s:streamGenerateContent?alt=sse", m->base_url, m->id);
         return;
     }
-    (void)snprintf(out, cap, "%s%s", m->base_url,
-                   api_is(m, API_MESSAGES) ? "/v1/messages" : api_is(m, API_CHAT) ? "/chat/completions" : "/responses");
+    if (api_is(m, API_MESSAGES)) {
+        size_t n = strlen(m->base_url);
+        int has_v1 = n >= 3 && strcmp(m->base_url + n - 3, "/v1") == 0;
+        (void)snprintf(out, cap, "%s%s", m->base_url, has_v1 ? "/messages" : "/v1/messages");
+        return;
+    }
+    (void)snprintf(out, cap, "%s%s", m->base_url, api_is(m, API_CHAT) ? "/chat/completions" : "/responses");
 }
 
 /* Pi's detectCompat for openai-completions, by provider name or base URL. */
@@ -633,10 +638,13 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
         (void)snprintf(err, errcap, "model name %s has no model after the provider", name);
         goto done;
     }
-    if (endpoint_url[0]) { /* an OpenAI-compatible server; its key is the store's row under its name */
-        copy(out->api, sizeof out->api, API_CHAT);
+    if (endpoint_url[0]) { /* a saved model endpoint; its key is the store's row under its name */
+        char endpoint_api[PIC_ENDPOINT_API_CAP] = API_CHAT;
+        (void)pic_endpoint_api(out->provider, endpoint_api, sizeof endpoint_api);
+        copy(out->api, sizeof out->api, api_known(endpoint_api) ? endpoint_api : API_CHAT);
         copy(out->base_url, sizeof out->base_url, endpoint_url);
         out->saved_endpoint = 1;
+        out->endpoint_custom_api = strcmp(out->api, PIC_ENDPOINT_API_DEFAULT) != 0;
         out->auth_basic = pic_endpoint_basic_user(out->provider, NULL, 0);
     } else if (builtin) {
         copy(out->api, sizeof out->api, builtin->api);

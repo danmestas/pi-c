@@ -9,6 +9,7 @@
 #include "sqlite3.h"
 
 #define PIC_MESSAGE_CAP (16u << 20) /* bound on one assistant message */
+#define PIC_ANTHROPIC_VERSION "2026-10-21"
 
 typedef struct {
     char *buf;

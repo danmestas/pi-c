@@ -13,6 +13,37 @@
 
 static long long ep_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
 
+/* Opens the user database and ensures picu_endpoint has its api column (an older pic.sqlite
+ * lacked it; kept here rather than userdb.c so core stays free of vendor names). */
+static sqlite3 *ep_db(char *err, size_t errcap) {
+    sqlite3 *db = pic_userdb(err, errcap);
+    sqlite3_stmt *q = NULL;
+    int have = 0;
+    if (!db) {
+        return NULL;
+    }
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('picu_endpoint') WHERE name = 'api'", -1, &q, NULL) !=
+        SQLITE_OK) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "cannot inspect picu_endpoint in ~/.pic/pic.sqlite: %s", sqlite3_errmsg(db));
+        }
+        return NULL;
+    }
+    have = sqlite3_step(q) == SQLITE_ROW;
+    sqlite3_finalize(q);
+    /* two openers may both get here: the loser's "duplicate column" is no failure */
+    if (!have &&
+        sqlite3_exec(db, "ALTER TABLE picu_endpoint ADD COLUMN api TEXT NOT NULL DEFAULT 'openai-completions'", NULL, NULL,
+                     NULL) != SQLITE_OK &&
+        sqlite3_errcode(db) != SQLITE_ERROR) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "cannot upgrade picu_endpoint in ~/.pic/pic.sqlite: %s", sqlite3_errmsg(db));
+        }
+        return NULL;
+    }
+    return db;
+}
+
 typedef struct {
     const char *name;
     int taken;
@@ -101,27 +132,50 @@ int pic_endpoint_url_check(const char *url, char *out, size_t cap, char *err, si
     return 0;
 }
 
-int pic_endpoint_save(const char *name, const char *url, char *err, size_t errcap) {
+const char *pic_endpoint_api_check(const char *api, char *err, size_t errcap) {
+    if (!api) {
+        return PIC_ENDPOINT_API_DEFAULT;
+    }
+    if (strcmp(api, "openai-completions") == 0) {
+        return "openai-completions";
+    }
+    if (strcmp(api, "anthropic-messages") == 0) {
+        return "anthropic-messages";
+    }
+    if (strcmp(api, "openai-responses") == 0) {
+        return "openai-responses";
+    }
+    if (err && errcap) {
+        (void)snprintf(err, errcap,
+                       "unknown endpoint API '%s' (use openai-completions, anthropic-messages or openai-responses)", api);
+    }
+    return NULL;
+}
+
+int pic_endpoint_save(const char *name, const char *url, const char *api, char *err, size_t errcap) {
     char norm[PIC_ENDPOINT_URL_CAP];
+    const char *capi;
     sqlite3 *db;
     sqlite3_stmt *q = NULL;
     int rc = -1;
-    if (pic_endpoint_name_check(name, err, errcap) != 0 || pic_endpoint_url_check(url, norm, sizeof norm, err, errcap) != 0) {
+    if (pic_endpoint_name_check(name, err, errcap) != 0 || pic_endpoint_url_check(url, norm, sizeof norm, err, errcap) != 0 ||
+        !(capi = pic_endpoint_api_check(api, err, errcap))) {
         return -1;
     }
-    if (!(db = pic_userdb(err, errcap))) {
+    if (!(db = ep_db(err, errcap))) {
         return -1;
     }
     if (sqlite3_prepare_v2(db,
-                           "INSERT INTO picu_endpoint(name, url, models, added_ms) VALUES(?1, ?2, '[]', ?3)"
-                           " ON CONFLICT(name) DO UPDATE SET url = excluded.url,"
-                           " models = iif(url = excluded.url, models, '[]'),"
-                           " fetched_ms = iif(url = excluded.url, fetched_ms, NULL),"
-                           " error = iif(url = excluded.url, error, NULL)",
+                           "INSERT INTO picu_endpoint(name, url, api, models, added_ms) VALUES(?1, ?2, ?3, '[]', ?4)"
+                           " ON CONFLICT(name) DO UPDATE SET url = excluded.url, api = excluded.api,"
+                           " models = iif(url = excluded.url AND api = excluded.api, models, '[]'),"
+                           " fetched_ms = iif(url = excluded.url AND api = excluded.api, fetched_ms, NULL),"
+                           " error = iif(url = excluded.url AND api = excluded.api, error, NULL)",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 2, norm, -1, SQLITE_STATIC);
-        sqlite3_bind_int64(q, 3, ep_now_ms());
+        sqlite3_bind_text(q, 3, capi, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 4, ep_now_ms());
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     if (rc != 0) {
@@ -132,7 +186,7 @@ int pic_endpoint_save(const char *name, const char *url, char *err, size_t errca
 }
 
 int pic_endpoint_note(const char *name, const char *models, const char *error) {
-    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3 *db = ep_db(NULL, 0);
     sqlite3_stmt *q = NULL;
     int rc = -1;
     if (db && sqlite3_prepare_v2(db,
@@ -153,7 +207,7 @@ int pic_endpoint_note(const char *name, const char *models, const char *error) {
 }
 
 int pic_endpoint_basic_user(const char *name, char *user, size_t cap) {
-    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3 *db = ep_db(NULL, 0);
     sqlite3_stmt *q = NULL;
     int found = 0;
     if (db && sqlite3_prepare_v2(db, "SELECT basic_user FROM picu_endpoint WHERE name = ?1 AND basic_user IS NOT NULL", -1, &q,
@@ -199,7 +253,7 @@ int pic_endpoint_basic_check(const char *user, const char *password, char *err, 
 }
 
 int pic_endpoint_basic_set(const char *name, const char *user) {
-    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3 *db = ep_db(NULL, 0);
     sqlite3_stmt *q = NULL;
     int rc = -1;
     if (db && sqlite3_prepare_v2(db, "UPDATE picu_endpoint SET basic_user = ?2 WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
@@ -216,7 +270,7 @@ int pic_endpoint_basic_set(const char *name, const char *user) {
 }
 
 int pic_endpoint_remove(const char *name) {
-    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3 *db = ep_db(NULL, 0);
     sqlite3_stmt *q = NULL;
     int rc = -1;
     if (db && sqlite3_prepare_v2(db, "DELETE FROM picu_endpoint WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
@@ -231,11 +285,12 @@ int pic_endpoint_remove(const char *name) {
 }
 
 int pic_endpoints_each(int (*fn)(void *ctx, const pic_endpoint *e), void *ctx) {
-    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3 *db = ep_db(NULL, 0);
     sqlite3_stmt *q = NULL;
     if (!db || sqlite3_prepare_v2(db,
-                                  "SELECT name, url, models, error, json_array_length(models), added_ms,"
-                                  " coalesce(fetched_ms, 0) FROM picu_endpoint ORDER BY name",
+                                  "SELECT name, url, coalesce(api, 'openai-completions'), models, error,"
+                                  " json_array_length(models), added_ms, coalesce(fetched_ms, 0)"
+                                  " FROM picu_endpoint ORDER BY name",
                                   -1, &q, NULL) != SQLITE_OK) {
         sqlite3_finalize(q);
         return -1;
@@ -244,11 +299,12 @@ int pic_endpoints_each(int (*fn)(void *ctx, const pic_endpoint *e), void *ctx) {
         pic_endpoint e;
         e.name = (const char *)sqlite3_column_text(q, 0);
         e.url = (const char *)sqlite3_column_text(q, 1);
-        e.models = (const char *)sqlite3_column_text(q, 2);
-        e.error = (const char *)sqlite3_column_text(q, 3);
-        e.count = sqlite3_column_int(q, 4);
-        e.added_ms = sqlite3_column_int64(q, 5);
-        e.fetched_ms = sqlite3_column_int64(q, 6);
+        e.api = (const char *)sqlite3_column_text(q, 2);
+        e.models = (const char *)sqlite3_column_text(q, 3);
+        e.error = (const char *)sqlite3_column_text(q, 4);
+        e.count = sqlite3_column_int(q, 5);
+        e.added_ms = sqlite3_column_int64(q, 6);
+        e.fetched_ms = sqlite3_column_int64(q, 7);
         if (fn(ctx, &e)) {
             break;
         }
@@ -258,7 +314,7 @@ int pic_endpoints_each(int (*fn)(void *ctx, const pic_endpoint *e), void *ctx) {
 }
 
 int pic_endpoint_url(const char *name, char *out, size_t cap) {
-    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3 *db = ep_db(NULL, 0);
     sqlite3_stmt *q = NULL;
     int found = 0;
     if (db && sqlite3_prepare_v2(db, "SELECT url FROM picu_endpoint WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
@@ -272,8 +328,26 @@ int pic_endpoint_url(const char *name, char *out, size_t cap) {
     return found;
 }
 
+int pic_endpoint_api(const char *name, char *out, size_t cap) {
+    sqlite3 *db = ep_db(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int found = 0;
+    if (db && sqlite3_prepare_v2(db, "SELECT coalesce(api, 'openai-completions') FROM picu_endpoint WHERE name = ?1", -1, &q,
+                                 NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            if (out && cap) {
+                (void)snprintf(out, cap, "%s", (const char *)sqlite3_column_text(q, 0));
+            }
+            found = 1;
+        }
+    }
+    sqlite3_finalize(q);
+    return found;
+}
+
 int pic_endpoint_models_each(int (*fn)(void *ctx, const char *provider, const char *json), void *ctx) {
-    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3 *db = ep_db(NULL, 0);
     sqlite3_stmt *q = NULL;
     if (!db || sqlite3_prepare_v2(db,
                                   "SELECT e.name, json_object('id', json_extract(m.value, '$.id'), 'endpoint', e.name,"

@@ -1042,6 +1042,14 @@ static void endpoint_url(void) {
     assert(pic_endpoint_url_check("ftp://x", out2, 300, e, 0) == -1);
     free(out2);
     free(e);
+    {
+        char big[256];
+        assert(pic_endpoint_api_check("bogus-api", big, sizeof big) == NULL);
+        SWEEP(big, assert(pic_endpoint_api_check("bogus-api", out, cap) == NULL));
+        e = (char *)hb(1);
+        assert(pic_endpoint_api_check("bogus-api", e, 0) == NULL);
+        free(e);
+    }
     puts("ok pic_endpoint_url_check at its exact sizes");
 }
 
