@@ -150,6 +150,17 @@ static int parse_header(pic_http_resp *r, const char *l, size_t n) {
         }
     } else if (IS("pic-peer")) {
         copy_value(r->peer, sizeof r->peer, v, vn);
+    } else if (IS("www-authenticate")) {
+        if (!r->www_authenticate[0]) {
+            copy_value(r->www_authenticate, sizeof r->www_authenticate, v, vn);
+        } else {
+            size_t have = strlen(r->www_authenticate);
+            if (have + 2 < sizeof r->www_authenticate) {
+                r->www_authenticate[have++] = ',';
+                r->www_authenticate[have++] = ' ';
+                copy_value(r->www_authenticate + have, sizeof r->www_authenticate - have, v, vn);
+            }
+        }
     } else if (r->want && name_len == strlen(r->want) && strncasecmp(l, r->want, name_len) == 0) {
         copy_value(r->wanted, sizeof r->wanted, v, vn);
     }

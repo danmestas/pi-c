@@ -15,6 +15,7 @@
 #include "cred.h"
 #include "image.h"
 #include "mcp.h"
+#include "mcp_oauth.h"
 #include "mcp_wire.h"
 #include "noise.h"
 #include "platform.h"
@@ -194,6 +195,9 @@ typedef struct {
     size_t nheaders;
     char **env; /* "NAME=value" */
     size_t nenv;
+    pic_mcp_oauth_cfg oauth;
+    char *oauth_client_secret; /* sealed into picu_mcp_oauth; wiped on free */
+    int has_oauth;
     int timeout;
     int bang; /* its values follow Pi's rule, a leading ! a command: pic mcp add's flags, not JSON */
 } mcp_spec;
@@ -215,6 +219,10 @@ static void mcp_spec_free(mcp_spec *s) {
     free(s->exposure);
     free(s->tool_exposure);
     free(s->headers_helper);
+    if (s->oauth_client_secret) {
+        pic_cred_wipe(s->oauth_client_secret, strlen(s->oauth_client_secret));
+        free(s->oauth_client_secret);
+    }
     mcp_list_free(s->argv, s->argc, 0);
     mcp_list_free(s->headers, s->nheaders, 1);
     mcp_list_free(s->env, s->nenv, 1);
@@ -325,6 +333,23 @@ static int mcp_spec_check(mcp_spec *s, char *err, size_t errcap) {
         (void)snprintf(err, errcap, "headersHelper is for an HTTP server; %s is a stdio server", s->name);
         return -1;
     }
+    if (s->argc && s->has_oauth) {
+        (void)snprintf(err, errcap, "OAuth options are for an HTTP server; %s is a stdio server", s->name);
+        return -1;
+    }
+    if (s->has_oauth) {
+        if (s->oauth.callback_port < 0 || s->oauth.callback_port > 65535) {
+            (void)snprintf(err, errcap, "--oauth-callback-port is 1-65535");
+            return -1;
+        }
+        if (s->oauth.callback_url[0] && pic_mcp_oauth_callback_allowed(s->oauth.callback_url, err, errcap) != 0) {
+            return -1;
+        }
+        if (s->oauth.auth_server_metadata_url[0] &&
+            pic_mcp_oauth_url_allowed(s->oauth.auth_server_metadata_url, err, errcap) != 0) {
+            return -1;
+        }
+    }
     if (s->exposure && !mcp_exposure_known(s->exposure)) {
         (void)snprintf(err, errcap, "--exposure is direct, deferred, codemode or hidden");
         return -1;
@@ -337,9 +362,6 @@ static int mcp_spec_check(mcp_spec *s, char *err, size_t errcap) {
     }
     return 0;
 }
-
-static const char mcp_no_oauth[] =
-    "pic does not sign in to MCP servers itself yet: give a token with -H \"Authorization: Bearer ...\"";
 
 /* pic mcp add's arguments, in Pi's shape (NAME --url URL, NAME -- COMMAND ARGS...) or Claude
  * Code's ([--transport http|stdio] NAME URL|COMMAND [ARGS...], -H "Name: value", -e K=V). */
@@ -472,10 +494,70 @@ static int mcp_spec_parse(int argc, char **argv, mcp_spec *s, char *err, size_t 
                 (void)snprintf(err, errcap, "--scope is user or local (pic keeps both in ~/.pic/pic.sqlite)");
                 return -1;
             }
-        } else if (strncmp(opt, "--oauth", 7) == 0 || strcmp(opt, "--client-id") == 0 ||
-                   strcmp(opt, "--client-secret") == 0 || strcmp(opt, "--callback-port") == 0) {
-            (void)snprintf(err, errcap, "%s", mcp_no_oauth);
-            return -1;
+        } else if (strcmp(opt, "--oauth-client-id") == 0 || strcmp(opt, "--client-id") == 0) {
+            if (!*v || strlen(v) >= sizeof s->oauth.client_id) {
+                (void)snprintf(err, errcap, "%s must be 1-%zu characters", opt, sizeof s->oauth.client_id - 1);
+                return -1;
+            }
+            (void)snprintf(s->oauth.client_id, sizeof s->oauth.client_id, "%s", v);
+            s->has_oauth = 1;
+        } else if (strcmp(opt, "--oauth-client-secret") == 0 || strcmp(opt, "--client-secret") == 0) {
+            if (!*v || strlen(v) >= MCP_VALUE_CAP) {
+                (void)snprintf(err, errcap, "%s is empty or too long", opt);
+                return -1;
+            }
+            if (s->oauth_client_secret) {
+                pic_cred_wipe(s->oauth_client_secret, strlen(s->oauth_client_secret));
+                free(s->oauth_client_secret);
+            }
+            if (!(s->oauth_client_secret = strdup(v))) {
+                goto oom;
+            }
+            s->oauth.has_client_secret = 1;
+            s->has_oauth = 1;
+        } else if (strcmp(opt, "--oauth-callback-port") == 0 || strcmp(opt, "--callback-port") == 0) {
+            char *end;
+            long port = strtol(v, &end, 10);
+            if (*end || port < 1 || port > 65535) {
+                (void)snprintf(err, errcap, "%s must be a port number 1-65535", opt);
+                return -1;
+            }
+            s->oauth.callback_port = (int)port;
+            s->has_oauth = 1;
+        } else if (strcmp(opt, "--oauth-callback-url") == 0) {
+            if (pic_mcp_oauth_callback_allowed(v, err, errcap) != 0) {
+                return -1;
+            }
+            if (strlen(v) >= sizeof s->oauth.callback_url) {
+                (void)snprintf(err, errcap, "%s is too long", opt);
+                return -1;
+            }
+            (void)snprintf(s->oauth.callback_url, sizeof s->oauth.callback_url, "%s", v);
+            s->has_oauth = 1;
+        } else if (strcmp(opt, "--oauth-scope") == 0) {
+            if (strlen(v) >= sizeof s->oauth.scope) {
+                (void)snprintf(err, errcap, "%s is too long", opt);
+                return -1;
+            }
+            (void)snprintf(s->oauth.scope, sizeof s->oauth.scope, "%s", v);
+            s->has_oauth = 1;
+        } else if (strcmp(opt, "--oauth-client-name") == 0) {
+            if (strlen(v) >= sizeof s->oauth.client_name) {
+                (void)snprintf(err, errcap, "%s is too long", opt);
+                return -1;
+            }
+            (void)snprintf(s->oauth.client_name, sizeof s->oauth.client_name, "%s", v);
+            s->has_oauth = 1;
+        } else if (strcmp(opt, "--oauth-auth-server-metadata-url") == 0) {
+            if (pic_mcp_oauth_url_allowed(v, err, errcap) != 0) {
+                return -1;
+            }
+            if (strlen(v) >= sizeof s->oauth.auth_server_metadata_url) {
+                (void)snprintf(err, errcap, "%s is too long", opt);
+                return -1;
+            }
+            (void)snprintf(s->oauth.auth_server_metadata_url, sizeof s->oauth.auth_server_metadata_url, "%s", v);
+            s->has_oauth = 1;
         } else {
             (void)snprintf(err, errcap, "pic mcp add does not know %s (pic help mcp)", opt);
             return -1;
@@ -530,9 +612,23 @@ static int mcp_spec_json(const char *name, const char *entry, mcp_spec *s, char 
         (void)snprintf(err, errcap, "%s: pic does not speak the old HTTP+SSE transport", name);
         goto done;
     }
-    if (mcp_jint("SELECT json_type(?1, '$.oauth') IS NOT NULL OR json_type(?1, '$.auth') IS NOT NULL", entry, NULL, 0)) {
-        (void)snprintf(err, errcap, "%s: %s", name, mcp_no_oauth);
-        goto done;
+    if (mcp_jint("SELECT json_type(?1, '$.oauth') IS NOT NULL AND json_type(?1, '$.oauth') <> 'null'", entry, NULL, 0)) {
+        char *oj = mcp_jtext("SELECT json(json_extract(?1, '$.oauth'))", entry, NULL);
+        char *sec = NULL;
+        if (!oj || pic_mcp_oauth_cfg_parse(oj, &s->oauth, err, errcap) != 0) {
+            free(oj);
+            goto done;
+        }
+        sec = mcp_jtext("SELECT json_extract(?1, '$.clientSecret') WHERE json_type(?1, '$.clientSecret') = 'text'"
+                        " AND length(json_extract(?1, '$.clientSecret')) > 0",
+                        oj, NULL);
+        if (sec) {
+            s->oauth_client_secret = sec;
+            s->oauth.has_client_secret = 1;
+        }
+        pic_cred_wipe(oj, strlen(oj));
+        free(oj);
+        s->has_oauth = 1;
     }
     if ((url && mcp_set(&s->url, url) != 0) || (cmd && mcp_push(&s->argv, &s->argc, cmd) != 0)) {
         goto oom;
@@ -653,7 +749,7 @@ static char *mcp_layer_warning(const char *path, const char *entry) {
 
 typedef struct {
     char *name, *transport, *url, *command, *cwd, *header_names, *env_names, *description, *exposure, *era, *tools,
-        *error, *tool_exposure, *instructions, *headers_helper, *prompts;
+        *error, *tool_exposure, *instructions, *headers_helper, *prompts, *oauth_json;
     /* A trusted project's overrides of this server, one layer a project file (exposure and
      * toolExposure above stay the server's own): each may only narrow (mcp_exposure_of). A layer's
      * exposure is text ("?" when it is no exposure, or its toolExposure no object), its
@@ -703,6 +799,7 @@ static void mcp_row_free(mcp_row *r) {
     free(r->instructions);
     free(r->headers_helper);
     free(r->prompts);
+    free(r->oauth_json);
     for (int i = 0; i < r->nlayers; i++) {
         free(r->layer_exposure[i]);
         free(r->layer_tool_exposure[i]);
@@ -764,7 +861,7 @@ static int mcp_rows_load(const char *workspace, const char *name, mcp_row **out,
     if (!db || sqlite3_prepare_v2(db,
                                   "SELECT name, transport, url, command, cwd, header_names, env_names, description, exposure,"
                                   " era, tools, error, sealed, timeout, enabled, added_ms, coalesce(listed_ms, 0),"
-                                  " resources, tool_exposure, instructions, headers_helper, prompts FROM picu_mcp_server"
+                                  " resources, tool_exposure, instructions, headers_helper, prompts, oauth_json FROM picu_mcp_server"
                                   " WHERE (?1 IS NULL OR name = ?1) AND NOT ?2 ORDER BY name",
                                   -1, &q, NULL) != SQLITE_OK) {
         sqlite3_finalize(q);
@@ -805,6 +902,7 @@ static int mcp_rows_load(const char *workspace, const char *name, mcp_row **out,
         r->instructions = mcp_col_dup(q, 19);
         r->headers_helper = mcp_col_dup(q, 20);
         r->prompts = mcp_col_dup(q, 21);
+        r->oauth_json = mcp_col_dup(q, 22);
         (*n)++;
     }
     sqlite3_finalize(q);
@@ -879,6 +977,8 @@ static int mcp_project_row(const char *real, const char *path, const char *name,
     if (mcp_spec_json(name, entry, &spec, err, sizeof err) != 0) {
         r->error = strdup(err);
         r->enabled = 0;
+    } else if (spec.has_oauth) {
+        r->oauth_json = pic_mcp_oauth_cfg_json(&spec.oauth);
     }
     mcp_spec_free(&spec);
     if (strcmp(path, MCP_CONFIG_KEY) == 0) { /* --mcp-config's: what this process listed */
@@ -1215,7 +1315,7 @@ static char *mcp_secrets_json(const mcp_spec *s, int *oom) {
 static int mcp_spec_save(const mcp_spec *s, char *err, size_t errcap) {
     sqlite3 *db = pic_userdb(err, errcap);
     sqlite3_stmt *q = NULL;
-    char aad[sizeof MCP_AAD + MCP_NAME_CAP], *secret, *hn = NULL, *en = NULL, *argv_json = NULL;
+    char aad[sizeof MCP_AAD + MCP_NAME_CAP], *secret, *hn = NULL, *en = NULL, *argv_json = NULL, *oauth_json = NULL;
     unsigned char *box = NULL;
     size_t sn = 0;
     int oom, rc = -1;
@@ -1252,6 +1352,13 @@ static int mcp_spec_save(const mcp_spec *s, char *err, size_t errcap) {
             goto done;
         }
     }
+    if (s->has_oauth) {
+        oauth_json = pic_mcp_oauth_cfg_json(&s->oauth);
+    }
+    if (s->oauth_client_secret && s->url &&
+        pic_mcp_oauth_save_secret(s->name, s->url, s->oauth_client_secret, err, errcap) != 0) {
+        goto done;
+    }
     hn = mcp_names_json(s->headers, s->nheaders, ":");
     en = mcp_names_json(s->env, s->nenv, "=");
     argv_json = s->argc ? mcp_names_json(s->argv, s->argc, "") : NULL;
@@ -1277,7 +1384,8 @@ static int mcp_spec_save(const mcp_spec *s, char *err, size_t errcap) {
     if (sqlite3_prepare_v2(db,
                            "INSERT OR REPLACE INTO picu_mcp_server(name, transport, url, command, cwd, header_names,"
                            " env_names, sealed, description, exposure, timeout, enabled, added_ms, tool_exposure,"
-                           " headers_helper) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, json(?13), ?14)",
+                           " headers_helper, oauth_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12,"
+                           " json(?13), ?14, json(?15))",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, s->name, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 2, s->url ? "http" : "stdio", -1, SQLITE_STATIC);
@@ -1295,6 +1403,7 @@ static int mcp_spec_save(const mcp_spec *s, char *err, size_t errcap) {
         sqlite3_bind_int64(q, 12, mcp_now_ms());
         sqlite3_bind_text(q, 13, s->tool_exposure, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 14, s->headers_helper, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 15, oauth_json, -1, SQLITE_STATIC);
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     if (rc != 0) {
@@ -1310,6 +1419,7 @@ done:
     free(hn);
     free(en);
     free(argv_json);
+    free(oauth_json);
     return rc;
 }
 
@@ -1421,12 +1531,26 @@ static void mcp_row_note(const mcp_row *r, const char *era, const char *tools, i
 static int mcp_row_remove(const char *name) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
+    char *url = NULL;
     int rc = -1;
+    if (db && sqlite3_prepare_v2(db, "SELECT url FROM picu_mcp_server WHERE name = ?1 AND url IS NOT NULL", -1, &q, NULL) ==
+                  SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            url = mcp_col_dup(q, 0);
+        }
+    }
+    sqlite3_finalize(q);
+    q = NULL;
     if (db && sqlite3_prepare_v2(db, "DELETE FROM picu_mcp_server WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
         rc = sqlite3_step(q) == SQLITE_DONE ? sqlite3_changes(db) > 0 : -1;
     }
     sqlite3_finalize(q);
+    if (rc > 0 && url) {
+        (void)pic_mcp_oauth_logout(name, url, NULL, 0);
+    }
+    free(url);
     return rc;
 }
 
@@ -1437,6 +1561,7 @@ typedef struct {
     char **headers, **env, **argv;
     size_t nheaders, nenv, argc;
     char *cwd;
+    pic_mcp_oauth_ctx oauth_ctx;
 } mcp_live;
 
 static void mcp_live_free(mcp_live *l) {
@@ -1444,6 +1569,7 @@ static void mcp_live_free(mcp_live *l) {
     mcp_list_free(l->env, l->nenv, 1);
     mcp_list_free(l->argv, l->argc, 0);
     free(l->cwd);
+    pic_mcp_oauth_ctx_free(&l->oauth_ctx);
     memset(l, 0, sizeof *l);
 }
 
@@ -1593,6 +1719,36 @@ static int mcp_pi_file(const mcp_row *r) {
     return !r->config && n > m && strcmp(r->source + n - m, "/.pic/mcp.json") == 0;
 }
 
+/* Extracts and expands an optional oauth.clientSecret from a project/--mcp-config entry (malloc'd,
+ * caller wipes & frees), or NULL when absent. */
+static char *mcp_entry_oauth_secret(const mcp_row *r, char *err, size_t errcap) {
+    char *raw, *val;
+    int bang;
+    if (!r->entry) {
+        return NULL;
+    }
+    raw = mcp_jtext("SELECT json_extract(?1, '$.oauth.clientSecret')"
+                    " WHERE json_type(?1, '$.oauth.clientSecret') = 'text'"
+                    " AND length(json_extract(?1, '$.oauth.clientSecret')) > 0",
+                    r->entry, NULL);
+    if (!raw) {
+        return NULL;
+    }
+    bang = mcp_pi_file(r);
+    val = bang && raw[0] == '!' ? mcp_command_value(r->name, "oauth.clientSecret", raw + 1, err, errcap)
+                                : mcp_expand(r->name, "oauth.clientSecret",
+                                             bang && strncmp(raw, "$!", 2) == 0 ? raw + 1 : raw, err, errcap);
+    pic_cred_wipe(raw, strlen(raw));
+    free(raw);
+    return val;
+}
+
+static int mcp_header_names_have_auth(const char *header_names_json) {
+    return header_names_json &&
+           mcp_jint("SELECT count(*) FROM json_each(?1) WHERE type = 'text' AND lower(value) = 'authorization'",
+                    header_names_json, NULL, 0) > 0;
+}
+
 /* R's target: its URL or command, and its sealed headers and environment opened (QUIET: never
  * asking for a passphrase) and bound to its origin. 0, or -1 with err. */
 static int mcp_live_open(const mcp_row *r, const char *workspace, int quiet, mcp_live *l, char *err, size_t errcap) {
@@ -1728,6 +1884,20 @@ values:
 helper:
     if (r->headers_helper && r->url && mcp_helper_headers(r, l, err, errcap) != 0) {
         goto fail;
+    }
+    if (r->url) {
+        pic_mcp_oauth_cfg ocfg;
+        char *osec = NULL;
+        (void)pic_mcp_oauth_cfg_parse(r->oauth_json, &ocfg, NULL, 0);
+        if (r->entry) {
+            char serr[PIC_ERR_CAP] = "";
+            osec = mcp_entry_oauth_secret(r, serr, sizeof serr);
+        }
+        pic_mcp_oauth_attach(&l->oauth_ctx, r->name, r->url, &ocfg, osec, quiet, &l->t.auth);
+        if (osec) {
+            pic_cred_wipe(osec, strlen(osec));
+            free(osec);
+        }
     }
     if (l->nenv && mcp_push(&l->env, &l->nenv, "") == 0) {
         free(l->env[--l->nenv]);
@@ -3197,10 +3367,19 @@ static void mcp_say_bang_commands(const mcp_spec *s) {
     }
 }
 
+static int mcp_spec_has_auth(const mcp_spec *s) {
+    for (size_t i = 0; i < s->nheaders; i++) {
+        if (strncasecmp(s->headers[i], "Authorization:", 14) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Saves S, connects and lists its tools, and says so. The exit status. */
 static int mcp_add_spec(mcp_spec *s) {
     char err[PIC_ERR_CAP] = "", era[32];
-    int count, resources = 0, nprompts = 0, sealed = s->nheaders || s->nenv,
+    int count, resources = 0, nprompts = 0, sealed = s->nheaders || s->nenv || s->oauth_client_secret != NULL,
                rc = mcp_add_quiet(s, &count, era, sizeof era, &resources, &nprompts, err, sizeof err);
     char extra[64] = "";
     if (rc < 0) {
@@ -3209,8 +3388,12 @@ static int mcp_add_spec(mcp_spec *s) {
     }
     if (rc > 0) {
         printf("Added %s (%s).%s\n", s->name, s->url ? s->url : "stdio",
-               !sealed ? "" : s->url ? " Its headers are sealed." : " Its environment is sealed.");
+               !sealed ? "" : s->url ? " Its secrets are sealed." : " Its environment is sealed.");
         mcp_say_bang_commands(s);
+        if (s->url && !mcp_spec_has_auth(s) && (strstr(err, "HTTP 401") != NULL || strstr(err, "requires sign-in") != NULL)) {
+            printf("Sign in with: pic mcp login %s\n", s->name);
+            return 0;
+        }
         fprintf(stderr, "pic: %s could not be reached, so it has no tools yet: %s (pic mcp list tries again)\n", s->name, err);
         return 1;
     }
@@ -3487,6 +3670,34 @@ static int mcp_cmd_get(int argc, char **argv) {
     if (r->headers_helper) {
         printf("  headers helper: %s\n", r->headers_helper);
     }
+    if (r->url) {
+        pic_mcp_oauth_cfg ocfg;
+        pic_mcp_auth_status ast =
+            pic_mcp_oauth_status(r->name, r->url, r->oauth_json, r->error, mcp_header_names_have_auth(r->header_names));
+        if (ast == PIC_MCP_AUTH_SIGNED_IN) {
+            printf("  auth: signed in (OAuth; tokens sealed)\n");
+        } else if (ast == PIC_MCP_AUTH_NEEDS_AUTH) {
+            printf("  auth: needs sign-in (pic mcp login %s)\n", r->name);
+        }
+        if (r->oauth_json && pic_mcp_oauth_cfg_parse(r->oauth_json, &ocfg, NULL, 0) == 0) {
+            if (ocfg.client_id[0]) {
+                printf("  oauth client: %s%s\n", ocfg.client_id, ocfg.has_client_secret ? " (client secret sealed)" : "");
+            } else if (ocfg.has_client_secret) {
+                printf("  oauth client secret: sealed\n");
+            }
+            if (ocfg.scope[0]) {
+                printf("  oauth scope: %s\n", ocfg.scope);
+            }
+            if (ocfg.callback_url[0]) {
+                printf("  oauth callback: %s\n", ocfg.callback_url);
+            } else if (ocfg.callback_port > 0) {
+                printf("  oauth callback port: %d\n", ocfg.callback_port);
+            }
+            if (ocfg.auth_server_metadata_url[0]) {
+                printf("  oauth metadata URL: %s\n", ocfg.auth_server_metadata_url);
+            }
+        }
+    }
     if (r->description) {
         printf("  description: %s\n", r->description);
     }
@@ -3720,6 +3931,137 @@ static int mcp_cmd_exposure(int argc, char **argv) {
     return 0;
 }
 
+/* pic mcp login NAME [--no-browser] [--pipe] [--timeout S] */
+static int mcp_cmd_login(int argc, char **argv) {
+    const char *name = NULL;
+    int no_browser = 0, pipe_mode = 0, timeout = 300;
+    mcp_row *rows = NULL, *r;
+    size_t n = 0;
+    pic_mcp_oauth_cfg cfg;
+    pic_oauth_io io;
+    char *secret = NULL, err[PIC_ERR_CAP] = "", era[32] = "";
+    int count, resources = 0, nprompts = 0, rc = 1;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--no-browser") == 0) {
+            no_browser = 1;
+        } else if (strcmp(argv[i], "--pipe") == 0) {
+            pipe_mode = 1;
+        } else if (strcmp(argv[i], "--timeout") == 0 || strncmp(argv[i], "--timeout=", 10) == 0) {
+            const char *v = argv[i][9] == '=' ? argv[i] + 10 : (i + 1 < argc ? argv[++i] : NULL);
+            char *end = NULL;
+            long t = v ? strtol(v, &end, 10) : 0;
+            if (!v || !*v || *end || t < 1 || t > 3600) {
+                fputs("pic: --timeout is seconds, 1-3600\n", stderr);
+                return 2;
+            }
+            timeout = (int)t;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "pic: pic mcp login does not know %s\n", argv[i]);
+            return 2;
+        } else if (!name) {
+            name = argv[i];
+        } else {
+            fputs("pic: pic mcp login NAME [--no-browser] [--timeout S]\n", stderr);
+            return 2;
+        }
+    }
+    if (!name) {
+        fputs("pic: pic mcp login NAME [--no-browser] [--timeout S]\n", stderr);
+        return 2;
+    }
+    if (mcp_load_one(name, &rows, &n) != 0) {
+        return 1;
+    }
+    r = &rows[0];
+    if (!r->url) {
+        fprintf(stderr, "pic: %s is a stdio server; OAuth sign-in is for HTTP servers\n", r->name);
+        mcp_rows_free(rows, n);
+        return 1;
+    }
+    if (pic_mcp_oauth_cfg_parse(r->oauth_json, &cfg, err, sizeof err) != 0) {
+        fprintf(stderr, "pic: %s: %s\n", r->name, err);
+        mcp_rows_free(rows, n);
+        return 1;
+    }
+    if (r->entry) {
+        secret = mcp_entry_oauth_secret(r, err, sizeof err);
+        if (!secret && err[0]) {
+            fprintf(stderr, "pic: %s\n", err);
+            mcp_rows_free(rows, n);
+            return 1;
+        }
+    }
+    io.out = stdout;
+    io.in = STDIN_FILENO;
+    io.flags = (no_browser ? PIC_CRED_NO_BROWSER : 0) | (pipe_mode ? PIC_CRED_PIPE : 0);
+    io.json = pipe_mode;
+    if (pic_mcp_oauth_login(r->name, r->url, &cfg, secret, &io, timeout, err, sizeof err) != 0) {
+        fprintf(stderr, "pic: %s\n", err);
+        goto done;
+    }
+    if (pipe_mode) {
+        pic_oauth_say(&io, "Refreshing tools...");
+    }
+    count = mcp_row_refresh(r, era, sizeof era, &resources, &nprompts, err, sizeof err);
+    if (count < 0) {
+        fprintf(stderr, "pic: signed in to %s, but listing tools failed: %s\n", r->name, err);
+        goto done;
+    }
+    if (pipe_mode) {
+        char msg[160];
+        (void)snprintf(msg, sizeof msg, "Signed in: %d tool%s, MCP %s.", count, count == 1 ? "" : "s", era);
+        pic_oauth_say(&io, msg);
+    } else {
+        char extra[64] = "";
+        if (nprompts) {
+            (void)snprintf(extra, sizeof extra, " and %d prompt%s", nprompts, nprompts == 1 ? "" : "s");
+        }
+        printf("Signed in to %s (%s): %d tool%s%s%s, MCP %s.\n", r->name, r->url, count, count == 1 ? "" : "s",
+               resources ? (nprompts ? ", resources" : " and resources") : "", extra, era);
+    }
+    rc = 0;
+done:
+    if (secret) {
+        pic_cred_wipe(secret, strlen(secret));
+        free(secret);
+    }
+    mcp_rows_free(rows, n);
+    return rc;
+}
+
+/* pic mcp logout NAME */
+static int mcp_cmd_logout(int argc, char **argv) {
+    mcp_row *rows = NULL;
+    size_t n = 0;
+    char err[PIC_ERR_CAP] = "";
+    int r;
+    if (argc != 1) {
+        fputs("pic: pic mcp logout NAME\n", stderr);
+        return 2;
+    }
+    if (mcp_load_one(argv[0], &rows, &n) != 0) {
+        return 1;
+    }
+    if (!rows[0].url) {
+        fprintf(stderr, "pic: %s is a stdio server; OAuth sign-in is for HTTP servers\n", rows[0].name);
+        mcp_rows_free(rows, n);
+        return 1;
+    }
+    r = pic_mcp_oauth_logout(rows[0].name, rows[0].url, err, sizeof err);
+    if (r < 0) {
+        fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot clear MCP OAuth state");
+        mcp_rows_free(rows, n);
+        return 1;
+    }
+    if (r == 0) {
+        printf("No OAuth sign-in is stored for %s.\n", rows[0].name);
+    } else {
+        printf("Signed out of %s.\n", rows[0].name);
+    }
+    mcp_rows_free(rows, n);
+    return 0;
+}
+
 /* pic mcp call SERVER TOOL [JSON]: the tool's text on stdout; 1 when it is an error. */
 static int mcp_cmd_call(int argc, char **argv) {
     mcp_row *rows;
@@ -3803,6 +4145,12 @@ static int mcp_get_answer(pic_rpc_call *c) {
         }
         sqlite3_str_appendf(t, ",\"timeout\":%d,\"enabled\":%s,\"resources\":%s", r->timeout, r->enabled ? "true" : "false",
                             r->resources ? "true" : "false");
+        {
+            pic_mcp_auth_status ast = pic_mcp_oauth_status(r->name, r->url, r->oauth_json, r->error,
+                                                           mcp_header_names_have_auth(r->header_names));
+            mcp_rpc_text(t, "auth",
+                         ast == PIC_MCP_AUTH_SIGNED_IN ? "signed_in" : ast == PIC_MCP_AUTH_NEEDS_AUTH ? "needs_auth" : "none");
+        }
         mcp_rpc_text(t, "era", r->era);
         mcp_rpc_text(t, "error", r->error);
         if (r->listed_ms) {
@@ -4045,6 +4393,34 @@ static int mcp_tool_exposure_answer(pic_rpc_call *c) {
     return rc;
 }
 
+/* logout_mcp_server name: {"name", "removed": true|false}; clears stored OAuth tokens for NAME. */
+static int mcp_logout_answer(pic_rpc_call *c) {
+    char *name = pic_rpc_text(c, "$.name");
+    mcp_row *rows = NULL;
+    size_t n = 0;
+    int r, rc = -1;
+    if (!name) {
+        (void)snprintf(c->err, sizeof c->err, "logout_mcp_server needs name");
+        return -1;
+    }
+    if (mcp_rows_load(c->workspace, name, &rows, &n) != 0) {
+        (void)snprintf(c->err, sizeof c->err, "cannot read ~/.pic/pic.sqlite");
+    } else if (n == 0) {
+        (void)snprintf(c->err, sizeof c->err, "no MCP server is saved as %s", name);
+    } else if (!rows[0].url) {
+        (void)snprintf(c->err, sizeof c->err, "%s is a stdio server; OAuth sign-in is for HTTP servers", rows[0].name);
+    } else if ((r = pic_mcp_oauth_logout(rows[0].name, rows[0].url, c->err, sizeof c->err)) >= 0) {
+        sqlite3_str *t = sqlite3_str_new(NULL);
+        sqlite3_str_appendall(t, "{\"name\":");
+        pic_rpc_quote(t, rows[0].name);
+        sqlite3_str_appendf(t, ",\"removed\":%s}", r ? "true" : "false");
+        rc = mcp_rpc_done(c, t);
+    }
+    mcp_rows_free(rows, n);
+    free(name);
+    return rc;
+}
+
 #define MCP_RPC_FLAGS (PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE)
 const pic_rpc_command pic_get_mcp_servers_rpc = {"get_mcp_servers", "the MCP servers and their saved tool lists",
                                                  MCP_RPC_FLAGS, mcp_get_answer};
@@ -4059,6 +4435,8 @@ const pic_rpc_command pic_set_mcp_server_enabled_rpc = {"set_mcp_server_enabled"
 const pic_rpc_command pic_set_mcp_tool_exposure_rpc = {"set_mcp_tool_exposure",
                                                        "how an MCP server's tools, or one of them, reach the model",
                                                        MCP_RPC_FLAGS, mcp_tool_exposure_answer};
+const pic_rpc_command pic_logout_mcp_server_rpc = {"logout_mcp_server", "remove stored OAuth tokens for an MCP server",
+                                                   MCP_RPC_FLAGS, mcp_logout_answer};
 
 int pic_mcp_command(int argc, char **argv, const char *workspace) {
     const char *verb = argc > 0 ? argv[0] : "list";
@@ -4082,13 +4460,19 @@ int pic_mcp_command(int argc, char **argv, const char *workspace) {
     if (strcmp(verb, "remove") == 0) {
         return mcp_cmd_remove(argc - 1, argv + 1);
     }
+    if (strcmp(verb, "login") == 0) {
+        return mcp_cmd_login(argc - 1, argv + 1);
+    }
+    if (strcmp(verb, "logout") == 0) {
+        return mcp_cmd_logout(argc - 1, argv + 1);
+    }
     if (strcmp(verb, "call") == 0) {
         return mcp_cmd_call(argc - 1, argv + 1);
     }
     if (strcmp(verb, "exposure") == 0) {
         return mcp_cmd_exposure(argc - 1, argv + 1);
     }
-    fputs("pic: pic mcp add | add-json | add-from-claude-desktop | list | get NAME | remove NAME | exposure SERVER [TOOL] X | call SERVER TOOL [JSON]"
+    fputs("pic: pic mcp add | add-json | add-from-claude-desktop | list | get NAME | remove NAME | login NAME | logout NAME | exposure SERVER [TOOL] X | call SERVER TOOL [JSON]"
           " (pic help mcp)\n",
           stderr);
     return 2;

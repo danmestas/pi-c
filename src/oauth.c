@@ -30,6 +30,7 @@
 #define OAUTH_LINE_MS 1000     /* its request line */
 #define OAUTH_POST_IDLE 15
 #define OAUTH_POST_DEADLINE 30
+#define OAUTH_EX_TIMEOUT 15
 
 static const pic_oauth_flow *const oauth_flows[] = {&pic_oauth_flow_openai, &pic_oauth_flow_openrouter};
 
@@ -290,9 +291,23 @@ static int oauth_on_body(void *ctx, const char *bytes, size_t n) {
     return 0;
 }
 
+/* Ensures URL has a path component (pic_http_get/post require a '/' after host[:port]). */
+static const char *oauth_norm_url(const char *url, char *buf, size_t cap) {
+    const char *p = strstr(url, "://");
+    if (!p || strchr(p + 3, '/')) {
+        return url;
+    }
+    if (snprintf(buf, cap, "%s/", url) < (int)cap) {
+        return buf;
+    }
+    return url;
+}
+
 int pic_oauth_post(const char *url, const char *form, int json, int *status, char **body, char *err, size_t errcap) {
     const char *headers[] = {json ? "Content-Type: application/json" : "Content-Type: application/x-www-form-urlencoded",
                              "Accept: application/json"};
+    char ubuf[2048];
+    const char *u = oauth_norm_url(url, ubuf, sizeof ubuf);
     pic_net *net = pic_net_new(err, errcap);
     pic_http_resp r;
     oauth_body b = {NULL, 0, 0};
@@ -302,7 +317,95 @@ int pic_oauth_post(const char *url, const char *form, int json, int *status, cha
         return -1;
     }
     pic_http_resp_init(&r, oauth_on_body, &b);
-    rc = pic_http_post(net, url, headers, 2, form, strlen(form), &r, OAUTH_POST_IDLE, OAUTH_POST_DEADLINE, err, errcap);
+    rc = pic_http_post(net, u, headers, 2, form, strlen(form), &r, OAUTH_POST_IDLE, OAUTH_POST_DEADLINE, err, errcap);
+    pic_net_free(net);
+    if (rc != 0) {
+        if (b.buf) {
+            pic_cred_wipe(b.buf, b.cap);
+        }
+        free(b.buf);
+        return -1;
+    }
+    *status = r.status;
+    *body = b.buf ? b.buf : calloc(1, 1);
+    return *body ? 0 : -1;
+}
+
+int pic_oauth_post_ex(const char *url, const char *body_in, const char *content_type, const char *const *extra_headers,
+                      size_t nextra, int *status, char **body, char *err, size_t errcap) {
+    char ct[160], ubuf[2048];
+    const char *u = oauth_norm_url(url, ubuf, sizeof ubuf);
+    const char **h = calloc(nextra + 2, sizeof *h);
+    pic_net *net;
+    pic_http_resp r;
+    oauth_body b = {NULL, 0, 0};
+    size_t nh = 0;
+    int rc;
+    *body = NULL;
+    if (!h) {
+        (void)snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    (void)snprintf(ct, sizeof ct, "Content-Type: %s",
+                   content_type && *content_type ? content_type : "application/x-www-form-urlencoded");
+    h[nh++] = ct;
+    h[nh++] = "Accept: application/json";
+    for (size_t i = 0; i < nextra; i++) {
+        if (extra_headers && extra_headers[i]) {
+            h[nh++] = extra_headers[i];
+        }
+    }
+    net = pic_net_new(err, errcap);
+    if (!net) {
+        free(h);
+        return -1;
+    }
+    pic_http_resp_init(&r, oauth_on_body, &b);
+    rc = pic_http_post(net, u, h, nh, body_in ? body_in : "", body_in ? strlen(body_in) : 0, &r, OAUTH_EX_TIMEOUT,
+                       OAUTH_EX_TIMEOUT, err, errcap);
+    free(h);
+    pic_net_free(net);
+    if (rc != 0) {
+        if (b.buf) {
+            pic_cred_wipe(b.buf, b.cap);
+        }
+        free(b.buf);
+        return -1;
+    }
+    *status = r.status;
+    *body = b.buf ? b.buf : calloc(1, 1);
+    return *body ? 0 : -1;
+}
+
+int pic_oauth_get(const char *url, const char *const *extra_headers, size_t nextra, int *status, char **body, char *err,
+                  size_t errcap) {
+    char ubuf[2048];
+    const char *u = oauth_norm_url(url, ubuf, sizeof ubuf);
+    const char **h = calloc(nextra + 1, sizeof *h);
+    pic_net *net;
+    pic_http_resp r;
+    oauth_body b = {NULL, 0, 0};
+    size_t nh = 0;
+    int rc;
+    *body = NULL;
+    if (!h) {
+        (void)snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    h[nh++] = "Accept: application/json";
+    for (size_t i = 0; i < nextra; i++) {
+        if (extra_headers && extra_headers[i]) {
+            h[nh++] = extra_headers[i];
+        }
+    }
+    net = pic_net_new(err, errcap);
+    if (!net) {
+        free(h);
+        return -1;
+    }
+    pic_http_resp_init(&r, oauth_on_body, &b);
+    rc = pic_http_get(net, u, h, nh, &r, OAUTH_EX_TIMEOUT, OAUTH_EX_TIMEOUT, err, errcap);
+    free(h);
     pic_net_free(net);
     if (rc != 0) {
         if (b.buf) {
@@ -667,33 +770,43 @@ static int oauth_wait(pic_oauth_callback *c, const pic_oauth_io *io, int timeout
 
 int pic_oauth_pasted_query(const char *pasted, const char *redirect, const char *state, char **query, char *err,
                            size_t errcap) {
-    size_t n = strlen(redirect);
-    const char *q;
-    char *got_state, *error;
+    size_t n = strlen(redirect), qlen;
+    const char *q, *hash;
+    char *qcopy, *got_state, *error;
     *query = NULL;
-    if (strncmp(pasted, redirect, n) != 0 || (pasted[n] != '?' && pasted[n] != '\0')) {
+    if (strncmp(pasted, redirect, n) != 0 || (pasted[n] != '?' && pasted[n] != '#' && pasted[n] != '\0')) {
         (void)snprintf(err, errcap, "paste the whole address the browser was sent to; it starts with %s", redirect);
         return -1;
     }
-    q = pasted[n] == '?' ? pasted + n + 1 : pasted + n;
-    if ((error = pic_oauth_param(q, "error")) != NULL) {
-        (void)snprintf(err, errcap, "authorization failed: %.80s", error);
-        oauth_clean(err);
-        free(error);
+    q = pasted[n] == '?' ? pasted + n + 1 : "";
+    hash = strchr(q, '#');
+    qlen = hash ? (size_t)(hash - q) : strlen(q);
+    if (!(qcopy = malloc(qlen + 1))) {
+        (void)snprintf(err, errcap, "out of memory");
         return -1;
     }
-    got_state = pic_oauth_param(q, "state");
+    memcpy(qcopy, q, qlen);
+    qcopy[qlen] = '\0';
+    if ((error = pic_oauth_param(qcopy, "error")) != NULL) {
+        char *desc = pic_oauth_param(qcopy, "error_description");
+        (void)snprintf(err, errcap, "authorization failed: %.80s%s%.200s", error, desc ? ": " : "", desc ? desc : "");
+        oauth_clean(err);
+        free(desc);
+        free(error);
+        pic_cred_wipe(qcopy, qlen);
+        free(qcopy);
+        return -1;
+    }
+    got_state = pic_oauth_param(qcopy, "state");
     if (!got_state || !pic_oauth_same(got_state, state)) {
         free(got_state);
+        pic_cred_wipe(qcopy, qlen);
+        free(qcopy);
         (void)snprintf(err, errcap, "state mismatch: that address is not from the sign-in pic started");
         return -1;
     }
     free(got_state);
-    if (!(*query = malloc(strlen(q) + 1))) {
-        (void)snprintf(err, errcap, "out of memory");
-        return -1;
-    }
-    memcpy(*query, q, strlen(q) + 1);
+    *query = qcopy;
     return 0;
 }
 

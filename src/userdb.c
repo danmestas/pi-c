@@ -125,7 +125,11 @@ static const char schema_more[] =
     " env_names TEXT NOT NULL DEFAULT '[]', sealed BLOB, description TEXT, exposure TEXT,"
     " timeout INTEGER NOT NULL DEFAULT 60, enabled INTEGER NOT NULL DEFAULT 1, era TEXT, tools TEXT NOT NULL DEFAULT '[]',"
     " added_ms INTEGER NOT NULL, listed_ms INTEGER, error TEXT, resources INTEGER NOT NULL DEFAULT 0, tool_exposure TEXT,"
-    " instructions TEXT, headers_helper TEXT, prompts TEXT);"
+    " instructions TEXT, headers_helper TEXT, prompts TEXT, oauth_json TEXT);"
+    /* MCP OAuth sealed state (mcp_oauth.c): tokens, DCR client info, discovery cache, and optional
+     * configured clientSecret, sealed under the credential store's key with AAD mcp-oauth:SERVER_KEY. */
+    "CREATE TABLE IF NOT EXISTS picu_mcp_oauth(server_key TEXT PRIMARY KEY, sealed BLOB NOT NULL,"
+    " updated_ms INTEGER NOT NULL);"
     /* A trusted project's MCP servers (mcp.c): the tool list its entry (as the project file has it)
      * last gave, per workspace, whether it has resources and its instructions; listed again when the
      * entry changes. */
@@ -274,12 +278,12 @@ static int add_columns(sqlite3 *db, const char *table, const char *const (*cols)
 static int mcp_columns(sqlite3 *db) {
     static const char *const server[][2] = {
         {"resources", "INTEGER NOT NULL DEFAULT 0"}, {"tool_exposure", "TEXT"}, {"instructions", "TEXT"},
-        {"headers_helper", "TEXT"}, {"prompts", "TEXT"}};
+        {"headers_helper", "TEXT"}, {"prompts", "TEXT"}, {"oauth_json", "TEXT"}};
     static const char *const project[][2] = {
         {"resources", "INTEGER NOT NULL DEFAULT 0"}, {"instructions", "TEXT"}, {"prompts", "TEXT"}};
     sqlite3_stmt *q = NULL;
     int leftover = 0;
-    if (add_columns(db, "picu_mcp_server", server, 5) != 0 || add_columns(db, "picu_mcp_project", project, 3) != 0) {
+    if (add_columns(db, "picu_mcp_server", server, 6) != 0 || add_columns(db, "picu_mcp_project", project, 3) != 0) {
         return -1;
     }
     if (sqlite3_prepare_v2(db, "SELECT 1 FROM picu_mcp_project WHERE workspace = '--mcp-config' LIMIT 1", -1, &q, NULL) ==
