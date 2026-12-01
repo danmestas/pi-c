@@ -3,6 +3,12 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-12-01
+
+- `edit` now falls back to fuzzy matching when exact text is not found (ignoring trailing
+  horizontal whitespace and matching curly quotes, Unicode dashes and Unicode spaces to ASCII)
+  and preserves mixed LF and CRLF line endings per line instead of converting the whole file.
+
 ## 2026-11-30
 
 - MCP follow-up fixes: `list_changed` notifications now reset once per request (including across requests in `pic --mode rpc` and past 64 servers), leftover `--mcp-config` rows in `~/.pic/pic.sqlite` are cleaned on every start, `pic mcp add` prints each `!` command a value will run, and `--mcp-config` closes remaining `/dev/fd` handles on error.

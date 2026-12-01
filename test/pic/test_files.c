@@ -174,6 +174,153 @@ static void read_image(const char *dir) {
     puts("PASS: read: an image file comes back as Pi's note and an attachment");
 }
 
+static void run_edit_case(const char *dir, const char *initial, size_t initial_len, const char **olds,
+                          const char **news, size_t nedits, int want_err, const char *want_msg_sub, const char *want,
+                          size_t want_len) {
+    const pic_executor *ex = pic_executor_get();
+    char path[600], *out, *got = NULL;
+    size_t got_len = 0;
+    pic_tool_hooks h = {.exec_seconds = 30, .started = no_journal};
+    pic_tool_args a;
+    int is_error = 0;
+    (void)snprintf(path, sizeof path, "%s/edit.txt", dir);
+    assert(ex->write(ex->state, path, initial, initial_len, 0644) == 0);
+    memset(&a, 0, sizeof a);
+    a.path = "edit.txt";
+    a.old_text = olds;
+    a.new_text = news;
+    a.nedits = nedits;
+    out = pic_tool_run(dir, "edit", &a, &h, &is_error);
+    assert(out && is_error == want_err);
+    if (want_msg_sub) {
+        assert(strstr(out, want_msg_sub) != NULL);
+    }
+    free(out);
+    assert(ex->read(ex->state, path, 65536, 0, &got, &got_len) == 0);
+    assert(got_len == want_len && memcmp(got, want, want_len) == 0);
+    free(got);
+    assert(ex->remove(ex->state, path) == 0);
+}
+
+/* edit: fuzzy matching fallback (every normalized codepoint, trailing
+ * horizontal whitespace, ambiguity, mixed exact+fuzzy) and per-region CRLF. */
+static void edit_fuzzy_and_crlf(const char *dir) {
+    /* Exact match is preferred when both exact and fuzzy candidates exist. */
+    {
+        const char *orig = "say \xE2\x80\x98hi\xE2\x80\x99\nsay 'hi'\n";
+        const char *want = "say \xE2\x80\x98hi\xE2\x80\x99\nsay 'bye'\n";
+        const char *olds[] = {"say 'hi'"};
+        const char *news[] = {"say 'bye'"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, "Successfully replaced 1", want, strlen(want));
+    }
+    /* All curly single quotes U+2018..U+201B. */
+    {
+        const char *orig = "pre \xE2\x80\x98" "a\xE2\x80\x99 \xE2\x80\x9A" "b\xE2\x80\x9B post\n";
+        const char *want = "pre OK post\n";
+        const char *olds[] = {"'a' 'b'"};
+        const char *news[] = {"OK"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, NULL, want, strlen(want));
+    }
+    /* All curly double quotes U+201C..U+201F. */
+    {
+        const char *orig = "pre \xE2\x80\x9C" "a\xE2\x80\x9D \xE2\x80\x9E" "b\xE2\x80\x9F post\n";
+        const char *want = "pre OK post\n";
+        const char *olds[] = {"\"a\" \"b\""};
+        const char *news[] = {"OK"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, NULL, want, strlen(want));
+    }
+    /* All Unicode dashes U+2010..U+2015 and U+2212. */
+    {
+        const char *orig = "a\xE2\x80\x90" "b\xE2\x80\x91" "c\xE2\x80\x92" "d\xE2\x80\x93"
+                           "e\xE2\x80\x94" "f\xE2\x80\x95" "g\xE2\x88\x92" "h\n";
+        const char *want = "dashes\n";
+        const char *olds[] = {"a-b-c-d-e-f-g-h"};
+        const char *news[] = {"dashes"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, NULL, want, strlen(want));
+    }
+    /* All Unicode spaces: U+00A0, U+2002..U+200A, U+202F, U+205F, U+3000. */
+    {
+        const char *orig = "0\xC2\xA0" "1\xE2\x80\x82" "2\xE2\x80\x83" "3\xE2\x80\x84" "4\xE2\x80\x85"
+                           "5\xE2\x80\x86" "6\xE2\x80\x87" "7\xE2\x80\x88" "8\xE2\x80\x89" "9\xE2\x80\x8A"
+                           "a\xE2\x80\xAF" "b\xE2\x81\x9F" "c\xE3\x80\x80" "d\n";
+        const char *want = "spaces\n";
+        const char *olds[] = {"0 1 2 3 4 5 6 7 8 9 a b c d"};
+        const char *news[] = {"spaces"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, NULL, want, strlen(want));
+    }
+    /* Trailing horizontal whitespace stripped on matched lines; untouched lines
+     * (including blank whitespace-only lines after a matched line) kept byte-for-byte. */
+    {
+        const char *orig = "keep  \nline one  \t\nline two \n   \ntail\t \n";
+        const char *want = "keep  \nreplaced\n   \ntail\t \n";
+        const char *olds[] = {"line one\nline two\n"};
+        const char *news[] = {"replaced\n"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, NULL, want, strlen(want));
+    }
+    /* Without trailing newline in oldText, trailing spaces on the matched end-of-line are consumed. */
+    {
+        const char *orig = "line one  \nline two\t \nline three\n";
+        const char *want = "A\nB\nline three\n";
+        const char *olds[] = {"line one\nline two"};
+        const char *news[] = {"A\nB"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, NULL, want, strlen(want));
+    }
+    /* Whitespace-only oldText must not produce an empty fuzzy match. */
+    {
+        const char *orig = "hello\n";
+        const char *olds[] = {"   "};
+        const char *news[] = {"x"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 1, "Could not find the exact text", orig, strlen(orig));
+    }
+    /* Fuzzy duplicates rejected cleanly. */
+    {
+        const char *orig = "a\xE2\x80\x93" "b\na\xE2\x80\x94" "b\n";
+        const char *olds[] = {"a-b"};
+        const char *news[] = {"x"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 1, "Found 2 occurrences", orig, strlen(orig));
+    }
+    /* Overlapping exact and fuzzy edits rejected. */
+    {
+        const char *orig = "say \xE2\x80\x98hello world\xE2\x80\x99\n";
+        const char *olds[] = {"hello world", "'hello world'"};
+        const char *news[] = {"HI", "'BYE'"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 2, 1, "edits[0] and edits[1] overlap", orig, strlen(orig));
+    }
+    /* Disjoint exact + fuzzy edits on mixed LF/CRLF file with UTF-8 BOM. */
+    {
+        const char *orig = "\xEF\xBB\xBFkeep\r\nexact\n\xE2\x80\x98" "fuzzy\xE2\x80\x99  \r\ntail\n";
+        const char *want = "\xEF\xBB\xBFkeep\r\nEX1\nEX2\n'FZ1'\r\n'FZ2'\r\ntail\n";
+        const char *olds[] = {"exact\n", "'fuzzy'\n"};
+        const char *news[] = {"EX1\nEX2\n", "'FZ1'\n'FZ2'\n"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 2, 0, NULL, want, strlen(want));
+    }
+    /* Mixed LF/CRLF: single-line edit adopts its own line's ending (and previous
+     * line's ending for an unterminated final line). */
+    {
+        const char *orig = "a\nb\r\nX = 1\r\n";
+        const char *want = "a\nb\r\nX = 2\r\nX = 3\r\n";
+        const char *olds[] = {"X = 1"};
+        const char *news[] = {"X = 2\nX = 3"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, NULL, want, strlen(want));
+    }
+    {
+        const char *orig = "a\r\nb\nc";
+        const char *want = "a\r\nb\nC1\nC2";
+        const char *olds[] = {"c"};
+        const char *news[] = {"C1\nC2"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, NULL, want, strlen(want));
+    }
+    /* Truncated UTF-8 lead bytes at end of line must not read out of bounds during fuzzy scan. */
+    {
+        const char *orig = "bad\xE2\nmid\xE2\x80\n\xE2\x80\x98" "end\xE2\x80\x99\xC2";
+        const char *want = "bad\xE2\nmid\xE2\x80\nEND\xC2";
+        const char *olds[] = {"'end'"};
+        const char *news[] = {"END"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, NULL, want, strlen(want));
+    }
+    puts("PASS: edit: fuzzy matching and per-region mixed CRLF preservation");
+}
+
 static int stop(void *cb_state, const char *entry) {
     (void)cb_state;
     (void)entry;
@@ -245,6 +392,7 @@ int main(void) {
     puts("PASS: host executor files");
     images();
     read_image(dir);
+    edit_fuzzy_and_crlf(dir);
     assert(rmdir(dir) == 0);
     return 0;
 }
