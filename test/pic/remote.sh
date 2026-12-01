@@ -295,6 +295,53 @@ grep -qF 'pic remote is running' "$T/devices2.out" || fail "devices: running: $(
 grep -qF 'already running' "$T/second.err" || fail "second: $(cat "$T/second.err")"
 printf 'PASS: pic remote: serves the paired phones; a second one refuses; devices says it runs\n'
 
+# Version hello: pic's first message on each confirmed session carries protocol version and build;
+# an older phone answering hello with error/unknown_type gets no error back, and a mismatched
+# protocol or build string with quotes encodes cleanly.
+VER=$("$PIC" --version | awk '{print $2}')
+[ -n "$VER" ] || fail "hello: no pic --version"
+script "$T/ph1" <<EOS
+expect {"type":"hello","payload":{"protocol":1,"build":"$VER"}}
+send {"type":"error","payload":{"code":"unknown_type"}}
+send {"type":"ping"}
+expect {"type":"pong"}
+expectnot "unknown_type" 500
+newsession
+expect {"type":"hello","payload":{"protocol":1,"build":"$VER"}}
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR hello
+first_down=$(grep '^<- ' "$T/ph1.run" | head -1)
+want="<- {\"type\":\"hello\",\"payload\":{\"protocol\":1,\"build\":\"$VER\"}}"
+[ "$first_down" = "$want" ] ||
+    fail "hello: first message down was not hello: $first_down"
+[ "$(grep -cF -- "$want" "$T/ph1.run")" = 2 ] ||
+    fail "hello: expected hello on both sessions: $(cat "$T/ph1.run")"
+kill "$RP"
+gone "$RP"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_PROTOCOL=2 PIC_TEST_RC_BUILD='2026-12-01 "rc"' "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+script "$T/ph1" <<EOS
+expect {"type":"hello","payload":{"protocol":2,"build":"2026-12-01 \"rc\""}}
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR hello-mismatch
+first_down=$(grep '^<- ' "$T/ph1.run" | head -1)
+[ "$first_down" = '<- {"type":"hello","payload":{"protocol":2,"build":"2026-12-01 \"rc\""}}' ] ||
+    fail "hello-mismatch: first message down: $first_down"
+kill "$RP"
+gone "$RP"
+export PIC_TEST_RC_SEEN_MS=200
+remote
+unset PIC_TEST_RC_SEEN_MS
+printf 'PASS: version hello: protocol and build first on every session, error ignored, mismatched version encoded\n'
+
 # The list, ping and pong, following from the start, the journal's events with their seq and a
 # mark; get_state and get_messages answered from the journal.
 script "$T/ph1" <<EOS
