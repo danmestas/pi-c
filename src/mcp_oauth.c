@@ -4,6 +4,7 @@
 #endif
 #include <ctype.h>
 #include <limits.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,7 @@
 
 #define MO_AAD_PREFIX "mcp-oauth:"
 #define MO_REFRESH_SKEW_MS 30000LL
+#define MO_MAX_EXPIRES_IN_S 3153600000.0 /* 100 years; prevents float-cast-overflow UB */
 #define MO_LOCK_WAIT_MS 15000ULL
 #define MO_DEFAULT_TIMEOUT 300
 #define MO_STATE_CAP (256u * 1024u)
@@ -116,7 +118,7 @@ static int mo_is_loopback_host(const char *host) {
 }
 
 static int mo_url_parse(const char *raw, mo_url *u, char *err, size_t errcap) {
-    const char *p, *auth_end, *host_start, *host_end, *colon = NULL, *path_start, *q_start, *h_start;
+    const char *p, *auth_end, *host_start, *host_end, *colon = NULL, *path_start, *q_start;
     size_t hlen, plen, qlen;
     memset(u, 0, sizeof *u);
     if (!raw || !*raw) {
@@ -129,6 +131,12 @@ static int mo_url_parse(const char *raw, mo_url *u, char *err, size_t errcap) {
         if ((unsigned char)*c <= 0x20 || *c == 0x7f) {
             if (err) {
                 (void)snprintf(err, errcap, "URL contains whitespace or control characters");
+            }
+            return -1;
+        }
+        if (*c == '#') {
+            if (err) {
+                (void)snprintf(err, errcap, "URL must not contain a fragment");
             }
             return -1;
         }
@@ -147,10 +155,10 @@ static int mo_url_parse(const char *raw, mo_url *u, char *err, size_t errcap) {
         }
         return -1;
     }
-    auth_end = p + strcspn(p, "/?#");
-    if (memchr(p, '@', (size_t)(auth_end - p))) {
+    auth_end = p + strcspn(p, "/?");
+    if (memchr(p, '@', (size_t)(auth_end - p)) || memchr(p, '\\', (size_t)(auth_end - p))) {
         if (err) {
-            (void)snprintf(err, errcap, "URL must not contain userinfo");
+            (void)snprintf(err, errcap, "URL must not contain userinfo or backslashes");
         }
         return -1;
     }
@@ -162,7 +170,24 @@ static int mo_url_parse(const char *raw, mo_url *u, char *err, size_t errcap) {
     }
     if (*p == '[') {
         const char *close = memchr(p + 1, ']', (size_t)(auth_end - p - 1));
+        int has_colon = 0;
         if (!close || close == p + 1 || (close + 1 != auth_end && close[1] != ':')) {
+            if (err) {
+                (void)snprintf(err, errcap, "malformed IPv6 host in URL");
+            }
+            return -1;
+        }
+        for (const char *c = p + 1; c < close; c++) {
+            if (*c == ':') {
+                has_colon = 1;
+            } else if (!isxdigit((unsigned char)*c) && *c != '.') {
+                if (err) {
+                    (void)snprintf(err, errcap, "malformed IPv6 host in URL");
+                }
+                return -1;
+            }
+        }
+        if (!has_colon) {
             if (err) {
                 (void)snprintf(err, errcap, "malformed IPv6 host in URL");
             }
@@ -175,6 +200,12 @@ static int mo_url_parse(const char *raw, mo_url *u, char *err, size_t errcap) {
             colon = close + 1;
         }
     } else {
+        if (memchr(p, '[', (size_t)(auth_end - p)) || memchr(p, ']', (size_t)(auth_end - p))) {
+            if (err) {
+                (void)snprintf(err, errcap, "invalid host in URL");
+            }
+            return -1;
+        }
         colon = memchr(p, ':', (size_t)(auth_end - p));
         host_start = p;
         host_end = colon ? colon : auth_end;
@@ -210,13 +241,9 @@ static int mo_url_parse(const char *raw, mo_url *u, char *err, size_t errcap) {
         u->has_port = 1;
     }
     path_start = auth_end;
-    h_start = strchr(path_start, '#');
     q_start = strchr(path_start, '?');
-    if (q_start && h_start && q_start > h_start) {
-        q_start = NULL;
-    }
     {
-        const char *path_end = q_start ? q_start : (h_start ? h_start : path_start + strlen(path_start));
+        const char *path_end = q_start ? q_start : path_start + strlen(path_start);
         plen = (size_t)(path_end - path_start);
         if (plen == 0) {
             u->path[0] = '/';
@@ -233,8 +260,7 @@ static int mo_url_parse(const char *raw, mo_url *u, char *err, size_t errcap) {
         }
     }
     if (q_start) {
-        const char *q_end = h_start ? h_start : q_start + strlen(q_start);
-        qlen = (size_t)(q_end - q_start);
+        qlen = strlen(q_start);
         if (qlen >= sizeof u->query) {
             if (err) {
                 (void)snprintf(err, errcap, "URL query is too long");
@@ -299,6 +325,12 @@ int pic_mcp_oauth_callback_allowed(const char *url, char *err, size_t errcap) {
     if (u.query[0]) {
         if (err) {
             (void)snprintf(err, errcap, "OAuth callbackUrl must not contain a query string");
+        }
+        return -1;
+    }
+    if (strlen(u.path) >= 256) {
+        if (err) {
+            (void)snprintf(err, errcap, "OAuth callbackUrl path is too long");
         }
         return -1;
     }
@@ -565,16 +597,30 @@ int pic_mcp_oauth_cfg_parse(const char *oauth_json, pic_mcp_oauth_cfg *cfg, char
         return -1;
     }
     if ((v = mo_jtext("SELECT json_extract(?1, '$.clientId') WHERE json_type(?1, '$.clientId') = 'text'", oauth_json, NULL))) {
-        (void)snprintf(cfg->client_id, sizeof cfg->client_id, "%s", v);
+        if (strlen(v) >= sizeof cfg->client_id) {
+            free(v);
+            if (err) {
+                (void)snprintf(err, errcap, "oauth.clientId is too long");
+            }
+            return -1;
+        }
+        memcpy(cfg->client_id, v, strlen(v) + 1);
         free(v);
     }
     if ((v = mo_jtext("SELECT json_extract(?1, '$.callbackUrl') WHERE json_type(?1, '$.callbackUrl') = 'text'", oauth_json,
                       NULL))) {
+        if (strlen(v) >= sizeof cfg->callback_url) {
+            free(v);
+            if (err) {
+                (void)snprintf(err, errcap, "oauth.callbackUrl is too long");
+            }
+            return -1;
+        }
         if (*v && pic_mcp_oauth_callback_allowed(v, err, errcap) != 0) {
             free(v);
             return -1;
         }
-        (void)snprintf(cfg->callback_url, sizeof cfg->callback_url, "%s", v);
+        memcpy(cfg->callback_url, v, strlen(v) + 1);
         free(v);
     }
     if (mo_jint("SELECT json_type(?1, '$.callbackPort') IS NOT NULL AND json_type(?1, '$.callbackPort') <> 'null'",
@@ -595,22 +641,43 @@ int pic_mcp_oauth_cfg_parse(const char *oauth_json, pic_mcp_oauth_cfg *cfg, char
         cfg->callback_port = (int)port;
     }
     if ((v = mo_jtext("SELECT json_extract(?1, '$.scope') WHERE json_type(?1, '$.scope') = 'text'", oauth_json, NULL))) {
-        (void)snprintf(cfg->scope, sizeof cfg->scope, "%s", v);
+        if (strlen(v) >= sizeof cfg->scope) {
+            free(v);
+            if (err) {
+                (void)snprintf(err, errcap, "oauth.scope is too long");
+            }
+            return -1;
+        }
+        memcpy(cfg->scope, v, strlen(v) + 1);
         free(v);
     }
     if ((v = mo_jtext("SELECT json_extract(?1, '$.clientName') WHERE json_type(?1, '$.clientName') = 'text'", oauth_json,
                       NULL))) {
-        (void)snprintf(cfg->client_name, sizeof cfg->client_name, "%s", v);
+        if (strlen(v) >= sizeof cfg->client_name) {
+            free(v);
+            if (err) {
+                (void)snprintf(err, errcap, "oauth.clientName is too long");
+            }
+            return -1;
+        }
+        memcpy(cfg->client_name, v, strlen(v) + 1);
         free(v);
     }
     if ((v = mo_jtext("SELECT json_extract(?1, '$.authServerMetadataUrl')"
                       " WHERE json_type(?1, '$.authServerMetadataUrl') = 'text'",
                       oauth_json, NULL))) {
+        if (strlen(v) >= sizeof cfg->auth_server_metadata_url) {
+            free(v);
+            if (err) {
+                (void)snprintf(err, errcap, "oauth.authServerMetadataUrl is too long");
+            }
+            return -1;
+        }
         if (*v && pic_mcp_oauth_url_allowed(v, err, errcap) != 0) {
             free(v);
             return -1;
         }
-        (void)snprintf(cfg->auth_server_metadata_url, sizeof cfg->auth_server_metadata_url, "%s", v);
+        memcpy(cfg->auth_server_metadata_url, v, strlen(v) + 1);
         free(v);
     }
     cfg->has_client_secret = mo_jint("SELECT json_extract(?1, '$.hasClientSecret') IS 1", oauth_json, NULL, 0) == 1;
@@ -991,7 +1058,14 @@ static int mo_extract_allowed_url(const char *json, const char *path, const char
         free(v);
         return -1;
     }
-    (void)snprintf(dst, cap, "%s", v);
+    if (strlen(v) >= cap) {
+        free(v);
+        if (err) {
+            (void)snprintf(err, errcap, "OAuth metadata %s URL is too long", label);
+        }
+        return -1;
+    }
+    memcpy(dst, v, strlen(v) + 1);
     free(v);
     return 0;
 }
@@ -1044,16 +1118,32 @@ static int mo_parse_as_metadata(const char *body, const char *expected_issuer, i
             free(v);
             return -1;
         }
-        (void)snprintf(d->reg_endpoint, sizeof d->reg_endpoint, "%s", v);
+        if (strlen(v) >= sizeof d->reg_endpoint) {
+            free(v);
+            if (err) {
+                (void)snprintf(err, errcap, "OAuth metadata registration_endpoint URL is too long");
+            }
+            return -1;
+        }
+        memcpy(d->reg_endpoint, v, strlen(v) + 1);
         free(v);
     }
-    if ((v = mo_jtext("SELECT json(json_extract(?1, '$.token_endpoint_auth_methods_supported'))"
-                      " WHERE json_type(?1, '$.token_endpoint_auth_methods_supported') = 'array'",
-                      body, NULL))) {
-        (void)snprintf(d->auth_methods_json, sizeof d->auth_methods_json, "%s", v);
-        free(v);
-    } else {
-        (void)snprintf(d->auth_methods_json, sizeof d->auth_methods_json, "[]");
+    {
+        /* Keep only the methods pic supports so auth_methods_json is always bounded valid JSON. */
+        static const char *const supported[3] = {"client_secret_basic", "client_secret_post", "none"};
+        size_t o = 0;
+        d->auth_methods_json[o++] = '[';
+        for (size_t i = 0; i < 3; i++) {
+            if (mo_jint("SELECT count(*) FROM json_each(?1, '$.token_endpoint_auth_methods_supported')"
+                        " WHERE json_type(?1, '$.token_endpoint_auth_methods_supported') = 'array'"
+                        " AND type = 'text' AND value = ?2",
+                        body, supported[i], 0) > 0) {
+                o += (size_t)snprintf(d->auth_methods_json + o, sizeof d->auth_methods_json - o, "%s\"%s\"",
+                                      o > 1 ? "," : "", supported[i]);
+            }
+        }
+        d->auth_methods_json[o++] = ']';
+        d->auth_methods_json[o] = '\0';
     }
     d->iss_supported = mo_jint("SELECT json_extract(?1, '$.authorization_response_iss_parameter_supported') IS 1", body,
                                NULL, 0) == 1;
@@ -1083,7 +1173,13 @@ static int mo_discover(const char *server_url, const char *resource_metadata_url
         if (pic_mcp_oauth_url_allowed(resource_metadata_url, err, errcap) != 0) {
             return -1;
         }
-        (void)snprintf(prm_url, sizeof prm_url, "%s", resource_metadata_url);
+        if (strlen(resource_metadata_url) >= sizeof prm_url) {
+            if (err) {
+                (void)snprintf(err, errcap, "OAuth resource_metadata URL is too long");
+            }
+            return -1;
+        }
+        memcpy(prm_url, resource_metadata_url, strlen(resource_metadata_url) + 1);
     } else {
         (void)snprintf(prm_url, sizeof prm_url, "%s/.well-known/oauth-protected-resource%s", origin, psuf);
     }
@@ -1123,7 +1219,15 @@ static int mo_discover(const char *server_url, const char *resource_metadata_url
                         free(body);
                         return -1;
                     }
-                    (void)snprintf(as_url, sizeof as_url, "%s", as0);
+                    if (strlen(as0) >= sizeof as_url) {
+                        free(as0);
+                        free(body);
+                        if (err) {
+                            (void)snprintf(err, errcap, "OAuth metadata authorization_servers URL is too long");
+                        }
+                        return -1;
+                    }
+                    memcpy(as_url, as0, strlen(as0) + 1);
                     free(as0);
                 }
             }
@@ -1245,6 +1349,22 @@ static mo_client_auth mo_select_auth_method(const char *hint, int has_secret, co
     return has_secret ? MO_AUTH_POST : MO_AUTH_NONE;
 }
 
+static void mo_scrub_token_err(char *err, const char *client_secret, const char *const *base_pairs) {
+    if (!err || !*err) {
+        return;
+    }
+    if (client_secret && *client_secret) {
+        pic_cred_scrub(err, client_secret);
+    }
+    for (size_t i = 0; base_pairs && base_pairs[i]; i += 2) {
+        const char *k = base_pairs[i], *v = base_pairs[i + 1];
+        if (v && *v &&
+            (strcmp(k, "refresh_token") == 0 || strcmp(k, "code") == 0 || strcmp(k, "code_verifier") == 0)) {
+            pic_cred_scrub(err, v);
+        }
+    }
+}
+
 /* Sends a token request (authorization_code or refresh_token).
  * Returns 0 with *RESP_BODY (malloc'd, caller wipes & frees) on HTTP 2xx without $.error;
  * -1 on error, setting *OAUTH_ERR (e.g. "invalid_grant", "invalid_client") if server sent one. */
@@ -1313,6 +1433,7 @@ static int mo_token_post(const char *token_url, const char *client_id, const cha
     mo_free_secret(form);
     mo_free_secret(basic_hdr);
     if (rc != 0) {
+        mo_scrub_token_err(err, client_secret, base_pairs);
         mo_free_secret(body);
         return -1;
     }
@@ -1325,6 +1446,7 @@ static int mo_token_post(const char *token_url, const char *client_id, const cha
                 (void)snprintf(oauth_err, oerr_cap, "%s", ecode);
             }
             pic_oauth_error(status, body, err, errcap);
+            mo_scrub_token_err(err, client_secret, base_pairs);
             free(ecode);
             mo_free_secret(body);
             return -1;
@@ -1333,6 +1455,7 @@ static int mo_token_post(const char *token_url, const char *client_id, const cha
     }
     if (status < 200 || status >= 300) {
         pic_oauth_error(status, body, err, errcap);
+        mo_scrub_token_err(err, client_secret, base_pairs);
         mo_free_secret(body);
         return -1;
     }
@@ -1397,7 +1520,10 @@ static int mo_build_tokens_json(const char *resp, const char *fallback_refresh, 
         scope = strdup(fallback_scope);
     }
     expires_in = pic_oauth_json_number(resp, "$.expires_in");
-    if (expires_in > 0) {
+    if (isfinite(expires_in) && expires_in > 0.0) {
+        if (expires_in > MO_MAX_EXPIRES_IN_S) {
+            expires_in = MO_MAX_EXPIRES_IN_S;
+        }
         *expires_at = mo_now_ms() + (long long)(expires_in * 1000.0);
     }
     t = sqlite3_str_new(NULL);
@@ -1610,8 +1736,20 @@ static void mo_probe_challenge(const char *server_url, const char *existing_toke
     const char *u = server_url;
     memset(ch, 0, sizeof *ch);
     {
-        const char *p = strstr(server_url, "://");
-        if (p && !strchr(p + 3, '/') && snprintf(ubuf, sizeof ubuf, "%s/", server_url) < (int)sizeof ubuf) {
+        const char *p = strstr(server_url, "://"), *d;
+        if (!p || strchr(server_url, '#')) {
+            return;
+        }
+        d = (p + 3) + strcspn(p + 3, "/?");
+        if (*d == '\0') {
+            if (snprintf(ubuf, sizeof ubuf, "%s/", server_url) >= (int)sizeof ubuf) {
+                return;
+            }
+            u = ubuf;
+        } else if (*d == '?') {
+            if (snprintf(ubuf, sizeof ubuf, "%.*s/%s", (int)(d - server_url), server_url, d) >= (int)sizeof ubuf) {
+                return;
+            }
             u = ubuf;
         }
     }
@@ -1726,8 +1864,12 @@ int pic_mcp_oauth_login(const char *server_name, const char *server_url, const p
             mo_url_parse(cfg->callback_url, &cbu, err, errcap) != 0) {
             goto out;
         }
+        if (strlen(cbu.path) >= sizeof cb_path) {
+            (void)snprintf(err, errcap, "OAuth callbackUrl path is too long");
+            goto out;
+        }
         (void)snprintf(cb_host, sizeof cb_host, "%s%s%s", cbu.ipv6 ? "[" : "", cbu.host, cbu.ipv6 ? "]" : "");
-        (void)snprintf(cb_path, sizeof cb_path, "%s", cbu.path);
+        memcpy(cb_path, cbu.path, strlen(cbu.path) + 1);
         if (cbu.has_port) {
             cb_port = cbu.port;
             cb_fixed = 1;
@@ -1742,7 +1884,7 @@ int pic_mcp_oauth_login(const char *server_name, const char *server_url, const p
         goto out;
     }
     {
-        int lrc = pic_oauth_listen(&cb, cb_port, cb_path, state_tok, err, errcap);
+        int lrc = pic_oauth_listen_host(&cb, cb_host, cb_port, cb_path, state_tok, err, errcap);
         if (lrc == -2) {
             (void)snprintf(err, errcap, "callback port %d is already in use; close the other sign-in and try again", cb_port);
         }
@@ -2165,15 +2307,21 @@ static int mo_hook_on_unauth(void *vctx, int status, const char *www_auth, const
         if ((ch.scope[0] || ch.resource_metadata[0]) &&
             pic_mcp_oauth_server_key(ctx->name, ctx->url, key, sizeof key) >= 0 &&
             (ctx->quiet ? pic_cred_quiet(qerr, sizeof qerr) : pic_cred_unlock(qerr, sizeof qerr)) == 0) {
-            char *state = NULL, *next = NULL;
-            (void)mo_state_load(key, &state, NULL, 0);
-            next = mo_jtext3("SELECT json_set(coalesce(?1, '{}'), '$.pendingScope', nullif(?2, ''),"
-                             " '$.pendingResourceMetadata', nullif(?3, ''))",
-                             state, ch.scope, ch.resource_metadata);
-            mo_free_secret(state);
-            if (next) {
-                (void)mo_state_save(key, next, NULL, 0);
-                mo_free_secret(next);
+            int lock = mo_refresh_lock(key, NULL, 0);
+            if (lock >= 0) {
+                char *state = NULL, *next = NULL;
+                int got = mo_state_load(key, &state, NULL, 0);
+                if (got >= 0) {
+                    next = mo_jtext3("SELECT json_set(coalesce(?1, '{}'), '$.pendingScope', nullif(?2, ''),"
+                                     " '$.pendingResourceMetadata', nullif(?3, ''))",
+                                     state, ch.scope, ch.resource_metadata);
+                    if (next) {
+                        (void)mo_state_save(key, next, NULL, 0);
+                        mo_free_secret(next);
+                    }
+                }
+                mo_free_secret(state);
+                pic_platform_get()->unlock(lock);
             }
         }
         if (err && errcap) {

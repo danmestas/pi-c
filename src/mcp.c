@@ -616,7 +616,10 @@ static int mcp_spec_json(const char *name, const char *entry, mcp_spec *s, char 
         char *oj = mcp_jtext("SELECT json(json_extract(?1, '$.oauth'))", entry, NULL);
         char *sec = NULL;
         if (!oj || pic_mcp_oauth_cfg_parse(oj, &s->oauth, err, errcap) != 0) {
-            free(oj);
+            if (oj) {
+                pic_cred_wipe(oj, strlen(oj));
+                free(oj);
+            }
             goto done;
         }
         sec = mcp_jtext("SELECT json_extract(?1, '$.clientSecret') WHERE json_type(?1, '$.clientSecret') = 'text'"
@@ -1937,6 +1940,9 @@ static void mcp_live_scrub(const mcp_live *l, char *err) {
         if (v && strlen(v + 1) >= 8) {
             pic_cred_scrub(err, v + 1);
         }
+    }
+    if (l->oauth_ctx.client_secret_override && *l->oauth_ctx.client_secret_override) {
+        pic_cred_scrub(err, l->oauth_ctx.client_secret_override);
     }
 }
 

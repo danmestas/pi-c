@@ -52,6 +52,8 @@ STATE = {
         "rotate_refresh": True,
         "refresh_delay": 0.0,
         "force_token_error": "",     # invalid_grant | invalid_client
+        "echo_secret_in_error": False,
+        "big_auth_methods": False,
         "require_write_scope": True,
         "bad_iss": False,
     },
@@ -104,6 +106,11 @@ class Handler(BaseHTTPRequestHandler):
                 "scopes_supported": ["mcp:read"],
             })
         if p.path == "/.well-known/oauth-authorization-server/auth":
+            with lock:
+                big_am = STATE["mode"]["big_auth_methods"]
+            methods = ["none", "client_secret_basic"]
+            if big_am:
+                methods = [f"custom_auth_method_padding_name_{i:02d}" for i in range(18)] + methods
             return self.send_json(200, {
                 "issuer": f"{base}/auth",
                 "authorization_endpoint": f"{base}/authorize",
@@ -111,7 +118,7 @@ class Handler(BaseHTTPRequestHandler):
                 "registration_endpoint": f"{base}/register",
                 "response_types_supported": ["code"],
                 "code_challenge_methods_supported": ["S256"],
-                "token_endpoint_auth_methods_supported": ["none", "client_secret_basic"],
+                "token_endpoint_auth_methods_supported": methods,
                 "authorization_response_iss_parameter_supported": True,
             })
         if p.path == "/custom-meta":
@@ -226,7 +233,7 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     STATE["token_seq"] += 1
                     tok = f"tok_{STATE['token_seq']}"
-                    ref = f"ref_{STATE['token_seq']}"
+                    ref = f"ref_tok_{STATE['token_seq']:06d}"
                     exp = STATE["mode"]["expires_in"]
                     STATE["tokens"][tok] = {"scope": rec["scope"], "client_id": cid, "active": True}
                     STATE["refreshes"][ref] = {"client_id": cid, "scope": rec["scope"], "used": False}
@@ -241,9 +248,10 @@ class Handler(BaseHTTPRequestHandler):
             if grant == "refresh_token":
                 if delay > 0:
                     time.sleep(delay)
-                if force_err:
-                    return self.send_json(400, {"error": force_err, "error_description": "forced error"})
                 rt = qs.get("refresh_token", "")
+                if force_err:
+                    desc = f"forced error echoing {csec or ''} and {rt}" if STATE["mode"]["echo_secret_in_error"] else "forced error"
+                    return self.send_json(400, {"error": force_err, "error_description": desc})
                 with lock:
                     rec = STATE["refreshes"].get(rt)
                     if not rec or rec["client_id"] != cid or (STATE["mode"]["rotate_refresh"] and rec["used"]):
@@ -259,7 +267,7 @@ class Handler(BaseHTTPRequestHandler):
                         "expires_in": STATE["mode"]["expires_in"],
                     }
                     if not STATE["mode"]["omit_refresh_on_refresh"]:
-                        new_ref = f"ref_{STATE['token_seq']}"
+                        new_ref = f"ref_tok_{STATE['token_seq']:06d}"
                         STATE["refreshes"][new_ref] = {"client_id": cid, "scope": rec["scope"], "used": False}
                         resp["refresh_token"] = new_ref
                     else:
@@ -520,3 +528,19 @@ grep -q "Signed out of dcr" "$T/lo.out" || fail "logout output: $(cat "$T/lo.out
 pic mcp call dcr echo '{"after":"logout"}' > "$T/al.out" 2>&1 && fail "call after logout should fail with 401"
 grep -q "pic mcp login dcr" "$T/al.out" || fail "post-logout error: $(cat "$T/al.out")"
 printf 'PASS: pic mcp logout and --mcp-config login/logout\n'
+
+# 11. Hardening regressions: huge expires_in (UBSan), >255-byte auth_methods_supported, error secret scrubbing
+ctrl '{"mode":{"expires_in":1e20,"big_auth_methods":true,"force_token_error":"","echo_secret_in_error":false},"reset_counts":true}'
+do_login loopback mcp login basic --no-browser || fail "hardening login failed: $(cat "$T/login.err")"
+pic mcp call basic echo '{"h":1}' > "$T/h1.out" 2>&1 || fail "call after huge expires_in + big auth_methods: $(cat "$T/h1.out")"
+# Reactive 401 refresh proves filtered auth_methods_supported sealed valid JSON and kept client_secret_basic
+ctrl '{"mode":{"expires_in":3600},"revoke_access":true,"reset_counts":true}'
+pic mcp call basic echo '{"h":2}' > "$T/h2.out" 2>&1 || fail "reactive refresh after big auth_methods: $(cat "$T/h2.out")"
+"$PYTHON" -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["refresh_count"] == 1 and d["last_token_auth"] == "client_secret_basic", d' "$T/state.json" ||
+    fail "expected client_secret_basic refresh after big auth_methods: $(cat "$T/state.json")"
+# Error description echoing client_secret and refresh_token must be scrubbed from output and DB
+ctrl '{"mode":{"force_token_error":"invalid_grant","echo_secret_in_error":true},"revoke_access":true}'
+pic mcp call basic echo '{"h":3}' > "$T/h3.out" 2>&1 && fail "echoed-secret refresh error should fail"
+grep -qF "BASIC_SECRET_XYZ" "$T/h3.out" && fail "client_secret leaked in token error: $(cat "$T/h3.out")"
+grep -qF "ref_" "$T/h3.out" && fail "refresh_token leaked in token error: $(cat "$T/h3.out")"
+printf 'PASS: huge expires_in, oversized auth_methods_supported, and token error secret scrubbing\n'

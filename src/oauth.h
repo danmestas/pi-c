@@ -71,7 +71,7 @@ char *pic_oauth_json_text(const char *json, const char *path);
 /* PATH's number in JSON, or -1 when it is not a positive number. */
 double pic_oauth_json_number(const char *json, const char *path);
 
-/* The loopback redirect: one listening socket on 127.0.0.1 only. */
+/* The loopback redirect: one listening socket on 127.0.0.1 or [::1] only. */
 typedef struct {
     int fd, port;
     char path[256];
@@ -80,6 +80,10 @@ typedef struct {
 /* Listens on 127.0.0.1:PORT (0: any free port) for GET PATH. 0; -2 with err
  * when the port is taken; -1 with err otherwise. */
 int pic_oauth_listen(pic_oauth_callback *c, int port, const char *path, const char *state, char *err, size_t errcap);
+/* Listens on loopback HOST ("::1" / "[::1]" for IPv6 loopback, else 127.0.0.1):PORT for GET PATH.
+ * Rejects PATH >= sizeof(c->path). 0; -2 when taken; -1 otherwise. */
+int pic_oauth_listen_host(pic_oauth_callback *c, const char *host, int port, const char *path, const char *state,
+                          char *err, size_t errcap);
 /* Waits up to TIMEOUT seconds for the browser's redirect to C, or for a
  * pasted line on IO's terminal, whichever comes first. A redirect is taken
  * once: to PATH, with C's state (compared in constant time), carrying code

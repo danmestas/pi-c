@@ -291,16 +291,22 @@ static int oauth_on_body(void *ctx, const char *bytes, size_t n) {
     return 0;
 }
 
-/* Ensures URL has a path component (pic_http_get/post require a '/' after host[:port]). */
+/* Ensures URL has a path component before any query (normalizing https://host?a=1 -> https://host/?a=1)
+ * and rejects fragments (#). Returns normalized URL pointer, or NULL if malformed/too long. */
 static const char *oauth_norm_url(const char *url, char *buf, size_t cap) {
-    const char *p = strstr(url, "://");
-    if (!p || strchr(p + 3, '/')) {
+    const char *p = url ? strstr(url, "://") : NULL, *d;
+    if (!p || strchr(url, '#')) {
+        return NULL;
+    }
+    p += 3;
+    d = p + strcspn(p, "/?");
+    if (*d == '/') {
         return url;
     }
-    if (snprintf(buf, cap, "%s/", url) < (int)cap) {
-        return buf;
+    if (*d == '\0') {
+        return snprintf(buf, cap, "%s/", url) < (int)cap ? buf : NULL;
     }
-    return url;
+    return snprintf(buf, cap, "%.*s/%s", (int)(d - url), url, d) < (int)cap ? buf : NULL;
 }
 
 int pic_oauth_post(const char *url, const char *form, int json, int *status, char **body, char *err, size_t errcap) {
@@ -308,11 +314,16 @@ int pic_oauth_post(const char *url, const char *form, int json, int *status, cha
                              "Accept: application/json"};
     char ubuf[2048];
     const char *u = oauth_norm_url(url, ubuf, sizeof ubuf);
-    pic_net *net = pic_net_new(err, errcap);
+    pic_net *net;
     pic_http_resp r;
     oauth_body b = {NULL, 0, 0};
     int rc;
     *body = NULL;
+    if (!u) {
+        (void)snprintf(err, errcap, "unsupported URL");
+        return -1;
+    }
+    net = pic_net_new(err, errcap);
     if (!net) {
         return -1;
     }
@@ -335,13 +346,18 @@ int pic_oauth_post_ex(const char *url, const char *body_in, const char *content_
                       size_t nextra, int *status, char **body, char *err, size_t errcap) {
     char ct[160], ubuf[2048];
     const char *u = oauth_norm_url(url, ubuf, sizeof ubuf);
-    const char **h = calloc(nextra + 2, sizeof *h);
+    const char **h;
     pic_net *net;
     pic_http_resp r;
     oauth_body b = {NULL, 0, 0};
     size_t nh = 0;
     int rc;
     *body = NULL;
+    if (!u) {
+        (void)snprintf(err, errcap, "unsupported URL");
+        return -1;
+    }
+    h = calloc(nextra + 2, sizeof *h);
     if (!h) {
         (void)snprintf(err, errcap, "out of memory");
         return -1;
@@ -381,13 +397,18 @@ int pic_oauth_get(const char *url, const char *const *extra_headers, size_t next
                   size_t errcap) {
     char ubuf[2048];
     const char *u = oauth_norm_url(url, ubuf, sizeof ubuf);
-    const char **h = calloc(nextra + 1, sizeof *h);
+    const char **h;
     pic_net *net;
     pic_http_resp r;
     oauth_body b = {NULL, 0, 0};
     size_t nh = 0;
     int rc;
     *body = NULL;
+    if (!u) {
+        (void)snprintf(err, errcap, "unsupported URL");
+        return -1;
+    }
+    h = calloc(nextra + 1, sizeof *h);
     if (!h) {
         (void)snprintf(err, errcap, "out of memory");
         return -1;
@@ -483,34 +504,63 @@ void pic_oauth_show_url(const pic_oauth_io *io, const char *url, const char *ins
 
 /* ---- the loopback redirect ------------------------------------------------------- */
 
-int pic_oauth_listen(pic_oauth_callback *c, int port, const char *path, const char *state, char *err, size_t errcap) {
-    struct sockaddr_in a;
-    socklen_t len = sizeof a;
-    int one = 1;
+int pic_oauth_listen_host(pic_oauth_callback *c, const char *host, int port, const char *path, const char *state,
+                          char *err, size_t errcap) {
+    int one = 1, ipv6 = host && (strcmp(host, "::1") == 0 || strcmp(host, "[::1]") == 0);
+    size_t plen = path ? strlen(path) : 0;
     memset(c, 0, sizeof *c);
-    c->fd = socket(AF_INET, SOCK_STREAM, 0);
+    c->fd = -1;
+    if (!path || path[0] != '/' || plen >= sizeof c->path) {
+        (void)snprintf(err, errcap, "OAuth callback path is invalid or too long");
+        return -1;
+    }
+    c->fd = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
     if (c->fd < 0) {
         (void)snprintf(err, errcap, "cannot open a socket: %s", strerror(errno));
         return -1;
     }
     (void)fcntl(c->fd, F_SETFD, FD_CLOEXEC);
     (void)setsockopt(c->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* never another interface */
-    a.sin_port = htons((unsigned short)port);
-    if (bind(c->fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(c->fd, 4) != 0 ||
-        getsockname(c->fd, (struct sockaddr *)&a, &len) != 0) {
-        int e = errno;
-        (void)snprintf(err, errcap, "cannot listen on 127.0.0.1:%d for the sign-in's redirect: %s", port, strerror(e));
-        close(c->fd);
-        c->fd = -1;
-        return e == EADDRINUSE ? -2 : -1;
+    if (ipv6) {
+        struct sockaddr_in6 a6;
+        socklen_t len = sizeof a6;
+        memset(&a6, 0, sizeof a6);
+        a6.sin6_family = AF_INET6;
+        a6.sin6_addr = in6addr_loopback; /* never another interface */
+        a6.sin6_port = htons((unsigned short)port);
+        if (bind(c->fd, (struct sockaddr *)&a6, sizeof a6) != 0 || listen(c->fd, 4) != 0 ||
+            getsockname(c->fd, (struct sockaddr *)&a6, &len) != 0) {
+            int e = errno;
+            (void)snprintf(err, errcap, "cannot listen on [::1]:%d for the sign-in's redirect: %s", port, strerror(e));
+            close(c->fd);
+            c->fd = -1;
+            return e == EADDRINUSE ? -2 : -1;
+        }
+        c->port = ntohs(a6.sin6_port);
+    } else {
+        struct sockaddr_in a;
+        socklen_t len = sizeof a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* never another interface */
+        a.sin_port = htons((unsigned short)port);
+        if (bind(c->fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(c->fd, 4) != 0 ||
+            getsockname(c->fd, (struct sockaddr *)&a, &len) != 0) {
+            int e = errno;
+            (void)snprintf(err, errcap, "cannot listen on 127.0.0.1:%d for the sign-in's redirect: %s", port, strerror(e));
+            close(c->fd);
+            c->fd = -1;
+            return e == EADDRINUSE ? -2 : -1;
+        }
+        c->port = ntohs(a.sin_port);
     }
-    c->port = ntohs(a.sin_port);
-    (void)snprintf(c->path, sizeof c->path, "%s", path);
+    memcpy(c->path, path, plen + 1);
     c->state = state;
     return 0;
+}
+
+int pic_oauth_listen(pic_oauth_callback *c, int port, const char *path, const char *state, char *err, size_t errcap) {
+    return pic_oauth_listen_host(c, "127.0.0.1", port, path, state, err, errcap);
 }
 
 void pic_oauth_close(pic_oauth_callback *c) {
