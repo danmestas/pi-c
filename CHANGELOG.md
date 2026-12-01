@@ -8,6 +8,7 @@ here with each landing; `/changelog` shows this file.
 - The default `system` theme now queries the terminal's foreground, background and 16-colour ANSI
   palette (OSC 10, OSC 11 and OSC 4) at startup and generates Pi's OKHSL terminal-palette theme with
   contrast floors, falling back to the built-in `dark` or `light` theme when OSC 4 goes unanswered.
+- `pic remote` now sends a `hello` message with its wire protocol version and build date first on every confirmed phone session so the phone page can detect version mismatches (remote vectors SHA-256 `d1c28f315ddc8e9148d877eee9c88cf759ddfaa7fbc2c9da7b9309ac2f1c19fd`).
 - `pic import` and `/import` now bring in full Pi v3 sessions instead of text alone: tool calls and
   results (with images), thinking blocks and signatures, user images, compactions, branch
   summaries, custom messages, session names, per-reply usage for context calibration, and

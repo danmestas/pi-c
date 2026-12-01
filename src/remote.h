@@ -39,4 +39,8 @@ int pic_remote_link(const char *session, char *out, size_t cap);
 /* The relay a pairing names when the setting remote.relay is unset. */
 #define PIC_REMOTE_RELAY "https://remote.zeitforge.app"
 
+/* Wire protocol version reported in the first post-handshake hello message
+ * (docs/design/remote-protocol.md). */
+#define PIC_REMOTE_PROTOCOL_VERSION 1
+
 #endif
