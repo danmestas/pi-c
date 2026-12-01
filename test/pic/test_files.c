@@ -212,11 +212,24 @@ int main(void) {
     assert(ex->read(ex->state, file, 2, 0, &buf, &len) == EFBIG);
     assert(ex->read(ex->state, sub, 1024, 0, &buf, &len) == EISDIR);
     {
-        char fifo[600];
+        char fifo[600], big[600];
+        pic_file_state fst;
         (void)snprintf(fifo, sizeof fifo, "%s/sub/pipe", dir);
         assert(mkfifo(fifo, 0600) == 0);
-        assert(ex->read(ex->state, fifo, 1024, 0, &buf, &len) == EINVAL);
+        assert(pic_file_state_read_bounded(fifo, 1024, PIC_FILE_KEEP_MAX, 0, &fst) == 0);
+        assert(fst.exists && !fst.kept && !fst.hash[0] && !fst.data);
+        pic_file_state_read(fifo, -1, &fst);
+        assert(fst.exists && !fst.kept && !fst.hash[0] && !fst.data);
         assert(unlink(fifo) == 0);
+
+        (void)snprintf(big, sizeof big, "%s/sub/big.txt", dir);
+        assert(ex->write(ex->state, big, "0123456789abcdefghij", 20, 0600) == 0);
+        assert(pic_file_state_read_bounded(big, 4, 10, 0, &fst) == 1);
+        assert(fst.exists && !fst.kept && !fst.hash[0] && !fst.data);
+        assert(pic_file_state_read_bounded(big, 32, 32, 0, &fst) == 0);
+        assert(fst.exists && fst.kept && fst.hash[0] && fst.data && fst.size == 20);
+        pic_file_state_free(&fst);
+        assert(ex->remove(ex->state, big) == 0);
     }
 
     assert(ex->list(ex->state, sub, count, &n) == 0 && n == 1);
