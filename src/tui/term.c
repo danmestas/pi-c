@@ -75,11 +75,12 @@ static double hex_channel(const char *s, size_t w)
     return (double)v / (double)((1L << (4 * w)) - 1);
 }
 
-int tui_color_spec_light(const char *s, size_t n)
+static int color_spec_channels(const char *s, size_t n, double ch[3])
 {
-    double ch[3];
     size_t i;
     int alpha = 0;
+    if (!s || n == 0)
+        return -1;
     if (n > 1 && s[0] == '#') {
         size_t w = (n - 1) / 3;
         if ((n - 1) % 3 || w < 1 || w > 4)
@@ -107,21 +108,91 @@ int tui_color_spec_light(const char *s, size_t n)
                 i++;
             }
         }
-        if (!alpha && i != n)
+        if (alpha) {
+            size_t w = n - i;
+            if (w < 1 || w > 4 || hex_channel(s + i, w) < 0)
+                return -1;
+        } else if (i != n) {
             return -1;
+        }
     }
+    return 0;
+}
+
+static tui_rgb channels_to_rgb(const double ch[3])
+{
+    tui_rgb rgb;
+    rgb.r = (unsigned char)(int)(ch[0] * 255.0 + 0.5);
+    rgb.g = (unsigned char)(int)(ch[1] * 255.0 + 0.5);
+    rgb.b = (unsigned char)(int)(ch[2] * 255.0 + 0.5);
+    return rgb;
+}
+
+int tui_color_spec_rgb(const char *s, size_t n, tui_rgb *out)
+{
+    double ch[3];
+    if (color_spec_channels(s, n, ch) != 0)
+        return -1;
+    if (out)
+        *out = channels_to_rgb(ch);
+    return 0;
+}
+
+int tui_color_spec_light(const char *s, size_t n)
+{
+    double ch[3];
+    if (color_spec_channels(s, n, ch) != 0)
+        return -1;
     return 0.299 * ch[0] + 0.587 * ch[1] + 0.114 * ch[2] > 0.5;
 }
 
 /* An OSC reply's body (between ESC ] and its terminator). */
 static void on_osc(tui_keys *k, const char *p, size_t n)
 {
-    if (n > 3 && memcmp(p, "11;", 3) == 0) {
-        int light = tui_color_spec_light(p + 3, n - 3);
-        if (light >= 0) {
-            k->rep.light = light;
+    if (n > 3 && memcmp(p, "10;", 3) == 0) {
+        tui_rgb rgb;
+        if (tui_color_spec_rgb(p + 3, n - 3, &rgb) == 0) {
+            k->rep.palette.has_fg = 1;
+            k->rep.palette.fg = rgb;
             k->rep.seq++;
         }
+    } else if (n > 3 && memcmp(p, "11;", 3) == 0) {
+        double ch[3];
+        if (color_spec_channels(p + 3, n - 3, ch) == 0) {
+            k->rep.light = 0.299 * ch[0] + 0.587 * ch[1] + 0.114 * ch[2] > 0.5;
+            k->rep.palette.has_bg = 1;
+            k->rep.palette.bg = channels_to_rgb(ch);
+            k->rep.seq++;
+        }
+    } else if (n > 2 && memcmp(p, "4;", 2) == 0) {
+        size_t i = 2;
+        int updated = 0;
+        while (i < n) {
+            int idx = 0;
+            size_t digits = 0;
+            while (i < n && p[i] >= '0' && p[i] <= '9') {
+                if (digits < 2)
+                    idx = idx * 10 + (p[i] - '0');
+                digits++;
+                i++;
+            }
+            if (digits == 0 || digits > 2 || idx < 0 || idx > 15 || i >= n || p[i] != ';')
+                break;
+            i++;
+            size_t start = i;
+            while (i < n && p[i] != ';')
+                i++;
+            tui_rgb rgb;
+            if (tui_color_spec_rgb(p + start, i - start, &rgb) != 0)
+                break;
+            k->rep.palette.ansi[idx] = rgb;
+            k->rep.palette.ansi_mask |= (1u << (unsigned)idx);
+            updated = 1;
+            if (i < n && p[i] == ';')
+                i++;
+        }
+        if (updated)
+            k->rep.seq++;
     }
 }
 
@@ -138,6 +209,18 @@ size_t tui_term_done_signal(char *out, size_t cap, int focus, long turn_ms, cons
         n = snprintf(out, cap, "\a\x1b]777;notify;pic;%s\x1b\\", what);
     else
         n = snprintf(out, cap, "\a\x1b]9;pic: %s\x1b\\", what);
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+
+size_t tui_term_progress(char *out, size_t cap, int active)
+{
+    const char *term = getenv("TERM");
+    int n;
+    if (cap)
+        out[0] = '\0';
+    if (!term || !*term || strcmp(term, "dumb") == 0)
+        return 0;
+    n = snprintf(out, cap, active ? "\x1b]9;4;3\x07" : "\x1b]9;4;0\x07");
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
 
@@ -697,11 +780,26 @@ static volatile sig_atomic_t alt_fd = -1; /* fullscreen is on, on this fd */
 static volatile sig_atomic_t mouse_want = 1;   /* tracking while fullscreen */
 static volatile sig_atomic_t alt_scroll_on;    /* the terminal reported alternate scroll on */
 static volatile sig_atomic_t alt_scroll_off;   /* pic turned it off since entering */
+static volatile sig_atomic_t progress_active;  /* OSC 9;4 progress was started on stdout */
 
 static void term_write(int fd, const char *s, size_t n)
 {
     if (write(fd, s, n) < 0) {
         /* the next frame is drawn anyway */
+    }
+}
+
+void tui_term_progress_write(int fd, int active)
+{
+    char buf[32];
+    int want = active != 0;
+    size_t n;
+    if (fd < 0 || !isatty(fd) || want == progress_active)
+        return;
+    n = tui_term_progress(buf, sizeof buf, want);
+    if (n) {
+        term_write(fd, buf, n);
+        progress_active = want;
     }
 }
 
@@ -845,6 +943,10 @@ int tui_term_raw(int fd)
 
 void tui_term_restore(void)
 {
+    if (progress_active) {
+        progress_active = 0;
+        term_write(STDOUT_FILENO, "\x1b]9;4;0\x07", 8);
+    }
     if (alt_fd >= 0)
         tui_term_alt(alt_fd, 0);
     int fd = saved_fd;

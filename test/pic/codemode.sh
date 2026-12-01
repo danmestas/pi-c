@@ -256,3 +256,70 @@ i=0
 while workers && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 [ "$i" -lt 50 ] || fail "killed: the worker outlived its pic"
 printf 'PASS: a killed pic leaves the script unknown, its inner calls listed, nothing run twice\n'
+# codemode.mode (only vs on) and codemode.inlineBudget: only hides direct tool schemas and
+# rejects direct tool calls while keeping scripts callable, and inlineBudget limits inline listings.
+fresh mode_only
+"$PIC" settings codemode true > /dev/null
+"$PIC" settings codemode.mode only > /dev/null
+script mode_only '{"script":"return await tools.read({path: \"notes.txt\"})"}'
+pic submit job-1 'read notes' > /dev/null
+pic run --script "$T/mode_only.script" 2> /dev/null || fail "mode_only: run"
+has 'hello' mode_only
+names=$(sqlite3 "$DB" "SELECT group_concat(json_extract(value, '\$.name'), ',') FROM pic_session, json_each(tools)")
+[ "$names" = codemode ] || fail "mode_only: expected only codemode schema, got '$names'"
+
+fresh mode_only_refuse
+printf 'tool raw read {"path":"notes.txt"}\ntext done\n' > "$T/mode_only_refuse.script"
+pic submit job-1 'direct read' > /dev/null
+pic run --script "$T/mode_only_refuse.script" 2> /dev/null || fail "mode_only_refuse: run"
+[ "$(sqlite3 "$DB" "SELECT is_error || '|' || result FROM pic_effect WHERE tool = 'read'")" = '1|Tool read not found' ] ||
+    fail "mode_only: direct read should be refused: $(sqlite3 "$DB" 'SELECT is_error, result FROM pic_effect')"
+
+"$PIC" settings codemode.inlineBudget 1 > /dev/null
+"$PIC" settings codemode.mode on > /dev/null
+fresh budget1
+script budget1 '{"script":"return await tools.read({path: \"notes.txt\"})"}'
+pic submit job-1 'budget test' > /dev/null
+pic run --script "$T/budget1.script" 2> /dev/null || fail "budget1: run"
+names1=$(sqlite3 "$DB" "SELECT group_concat(json_extract(value, '\$.name'), ',') FROM pic_session, json_each(tools)")
+case ,$names1, in
+*,read,*) ;;
+*) fail "budget on: missing direct read schema in '$names1'" ;;
+esac
+desc1=$(sqlite3 "$DB" "SELECT json_extract(value, '\$.description') FROM pic_session, json_each(tools) WHERE json_extract(value, '\$.name') = 'codemode'")
+if printf '%s' "$desc1" | grep -q '### `bash`'; then fail "budget1: bash declaration exceeded tiny budget=1: $desc1"; fi
+"$PIC" settings --unset codemode.mode > /dev/null
+"$PIC" settings --unset codemode.inlineBudget > /dev/null
+"$PIC" settings --unset codemode > /dev/null
+printf 'PASS: codemode.mode only hides/refuses direct tools and codemode.inlineBudget caps inline listings\n'
+
+# Multi-image forwarding: nested tool calls returning multiple images all attach in order
+# (subject to pic's standard image attachment count/byte limits).
+b64dec() { printf '%s' "$1" | base64 -d 2>/dev/null || printf '%s' "$1" | base64 -D; }
+fresh multiimg
+# Three distinct valid 1x1 images (two PNGs with different pixels, one GIF).
+b64dec 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' > "$WS/a.png"
+b64dec 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' > "$WS/b.png"
+b64dec 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' > "$WS/c.gif"
+script multiimg '{"script":"const [a, b, c] = parallel([() => tools.read({path: \"a.png\"}), () => tools.read({path: \"b.png\"}), () => tools.read({path: \"c.gif\"})]); image(a); image(b); image(c); return \"three\";"}'
+pic submit job-1 'go' > /dev/null
+pic --json run --script "$T/multiimg.script" > "$T/multiimg.out" 2> "$T/multiimg.err" || fail "multiimg: run: $(cat "$T/multiimg.err")"
+pic check > /dev/null || fail "multiimg: integrity"
+[ "$(sqlite3 "$DB" "SELECT group_concat(ord || ':' || mime, ',') FROM (SELECT a.ordinal AS ord, i.mime AS mime FROM pic_attachment a JOIN pic_image i ON i.hash = a.image JOIN pic_entry e ON e.seq = a.entry_seq WHERE e.kind = 'tool_result' ORDER BY a.ordinal)")" = \
+    '0:image/png,1:image/png,2:image/gif' ] ||
+    fail "multiimg: attachments: $(sqlite3 "$DB" "SELECT a.ordinal, i.mime FROM pic_attachment a JOIN pic_image i ON i.hash = a.image ORDER BY a.ordinal")"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_image")" = 3 ] || fail "multiimg: expected 3 distinct stored images"
+# The JSON tool_execution_end event for codemode carries all 3 image blocks.
+[ "$(grep '"toolName":"codemode"' "$T/multiimg.out" | grep '"type":"tool_execution_end"' | grep -o '"type":"image"' | wc -l | tr -d ' ')" = 3 ] ||
+    fail "multiimg: JSON event image block count: $(grep '"toolName":"codemode"' "$T/multiimg.out" | grep '"type":"tool_execution_end"')"
+
+# Image count limit (PIC_REQUEST_IMAGES = 20): emitting 25 images attaches at most 20 cleanly.
+fresh imgcap
+b64dec 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' > "$WS/a.png"
+script imgcap '{"script":"const a = tools.read({path: \"a.png\"}); for (let i = 0; i < 25; i++) image(a); return \"capped\";"}'
+pic submit job-1 'go' > /dev/null
+pic run --script "$T/imgcap.script" 2> "$T/imgcap.err" || fail "imgcap: run: $(cat "$T/imgcap.err")"
+pic check > /dev/null || fail "imgcap: integrity"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_attachment")" = 20 ] ||
+    fail "imgcap: expected 20 attachments, got $(sqlite3 "$DB" 'SELECT count(*) FROM pic_attachment')"
+printf 'PASS: codemode forwards multiple images in order and enforces the 20-image limit\n'

@@ -19,6 +19,7 @@
 #include "gemini.h"
 #include "provider_http.h"
 #include "models.h"
+#include "settings.h"
 #include "websearch_native.h"
 
 typedef struct {
@@ -117,7 +118,8 @@ static void thinking_config(const pic_model *m, const char *level, char *out, si
             lower[i] = (char)tolower((unsigned char)name[i]);
         }
         lower[i] = '\0';
-        (void)snprintf(out, cap, "{\"includeThoughts\":true,\"thinkingBudget\":%ld}", budget(m->id, lower));
+        (void)snprintf(out, cap, "{\"includeThoughts\":true,\"thinkingBudget\":%ld}",
+                       pic_thinking_budget(lower, budget(m->id, lower)));
     }
 }
 

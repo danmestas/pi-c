@@ -186,20 +186,20 @@ send \e[<64;40;10M
 expect → Default thinking level
 send \e[<0;40;11M
 send \e[<0;40;11m
-expect → Theme
+expect → Thinking budget: low
 send \e[<0;1;11M
 send \e[<0;1;11m
 send \e[<65;1;11M
 wait 200
 send \e[B
-expect → TUI mode
+expect → Thinking budget: medium
 send \e
 wait 200
 send \x04\x04
 expect pic: conversation
 EOF
 # the row the selection is on, written again as the panel closes, is still reversed
-perl -0777 -e 'local $/; my $t = <STDIN>; my $c = rindex($t, "TUI mode"); my $r = index($t, "\e[2;1H", $c);
+perl -0777 -e 'local $/; my $t = <STDIN>; my $c = rindex($t, "Thinking budget: medium"); my $r = index($t, "\e[2;1H", $c);
     exit 1 if $r < 0; my $n = index($t, "\e[", $r + 6); $n = index($t, ";1H", $r + 6); exit(substr($t, $r, $n - $r) =~ /\e\[7m/ ? 0 : 1)' \
     < "$T/panel.tx" || fail "panel: the selection behind the panel did not survive it"
 printf 'PASS: the settings panel takes the wheel and clicks; a click outside does nothing and the selection behind survives\n'

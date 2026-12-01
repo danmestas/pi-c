@@ -71,6 +71,20 @@ char *pic_settings_effective(const pic_setting_def *d, int *valid);
  * with ERR. A field is written inside its key's JSON object. */
 int pic_settings_write(const pic_setting_def *d, const char *value, char *err, size_t errcap);
 
+/* Reads the effective value of ID (validated against the registry when known,
+ * or raw pic_setting for unregistered keys), malloc'd or NULL. */
+char *pic_settings_get(const char *id);
+/* 1 when effective ID is "true", "on", or "1"; else 0. */
+int pic_settings_bool(const char *id);
+/* Effective whole-number setting, or FALLBACK when unset/empty/non-positive. */
+long long pic_settings_long(const char *id, long long fallback);
+/* Effective token budget for thinking LEVEL ("minimal", "low", "medium",
+ * "high"; "xhigh"/"max" map to "high"), returning FALLBACK when configured as 0. */
+long pic_thinking_budget(const char *level, long fallback);
+
+/* Effective workspace trust: CLI override (--approve/--no-approve via userdb) > saved row > defaultProjectTrust. */
+int pic_project_trusted(const char *workspace);
+
 /* The user database's change counter as this process sees it: it moves when
  * another connection commits (PRAGMA data_version), and on this process's
  * own writes through pic_settings_write. -1 without a database. */

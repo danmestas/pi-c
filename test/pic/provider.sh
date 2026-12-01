@@ -570,6 +570,21 @@ has set-clamp '"output_config":{"effort":"low"}' # off is not offered: the next 
 "$PIC" settings --unset defaultThinkingLevel || fail "settings: not removed"
 printf 'PASS: thinking: settings supply the level, clamped to the model, and --thinking wins\n'
 
+# thinkingBudgets.* overrides provider budgets on Anthropic and Gemini (0 leaves provider default).
+"$PIC" settings thinkingBudgets.low 3333 || fail "budget low save"
+"$PIC" settings thinkingBudgets.high 19999 || fail "budget high save"
+think custom-anth-low "$STREAMS/text.sse" anthropic/claude-haiku-4-5 --thinking low
+has custom-anth-low '"budget_tokens":3333'
+think custom-anth-high "$STREAMS/text.sse" anthropic/claude-haiku-4-5 --thinking high
+has custom-anth-high '"budget_tokens":19999'
+think custom-gem-low "$GEM/text.sse" google/gemini-2.5-flash --thinking low
+has custom-gem-low '"thinkingBudget":3333'
+think custom-gem-med "$GEM/text.sse" google/gemini-2.5-flash --thinking medium
+has custom-gem-med '"thinkingBudget":8192'
+"$PIC" settings --unset thinkingBudgets.low || fail "budget low unset"
+"$PIC" settings --unset thinkingBudgets.high || fail "budget high unset"
+printf 'PASS: thinkingBudgets.* overrides token budgets for non-zero levels and preserves defaults when 0\n'
+
 # The level in effect is in agent_start.
 case_ think-event "sse:$STREAMS/text.sse"
 pic --json --thinking high run --model anthropic/claude-opus-5-5 --api-url "$URL" > "$T/ev" 2>> "$T/stderr" || fail "thinking event: run failed"

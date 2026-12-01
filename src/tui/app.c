@@ -143,7 +143,8 @@ static void run_ended(app_child *c, int status) {
 
 typedef struct {
     const pic_tui_options *o;
-    char model[160], conversation[64], name[128];
+    int trust_override; /* -1: none, 0: --no-approve, 1: --approve; cleared by /trust */
+    char model[160], conversation[64], name[128], pending_name[128];
     char conv_title[192]; /* the conversation's title, as pic sessions shows it, when it has no name */
     int title_guess;      /* conv_title is the first prompt's line until the request ends and pic says */
     long window;
@@ -438,6 +439,9 @@ typedef struct {
     unsigned focus_in;   /* the focus-in reports seen */
     /* Pi's themes and keybindings (tui/theme.h, tui/keymap.h) */
     tui_themeset themes;
+    tui_theme system_theme;
+    int has_system_theme;
+    tui_term_palette last_palette; /* the probed palette last turned into system_theme */
     char theme_cli[64];  /* --theme: for this run, until a theme is chosen in /settings */
     char theme_prev[64]; /* the theme before the picker previewed others */
     tui_keymap *km;
@@ -449,6 +453,9 @@ typedef struct {
     unsigned reply_seq;  /* the decoder's reply count last acted on */
     long turn_t0;        /* when the running request started */
     int done_kind;       /* the request ended waiting for the user: 1, or 2 when it failed; 0 otherwise */
+    int skill_commands;  /* enableSkillCommands setting cache */
+    int show_progress;   /* terminal.showTerminalProgress setting cache */
+    char tree_filter[16]; /* active /tree filter mode */
 } app;
 
 /* How long a stopping request gets after SIGINT before SIGTERM, and after
@@ -792,6 +799,13 @@ static int cl_setting_set(const char *key, const char *value) {
 static int cl_trust_get(const char *path) {
     char *v = cl_field("get_trust", "path", path, "$.trusted");
     int t = v ? atoi(v) : -1;
+    free(v);
+    return t;
+}
+
+static int cl_trust_effective(const char *path) {
+    char *v = cl_field("get_trust", "path", path, "$.effective");
+    int t = v ? atoi(v) : 0;
     free(v);
     return t;
 }
@@ -1645,10 +1659,18 @@ static void close_fds(const int *fds, size_t n) {
 /* argv for this pic with the journal, workspace and model, then ARGS. commands:
  * its stdin is a pipe (c->in) for Pi's RPC lines, else /dev/null. */
 static int spawn_in(app *a, app_child *c, const char *const *args, int commands) {
-    const char *argv[200];
     char exec_s[16], window_s[24], cfg_path[SPAWN_CONFIGS][32];
-    int n = 0, out[2], err[2], in[2] = {-1, -1}, keyfd, cfg_fd[SPAWN_CONFIGS];
-    size_t ncfg = 0;
+    int out[2], err[2], in[2] = {-1, -1}, keyfd, cfg_fd[SPAWN_CONFIGS];
+    size_t n = 0, ncfg = 0, nargs = 0, cap, max_cfg;
+    const char **argv;
+    while (args[nargs]) {
+        nargs++;
+    }
+    max_cfg = a->o->mcp_nconfigs < SPAWN_CONFIGS ? a->o->mcp_nconfigs : SPAWN_CONFIGS;
+    cap = 40 + 2 * a->o->system_nappend + 2 * a->o->nskills + 2 * a->o->nprompt_templates + 2 * max_cfg + nargs;
+    if (!(argv = malloc(cap * sizeof *argv))) {
+        return -1;
+    }
     argv[n++] = a->o->self;
     argv[n++] = "--db";
     argv[n++] = a->o->db;
@@ -1668,7 +1690,7 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
         argv[n++] = "--system-prompt";
         argv[n++] = a->o->system_replace;
     }
-    for (size_t k = 0; k < a->o->system_nappend && n < 150; k++) {
+    for (size_t k = 0; k < a->o->system_nappend; k++) {
         argv[n++] = "--append-system-prompt";
         argv[n++] = a->o->system_append[k];
     }
@@ -1689,11 +1711,37 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
     if (a->o->no_mcp) {
         argv[n++] = "--no-mcp";
     }
+    if (a->o->offline) {
+        argv[n++] = "--offline";
+    }
+    if (a->trust_override == 1) {
+        argv[n++] = "--approve";
+    } else if (a->trust_override == 0) {
+        argv[n++] = "--no-approve";
+    }
+    if (a->o->no_skills) {
+        argv[n++] = "--no-skills";
+    }
+    if (a->o->no_prompt_templates) {
+        argv[n++] = "--no-prompt-templates";
+    }
+    if (a->o->no_context_files) {
+        argv[n++] = "--no-context-files";
+    }
+    for (size_t k = 0; k < a->o->nskills; k++) {
+        argv[n++] = "--skill";
+        argv[n++] = a->o->skills[k];
+    }
+    for (size_t k = 0; k < a->o->nprompt_templates; k++) {
+        argv[n++] = "--prompt-template";
+        argv[n++] = a->o->prompt_templates[k];
+    }
     /* --mcp-config's servers, secrets and all, go as files only this child can
      * read (text_fd), not as text on its argv; it closes each once read (mcp.c). */
-    for (size_t k = 0; k < a->o->mcp_nconfigs && k < SPAWN_CONFIGS && n < 150; k++) {
+    for (size_t k = 0; k < max_cfg; k++) {
         if ((cfg_fd[ncfg] = text_fd(a->o->mcp_configs[k])) < 0) {
             close_fds(cfg_fd, ncfg);
+            free(argv);
             return -1;
         }
         (void)snprintf(cfg_path[ncfg], sizeof cfg_path[ncfg], "/dev/fd/%d", cfg_fd[ncfg]);
@@ -1718,20 +1766,22 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
         argv[n++] = "--thinking";
         argv[n++] = a->level;
     }
-    for (; *args && n < 199; args++) {
-        argv[n++] = *args;
+    for (size_t k = 0; k < nargs; k++) {
+        argv[n++] = args[k];
     }
     argv[n] = NULL;
     memset(c, 0, sizeof *c);
     c->in = c->out = c->err = -1;
     if (pipe(out) != 0) {
         close_fds(cfg_fd, ncfg);
+        free(argv);
         return -1;
     }
     if (pipe(err) != 0) {
         close(out[0]);
         close(out[1]);
         close_fds(cfg_fd, ncfg);
+        free(argv);
         return -1;
     }
     if (commands && pipe(in) != 0) {
@@ -1740,6 +1790,7 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
         close(err[0]);
         close(err[1]);
         close_fds(cfg_fd, ncfg);
+        free(argv);
         return -1;
     }
     /* Our ends must not leak into later children. */
@@ -1792,6 +1843,7 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
         execv(a->o->self, (char *const *)(void *)argv);
         _exit(127);
     }
+    free(argv);
     if (keyfd >= 0) {
         close(keyfd);
     }
@@ -2037,7 +2089,7 @@ static void bash_pump(app *a) {
             return;
         }
     }
-    code = a->bash.has_exit ? a->bash.exit_code : 0;
+    code = a->bash.has_exit ? a->bash.exit_code : a->bash.cancelled ? 0 : 1;
     b = (tui_bash){a->bash.cmd, a->bash.final ? a->bash.final : a->bash.live ? a->bash.live : "",
                    a->bash.cancelled ? TUI_BASH_CANCELLED : TUI_BASH_DONE, code, a->bash.no_context};
     commit_bash(a, &b);
@@ -2152,7 +2204,7 @@ static int run_spawn(app *a, const char *const *args, int commands) {
 }
 
 static void start_request(app *a, const char *msg, const tui_attachment *images, size_t nimages) {
-    const char *args[6 + 2 * PIC_REQUEST_IMAGES + 2];
+    const char *args[12 + 2 * PIC_REQUEST_IMAGES];
     char paths[PIC_REQUEST_IMAGES][24];
     int fds[PIC_REQUEST_IMAGES], n = 0, nfd = 0, bad = 0;
     if (a->ext_running && !nimages) { /* a request from elsewhere runs: this goes to it, as a steer */
@@ -2177,6 +2229,10 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
         free(line);
     }
     args[n++] = "--json";
+    if (!a->conversation[0] && a->pending_name[0]) {
+        args[n++] = "--name";
+        args[n++] = a->pending_name;
+    }
     if (a->perm_next[0]) { /* the conversation's mode from this request on */
         args[n++] = "--permission-mode";
         args[n++] = a->perm_next;
@@ -2226,6 +2282,7 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
         notice(a, RED, "pic: could not start the request: %s", strerror(errno));
         return;
     }
+    a->pending_name[0] = '\0';
     if (a->perm_next[0]) { /* the request gives it to the conversation; the footer reads it back */
         (void)snprintf(a->perm, sizeof a->perm, "%s", a->perm_next);
         a->perm_next[0] = '\0';
@@ -2294,10 +2351,15 @@ static void compact_start(app *a, const char *focus) {
 }
 
 /* The bookkeeping of a request child just started (a->run). */
+static void sync_progress(app *a) {
+    tui_term_progress_write(STDOUT_FILENO, a->show_progress && a->working);
+}
+
 static void request_started(app *a, const char *what) {
     child_pid = a->run.pid;
     a->run.proc = cl_proc_start("tui-request", what, (long)a->run.pid);
     a->working = 1;
+    sync_progress(a);
     a->turn_t0 = now_ms();
     a->done_kind = 0;
     a->interrupted = a->seen_end = 0;
@@ -3206,7 +3268,8 @@ static void run_queued(app *a) {
         a->nqueue--;
         if (run_bang(a, next)) {
             /* a command: started above */
-        } else if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next)) {
+        } else if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next) &&
+                   (a->skill_commands || strncmp(next, "/skill:", 7) != 0)) {
             app_command(a, next);
         } else {
             start_request(a, next, NULL, 0);
@@ -3320,6 +3383,7 @@ static void app_pump(app *a) {
         memset(&a->run, 0, sizeof a->run);
         a->run.in = a->run.out = a->run.err = -1;
         a->working = 0;
+        sync_progress(a);
         restore_held(a, 1); /* sent or queued, and never run: back to the editor */
         blocks_flush(a, 1);
         a->status[0] = '\0';
@@ -3456,9 +3520,9 @@ static void app_show_history(app *a) {
             }
             if (bash_cmd) { /* a "!" command: drawn as it was when it ran */
                 char *output = jget(a, line, "$.bash.output"), *code = jget(a, line, "$.bash.exitCode");
-                tui_bash b = {bash_cmd, output ? output : "",
-                              jnum(a, line, "$.bash.cancelled") == 1 ? TUI_BASH_CANCELLED : TUI_BASH_DONE,
-                              code ? atoi(code) : 0, jnum(a, line, "$.bash.excludeFromContext") == 1};
+                int cancelled = jnum(a, line, "$.bash.cancelled") == 1;
+                tui_bash b = {bash_cmd, output ? output : "", cancelled ? TUI_BASH_CANCELLED : TUI_BASH_DONE,
+                              code ? atoi(code) : cancelled ? 0 : 1, jnum(a, line, "$.bash.excludeFromContext") == 1};
                 commit_bash(a, &b);
                 free(output);
                 free(code);
@@ -3843,7 +3907,7 @@ static void err_line(const char *err, char *out, size_t cap) {
 
 /* This conversation was deleted: the next message starts a new one, as after /new. */
 static void deleted_current(app *a) {
-    a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+    a->conversation[0] = a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
     a->in = a->out = a->context = 0;
     a->cost = 0;
     notice(a, DIM, "\xe2\x94\x80 this conversation was deleted; your next message starts a new one \xe2\x94\x80");
@@ -4043,7 +4107,7 @@ static void resume(app *a, const char *id) {
         hook_end(a, "other");
     }
     (void)snprintf(a->conversation, sizeof a->conversation, "%s", id);
-    a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+    a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
             char *lid, *name, *title, *pending, *model;
@@ -4574,8 +4638,8 @@ static void use_model(app *a, int i, int explicit_save) {
  * 1 when one is running now. */
 static int refresh_catalog(app *a) {
     const char *mode = getenv("PIC_MODEL_CATALOG");
-    char *offline = a->refreshing ? NULL : cl_setting("offline");
-    int off = (mode && strcmp(mode, "offline") == 0) || (offline && strcmp(offline, "true") == 0);
+    char *offline = a->refreshing || a->o->offline ? NULL : cl_setting("offline");
+    int off = a->o->offline || (mode && strcmp(mode, "offline") == 0) || (offline && strcmp(offline, "true") == 0);
     free(offline);
     if (!a->refreshing && !off) {
         const char *args[] = {"models", "--refresh", "--json", NULL};
@@ -5431,16 +5495,66 @@ static char *theme_setting(const app *a) {
     return a->theme_cli[0] ? strdup(a->theme_cli) : cl_setting("theme");
 }
 
+static int app_rgb_eq(tui_rgb a, tui_rgb b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+
+static int app_palette_eq(const tui_term_palette *a, const tui_term_palette *b) {
+    if (a->has_fg != b->has_fg || a->has_bg != b->has_bg || a->ansi_mask != b->ansi_mask) {
+        return 0;
+    }
+    if (a->has_fg && !app_rgb_eq(a->fg, b->fg)) {
+        return 0;
+    }
+    if (a->has_bg && !app_rgb_eq(a->bg, b->bg)) {
+        return 0;
+    }
+    for (int i = 0; i < 16; i++) {
+        if ((a->ansi_mask & (1u << (unsigned)i)) && !app_rgb_eq(a->ansi[i], b->ansi[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Rebuilds the generated system theme when the terminal's probed palette changes. Returns 1 when it did. */
+static int system_theme_refresh(app *a) {
+    const tui_term_replies *r = tui_keys_replies(a->keys);
+    tui_theme gen;
+    if (app_palette_eq(&a->last_palette, &r->palette)) {
+        return 0;
+    }
+    a->last_palette = r->palette;
+    if (tui_theme_from_palette(&r->palette, &gen) == 0) {
+        a->system_theme = gen;
+        a->has_system_theme = 1;
+        return 1;
+    }
+    if (a->has_system_theme) {
+        a->has_system_theme = 0;
+        return 1;
+    }
+    return 0;
+}
+
 /* Makes the theme a setting names (see tui_theme_setting_name) the current one. A name nobody defines falls
  * back to the system theme, with a warning. */
 static void theme_use(app *a, const char *setting) {
     char name[64];
     const tui_theme *t;
+    if (tui_theme_setting_is_system(setting) && a->has_system_theme) {
+        tui_theme_use(&a->system_theme, tui_terminal_truecolor());
+        return;
+    }
     (void)tui_theme_setting_name(setting, tui_terminal_light(NULL), name, sizeof name);
     if (!(t = tui_themeset_find(&a->themes, name))) {
         char msg[160];
         (void)snprintf(msg, sizeof msg, "Theme \"%s\" not found; using the system theme\n", name);
         warn_add(a, msg);
+        if (a->has_system_theme) {
+            tui_theme_use(&a->system_theme, tui_terminal_truecolor());
+            return;
+        }
         (void)tui_theme_setting_name("system", tui_terminal_light(NULL), name, sizeof name);
         t = tui_themeset_find(&a->themes, name);
     }
@@ -5453,7 +5567,9 @@ static void theme_use(app *a, const char *setting) {
 static void themes_load(app *a) {
     char real[PATH_MAX], *w = NULL, *set;
     tui_themeset_free(&a->themes);
-    if (tui_themeset_load(&a->themes, home_dir(), a->o->workspace, cl_trust_get(trust_path(a, real)) == 1, &w) != 0) {
+    if (tui_themeset_load(&a->themes, a->o->no_themes ? NULL : home_dir(),
+                          a->o->no_themes ? NULL : a->o->workspace,
+                          a->o->no_themes ? 0 : cl_trust_effective(trust_path(a, real)) == 1, &w) != 0) {
         warn_add(a, "could not read the themes\n");
     }
     warn_add(a, w);
@@ -5491,7 +5607,7 @@ static void probe_start(app *a) {
     until = now_ms() + PROBE_WAIT_MS;
     while (!r->da1) {
         struct pollfd p = {STDIN_FILENO, POLLIN, 0};
-        char buf[512];
+        char buf[1024];
         long left = until - now_ms();
         ssize_t got;
         if (left <= 0) {
@@ -5508,6 +5624,7 @@ static void probe_start(app *a) {
     if (r->light >= 0) {
         tui_terminal_light_set(r->light);
     }
+    (void)system_theme_refresh(a);
     if (r->da1) {
         a->probe_until = 0;
     }
@@ -5517,8 +5634,8 @@ static void probe_start(app *a) {
     modes_apply(r);
 }
 
-/* After the decoder took in replies: a background answer that turns light into dark or back re-picks a
- * theme that follows the terminal (system, or a light/dark pair); the reply window closes on DA1 or its
+/* After the decoder took in replies: a background or palette answer that changes a terminal-following
+ * theme (system, or a light/dark pair) reapplies it and redraws; the reply window closes on DA1 or its
  * timeout. */
 static void replies_apply(app *a) {
     const tui_term_replies *r = tui_keys_replies(a->keys);
@@ -5543,15 +5660,31 @@ static void replies_apply(app *a) {
         a->focus_in = r->focus_in;
         mouse_take_back(a);
     }
-    if (r->light >= 0 && r->light != tui_terminal_light(NULL)) {
-        char *set = theme_setting(a), before[64], after[64];
-        (void)tui_theme_setting_name(set, tui_terminal_light(NULL), before, sizeof before);
-        tui_terminal_light_set(r->light);
-        (void)tui_theme_setting_name(set, r->light, after, sizeof after);
-        if (strcmp(before, after) != 0 && a->ov != OV_THEME) {
-            theme_use(a, set);
+    {
+        int light_changed = r->light >= 0 && r->light != tui_terminal_light(NULL);
+        int pal_changed = system_theme_refresh(a);
+        if (light_changed || pal_changed) {
+            char *set = theme_setting(a);
+            int reapply = 0;
+            if (light_changed) {
+                char before[64], after[64];
+                (void)tui_theme_setting_name(set, tui_terminal_light(NULL), before, sizeof before);
+                tui_terminal_light_set(r->light);
+                (void)tui_theme_setting_name(set, r->light, after, sizeof after);
+                if (strcmp(before, after) != 0) {
+                    reapply = 1;
+                }
+            }
+            if (pal_changed && tui_theme_setting_is_system(set)) {
+                reapply = 1;
+            }
+            if (reapply && a->ov != OV_THEME) {
+                theme_use(a, set);
+                redraw_transcript(a);
+                tui_render_invalidate(a->r);
+            }
+            free(set);
         }
-        free(set);
     }
 }
 
@@ -5700,9 +5833,9 @@ static void fs_apply(app *a) {
 static void theme_open(app *a) {
     char *cur = theme_setting(a);
     ov_open(a, OV_THEME, "Theme  (up/down: preview \xc2\xb7 enter: choose \xc2\xb7 esc: cancel)",
-            "system and light/dark follow the terminal (COLORFGBG); themes are read from ~/.pic/themes (and, in a trusted workspace, .pic/themes).");
+            "system derives from the terminal's palette (or dark/light); themes are read from ~/.pic/themes (and, in a trusted workspace, .pic/themes).");
     (void)snprintf(a->theme_prev, sizeof a->theme_prev, "%s", cur && *cur ? cur : "system");
-    ov_add(a, "system (dark or light, by the terminal)", "system", 0);
+    ov_add(a, "system (terminal palette, or dark/light)", "system", 0);
     ov_add(a, "light/dark (automatic)", "light/dark", 0);
     for (size_t i = 0; i < a->themes.n; i++) {
         char label[160];
@@ -5785,30 +5918,59 @@ static void thinking_open(app *a) {
 
 /* /tree, the request ending at entry SELECT chosen (NULL: the newest on
  * the path), as Pi re-shows it after "Summarize branch?" is left. */
-static void tree_open(app *a, const char *select) {
-    const char *args[] = {"tree", "--json", a->conversation, NULL};
-    char *out = NULL;
-    int active = 0;
-    if (run_sync(a, args, &out) != 0 || !out || !*out) {
-        free(out);
-        notice(a, DIM, "no conversation tree yet");
-        return;
+static void tree_open(app *a, const char *select, int keep_mode) {
+    char *out = NULL, title[160];
+    int active = 0, all_entries;
+    const char *mode, *tag;
+    if (!keep_mode) {
+        char *def = cl_effective("treeFilterMode");
+        (void)snprintf(a->tree_filter, sizeof a->tree_filter, "%s", def && *def ? def : "default");
+        free(def);
     }
-    ov_open(a, OV_TREE, "Conversation tree  (type to filter \xc2\xb7 enter: continue from there \xc2\xb7 esc)",
+    mode = a->tree_filter[0] ? a->tree_filter : "default";
+    all_entries = strcmp(mode, "default") != 0;
+    {
+        const char *args_def[] = {"tree", "--json", a->conversation, NULL};
+        const char *args_all[] = {"tree", "--json", "--all", a->conversation, NULL};
+        if (run_sync(a, all_entries ? args_all : args_def, &out) != 0 || !out || !*out) {
+            free(out);
+            notice(a, DIM, "no conversation tree yet");
+            return;
+        }
+    }
+    tag = strcmp(mode, "no-tools") == 0       ? " [no-tools]"
+          : strcmp(mode, "user-only") == 0  ? " [user]"
+          : strcmp(mode, "labeled-only") == 0 ? " [labeled]"
+          : strcmp(mode, "all") == 0        ? " [all]"
+                                            : "";
+    (void)snprintf(title, sizeof title,
+                   "Conversation tree%s  (type to filter \xc2\xb7 ^O: view \xc2\xb7 enter: continue from there \xc2\xb7 esc)", tag);
+    ov_open(a, OV_TREE, title,
             "\xe2\x80\xa2 is the path you are on; indented rows are branches; [id] is a conversation that ends there.");
     for (char *line = out, *nl; *line; line = nl ? nl + 1 : line + strlen(line)) {
-        char *end, *indent, *act, *said, *sessions, label[512], id[160];
-        int n;
+        char *end, *indent, *act, *said, *sessions, *kind = NULL, *bash = NULL, label[512], id[160];
+        int n, keep = 1;
         nl = strchr(line, '\n');
         if (nl) {
             *nl = '\0';
         }
-        end = jget(a, line, "$.end");
-        indent = jget(a, line, "$.indent");
-        act = jget(a, line, "$.active");
-        said = jget(a, line, "$.text");
-        sessions = jget(a, line, "$.sessions");
-        if (end && said) {
+        if (all_entries) {
+            kind = jget(a, line, "$.kind");
+            bash = jget(a, line, "$.bash");
+            if (strcmp(mode, "labeled-only") == 0) {
+                keep = 0;
+            } else if (strcmp(mode, "user-only") == 0) {
+                keep = kind && strcmp(kind, "user") == 0 && (!bash || strcmp(bash, "1") != 0);
+            } else if (strcmp(mode, "no-tools") == 0) {
+                keep = !kind || strcmp(kind, "tool_result") != 0;
+            }
+        }
+        end = keep ? jget(a, line, "$.end") : NULL;
+        indent = keep ? jget(a, line, "$.indent") : NULL;
+        act = keep ? jget(a, line, "$.active") : NULL;
+        said = keep ? jget(a, line, "$.text") : NULL;
+        sessions = keep ? jget(a, line, "$.sessions") : NULL;
+        if (keep && end && said) {
             int depth = indent ? atoi(indent) : 0;
             size_t first = strcspn(said, "\n");
             n = snprintf(label, sizeof label, "%*s%s %.*s", depth * 2 > 20 ? 20 : depth * 2, "",
@@ -5822,6 +5984,8 @@ static void tree_open(app *a, const char *select) {
                 active = a->ov_n - 1;
             }
         }
+        free(kind);
+        free(bash);
         free(end);
         free(indent);
         free(act);
@@ -5953,7 +6117,7 @@ static void fork_go(app *a) {
         if (!a->working) {
             hook_end(a, "other");
         }
-        a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+        a->conversation[0] = a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
         notice(a, DIM, "\xe2\x94\x80 forked: a new conversation \xe2\x94\x80");
     } else {
         const char *args[] = {"fork", a->conversation, "--at", row, NULL};
@@ -6127,7 +6291,7 @@ static void rewind_go(app *a, const char *id, int force) {
                    a->rw_undone == 1 ? "" : "s", a->rw_undone == 1 ? "is" : "are", conv);
             resume(a, conv);
         } else {
-            a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+            a->conversation[0] = a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
             notice(a, DIM, "\xe2\x94\x80 rewound: a new conversation \xe2\x94\x80");
         }
         tui_editor_set(a->ed, text ? text : "");
@@ -6177,9 +6341,47 @@ static void trust_open(app *a) {
     a->ov_sel = saved == 0;
 }
 
+static void prepare_hook_execs(const app *a) {
+    const pic_tui_options *o = a->o;
+    const char *argv[12];
+    int hn = 0, reason_at;
+    char owner[96];
+    char **old_stop = stop_exec.envp, **old_quit = quit_exec.envp;
+    stop_exec.envp = NULL;
+    quit_exec.envp = NULL;
+    free(old_stop);
+    free(old_quit);
+    if (!cl_hooks_configured()) {
+        return;
+    }
+    argv[hn++] = o->self;
+    argv[hn++] = "--db";
+    argv[hn++] = o->db;
+    argv[hn++] = "--workspace";
+    argv[hn++] = o->workspace;
+    if (a->trust_override == 1) {
+        argv[hn++] = "--approve";
+    } else if (a->trust_override == 0) {
+        argv[hn++] = "--no-approve";
+    }
+    argv[hn++] = "hooks";
+    argv[hn++] = "end";
+    reason_at = hn;
+    argv[hn++] = "other";
+    argv[hn] = NULL;
+    (void)snprintf(owner, sizeof owner, "PIC_HOOK_OWNER=%s", hook_owner);
+    (void)pic_host_exec_prepare(&stop_exec, argv, owner);
+    argv[reason_at] = "prompt_input_exit";
+    (void)pic_host_exec_prepare(&quit_exec, argv, owner);
+}
+
 static void trust_save(app *a, int trusted) {
     char real[PATH_MAX];
     if (cl_trust_set(trust_path(a, real), trusted) == 0) {
+        if (a->trust_override >= 0) {
+            a->trust_override = -1;
+            prepare_hook_execs(a);
+        }
         notice(a, DIM, "saved trust decision: %s (%s)", trusted ? "trusted" : "untrusted", real);
     } else {
         notice(a, RED, "could not save the trust decision");
@@ -8277,6 +8479,18 @@ static void overlay_key(app *a, const tui_key *k) {
             scoped_save(a);
         }
         break;
+    case TUI_KEY_CTRL_O:
+        if (a->ov == OV_TREE) {
+            static const char *const modes[] = {"default", "no-tools", "user-only", "labeled-only", "all"};
+            size_t idx = 0;
+            while (idx < 5 && strcmp(modes[idx], a->tree_filter) != 0) {
+                idx++;
+            }
+            (void)snprintf(a->tree_filter, sizeof a->tree_filter, "%s", modes[(idx + 1) % 5]);
+            ov_free(a);
+            tree_open(a, NULL, 1);
+        }
+        break;
     case TUI_KEY_ESC:
     case TUI_KEY_CTRL_C:
         if (a->ov == OV_THEME) { /* the earlier theme comes back (and the settings panel, when it opened this) */
@@ -8286,7 +8500,7 @@ static void overlay_key(app *a, const tui_key *k) {
         }
         if (a->ov == OV_SUMMARY) { /* Pi: back to the tree */
             ov_free(a);
-            tree_open(a, a->branch_at);
+            tree_open(a, a->branch_at, 1);
             break;
         }
         if (a->ov == OV_REMOTE && a->rc_pairing) { /* the pairing stops; the page stays */
@@ -8498,10 +8712,10 @@ static const tui_command *template_for(const app *a, const char *line) {
     return NULL;
 }
 
-/* Whether LINE ("/skill:name ARGS") names a skill. */
+/* Whether LINE ("/skill:name ARGS") names a skill when skill slash commands are enabled. */
 static int skill_for(const app *a, const char *line) {
     size_t len;
-    if (strncmp(line, "/skill:", 7) != 0) {
+    if (!a->skill_commands || strncmp(line, "/skill:", 7) != 0) {
         return 0;
     }
     len = strcspn(line + 7, " \t\r\n");
@@ -8691,10 +8905,11 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         return 0;
     }
     if (!strpbrk(s, " \t")) {
-        size_t total = NCOMMANDS + a->tpl.n + a->skl.n;
+        size_t skl_n = a->skill_commands ? a->skl.n : 0;
+        size_t total = NCOMMANDS + a->tpl.n + skl_n;
         const char **names = malloc(total * sizeof *names);
         size_t *ord = malloc(total * sizeof *ord);
-        char (*skill_names)[80] = malloc((a->skl.n + 1) * sizeof *skill_names);
+        char (*skill_names)[80] = malloc((skl_n + 1) * sizeof *skill_names);
         char query[128];
         size_t shown = 0;
         if (!names || !ord || !skill_names) {
@@ -8710,7 +8925,7 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         for (size_t i = 0; i < a->tpl.n; i++) { /* a built-in of the same name hides the template */
             names[NCOMMANDS + i] = is_builtin(a->tpl.v[i].name, strlen(a->tpl.v[i].name)) ? "" : a->tpl.v[i].name;
         }
-        for (size_t i = 0; i < a->skl.n; i++) {
+        for (size_t i = 0; i < skl_n; i++) {
             (void)snprintf(skill_names[i], sizeof skill_names[i], "skill:%s", a->skl.v[i].name);
             names[NCOMMANDS + a->tpl.n + i] = skill_names[i];
         }
@@ -9151,16 +9366,21 @@ static void key_footer(app *a) {
  * the passphrase), so a slow provider cannot stall the interface; it records what it learns in the
  * credential table, which the footer and /key read. Opening /key checks every key not checked in
  * ten minutes; starting up checks the active one, and gives up on it after two seconds. */
-static int keychk_setting_offline(void) {
-    char *offline = cl_setting("offline");
-    int on = offline && strcmp(offline, "true") == 0;
+static int keychk_setting_offline(const app *a) {
+    char *offline;
+    int on;
+    if (a && a->o->offline) {
+        return 1;
+    }
+    offline = cl_setting("offline");
+    on = offline && strcmp(offline, "true") == 0;
     free(offline);
     return on;
 }
 
 static int keychk_start(app *a, const char *const *args, long limit_ms) {
     const char *off = getenv("PIC_NO_KEY_CHECKS"); /* a test seam */
-    if ((off && *off) || keychk_setting_offline()) { /* no check goes out on its own */
+    if ((off && *off) || keychk_setting_offline(a)) { /* no check goes out on its own */
         return 0;
     }
     if (a->keychk_on) {
@@ -9769,7 +9989,7 @@ static void au_key(app *a, const tui_key *k) {
         au_remove(a, 0);
     } else if (c == 'c') {
         const char *check[] = {"auth", "status", "--check", "--refresh", NULL};
-        if (keychk_setting_offline()) {
+        if (keychk_setting_offline(a)) {
             au_note(a, 0, "%s%sOffline is on, so checks are off; rows show what was last known.", "", "");
         } else {
             (void)keychk_start(a, check, 12000);
@@ -11535,7 +11755,7 @@ static void app_command(app *a, char *line) {
         if (a->conversation[0] && !a->working) {
             hook_end(a, "clear");
         }
-        a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+        a->conversation[0] = a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
         a->in = a->out = a->context = 0;
         a->cost = 0;
         notice(a, DIM, had ? "\xe2\x94\x80 new conversation (the last one is in /resume) \xe2\x94\x80" : "\xe2\x94\x80 new conversation \xe2\x94\x80");
@@ -11756,7 +11976,7 @@ static void app_command(app *a, char *line) {
             }
         }
     } else if (strcmp(line, "/tree") == 0) {
-        tree_open(a, NULL);
+        tree_open(a, NULL, 0);
     } else if (strcmp(line, "/share") == 0) {
         share_confirm(a);
     } else if (strcmp(line, "/session") == 0) {
@@ -11808,10 +12028,12 @@ static void submit_mode(app *a, char *msg, int follow, const tui_attachment *ima
     if (run_bang(a, msg)) {
         return;
     }
-    if (msg[0] == '/' && !a->working && !template_for(a, msg) && !skill_for(a, msg)) {
+    if (msg[0] == '/' && !a->working && !template_for(a, msg) && !skill_for(a, msg) &&
+        (a->skill_commands || strncmp(msg, "/skill:", 7) != 0)) {
         app_command(a, msg);
     } else if (a->working) {
-        int plain = msg[0] != '/' || template_for(a, msg) || skill_for(a, msg);
+        int plain = msg[0] != '/' || template_for(a, msg) || skill_for(a, msg) ||
+                    (!a->skill_commands && strncmp(msg, "/skill:", 7) == 0);
         if (plain && !a->interrupted && !a->finishing && a->nsent + a->nsteer + a->nfollow < MAX_QUEUED &&
             send_message(a, follow ? "follow_up" : "steer", msg, images, nimages) == 0) {
             a->sent_q[a->nsent++] = strdup(msg);
@@ -11895,6 +12117,7 @@ static void reset_screen(app *a) {
     tui_render_size(a->r, a->cols, a->rows);
     (void)tui_render_resume(a->r);
     a->title[0] = '\0';
+    sync_progress(a);
 }
 
 /* Ctrl+Z: put the terminal back, stop, and come back on SIGCONT. */
@@ -11906,10 +12129,51 @@ static void suspend_ui(app *a) {
     reset_screen(a);
 }
 
+/* Splits CMD in-place into argv[0..cap-1] honoring spaces/tabs and single/double quotes. */
+static int split_cmd_words(char *s, char **argv, int cap) {
+    int n = 0;
+    while (s && *s && n < cap) {
+        while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') {
+            s++;
+        }
+        if (!*s) {
+            break;
+        }
+        argv[n++] = s;
+        char *dst = s, quote = 0;
+        while (*s) {
+            if (quote) {
+                if (*s == quote) {
+                    quote = 0;
+                    s++;
+                } else if (quote == '"' && *s == '\\' && (s[1] == '"' || s[1] == '\\')) {
+                    *dst++ = s[1];
+                    s += 2;
+                } else {
+                    *dst++ = *s++;
+                }
+            } else if (*s == '\'' || *s == '"') {
+                quote = *s++;
+            } else if (*s == '\\' && s[1]) {
+                *dst++ = s[1];
+                s += 2;
+            } else if (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') {
+                s++;
+                break;
+            } else {
+                *dst++ = *s++;
+            }
+        }
+        *dst = '\0';
+    }
+    return n;
+}
+
 /* Ctrl+G: the editor's text in a temporary file for $VISUAL / $EDITOR; what
  * it holds afterwards replaces the text (Pi's external-editor.ts). */
 static void external_editor(app *a) {
-    const char *cmd = getenv("VISUAL");
+    char *ext = cl_effective("externalEditor");
+    const char *cmd = ext && ext[strspn(ext, " \t")] ? ext : getenv("VISUAL");
     char dir[PATH_MAX], file[PATH_MAX + 16], *content, *argv[16], *copy;
     const char *tmp = getenv("TMPDIR");
     int n = 0, status = 0;
@@ -11919,11 +12183,13 @@ static void external_editor(app *a) {
         cmd = getenv("EDITOR");
     }
     if (!cmd || !*cmd) {
+        free(ext);
         notice(a, YELLOW, "No editor configured. Set $VISUAL or $EDITOR environment variable.");
         return;
     }
     (void)snprintf(dir, sizeof dir, "%s/pic-editor-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(dir)) {
+        free(ext);
         notice(a, RED, "could not create a temporary file: %s", strerror(errno));
         return;
     }
@@ -11936,6 +12202,7 @@ static void external_editor(app *a) {
             (void)fclose(f);
         }
         free(content);
+        free(ext);
         (void)unlink(file);
         (void)rmdir(dir);
         return;
@@ -11943,9 +12210,7 @@ static void external_editor(app *a) {
     (void)fclose(f);
     free(content);
     copy = strdup(cmd);
-    for (char *w = copy ? strtok(copy, " ") : NULL; w && n < 14; w = strtok(NULL, " ")) {
-        argv[n++] = w;
-    }
+    n = copy ? split_cmd_words(copy, argv, 14) : 0;
     argv[n++] = file;
     argv[n] = NULL;
     (void)tui_render_pause(a->r);
@@ -11997,6 +12262,7 @@ static void external_editor(app *a) {
         }
     }
     free(copy);
+    free(ext);
     (void)unlink(file);
     (void)rmdir(dir);
 }
@@ -12143,6 +12409,16 @@ static int footer_click(app *a, int x, int y) {
  * the right button hands the mouse to the terminal (its menu, its selection,
  * its own link clicks) until the next key. */
 static void app_on_mouse(app *a, const tui_key *k) {
+    if (k->mouse == TUI_MOUSE_PRESS && k->button == 0) {
+        int sh = tui_render_search_hit(a->r, k->mx, k->my);
+        if (sh != 0) {
+            a->press_x = -1;
+            if (sh == -1 || sh == 1) {
+                tui_render_search_step(a->r, sh);
+            }
+            return;
+        }
+    }
     if (k->mouse == TUI_MOUSE_PRESS && k->button == 0 && tui_render_jump_hit(a->r, k->mx, k->my)) {
         (void)tui_render_edge(a->r, 1); /* a click on the jump-to-latest button */
     } else if (k->mouse == TUI_MOUSE_WHEEL) {
@@ -12284,6 +12560,11 @@ static void stg_apply(app *a, const tui_setting *was, const tui_setting *now) {
         fs_apply(a);
     } else if (strcmp(id, "defaultThinkingLevel") == 0) {
         a->lvl_for[0] = '\0'; /* worked out again for the model */
+    } else if (strcmp(id, "enableSkillCommands") == 0) {
+        a->skill_commands = strcmp(v, "false") != 0;
+    } else if (strcmp(id, "terminal.showTerminalProgress") == 0) {
+        a->show_progress = strcmp(v, "true") == 0;
+        sync_progress(a);
     }
 }
 
@@ -12523,22 +12804,11 @@ static int hs_key(app *a, const tui_key *k) {
 
 /* ---- the transcript search (Pi's tui.altScreen.search*) ----------------------- */
 
-/* Appends text to the search query, newlines and tabs as spaces. */
-static void search_type(app *a, const char *t, size_t len) {
-    char q[512];
-    size_t n = (size_t)snprintf(q, sizeof q, "%s", tui_render_search_query(a->r));
-    for (size_t i = 0; i < len && n + 1 < sizeof q; i++) {
-        q[n++] = t[i] == '\n' || t[i] == '\t' || t[i] == '\r' ? ' ' : t[i];
-    }
-    q[n] = '\0';
-    tui_render_search_set(a->r, q);
-}
-
 /* While the search box is open it has the keyboard, as Pi's focused overlay does: the search keys, text
- * for the query, and the viewport's scroll keys; everything else is dropped. Wheel and mouse go on. Runs on
- * the key as decoded, before the keybindings turn it into what the editor wants (Enter, Escape). 1 when used. */
+ * and cursor editing for the query, and the viewport's scroll keys; everything else is dropped. Wheel and
+ * mouse go on. Runs on the key as decoded, before the keybindings turn it into what the editor wants
+ * (Enter, Escape). 1 when used. */
 static int search_key(app *a, tui_key *k) {
-    char q[512];
     if (k->kind == TUI_KEY_MOUSE) {
         return 0;
     }
@@ -12558,22 +12828,8 @@ static int search_key(app *a, tui_key *k) {
         tui_render_search_close(a->r);
         return 1;
     }
-    (void)snprintf(q, sizeof q, "%s", tui_render_search_query(a->r));
-    switch (k->kind) {
-    case TUI_KEY_CHAR:
-        search_type(a, k->text, strlen(k->text));
+    if (tui_render_search_key(a->r, k)) {
         return 1;
-    case TUI_KEY_PASTE:
-        search_type(a, k->paste, k->paste_len);
-        return 1;
-    case TUI_KEY_BACKSPACE:
-    case TUI_KEY_KILL_START:
-    case TUI_KEY_DELETE_WORD:
-        (void)tui_filter_edit(q, sizeof q, k); /* the keys every filter shares */
-        tui_render_search_set(a->r, q);
-        return 1;
-    default:
-        break;
     }
     if (!a->km || tui_keymap_apply(a->km, k)) {
         (void)scroll_key(a, k);
@@ -12993,8 +13249,15 @@ static void add_section(app *a, const char *name, char **items, size_t n, int so
 static void startup_header(app *a) {
     char hints[512], real[PATH_MAX], **items;
     tui_lines l = {NULL, 0, 0};
-    char *ctx = cl_ask("get_context_files", "", NULL, 0);
+    char *qs = a->o->verbose ? NULL : cl_setting("quietStartup");
+    int quiet_all = qs && strcmp(qs, "true") == 0;
+    int quiet_details = quiet_all || (qs && strcmp(qs, "header") == 0);
+    char *ctx;
     size_t n = 0, cap;
+    free(qs);
+    if (quiet_all) {
+        return;
+    }
     notice(a, BOLD, "pic %s", a->model);
     if (a->o->model_note && !a->told_model && !(a->o->resume && !a->o->model_named)) { /* resume says why, from the conversation */
         a->told_model = 1;
@@ -13013,6 +13276,10 @@ static void startup_header(app *a) {
     }
     (void)tui_lines_add(&l, "", 0);
     commit_lines(a, &l);
+    if (quiet_details) {
+        return;
+    }
+    ctx = cl_ask("get_context_files", "", NULL, 0);
     if (!realpath(a->o->workspace, real)) {
         (void)snprintf(real, sizeof real, "%s", a->o->workspace);
     }
@@ -13095,7 +13362,7 @@ static void up_start(app *a) {
  * look says to do nothing; started now and every ten minutes. */
 static void up_kick(app *a) {
     pid_t pid;
-    if (getenv("PIC_NO_AUTO_UPDATE")) { /* the tests' seam: no clone or build from a test's pic */
+    if (a->o->offline || getenv("PIC_NO_AUTO_UPDATE")) { /* offline, or the tests' seam: no clone or build */
         return;
     }
     a->up_kick = now_ms() + 600000;
@@ -13174,8 +13441,13 @@ static void up_pump(app *a) {
  * in a pipe (cred.h's pic_cred_handoff, as pic remote does). Returns only when it could not. */
 static void up_exec(const app *a) {
     const pic_tui_options *o = a->o;
-    const char *argv[16];
-    int n = 0, keyfd;
+    size_t n = 0, cap = 32 + 2 * o->nskills + 2 * o->nprompt_templates + 2 * o->nscoped_models;
+    const char **argv = malloc(cap * sizeof *argv);
+    int keyfd;
+    if (!argv) {
+        fprintf(stderr, "pic: cannot start %s: out of memory\n", a->up_exe);
+        return;
+    }
     argv[n++] = a->up_exe;
     if (o->tui_mode) {
         argv[n++] = "--tui-mode";
@@ -13184,6 +13456,45 @@ static void up_exec(const app *a) {
     if (o->theme) {
         argv[n++] = "--theme";
         argv[n++] = o->theme;
+    }
+    if (o->offline) {
+        argv[n++] = "--offline";
+    }
+    if (a->trust_override == 1) {
+        argv[n++] = "--approve";
+    } else if (a->trust_override == 0) {
+        argv[n++] = "--no-approve";
+    }
+    if (o->no_skills) {
+        argv[n++] = "--no-skills";
+    }
+    if (o->no_prompt_templates) {
+        argv[n++] = "--no-prompt-templates";
+    }
+    if (o->no_context_files) {
+        argv[n++] = "--no-context-files";
+    }
+    if (o->no_themes) {
+        argv[n++] = "--no-themes";
+    }
+    if (o->verbose) {
+        argv[n++] = "--verbose";
+    }
+    if (!a->conversation[0] && a->pending_name[0]) {
+        argv[n++] = "--name";
+        argv[n++] = a->pending_name;
+    }
+    for (size_t k = 0; k < o->nskills; k++) {
+        argv[n++] = "--skill";
+        argv[n++] = o->skills[k];
+    }
+    for (size_t k = 0; k < o->nprompt_templates; k++) {
+        argv[n++] = "--prompt-template";
+        argv[n++] = o->prompt_templates[k];
+    }
+    for (size_t k = 0; k < o->nscoped_models; k++) {
+        argv[n++] = "--models";
+        argv[n++] = o->scoped_models[k];
     }
     argv[n++] = "--db";
     argv[n++] = o->db;
@@ -13201,8 +13512,9 @@ static void up_exec(const app *a) {
         (void)snprintf(num, sizeof num, "%d", keyfd);
         (void)setenv("PIC_KEY_FD", num, 1);
     }
-    execv(a->up_exe, (char *const *)(void *)(uintptr_t)argv);
+    execv(a->up_exe, (char *const *)(void *)argv);
     fprintf(stderr, "pic: cannot start %s: %s\n", a->up_exe, strerror(errno));
+    free(argv);
     (void)unsetenv("PIC_KEY_FD");
     (void)unsetenv("PIC_RESTART_DRAFT");
     if (keyfd >= 0) {
@@ -13218,6 +13530,7 @@ int pic_tui_main(const pic_tui_options *o) {
     pid_t left_pid = 0; /* the request quit left running */
     memset(&a, 0, sizeof a);
     a.o = o;
+    a.trust_override = o->trust_override;
     if (o->permission_mode) {
         (void)snprintf(a.perm_next, sizeof a.perm_next, "%s", o->permission_mode);
     }
@@ -13225,16 +13538,7 @@ int pic_tui_main(const pic_tui_options *o) {
     a.press_x = a.press_y = -1;
     pic_cred_offer_register(NULL); /* the interface makes the offer in its own panel */
     (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
-    { /* what stop_check runs, when there are hooks to end conversations for */
-        if (cl_hooks_configured()) {
-            const char *argv[] = {o->self, "--db", o->db, "--workspace", o->workspace, "hooks", "end", "other", NULL};
-            char owner[96];
-            (void)snprintf(owner, sizeof owner, "PIC_HOOK_OWNER=%s", hook_owner);
-            (void)pic_host_exec_prepare(&stop_exec, argv, owner);
-            argv[7] = "prompt_input_exit";
-            (void)pic_host_exec_prepare(&quit_exec, argv, owner);
-        }
-    }
+    prepare_hook_execs(&a);
     a.run.out = a.run.err = -1;
     (void)snprintf(a.model, sizeof a.model, "%s", o->model);
     if (o->key) { /* --key: main checked that the model's provider has it */
@@ -13248,8 +13552,14 @@ int pic_tui_main(const pic_tui_options *o) {
     a.keychk.out = a.keychk.err = -1;
     {
         char *hide = cl_setting("hideThinking");
+        char *sk = cl_effective("enableSkillCommands");
+        char *tp = cl_effective("terminal.showTerminalProgress");
         a.hide_thinking = hide && strcmp(hide, "true") == 0;
+        a.skill_commands = !sk || strcmp(sk, "false") != 0;
+        a.show_progress = tp && strcmp(tp, "true") == 0;
         free(hide);
+        free(sk);
+        free(tp);
     }
     if (sqlite3_open(":memory:", &a.db) != SQLITE_OK ||
         sqlite3_prepare_v2(a.db, "SELECT json_extract(?1, ?2) WHERE json_valid(?1)", -1, &a.get, NULL) != SQLITE_OK ||
@@ -13323,6 +13633,19 @@ int pic_tui_main(const pic_tui_options *o) {
         }
     } else {
         history_seed(&a);
+    }
+    if (o->name && *o->name) {
+        if (a.conversation[0]) {
+            const char *nargs[] = {"name", a.conversation, o->name, NULL};
+            char *nout = NULL;
+            if (run_sync(&a, nargs, &nout) == 0) {
+                (void)snprintf(a.name, sizeof a.name, "%s", o->name);
+            }
+            free(nout);
+        } else {
+            (void)snprintf(a.name, sizeof a.name, "%s", o->name);
+            (void)snprintf(a.pending_name, sizeof a.pending_name, "%s", o->name);
+        }
     }
     if (o->pick) {
         open_picker(&a);

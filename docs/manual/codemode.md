@@ -15,10 +15,12 @@ pic settings codemode true
 
 `/codemode` in the terminal switches it on or off for the session you are in, the conversation open
 now included, and says which. `PIC_CODEMODE=on` or `off` decides it for one process, before the
-setting. `--tools +codemode` and `--exclude-tools codemode` choose it like any tool. An [MCP
-server](mcp.md#exposure) with exposure `codemode` turns it on as well, unless the setting or
-`PIC_CODEMODE` is set to off; its tools are not listed in the description, and scripts find them
-with `searchTools()`.
+setting. `--tools +codemode` and `--exclude-tools codemode` choose it like any tool. Setting
+`codemode.mode` to `only` (default `on`) offers only `codemode` directly so the other tools are
+reached solely from scripts; `codemode.inlineBudget` (default 3000 tokens) sets how many tool
+declarations fit inline in `codemode`'s description. An [MCP server](mcp.md#exposure) with exposure
+`codemode` turns it on as well, unless the setting or `PIC_CODEMODE` is set to off; its tools are
+not listed in the description, and scripts find them with `searchTools()`.
 
 ## Scripts
 
@@ -81,8 +83,9 @@ works, and so does `Promise.all` over calls, but those calls run one after anoth
 
 A tool is named by its identifier: characters not valid in a JavaScript name become `_`, so
 `mcp__dev-radius__search` is `tools.mcp__dev_radius__search`. A read of an image returns an image
-block `{ type: "image", data, mimeType, note }` that `image()` shows. The first image a script shows
-is attached to its result; the others are named in the output.
+block `{ type: "image", data, mimeType, note }` that `image()` shows. Every valid image a script
+shows is attached to its result, up to pic's image count and size limits (20 images and 20 MB of
+base64 total).
 
 ## What the calls are
 

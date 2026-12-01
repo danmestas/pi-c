@@ -20,8 +20,8 @@ them.
 
 Skills live in `~/.pic/skills`, and in the trusted workspace's `.pic/skills` (symlinks followed).
 They are listed in the system prompt; `/skill:NAME ARGS` in a message sends the skill's instructions
-and ARGS. `pic skills` lists them. A skill with `disable-model-invocation: true` stays out of the
-list; it is still a command.
+and ARGS unless `enableSkillCommands` is `false`. `pic skills` lists them. A skill with
+`disable-model-invocation: true` stays out of the list; it is still a command.
 
 ### The list has a budget
 
@@ -48,4 +48,5 @@ is made, so a changed budget applies to the next conversation.
 ## Trust
 
 A workspace's own `.pic/` files (system prompt files, templates, skills, themes, hooks) are read
-only once you trust it: `pic trust yes`, or `/trust yes` in the terminal interface.
+only once you trust it: `pic trust yes`, `/trust yes` in the terminal interface, setting
+`defaultProjectTrust` to `always` (default `ask`), or `--approve` (`--no-approve` overrides all).

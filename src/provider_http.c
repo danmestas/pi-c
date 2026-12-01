@@ -414,6 +414,7 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
             if (s->abort_retry || pic_interrupted) {
                 break;
             }
+            pic_ev_retry_attempt_start(s);
         }
     }
     pic_cred_wipe(auth_line, sizeof auth_line);

@@ -62,6 +62,7 @@ struct tui_render {
     struct {
         int on;
         char q[512];     /* the query as typed */
+        size_t cur;      /* cursor byte offset in q */
         tui_found f;     /* its matches in the transcript as of sig */
         int valid;       /* f matches q and sig */
         uint64_t sig;
@@ -71,6 +72,8 @@ struct tui_render {
         size_t anchor;   /* a new query selects the first match from this row */
         int mode;        /* TUI_PICK_*: how the next refresh selects */
         char prev[32], next[32]; /* the keys shown in the box */
+        size_t box_x, box_w, box_h;
+        tui_search_hit_cols hits;
     } sr;
     /* a box over the viewport (tui_render_box): its lines, width and cursor */
     tui_lines box;
@@ -618,11 +621,14 @@ int tui_render_search_toggle(tui_render *r)
     memset(&r->sr.f, 0, sizeof r->sr.f);
     r->sr.on = 1;
     r->sr.q[0] = '\0';
+    r->sr.cur = 0;
     r->sr.valid = 0;
     r->sr.sel = -1;
     r->sr.has_key = 0;
     r->sr.anchor = r->sc.top;
     r->sr.mode = TUI_PICK_QUERY;
+    r->sr.box_x = r->sr.box_w = r->sr.box_h = 0;
+    memset(&r->sr.hits, 0, sizeof r->sr.hits);
     return 1;
 }
 
@@ -632,7 +638,10 @@ void tui_render_search_close(tui_render *r)
         return;
     tui_found_free(&r->sr.f);
     r->sr.on = 0;
+    r->sr.cur = 0;
     r->sr.valid = 0;
+    r->sr.box_x = r->sr.box_w = r->sr.box_h = 0;
+    memset(&r->sr.hits, 0, sizeof r->sr.hits);
     r->repaint = 1;
 }
 
@@ -646,15 +655,60 @@ const char *tui_render_search_query(const tui_render *r)
     return r->sr.q;
 }
 
+size_t tui_render_search_cursor(const tui_render *r)
+{
+    return r->sr.cur;
+}
+
 void tui_render_search_set(tui_render *r, const char *query)
 {
-    if (!r->sr.on || strcmp(query, r->sr.q) == 0)
+    if (!r->sr.on)
         return;
+    if (strcmp(query, r->sr.q) == 0) {
+        r->sr.cur = strlen(r->sr.q);
+        return;
+    }
     r->sr.anchor = r->sr.valid && r->sr.sel >= 0 ? r->sr.f.segs[r->sr.f.hits[r->sr.sel].first].row : r->sc.top;
     (void)snprintf(r->sr.q, sizeof r->sr.q, "%s", query);
+    r->sr.cur = strlen(r->sr.q);
     r->sr.mode = TUI_PICK_QUERY;
     r->sr.valid = 0;
     r->sr.sel = -1;
+}
+
+int tui_render_search_key(tui_render *r, const tui_key *k)
+{
+    char next[sizeof r->sr.q];
+    size_t cur;
+    if (!r->sr.on || !k)
+        return 0;
+    (void)snprintf(next, sizeof next, "%s", r->sr.q);
+    cur = r->sr.cur;
+    if (!tui_search_edit(next, sizeof next, &cur, k))
+        return 0;
+    if (strcmp(next, r->sr.q) != 0)
+        tui_render_search_set(r, next);
+    r->sr.cur = cur;
+    return 1;
+}
+
+int tui_render_search_hit(const tui_render *r, int x, int y)
+{
+    size_t sx, sy;
+    if (!r->full || !r->sr.on || r->sr.box_w == 0 || r->sr.box_h == 0 || x < 0 || y < 0)
+        return 0;
+    sx = (size_t)x;
+    sy = (size_t)y;
+    if (sy < 1 || sy >= 1 + r->sr.box_h || sx < r->sr.box_x || sx >= r->sr.box_x + r->sr.box_w)
+        return 0;
+    if (sy == 3) {
+        size_t col = sx - r->sr.box_x;
+        if (r->sr.hits.prev_x1 > r->sr.hits.prev_x0 && col >= r->sr.hits.prev_x0 && col < r->sr.hits.prev_x1)
+            return -1;
+        if (r->sr.hits.next_x1 > r->sr.hits.next_x0 && col >= r->sr.hits.next_x0 && col < r->sr.hits.next_x1)
+            return 1;
+    }
+    return 2;
 }
 
 void tui_render_search_step(tui_render *r, int dir)
@@ -674,20 +728,32 @@ size_t tui_render_search_hits(const tui_render *r, long *index)
  * from the edge. Draws the box over rows 1..3 of next. */
 static void search_overlay(tui_render *r, char **next, size_t rows)
 {
-    size_t cols = r->cols > 0 ? (size_t)r->cols : 1, avail = cols > 2 ? cols - 2 : 1, w = cols * 4 / 10;
+    size_t cols = r->cols > 0 ? (size_t)r->cols : 1, avail = cols > 2 ? cols - 2 : 1, w = cols * 4 / 10, box_x;
     tui_lines box = {NULL, 0, 0};
+    tui_search_hit_cols hits = {0, 0, 0, 0};
     if (w < 32)
         w = 32;
     if (w > avail)
         w = avail;
-    if (tui_search_box(r->sr.q, r->sr.sel, r->sr.valid ? r->sr.f.nhits : 0, r->sr.prev, r->sr.next, w, &box) == 0) {
+    box_x = 1 + avail - w;
+    r->sr.box_x = box_x;
+    r->sr.box_w = w;
+    r->sr.box_h = 0;
+    r->sr.hits = hits;
+    if (tui_search_box(r->sr.q, r->sr.cur, r->sr.sel, r->sr.valid ? r->sr.f.nhits : 0, r->sr.prev, r->sr.next, w, &box,
+                       &hits) == 0) {
+        size_t drawn = 0;
         for (size_t k = 0; k < box.n && 1 + k < rows; k++) {
-            char *line = tui_line_splice(next[1 + k], 1 + avail - w, w, box.lines[k]);
+            char *line = tui_line_splice(next[1 + k], box_x, w, box.lines[k]);
             if (line) {
                 free(next[1 + k]);
                 next[1 + k] = line;
             }
+            drawn++;
         }
+        r->sr.box_h = drawn;
+        if (drawn >= 3)
+            r->sr.hits = hits;
     }
     tui_lines_clear(&box);
 }

@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -29,6 +30,7 @@
 #include "net.h"
 #include "pic.h"
 #include "platform.h"
+#include "settings.h"
 
 #define MAX_LINES 2000
 #define MAX_BYTES 51200
@@ -1176,14 +1178,57 @@ static void send_note(int report_fd, char status, uint64_t n) {
     }
 }
 
-static void supervise(const char *workspace, const char *command, int seconds, int gate_fd, int report_fd,
-                      const char *output_name) {
+static int usable_shell(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && !S_ISDIR(st.st_mode) && access(path, X_OK) == 0;
+}
+
+static char *resolve_shell(const char *spec) {
+    char expanded[PATH_MAX], abs[PATH_MAX];
+    const char *raw = spec;
+    if (!raw || !raw[strspn(raw, " \t")]) {
+        return strdup(access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh");
+    }
+    if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (home && *home && snprintf(expanded, sizeof expanded, "%s%s", home, raw + 1) < (int)sizeof expanded) {
+            raw = expanded;
+        }
+    }
+    if (strchr(raw, '/')) {
+        if (!usable_shell(raw)) {
+            return NULL;
+        }
+        /* Resolve relative slash paths before child chdir(workspace). */
+        if (realpath(raw, abs)) {
+            return strdup(abs);
+        }
+        return raw[0] == '/' ? strdup(raw) : NULL;
+    }
+    {
+        const char *path = getenv("PATH");
+        const char *p = path && *path ? path : "/bin:/usr/bin";
+        while (*p) {
+            size_t seg = strcspn(p, ":");
+            char cand[PATH_MAX];
+            /* Skip relative PATH entries (e.g. "." or empty) so chdir(workspace) never executes inside workspace. */
+            if (p[0] == '/' && seg > 0 && snprintf(cand, sizeof cand, "%.*s/%s", (int)seg, p, raw) < (int)sizeof cand &&
+                usable_shell(cand)) {
+                return strdup(realpath(cand, abs) ? abs : cand);
+            }
+            p += seg + (p[seg] == ':');
+        }
+    }
+    return NULL;
+}
+
+static void supervise(const char *workspace, const char *shell, const char *command, int seconds, int gate_fd,
+                      int report_fd, const char *output_name) {
     char go = 0, *out, *notice, *result;
     int pipefd[2], status = 0, exited = 0, timed_out = 0, aborted = 0, output_open = 1, is_error;
     long deadline = tl_now_ms() + (long)seconds * 1000, last_partial = 0;
     int dirty = 0;
     tail_buf *t = calloc(1, sizeof *t);
-    const char *shell = access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
     pid_t child;
     (void)signal(SIGPIPE, SIG_IGN);
     if (read(gate_fd, &go, 1) != 1 || go != 'g' || !t || pipe(pipefd) != 0) {
@@ -1220,7 +1265,14 @@ static void supervise(const char *workspace, const char *command, int seconds, i
         (void)signal(SIGINT, SIG_DFL);
         (void)signal(SIGTERM, SIG_DFL);
         (void)signal(SIGHUP, SIG_DFL);
-        execl(shell, shell, "-c", command, (char *)NULL);
+        {
+            char flag[] = "-c";
+            char *sh_arg = strdup(shell), *cmd_arg = strdup(command);
+            char *const av[] = {sh_arg, flag, cmd_arg, NULL};
+            if (sh_arg && cmd_arg) {
+                execv(shell, av);
+            }
+        }
         _exit(127);
     }
     (void)setpgid(child, child);
@@ -1376,12 +1428,40 @@ static char *host_run(void *state, const char *workspace, const char *command, i
     long long proc_h = -1;
     uint64_t rlen = 0, flen = 0;
     int told = 0;
+    char *sh_set = pic_settings_get("shellPath"), *shell = resolve_shell(sh_set);
+    char *prefix = pic_settings_get("shellCommandPrefix"), *prefixed = NULL;
+    const char *exec_cmd = command;
+    if (!shell) {
+        const char *bad = sh_set ? sh_set : "";
+        char *err = h->started(h->ctx, NULL, 0) == 0 ? tl_fail(is_error, "Shell not found or not executable: %s", bad)
+                                                     : NULL;
+        free(sh_set);
+        free(prefix);
+        return err;
+    }
+    if (prefix && prefix[strspn(prefix, " \t")]) {
+        if (!(prefixed = format("%s\n%s", prefix, command))) {
+            free(sh_set);
+            free(shell);
+            free(prefix);
+            return h->started(h->ctx, NULL, 0) == 0 ? tl_fail(is_error, "error: out of memory") : NULL;
+        }
+        exec_cmd = prefixed;
+    }
     if (pipe(gate) != 0) {
+        free(sh_set);
+        free(shell);
+        free(prefix);
+        free(prefixed);
         return h->started(h->ctx, NULL, 0) == 0 ? tl_fail(is_error, "error: cannot start command") : NULL;
     }
     if (pipe(report) != 0) {
         close(gate[0]);
         close(gate[1]);
+        free(sh_set);
+        free(shell);
+        free(prefix);
+        free(prefixed);
         return h->started(h->ctx, NULL, 0) == 0 ? tl_fail(is_error, "error: cannot start command") : NULL;
     }
     /* The supervisor shares pic's process group, so a terminal Ctrl-C or a
@@ -1401,8 +1481,12 @@ static char *host_run(void *state, const char *workspace, const char *command, i
         (void)sigprocmask(SIG_SETMASK, &saved, NULL);
         close(gate[1]);
         close(report[0]);
-        supervise(workspace, command, seconds, gate[0], report[1], h->output_name);
+        supervise(workspace, shell, exec_cmd, seconds, gate[0], report[1], h->output_name);
     }
+    free(sh_set);
+    free(shell);
+    free(prefix);
+    free(prefixed);
     (void)sigprocmask(SIG_SETMASK, &saved, NULL);
     close(gate[0]);
     close(report[1]);

@@ -10,7 +10,10 @@ here.
 - A conversation can message another with the `send_message` tool, which Pi does not have. It is
   offered by default beside Pi's four; `pic settings grapevine.sendMessage false` or `--tools
   -send_message` leaves it out ([peers](peers.md)).
-- pic has no extensions. Subscription sign-in covers OpenAI's Sign in with ChatGPT and OpenRouter;
+- pic has no extensions and omits `--extension`/`-e`/`--no-extensions`, `--session-dir` (sessions
+  live in the workspace journal; `--db` picks another journal path), and top-level `--api-key`
+  (passing secrets on the command line exposes them in process lists; use `pic login` or provider
+  environment variables). Subscription sign-in covers OpenAI's Sign in with ChatGPT and OpenRouter;
   Pi's other sign-ins reuse first-party client ids or are refused by their providers' terms, so pic
   leaves them out ([subscription sign-in](sign-in.md)).
 - `--resume` or `-r` opens the conversation picker inside the terminal interface, where Pi shows
@@ -107,21 +110,23 @@ here.
   A resource's binary content other than an image is named, not saved to a file for the model.
   OAuth sign-in (`pic mcp login`, `/mcp login`) seals tokens and client secrets in pic's credential
   store rather than a JSON file ([MCP servers](mcp.md)). Exposure `deferred` works with Pi's
-  `tool_search`, which ranks as Pi does but splits words at ASCII boundaries only and does not
-  search a server's description ([deferred tools](mcp.md#deferred-tools)).
+  `tool_search`, which ranks as Pi does (including server descriptions/instructions and local
+  schema `$ref`s) but splits words at ASCII boundaries only
+  ([deferred tools](mcp.md#deferred-tools)).
 - Codemode's input is `{"script": ...}` JSON, where Pi takes the raw source. It is off until the
   setting `codemode` or `/codemode` turns it on, where Pi adds it to `defaultTools`. Each call a
   script makes is journaled and hooked as a call nested in the script's, and a script interrupted
-  by a crash is never run again: its result lists its calls. Its description lists every tool in
-  play (Pi's `codemode.mode` `only` listing, with the tools still declared). Calls return their
+  by a crash is never run again: its result lists its calls. By default (`codemode.mode` `on`), its
+  description lists tools up to `codemode.inlineBudget` with the direct tools still declared;
+  setting `codemode.mode` `only` offers `codemode` alone. Calls return their
   values, where Pi's return promises: `parallel([...])` runs calls at once, and `await` or
   `Promise.all` over calls still works but runs them one after another (so `Promise.allSettled`
   over failing calls throws; use `parallel(..., { settled: true })`). Every tool returns its text
   (bash its text, not Pi's object), an image read an image block; `store()` keeps values for the
-  script only, not across calls; `models` (classifiers, image models) is not there; only the first
-  image is attached to the result, and nothing is written to temporary files: the whole of a long
-  output is `pic:output/N`. A pic runs one script at a time, where Pi runs two workers. A build for
-  a platform with no processes runs QuickJS in pic's own process ([codemode](codemode.md)).
+  script only, not across calls; `models` (classifiers, image models) is not there; and nothing is
+  written to temporary files: the whole of a long output is `pic:output/N`. A pic runs one script
+  at a time, where Pi runs two workers. A build for a platform with no processes runs QuickJS in
+  pic's own process ([codemode](codemode.md)).
 - Pi's RPC mode is reachable only by the process that started it. pic also takes steers, follow-ups
   and aborts from any process (`pic send`) and shows a running conversation to any number of
   watchers (`pic attach`), through the journal; `/remote-control` (`/rc`, Claude Code's name)
@@ -156,8 +161,7 @@ refused key stops the terminal interface's request with a prompt to switch key, 
 - Some default keys are Claude Code's rather than Pi's; [the key reference](../reference/keys.md)
   lists them with the reasons.
 - pic warns about a key two actions claim; Pi detects the conflict but shows no message.
-- Transcript search edits the query at its end only, its arrows are not clickable, and case folding
-  covers ASCII, Latin, Greek and Cyrillic ([the terminal
+- Transcript search case folding covers ASCII, Latin, Greek and Cyrillic ([the terminal
   interface](tui.md#transcript-search-fullscreen)).
 - In fullscreen a right click hands the mouse to the terminal until the next key, and the `mouse`
   setting (or `/mouse`, Alt+M) turns capture off; by default it is off in Apple's Terminal, which
@@ -167,9 +171,8 @@ refused key stops the terminal interface's request with a prompt to switch key, 
   transcript in fullscreen; Pi's replaces the editor and waits for an idle editor. It groups the
   settings, edits numbers and text in checked fields, and shows a change made elsewhere ([the
   settings panel](settings-panel.md)).
-- pic does not generate Pi's terminal-palette `system` theme ([themes](themes.md)).
-- `system` and `light/dark` ask the terminal for its background colour before falling back to Pi's
-  `COLORFGBG` rule ([themes](themes.md)).
+- `system` and `light/dark` ask the terminal for its palette and background colour before falling
+  back to Pi's `COLORFGBG` rule ([themes](themes.md)).
 - When a reply is ready and the window is not focused, pic rings the bell and asks for a desktop
   notification; Pi sends neither ([the terminal interface](tui.md#when-a-reply-is-ready)).
 - Links are on in any terminal not known to lack them, where Pi lists the terminals that have them;

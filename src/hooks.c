@@ -25,6 +25,7 @@
 #include "perm.h"
 #include "pic.h"
 #include "platform.h"
+#include "settings.h"
 #include "userdb.h"
 
 #define HOOK_FILE_MAX (1u << 20)
@@ -238,7 +239,7 @@ static int load_all(pic_hooks *h, const char *workspace, FILE *warn) {
         hk_load_file(h, path, warn) != 0) {
         return -1;
     }
-    if (pic_trust_get(h->workspace) == 1 && snprintf(path, sizeof path, "%s/.pic/hooks.json", workspace) < (int)sizeof path &&
+    if (pic_project_trusted(h->workspace) && snprintf(path, sizeof path, "%s/.pic/hooks.json", workspace) < (int)sizeof path &&
         hk_load_file(h, path, warn) != 0) {
         return -1;
     }

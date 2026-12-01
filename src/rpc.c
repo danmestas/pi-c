@@ -29,6 +29,7 @@
 #include "platform.h"
 #include "policy.h"
 #include "rpc.h"
+#include "settings.h"
 #include "userdb.h"
 
 #define LINE_CAP (16u << 20) /* a longer line is answered with a parse error and dropped */
@@ -2393,7 +2394,12 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session) 
     }
     {
         char *retry = pic_setting("retry"), *enabled = retry ? sqlv("SELECT json_extract(?1, '$.enabled')", retry, NULL) : NULL;
+        char *sm = pic_settings_get("steeringMode"), *fm = pic_settings_get("followUpMode");
         R.no_retry = enabled && strcmp(enabled, "0") == 0;
+        R.steer_all = sm && strcmp(sm, "all") == 0;
+        R.follow_up_all = fm && strcmp(fm, "all") == 0;
+        free(sm);
+        free(fm);
         free(enabled);
         free(retry);
     }
@@ -2415,6 +2421,14 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session) 
             adopt_choice(&s);
         } else {
             fresh_sid(&s);
+        }
+        if (h->session_name && *h->session_name) {
+            if (ensure_sid(&s) != 0 || pic_session_name(&s, R.sid, h->session_name) != 0) {
+                fprintf(stderr, "pic: %s\n", s.err);
+                pic_close(&s);
+                sqlite3_close(R.mem);
+                return 1;
+            }
         }
         pic_close(&s);
     }

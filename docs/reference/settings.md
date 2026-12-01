@@ -12,6 +12,10 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `rememberModel` | true, false | true | a model chosen in the terminal interface becomes `defaultModel`, so the next conversation starts on it |
 | `lastModel` | `provider/id` | none | written by pic: the model you last chose; while it equals `defaultModel` the first line says "your last choice" |
 | `defaultThinkingLevel` | level | medium | the thinking level when no per-model level is saved |
+| `thinkingBudgets.minimal` | tokens | 0 | token budget for minimal thinking (0 uses the provider default) |
+| `thinkingBudgets.low` | tokens | 0 | token budget for low thinking (0 uses the provider default) |
+| `thinkingBudgets.medium` | tokens | 0 | token budget for medium thinking (0 uses the provider default) |
+| `thinkingBudgets.high` | tokens | 0 | token budget for high thinking (0 uses the provider default; xhigh and max use this too) |
 | `thinkingLevel:MODEL` | level | none | the thinking level saved for one model, used before `defaultThinkingLevel` |
 | `passphraseCommand` | shell command | none | prints the credential store's passphrase (its first line) instead of asking on the terminal; `PIC_PASSPHRASE_COMMAND` wins |
 | `activeKey:PROVIDER` | label | none | the key PROVIDER's requests use (`default`, a stored name, `env`, `file`); `pic auth use` and `/auth` set it |
@@ -21,7 +25,11 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `hideThinking` | true, false | false | show a one-line marker instead of the reply's thinking (Ctrl+T toggles it) |
 | `defaultTools` | comma list | read,bash,edit,write,send_message,wake,web_fetch,web_search | the tools a request offers; same entries as `--tools` (send_message unless `grapevine.sendMessage` is false, wake unless `loops.tool` is; `web_fetch` unless left out, `web_search` always) |
 | `codemode` | true, false | false | offer the codemode tool, scripts that call the other tools ([codemode](../manual/codemode.md)); `/codemode` switches it for the session, `PIC_CODEMODE` for one process |
+| `codemode.mode` | on, only | on | with `codemode` on: offer the other tools beside `codemode` (`on`), or offer `codemode` alone (`only`) |
+| `codemode.inlineBudget` | tokens | 3000 | token budget for inline tool declarations placed in `codemode`'s description |
 | `toolExecution` | parallel, sequential | parallel | whether a reply's tool calls run at once or one by one, as Pi's; Tool execution in `/settings` |
+| `steeringMode` | one-at-a-time, all | one-at-a-time | default steering delivery across sessions (`set_steering_mode` overrides for an RPC session) |
+| `followUpMode` | one-at-a-time, all | one-at-a-time | default follow-up delivery across sessions (`set_follow_up_mode` overrides for an RPC session) |
 | `cacheRetention` | short, long, none | short | the prompt cache retention: long is 1 hour (OpenAI 24 hours); `PI_CACHE_RETENTION=long` too |
 | `permissionMode` | allow, ask-edits, ask-all, read-only | allow | the [permission mode](../manual/permissions.md) a new conversation starts with: which tool calls ask first, or are refused; `--permission-mode` and `/permissions` set one conversation's |
 | `readOnlyTools` | comma list | none | MCP tools a [permission mode](../manual/permissions.md) treats as read-only: full names, or whole servers as `mcp__SERVER__*`, from the next call; a resource tool's call counts when each server it reaches is named whole; a trusted project's own servers are never covered; pic's own tools are unaffected, any other `*` names nothing, and a server's `readOnlyHint` alone does not count |
@@ -33,9 +41,11 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `notifyWhenDone` | true, false | true | ring the bell and ask for a desktop notification when a reply is ready and the window is not focused |
 | `tuiMode` | fullscreen, regular | fullscreen | how the terminal interface draws; `--tui-mode` for one run |
 | `fullscreenExitOutput` | transcript, resume-hint | transcript | what fullscreen leaves in the scrollback on exit |
+| `quietStartup` | false, header, true | false | hide the startup header and loaded resource lists (`true`), or only the resource lists (`header`); `--verbose` overrides it |
 | `fullscreenScrollbar` | auto, always, hidden | auto | the fullscreen scrollbar |
 | `fullscreenCopyOnSelect` | true, false | true | copy a mouse selection to the clipboard |
 | `hyperlinks` | auto, on, off | auto | links in the terminal interface; auto is on except where the terminal is known to show or drop them, and inside tmux before 3.4; in Apple's Terminal the address is printed and a mouse click still opens it |
+| `terminal.showTerminalProgress` | true, false | false | emit OSC 9;4 terminal progress sequences while a request runs in supported terminals |
 | `fullscreenWheelScrollLines` | auto, 1, 2, 3, 5, 10 | auto | lines per mouse wheel step |
 | `autoUpdate` | true, false | true | the terminal interface starts `pic update --auto` in the background: [updates](../manual/updates.md) |
 | `autoUpdate.source` | path | pic's own clone in `~/.pic/src` | the trunk checkout `pic update` pulls and builds in |
@@ -58,6 +68,12 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `lapseMode` | trim, summary | trim | how a lapse compacts: drop older context with no request, or Pi's summary |
 | `rewindMaxBytes` | bytes | 1048576 | the largest file whose contents are saved before write or edit changes it, for rewind; 0 saves none; applies from the next request |
 | `doubleEscapeAction` | rewind, tree, fork, none | rewind | what Esc twice on an empty editor opens; Pi's default is tree |
+| `treeFilterMode` | default, no-tools, user-only, labeled-only, all | default | initial filter mode when opening `/tree` |
+| `externalEditor` | command | `$VISUAL / $EDITOR` | command Ctrl+G runs instead of `$VISUAL` or `$EDITOR` |
+| `shellPath` | command | bash or /bin/sh | shell binary for the `bash` tool and `!` commands; unset uses executable `/bin/bash` else `/bin/sh` |
+| `shellCommandPrefix` | command | none | preamble prepended before each `bash` tool and `!` command |
+| `defaultProjectTrust` | ask, always, never | ask | fallback trust for workspaces with no saved decision (`--approve` and `--no-approve` override) |
+| `enableSkillCommands` | true, false | true | enable `/skill:NAME` slash commands (skills stay listed in the system prompt) |
 | `imageRetentionDays` | days | 30 | `pic prune` drops image bytes older than this; 0 never |
 | `piSessionFiles` | 1, 0 | 0 | also write `~/.pic/sessions` files when exporting Pi session lines |
 | `remote.relay` | URL | https://remote.zeitforge.app | the relay `pic remote` and pairing use |

@@ -188,7 +188,7 @@ static int rc_set_setting(pic_rpc_call *c) {
     return rc;
 }
 
-/* get_trust path: {"trusted": 1, 0, or -1 undecided}. */
+/* get_trust path: {"trusted": 1, 0, or -1 undecided, "effective": true|false}. */
 static int rc_get_trust(pic_rpc_call *c) {
     char *path = pic_rpc_text(c, "$.path");
     sqlite3_str *t;
@@ -196,7 +196,8 @@ static int rc_get_trust(pic_rpc_call *c) {
         return -1;
     }
     t = sqlite3_str_new(NULL);
-    sqlite3_str_appendf(t, "{\"trusted\":%d}", pic_trust_get(path));
+    sqlite3_str_appendf(t, "{\"trusted\":%d,\"effective\":%s}", pic_trust_get(path),
+                        pic_project_trusted(path) ? "true" : "false");
     free(path);
     return rc_done(c, t);
 }

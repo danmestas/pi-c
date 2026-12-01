@@ -19,6 +19,7 @@
 #include "mcp_wire.h"
 #include "noise.h"
 #include "platform.h"
+#include "settings.h"
 #include "toolreg.h"
 #include "userdb.h"
 
@@ -752,7 +753,7 @@ static char *mcp_layer_warning(const char *path, const char *entry) {
 
 typedef struct {
     char *name, *transport, *url, *command, *cwd, *header_names, *env_names, *description, *exposure, *era, *tools,
-        *error, *tool_exposure, *instructions, *headers_helper, *prompts, *oauth_json;
+        *error, *tool_exposure, *instructions, *headers_helper, *prompts, *oauth_json, *search_text;
     /* A trusted project's overrides of this server, one layer a project file (exposure and
      * toolExposure above stay the server's own): each may only narrow (mcp_exposure_of). A layer's
      * exposure is text ("?" when it is no exposure, or its toolExposure no object), its
@@ -803,6 +804,7 @@ static void mcp_row_free(mcp_row *r) {
     free(r->headers_helper);
     free(r->prompts);
     free(r->oauth_json);
+    free(r->search_text);
     for (int i = 0; i < r->nlayers; i++) {
         free(r->layer_exposure[i]);
         free(r->layer_tool_exposure[i]);
@@ -1032,7 +1034,7 @@ static int mcp_project_merge(const char *workspace, const char *only, mcp_row **
     char real[PATH_MAX];
     sqlite3 *db = mcp_jdb();
     mcp_file_warnings[0] = '\0';
-    if (!workspace || !db || !realpath(workspace, real) || pic_trust_get(real) != 1) {
+    if (!workspace || !db || !realpath(workspace, real) || !pic_project_trusted(real)) {
         return 0;
     }
     for (size_t f = 0; f < sizeof mcp_project_files / sizeof mcp_project_files[0]; f++) {
@@ -2832,6 +2834,39 @@ static void mcp_tool_name(const char *server, const char *tool, int taken, char 
     }
 }
 
+/* Server summary for tool_search: its configured description and (up to 8 KB of) its instructions. */
+static char *mcp_row_search_text(const mcp_row *r) {
+    const char *desc = r->description && *r->description ? r->description : NULL;
+    const char *inst = r->instructions && *r->instructions ? r->instructions : NULL;
+    size_t dlen = desc ? strlen(desc) : 0, ilen = inst ? strlen(inst) : 0, cap;
+    char *out;
+    if (ilen > 8192) {
+        ilen = 8192;
+        while (ilen > 0 && ((unsigned char)inst[ilen] & 0xC0) == 0x80) {
+            ilen--;
+        }
+    }
+    if (!dlen && !ilen) {
+        return NULL;
+    }
+    cap = dlen + (dlen && ilen ? 1 : 0) + ilen + 1;
+    if (!(out = malloc(cap))) {
+        return NULL;
+    }
+    if (dlen && ilen) {
+        memcpy(out, desc, dlen);
+        out[dlen] = ' ';
+        memcpy(out + dlen + 1, inst, ilen);
+        out[dlen + 1 + ilen] = '\0';
+    } else if (dlen) {
+        memcpy(out, desc, dlen + 1);
+    } else {
+        memcpy(out, inst, ilen);
+        out[ilen] = '\0';
+    }
+    return out;
+}
+
 static char *mcp_tool_stands_for(const pic_tool_def *def, const char *input) {
     const mcp_tool *t = def->state;
     char grant[MCP_NAME_CAP + 32];
@@ -2936,6 +2971,10 @@ int pic_mcp_register(const char *workspace) {
             }
         }
     }
+    for (size_t i = 0; i < mcp_reg_nrows; i++) {
+        free(mcp_reg_rows[i].search_text);
+        mcp_reg_rows[i].search_text = mcp_row_search_text(&mcp_reg_rows[i]);
+    }
     for (size_t k = 0; k < mcp_reg_ntools; k++) {
         mcp_tool *t = &mcp_reg_tools[k];
         const char *x;
@@ -2981,6 +3020,9 @@ int pic_mcp_register(const char *workspace) {
         }
         if (mcp_reg_rows[t->server].source) {
             (void)pic_tool_stand_for(&t->def, mcp_tool_stands_for); /* readOnlyTools never covers it */
+        }
+        if (mcp_reg_rows[t->server].search_text) {
+            (void)pic_tool_search_text(&t->def, mcp_reg_rows[t->server].search_text);
         }
         if (strcmp(x, "direct") != 0) {
             /* declared only once tool_search returns it (toolsearch.c); codemode's: called from scripts */

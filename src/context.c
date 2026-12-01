@@ -18,6 +18,7 @@
 #include "input.h"
 #include "mcp.h"
 #include "pic.h"
+#include "settings.h"
 #include "skills.h"
 #include "toolreg.h"
 #include "userdb.h"
@@ -190,6 +191,7 @@ static void project_context(context_text *t, char *real) {
 static const char *replace_arg;
 static const char *append_arg[PIC_SYSTEM_APPEND_MAX];
 static size_t append_n;
+static int ctx_no_context_files;
 
 void pic_system_prompt_args(const char *replace, const char *const *append, size_t n) {
     replace_arg = replace;
@@ -198,6 +200,8 @@ void pic_system_prompt_args(const char *replace, const char *const *append, size
         append_arg[i] = append[i];
     }
 }
+
+void pic_context_files_disable(int disabled) { ctx_no_context_files = disabled ? 1 : 0; }
 
 /* The contents of the regular file at path (a byte-order mark dropped), or NULL. */
 static char *read_text(const char *path) {
@@ -225,7 +229,7 @@ static char *prompt_input(const char *input) {
  * trusted, else ~/.pic/NAME. */
 static char *discovered(const char *real, const char *name) {
     char path[PATH_MAX], *home = getenv("HOME"), *ctx_text = NULL;
-    if (pic_trust_get(real) == 1 && snprintf(path, sizeof path, "%s/.pic/%s", real, name) < (int)sizeof path) {
+    if (pic_project_trusted(real) && snprintf(path, sizeof path, "%s/.pic/%s", real, name) < (int)sizeof path) {
         ctx_text = read_text(path);
     }
     if (!ctx_text && home && *home && snprintf(path, sizeof path, "%s/.pic/%s", home, name) < (int)sizeof path) {
@@ -237,6 +241,9 @@ static char *discovered(const char *real, const char *name) {
 char *pic_project_instructions(const char *workspace) {
     context_text t = {NULL, 0, 0, 0};
     char real[PATH_MAX];
+    if (ctx_no_context_files) {
+        return strdup("");
+    }
     if (!realpath(workspace, real)) {
         (void)snprintf(real, sizeof real, "%s", workspace);
     }
@@ -302,7 +309,7 @@ char *pic_system_prompt(const char *workspace, long context_window) {
     {
         pic_skills skills;
         char *listing;
-        if (pic_skills_load(&skills, real, pic_trust_get(real) == 1, NULL) == 0) {
+        if (pic_skills_load(&skills, real, pic_project_trusted(real), NULL) == 0) {
             listing = pic_skills_prompt(&skills, context_window, NULL);
             if (listing && *listing) {
                 adds(&t, "\n\n");

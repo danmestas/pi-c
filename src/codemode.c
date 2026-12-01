@@ -23,6 +23,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -40,6 +41,7 @@
 #include "jsengine.h"
 #include "net.h"
 #include "rpc.h"
+#include "settings.h"
 #include "sqlite3.h"
 #include "userdb.h"
 
@@ -52,7 +54,6 @@
 #define CM_MAX_CALLS 256
 #define CM_DEFAULT_TOKENS 10000
 #define CM_CHARS_PER_TOKEN 4
-#define CM_INLINE_BUDGET 3000 /* Pi's codemode.inlineBudget, in estimated tokens */
 
 /* ---- frames ------------------------------------------------------------------------------------ */
 
@@ -380,7 +381,8 @@ static const char cm_intro[] =
     "Globals:\n"
     "- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends "
     "the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the "
-    "other output in one `<console_output>` block. The first image is attached to the result.\n"
+    "other output in one `<console_output>` block. Images passed to `image()` are attached to the result (up to pic's "
+    "image limits).\n"
     "- `store(key, value)` and `load(key)` keep JSON values for the rest of the script.\n"
     "- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await "
     "describeNamespace(name)`: find unlisted tools, such as MCP tools.";
@@ -420,7 +422,10 @@ void pic_codemode_prepare(void) {
     sqlite3 *db = NULL;
     cm_entry *ents = calloc(n ? n : 1, sizeof *ents);
     cm_buf desc = {NULL, 0, 0, 0}, catalog = {NULL, 0, 0, 0};
-    long budget = (long)CM_INLINE_BUDGET;
+    long long budget_ll = pic_settings_long("codemode.inlineBudget", PIC_CODEMODE_INLINE_BUDGET);
+    long budget = budget_ll < 1 ? (long)PIC_CODEMODE_INLINE_BUDGET
+                  : budget_ll > (long long)INT_MAX ? (long)INT_MAX
+                  : (long)budget_ll;
     if (!ents || sqlite3_open(":memory:", &db) != SQLITE_OK) {
         free(ents);
         sqlite3_close(db);
@@ -821,7 +826,7 @@ static char *cm_truncate(const char *text, long long max_tokens, const pic_tool_
 /* The result from the worker's D frame (malloc'd). */
 static char *cm_finish(sqlite3 *db, const char *done, long long started_ms, long long max_tokens, const pic_tool_hooks *h,
                        int *is_error) {
-    char *invalid = cm_sql_text(db, "SELECT json_extract(?1, '$.invalid')", done, NULL), *body, *kept, *out, *data, *mime;
+    char *invalid = cm_sql_text(db, "SELECT json_extract(?1, '$.invalid')", done, NULL), *body, *kept, *out;
     int ok;
     size_t n;
     if (invalid) {
@@ -831,30 +836,67 @@ static char *cm_finish(sqlite3 *db, const char *done, long long started_ms, long
     ok = (body = cm_sql_text(db, "SELECT CASE WHEN json_extract(?1, '$.ok') THEN 'ok' END", done, NULL)) != NULL;
     free(body);
     body = cm_sql_text(db, "SELECT coalesce(json_extract(?1, '$.body'), '')", done, NULL);
-    data = cm_sql_text(db, "SELECT json_extract(?1, '$.images[0].data')", done, NULL);
-    mime = cm_sql_text(db, "SELECT json_extract(?1, '$.images[0].mimeType')", done, NULL);
-    if (data && mime && h->image) {
-        size_t cap = strlen(data) / 4 * 3 + 3, got;
-        pic_image img;
-        unsigned char *bytes = malloc(cap);
-        char why[128];
-        memset(&img, 0, sizeof img);
-        if (bytes && (got = pic_base64_decode(data, strlen(data), bytes)) != (size_t)-1) {
-            img.data = bytes;
-            img.len = got;
-            if (pic_image_inspect(&img, NULL, why, sizeof why) == PIC_IMAGE_OK) {
-                h->image->mime = img.mime;
-                h->image->data = bytes;
-                h->image->len = got;
-                h->image->width = img.width;
-                h->image->height = img.height;
-                bytes = NULL;
+    if (h->images || h->image) {
+        sqlite3_stmt *q = NULL;
+        struct pic_tool_image *list = NULL;
+        size_t count = 0, total_b64 = 0, max_count = h->images ? PIC_REQUEST_IMAGES : 1;
+        if (sqlite3_prepare_v2(db,
+                               "SELECT json_extract(value, '$.data'), json_extract(value, '$.mimeType')"
+                               " FROM json_each(?1, '$.images')"
+                               " WHERE json_type(value, '$.data') = 'text' AND json_type(value, '$.mimeType') = 'text'",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, done, -1, SQLITE_STATIC);
+            while (count < max_count && sqlite3_step(q) == SQLITE_ROW) {
+                const char *data = (const char *)sqlite3_column_text(q, 0);
+                const char *mime = (const char *)sqlite3_column_text(q, 1);
+                size_t dlen = data ? strlen(data) : 0, cap, got, b64_len;
+                unsigned char *bytes;
+                pic_image img;
+                char why[128];
+                if (!data || !mime || dlen == 0) {
+                    continue;
+                }
+                cap = dlen / 4 * 3 + 3;
+                if (!(bytes = malloc(cap))) {
+                    break;
+                }
+                got = pic_base64_decode(data, dlen, bytes);
+                memset(&img, 0, sizeof img);
+                img.data = bytes;
+                img.len = got;
+                b64_len = got != (size_t)-1 ? ((got + 2) / 3) * 4 : 0;
+                if (got == (size_t)-1 || pic_image_check(&img, NULL, why, sizeof why) != PIC_IMAGE_OK ||
+                    b64_len > PIC_REQUEST_IMAGE_BYTES - total_b64) {
+                    free(bytes);
+                    continue;
+                }
+                if (h->images) {
+                    struct pic_tool_image *grown = realloc(list, (count + 1) * sizeof *grown);
+                    if (!grown) {
+                        free(bytes);
+                        break;
+                    }
+                    list = grown;
+                    list[count++] = (struct pic_tool_image){img.mime, bytes, got, img.width, img.height};
+                } else {
+                    h->image->mime = img.mime;
+                    h->image->data = bytes;
+                    h->image->len = got;
+                    h->image->width = img.width;
+                    h->image->height = img.height;
+                    count++;
+                }
+                total_b64 += b64_len;
             }
         }
-        free(bytes);
+        sqlite3_finalize(q);
+        if (h->images && count > 0) {
+            h->images->items = list;
+            h->images->count = count;
+        } else {
+            free(list);
+        }
     }
-    free(data);
-    free(mime);
     kept = cm_truncate(body ? body : "", max_tokens, h);
     free(body);
     if (!kept) {
