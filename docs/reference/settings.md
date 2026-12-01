@@ -23,7 +23,6 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `keyExpiryWarnDays` | number | 7 | how many days before a key's expiry pic warns of it |
 | `keyFor:PATTERN` | label | none | a rule: the models PATTERN (`provider/id`, `*` for any part) matches use that key of their provider; `pic auth use … --for`, `b` in `/auth` and `set_model_credential` set it |
 | `hideThinking` | true, false | false | show a one-line marker instead of the reply's thinking (Ctrl+T toggles it) |
-| `quietStartup` | true, false | false | skip the startup header and hints when opening the terminal interface |
 | `defaultTools` | comma list | read,bash,edit,write,send_message,wake,web_fetch,web_search | the tools a request offers; same entries as `--tools` (send_message unless `grapevine.sendMessage` is false, wake unless `loops.tool` is; `web_fetch` unless left out, `web_search` always) |
 | `codemode` | true, false | false | offer the codemode tool, scripts that call the other tools ([codemode](../manual/codemode.md)); `/codemode` switches it for the session, `PIC_CODEMODE` for one process |
 | `codemode.mode` | on, only | on | with `codemode` on: offer the other tools beside `codemode` (`on`), or offer `codemode` alone (`only`) |
@@ -42,6 +41,7 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `notifyWhenDone` | true, false | true | ring the bell and ask for a desktop notification when a reply is ready and the window is not focused |
 | `tuiMode` | fullscreen, regular | fullscreen | how the terminal interface draws; `--tui-mode` for one run |
 | `fullscreenExitOutput` | transcript, resume-hint | transcript | what fullscreen leaves in the scrollback on exit |
+| `quietStartup` | false, header, true | false | hide the startup header and loaded resource lists (`true`), or only the resource lists (`header`); `--verbose` overrides it |
 | `fullscreenScrollbar` | auto, always, hidden | auto | the fullscreen scrollbar |
 | `fullscreenCopyOnSelect` | true, false | true | copy a mouse selection to the clipboard |
 | `hyperlinks` | auto, on, off | auto | links in the terminal interface; auto is on except where the terminal is known to show or drop them, and inside tmux before 3.4; in Apple's Terminal the address is printed and a mouse click still opens it |
@@ -72,7 +72,7 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `externalEditor` | command | `$VISUAL / $EDITOR` | command Ctrl+G runs instead of `$VISUAL` or `$EDITOR` |
 | `shellPath` | command | bash or /bin/sh | shell binary for the `bash` tool and `!` commands; unset uses executable `/bin/bash` else `/bin/sh` |
 | `shellCommandPrefix` | command | none | preamble prepended before each `bash` tool and `!` command |
-| `defaultProjectTrust` | ask, always, never | ask | fallback trust for workspaces with no saved decision (`--trust` and `--no-trust` override) |
+| `defaultProjectTrust` | ask, always, never | ask | fallback trust for workspaces with no saved decision (`--approve` and `--no-approve` override) |
 | `enableSkillCommands` | true, false | true | enable `/skill:NAME` slash commands (skills stay listed in the system prompt) |
 | `imageRetentionDays` | days | 30 | `pic prune` drops image bytes older than this; 0 never |
 | `piSessionFiles` | 1, 0 | 0 | also write `~/.pic/sessions` files when exporting Pi session lines |

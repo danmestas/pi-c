@@ -8,6 +8,8 @@
 
 #include <stddef.h>
 
+#include "term.h"
+
 typedef struct tui_render tui_render;
 
 /* Writes to fd (the terminal). The live area starts empty at the cursor. */
@@ -114,10 +116,16 @@ void tui_render_search_keys(tui_render *r, const char *prev, const char *next);
 int tui_render_search_toggle(tui_render *r);
 void tui_render_search_close(tui_render *r);
 int tui_render_search_active(const tui_render *r);
-/* The query as typed; setting it selects the first match from the current
- * one (or from the top of the view) on. */
+/* The query as typed; setting it puts the cursor at the end and selects the
+ * first match from the current one (or from the top of the view) on. */
 const char *tui_render_search_query(const tui_render *r);
+size_t tui_render_search_cursor(const tui_render *r);
 void tui_render_search_set(tui_render *r, const char *query);
+/* Applies a cursor-movement or editing key to the open search query. 1 when handled. */
+int tui_render_search_key(tui_render *r, const tui_key *k);
+/* What column x, row y (0-based) hits in the open search box: -1 previous-match
+ * arrow, 1 next-match arrow, 2 elsewhere inside the box, 0 outside. */
+int tui_render_search_hit(const tui_render *r, int x, int y);
 /* The next (dir 1) or previous (dir -1) match, wrapping; no-op without a query. */
 void tui_render_search_step(tui_render *r, int dir);
 /* The matches found at the last draw, and the index of the current one (-1:

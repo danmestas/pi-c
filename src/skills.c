@@ -86,11 +86,26 @@ static char *parent_name(const char *path) {
     return pic_dup_n(start, (size_t)(end - start));
 }
 
+/* The default name for PATH: the folder's base name for SKILL.md, else the
+ * file's base name without .md. */
+static char *sk_default_name(const char *path) {
+    const char *slash = strrchr(path, '/'), *base = slash ? slash + 1 : path;
+    size_t blen = strlen(base);
+    if (strcmp(base, "SKILL.md") == 0) {
+        return parent_name(path);
+    }
+    if (blen > 3 && strcmp(base + blen - 3, ".md") == 0) {
+        blen -= 3;
+    }
+    return pic_dup_n(base, blen);
+}
+
 /* Pi's loadSkillFromFile. DECLARED: the file is a SKILL.md, whose problems are
  * warnings; any other .md file is a skill only with a description. Returns 0
  * (also when the file is not a skill or vanished), -1 out of memory. */
 static int load_file(pic_skills *s, const char *path, int declared, int project, FILE *warn) {
     char *raw, *yaml, *body, *desc, *name, *real, *flag, rp[PATH_MAX];
+    const char *slash;
     size_t len, i;
     pic_skill k;
     pic_skill *grown;
@@ -107,7 +122,7 @@ static int load_file(pic_skills *s, const char *path, int declared, int project,
     name = yaml ? pic_front_value(yaml, "name") : NULL;
     if (!name || !*name) {
         free(name);
-        name = parent_name(path);
+        name = sk_default_name(path);
     }
     if (!desc || sk_blank(desc)) {
         warn_at(warn, path, "description is required");
@@ -135,7 +150,8 @@ static int load_file(pic_skills *s, const char *path, int declared, int project,
     k.description = desc;
     k.path = pic_dup_n(path, strlen(path));
     k.real = real;
-    k.dir = k.path ? pic_dup_n(k.path, (size_t)(strrchr(k.path, '/') - k.path)) : NULL;
+    slash = k.path ? strrchr(k.path, '/') : NULL;
+    k.dir = !k.path ? NULL : !slash ? pic_dup_n(".", 1) : slash == k.path ? pic_dup_n("/", 1) : pic_dup_n(k.path, (size_t)(slash - k.path));
     k.project = project;
     if (!k.path || !k.real || !k.dir) {
         free_skill(&k);
@@ -279,18 +295,47 @@ static int load_root(pic_skills *s, const char *dir, int project, FILE *warn) {
     return rc;
 }
 
+static int sk_no_discover;
+static const char *sk_extra[PIC_SKILLS_EXTRA_MAX];
+static size_t sk_nextra;
+
+void pic_skills_configure(int no_discover, const char *const *extra, size_t nextra) {
+    sk_no_discover = no_discover ? 1 : 0;
+    sk_nextra = nextra < PIC_SKILLS_EXTRA_MAX ? nextra : PIC_SKILLS_EXTRA_MAX;
+    for (size_t i = 0; i < sk_nextra; i++) {
+        sk_extra[i] = extra[i];
+    }
+}
+
+static int sk_load_extra(pic_skills *s, const char *path, FILE *warn) {
+    size_t len = 0;
+    char *probe = pic_input_read(path, SKILL_MAX, 0, &len, NULL);
+    if (probe) {
+        free(probe);
+        return load_file(s, path, 1, 0, warn);
+    }
+    return load_root(s, path, 0, warn);
+}
+
 int pic_skills_load(pic_skills *s, const char *workspace, int project, FILE *warn) {
     const char *home = getenv("HOME");
     char dir[PATH_MAX];
     s->v = NULL;
     s->n = 0;
-    if (home && *home && snprintf(dir, sizeof dir, "%s/.pic/skills", home) < (int)sizeof dir &&
-        load_root(s, dir, 0, warn) != 0) {
-        goto fail;
+    if (!sk_no_discover) {
+        if (home && *home && snprintf(dir, sizeof dir, "%s/.pic/skills", home) < (int)sizeof dir &&
+            load_root(s, dir, 0, warn) != 0) {
+            goto fail;
+        }
+        if (project && snprintf(dir, sizeof dir, "%s/.pic/skills", workspace) < (int)sizeof dir &&
+            load_root(s, dir, 1, warn) != 0) {
+            goto fail;
+        }
     }
-    if (project && snprintf(dir, sizeof dir, "%s/.pic/skills", workspace) < (int)sizeof dir &&
-        load_root(s, dir, 1, warn) != 0) {
-        goto fail;
+    for (size_t i = 0; i < sk_nextra; i++) {
+        if (sk_load_extra(s, sk_extra[i], warn) != 0) {
+            goto fail;
+        }
     }
     return 0;
 fail:

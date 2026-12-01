@@ -78,6 +78,13 @@ size_t pic_toolset_deferred(const pic_tool_def **out, size_t cap);
 int pic_tool_stand_for(const pic_tool_def *def, char *(*fn)(const pic_tool_def *def, const char *input));
 /* What a call to DEF with INPUT stands for (malloc'd), or NULL when DEF has no such function. */
 char *pic_tool_stands_for(const pic_tool_def *def, const char *input);
+/* Extra context describing the tool's source (for an MCP tool, its server's description and
+ * instructions) that tool_search indexes alongside the tool's own description and schema. Kept by
+ * pointer (alive until the tool is unregistered or registered again). 0, or -1 when DEF is not
+ * registered. */
+int pic_tool_search_text(const pic_tool_def *def, const char *text);
+/* The search text registered for DEF, or NULL. */
+const char *pic_tool_get_search_text(const pic_tool_def *def);
 /* Removes the tool called NAME; 0, or -1 when there is none. */
 int pic_tool_unregister(const char *name);
 /* The tool registered as NAME, in play or not; NULL when none. */

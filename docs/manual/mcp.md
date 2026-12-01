@@ -177,9 +177,10 @@ of the server's `--timeout`.
 A server with many tools costs every request the schema of each one. Add it with `--exposure
 deferred` (or `"exposure": "deferred"` in a project's file) and none of its tools is declared. The
 model gets one more tool instead, `tool_search`, which takes a `query` and an optional `limit`
-(8 by default), ranks the deferred tools by how well their names, descriptions and parameter names
-match, and declares the best ones. The result names them, and they are callable from the model's
-next request on:
+(8 by default), ranks the deferred tools by how well their names, descriptions, server descriptions
+and instructions, and parameter names and descriptions (following local `#/$defs/...` and
+`#/definitions/...` `$ref`s) match, and declares the best ones. The result names them, and they are
+callable from the model's next request on:
 
 ```sh
 pic mcp add github --url https://example.com/mcp --exposure deferred

@@ -49,4 +49,4 @@ is made, so a changed budget applies to the next conversation.
 
 A workspace's own `.pic/` files (system prompt files, templates, skills, themes, hooks) are read
 only once you trust it: `pic trust yes`, `/trust yes` in the terminal interface, setting
-`defaultProjectTrust` to `always` (default `ask`), or `--trust` (`--no-trust` overrides all).
+`defaultProjectTrust` to `always` (default `ask`), or `--approve` (`--no-approve` overrides all).

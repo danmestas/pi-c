@@ -150,6 +150,29 @@ printf 'tool raw bash {"command":"printf \\"%%s:%%s\\" \\"$PIC_FROM_CUSTOM_SH\\"
 rc=0
 pic bash 'echo nope' > "$T/badsh.out" 2>&1 || rc=$?
 [ "$rc" != 0 ] && grep -q 'Shell not found or not executable:' "$T/badsh.out" || fail "bad shell: rc=$rc $(cat "$T/badsh.out")"
+
+# Relative shellPath resolves against caller cwd (before chdir(workspace)), and "." in PATH is ignored.
+mkdir -p "$T/callercwd/sub" "$T/otherws"
+cat > "$T/callercwd/sub/relsh" <<'EOF'
+#!/bin/sh
+printf '%s\n' "FROM_CALLER_RELSH"
+EOF
+cat > "$T/otherws/relsh" <<'EOF'
+#!/bin/sh
+printf '%s\n' "FROM_WORKSPACE_DECOY"
+EOF
+mkdir -p "$T/otherws/sub"
+cp "$T/otherws/relsh" "$T/otherws/sub/relsh"
+chmod +x "$T/callercwd/sub/relsh" "$T/otherws/relsh" "$T/otherws/sub/relsh"
+"$PIC" settings shellPath "./sub/relsh" > /dev/null
+out=$(cd "$T/callercwd" && "$PIC" --db "$DB" --workspace "$T/otherws" bash 'echo ignored' 2> /dev/null) || fail "rel shell"
+[ "$out" = "FROM_CALLER_RELSH" ] || fail "relative shellPath used wrong binary: $out"
+
+"$PIC" settings shellPath "relsh" > /dev/null
+rc=0
+out=$(cd "$T/otherws" && PATH=".:$PATH" "$PIC" --db "$DB" --workspace "$T/otherws" bash 'echo nope' 2>&1) || rc=$?
+[ "$rc" != 0 ] && printf '%s' "$out" | grep -q 'Shell not found or not executable:' || fail "PATH dot decoy ran: rc=$rc $out"
+
 "$PIC" settings --unset shellPath > /dev/null
 "$PIC" settings --unset shellCommandPrefix > /dev/null
 printf 'PASS: shellPath and shellCommandPrefix wrap execution cleanly and fail on missing shell\n'

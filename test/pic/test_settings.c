@@ -46,11 +46,11 @@ static const struct {
     {"theme", PIC_APPLY_NOW},
     {"tuiMode", PIC_APPLY_NOW},
     {"hideThinking", PIC_APPLY_NOW},
-    {"quietStartup", PIC_APPLY_NEXT_USE},
     {"hyperlinks", PIC_APPLY_NOW},
     {"terminal.showTerminalProgress", PIC_APPLY_NOW},
     {"fullscreenScrollbar", PIC_APPLY_NOW},
     {"fullscreenExitOutput", PIC_APPLY_EXIT},
+    {"quietStartup", PIC_APPLY_NEXT_USE},
     {"mouse", PIC_APPLY_NOW},
     {"fullscreenCopyOnSelect", PIC_APPLY_NOW},
     {"fullscreenWheelScrollLines", PIC_APPLY_NOW},
@@ -318,17 +318,18 @@ static void writes(void) {
     assert(pic_settings_long("codemode.inlineBudget", 3000) == 3000);
     assert(pic_setting_set("codemode.inlineBudget", NULL) == 0);
 
-    /* defaultProjectTrust vs saved picu_trust vs --trust / --no-trust override */
+    /* defaultProjectTrust vs saved picu_trust vs --approve / --no-approve override */
+    assert(ok(row("quietStartup"), "false") && ok(row("quietStartup"), "header") && ok(row("quietStartup"), "true"));
     assert(pic_project_trusted("/tmp/ws-parity-none") == 0);
     assert(pic_settings_write(row("defaultProjectTrust"), "always", err, sizeof err) == 0);
     assert(pic_project_trusted("/tmp/ws-parity-none") == 1);
     assert(pic_trust_set("/tmp/ws-parity-explicit", 0) == 0);
     assert(pic_project_trusted("/tmp/ws-parity-explicit") == 0);
-    pic_trust_override(1);
+    pic_trust_override("/tmp/ws-parity-explicit", 1);
     assert(pic_project_trusted("/tmp/ws-parity-explicit") == 1);
-    pic_trust_override(0);
+    pic_trust_override("/tmp/ws-parity-none", 0);
     assert(pic_project_trusted("/tmp/ws-parity-none") == 0);
-    pic_trust_override(-1);
+    pic_trust_override(NULL, -1);
     assert(pic_settings_write(row("defaultProjectTrust"), NULL, err, sizeof err) == 0);
 
     printf("PASS: writes go in as the readers take them; a bad stored value reads as the default\n");

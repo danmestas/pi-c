@@ -74,7 +74,6 @@ int pic_tree_all_json(pic_store *s, const char *session, FILE *out) {
         "    '[thinking]') ELSE e.body END"
         "   WHEN e.kind = 'tool_result' THEN '[tool result: ' || coalesce((SELECT f.tool FROM pic_effect f WHERE f.id = e.effect_id), 'tool') || '] ' || e.body"
         "   WHEN e.kind = 'compaction' THEN '[compaction] ' || e.body"
-        "   WHEN e.kind = 'branch_summary' THEN '[branch summary] ' || e.body"
         "   ELSE e.body END,"
         "  'sessions', (SELECT group_concat(s2.id, ',') FROM pic_session s2 WHERE s2.head_seq IN"
         "    (SELECT seq FROM pic_entry WHERE submission_id = e.submission_id)))"

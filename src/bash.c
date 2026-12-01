@@ -132,8 +132,9 @@ int pic_bash_run(pic_store *s, const char *workspace, const char *session, const
     } else if (suffix && sscanf(suffix, "\n\nCommand exited with code %d", &out->exit_code) == 1) {
         out->has_exit = 1;
         result[len - strlen(suffix)] = '\0';
-    } else if (!is_error) {
-        out->has_exit = 1; /* exit 0 */
+    } else {
+        out->has_exit = 1;
+        out->exit_code = is_error ? 1 : 0;
     }
     if (strcmp(result, "(no output)") == 0) {
         result[0] = '\0';

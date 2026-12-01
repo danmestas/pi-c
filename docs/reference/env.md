@@ -53,6 +53,7 @@ Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 | `PIC_HOOK` | 1 | set by pic in a hook's environment |
 | `PIC_VERIFY` | 1 | set by pic in the verify command's environment |
 | `PI_CACHE_RETENTION` | long | as Pi's: the prompt cache retention when the `cacheRetention` setting is not set |
+| `PI_OFFLINE` | 1, true, yes | as Pi's: enable offline mode for this process without changing the `offline` setting (same as `--offline`) |
 
 ## System
 

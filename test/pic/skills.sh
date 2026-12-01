@@ -156,10 +156,17 @@ req="$LOG/$n.req"
 grep -q '<available_skills>' "$req" || fail "enableSkillCommands false dropped available_skills"
 grep -qF '/skill:alpha do not expand' "$req" || fail "enableSkillCommands false expanded /skill: $(cat "$req")"
 ! grep -qF 'Skill alpha step' "$req" || fail "enableSkillCommands false leaked skill body"
+# pic chat with enableSkillCommands=false also sends /skill:... literally rather than unknown command.
+printf '/skill:alpha chat literal\n' | pic chat > "$T/chat.out" 2> "$T/chat.err" || fail "chat with skill commands disabled"
+! grep -q 'unknown command' "$T/chat.err" || fail "chat rejected /skill: as unknown command: $(cat "$T/chat.err")"
+n=$(ls "$LOG"/*.req | wc -l | tr -d ' ')
+req="$LOG/$n.req"
+grep -qF '/skill:alpha chat literal' "$req" || fail "chat did not send literal /skill: $(cat "$req")"
+! grep -qF 'Skill alpha step' "$req" || fail "chat leaked skill body when disabled"
 "$PIC" settings --unset enableSkillCommands > /dev/null
-printf 'PASS: enableSkillCommands=false disables /skill: expansion while keeping system prompt skills\n'
+printf 'PASS: enableSkillCommands=false disables /skill: expansion in ask and chat while keeping system prompt skills\n'
 
-# defaultProjectTrust (ask|always|never) and explicit --trust / --no-trust flags.
+# defaultProjectTrust (ask|always|never) and explicit --approve / --no-approve flags.
 TWS="$T/trust-ws"
 mkdir -p "$TWS/.pic/skills/projonly"
 cat > "$TWS/.pic/skills/projonly/SKILL.md" <<'EOF'
@@ -185,15 +192,15 @@ tpic ask 'explicit no overrides always' > /dev/null 2>&1 || fail "explicit no"
 ln=$(ls "$LOG"/*.req | wc -l | tr -d ' ')
 ! grep -q 'projonly' "$LOG/$ln.req" || fail "explicit trust no overridden by defaultProjectTrust=always"
 
-"$PIC" --db "$T/tj.sqlite" --workspace "$TWS" --model fake/m --trust ask 'cli trust wins' > /dev/null 2>&1 || fail "cli --trust"
+"$PIC" --db "$T/tj.sqlite" --workspace "$TWS" --model fake/m --approve ask 'cli approve wins' > /dev/null 2>&1 || fail "cli --approve"
 ln=$(ls "$LOG"/*.req | wc -l | tr -d ' ')
-grep -q 'projonly' "$LOG/$ln.req" || fail "--trust did not override trust no"
+grep -q 'projonly' "$LOG/$ln.req" || fail "--approve did not override trust no"
 
 tpic trust yes > /dev/null
-"$PIC" --db "$T/tj.sqlite" --workspace "$TWS" --model fake/m --no-trust ask 'cli no-trust wins' > /dev/null 2>&1 || fail "cli --no-trust"
+"$PIC" --db "$T/tj.sqlite" --workspace "$TWS" --model fake/m --no-approve ask 'cli no-approve wins' > /dev/null 2>&1 || fail "cli --no-approve"
 ln=$(ls "$LOG"/*.req | wc -l | tr -d ' ')
-! grep -q 'projonly' "$LOG/$ln.req" || fail "--no-trust did not override trust yes"
+! grep -q 'projonly' "$LOG/$ln.req" || fail "--no-approve did not override trust yes"
 
 "$PIC" settings defaultProjectTrust never > /dev/null
 "$PIC" settings --unset defaultProjectTrust > /dev/null
-printf 'PASS: defaultProjectTrust and --trust / --no-trust follow precedence\n'
+printf 'PASS: defaultProjectTrust and --approve / --no-approve follow precedence\n'

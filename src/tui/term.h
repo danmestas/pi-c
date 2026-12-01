@@ -89,12 +89,28 @@ void tui_keys_flush(tui_keys *k);
 /* 1 while decoded keys wait for tui_keys_next. */
 int tui_keys_queued(const tui_keys *k);
 
+/* An 8-bit sRGB colour triple. */
+typedef struct {
+    unsigned char r, g, b;
+} tui_rgb;
+
+/* The terminal's reported colours: OSC 10 foreground, OSC 11 background, and OSC 4 ANSI 0-15 slots. */
+typedef struct {
+    int has_fg;
+    tui_rgb fg;
+    int has_bg;
+    tui_rgb bg;
+    unsigned ansi_mask; /* bit i (0..15) set when OSC 4;i was answered */
+    tui_rgb ansi[16];
+} tui_term_palette;
+
 /* What the terminal said in answer to TUI_TERM_PROBE, and the focus reports DECSET 1004 asks for. Every
  * reply is consumed, never delivered as keys; seq grows with each one the decoder recognises. */
 typedef struct {
     unsigned seq;
     int da1;   /* a primary device attributes reply came: every query sent before it has been answered */
     int light; /* the OSC 11 background: 1 light, 0 dark, -1 no answer */
+    tui_term_palette palette; /* OSC 10, OSC 11 and OSC 4;0..15 replies */
     int focus; /* 1 focused, 0 not, -1 never reported */
     unsigned focus_in; /* focus-in reports so far */
     int alt_scroll; /* the alternate scroll mode (DECRQM 1007): 1 on, 0 off, -1 not reported */
@@ -107,13 +123,24 @@ const tui_term_replies *tui_keys_replies(const tui_keys *k);
  * Turned on after the probe is written; a DA1 reply turns it off, as does the caller's timeout. Off, a
  * typed Alt+] or Esc then P keeps its meaning. */
 void tui_keys_expect(tui_keys *k, int on);
-/* An X11 colour as OSC 10/11 answers carry it (rgb:R/G/B with 1 to 4 hex digits a channel, rgba:R/G/B/A,
- * #RGB to #RRRRGGGGBBBB): 1 when its perceived luminance is over a half, 0 when not, -1 when unreadable. */
+/* Parses an X11 colour as OSC 4/10/11 answers carry it (rgb:R/G/B with 1 to 4 hex digits a channel,
+ * rgba:R/G/B/A, #RGB to #RRRRGGGGBBBB) into 8-bit sRGB channels. 0 on success, -1 when unreadable. */
+int tui_color_spec_rgb(const char *spec, size_t n, tui_rgb *out);
+/* An X11 colour as OSC 10/11 answers carry it: 1 when its perceived luminance is over a half, 0 when not,
+ * -1 when unreadable. */
 int tui_color_spec_light(const char *spec, size_t n);
 
-/* Asked once raw mode is on: the alternate scroll mode (put back on exit), the background colour, then DA1, which every terminal answers, in order, so
- * its reply means nothing more is coming. */
-#define TUI_TERM_PROBE "\x1b[?1007$p\x1b[?2027$p\x1b[?u\x1b]11;?\x1b\\\x1b[c"
+/* Asked once raw mode is on: alternate scroll mode (put back on exit), grapheme clustering, kitty keyboard
+ * flags, foreground (OSC 10), ANSI 0-15 palette (OSC 4), background (OSC 11), then DA1, which every terminal
+ * answers in order, so its reply means nothing more is coming. */
+#define TUI_TERM_PROBE                                                                                     \
+    "\x1b[?1007$p\x1b[?2027$p\x1b[?u"                                                                      \
+    "\x1b]10;?\x1b\\"                                                                                      \
+    "\x1b]4;0;?\x1b\\\x1b]4;1;?\x1b\\\x1b]4;2;?\x1b\\\x1b]4;3;?\x1b\\"                                     \
+    "\x1b]4;4;?\x1b\\\x1b]4;5;?\x1b\\\x1b]4;6;?\x1b\\\x1b]4;7;?\x1b\\"                                     \
+    "\x1b]4;8;?\x1b\\\x1b]4;9;?\x1b\\\x1b]4;10;?\x1b\\\x1b]4;11;?\x1b\\"                                   \
+    "\x1b]4;12;?\x1b\\\x1b]4;13;?\x1b\\\x1b]4;14;?\x1b\\\x1b]4;15;?\x1b\\"                                 \
+    "\x1b]11;?\x1b\\\x1b[c"
 /* A turn shorter than this, with focus never reported, gets no done signal: the user is likely watching. */
 #define TUI_DONE_UNKNOWN_FOCUS_MS 10000
 /* The bytes that tell the terminal a turn is over and pic waits for the user, "what" the notification

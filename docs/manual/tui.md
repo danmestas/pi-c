@@ -178,10 +178,11 @@ written; every match is highlighted with the theme's `searchMatchBg`/`searchMatc
 the current one bold and reversed), the box shows `i/n` or `No matches`, and the viewport scrolls so
 the current match is a third of the way down. The first match at or after the top of the view is
 selected as you type; `searchNext` (Enter, Ctrl+G) and `searchPrevious` (Shift+Enter, Shift+Ctrl+G)
-wrap; `searchClose` (Esc) closes it, and so does the open key again. While it is open it has the
-keyboard (PageUp/PageDown and the other scroll keys still scroll). Differences from Pi: the query is
-edited at its end only (Backspace, Ctrl+W, Ctrl+U, paste), the box's arrows are not clickable, and
-case folding covers ASCII, Latin, Greek and Cyrillic.
+wrap, and the box's previous/next arrows are clickable with the mouse; `searchClose` (Esc) closes
+it, and so does the open key again. While it is open it has the keyboard with full cursor editing
+(Left/Right, Home/End, Ctrl+A/E, word motion, Backspace, Delete, Ctrl+W/U/K, paste), and
+PageUp/PageDown and the other scroll keys still scroll. Difference from Pi: case folding covers
+ASCII, Latin, Greek and Cyrillic.
 
 ## Prompt history
 

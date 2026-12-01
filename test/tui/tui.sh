@@ -2361,7 +2361,7 @@ printf 'PASS: an idle terminal holds the presence marker, draws a request a peer
 mkdir -p "$T/wsp" "$T/logp" "$HOME/.pic/skills/tuipar"
 printf -- '---\nname: tuipar\ndescription: Parity skill demo\n---\nPARITY_SKILL_BODY_TOKEN\n' > "$HOME/.pic/skills/tuipar/SKILL.md"
 kill "$opid" 2> /dev/null || :
-"$SERVER" "$T/portp" "$T/logp" 120 "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
+"$SERVER" "$T/portp" "$T/logp" 120 "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" &
 opid=$!
 i=0
 while [ ! -s "$T/portp" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server p"; sleep 0.05; done
@@ -2458,8 +2458,48 @@ wait 200
 send \x04\x04
 EOF2
 grep -q 'PARITY_SKILL_BODY_TOKEN' "$T/logp/4.req" || fail "enableSkillCommands=true: did not expand /skill:tuipar"
-"$PIC" settings --unset enableSkillCommands > /dev/null
+
+# enableSkillCommands=false while streaming steers /skill:... immediately as plain text.
+"$PIC" settings enableSkillCommands false > /dev/null
 "$PIC" settings --unset treeFilterMode > /dev/null
+rm -f "$T/wsp/release" "$T/wsp/started"
+touch_when "$T/parity4.tx" "Steering: /skill:tuipar steered" "$T/wsp/release"
+"$DRIVE" "$T/parity4.tx" 90 28 "$PIC" --tui-mode regular --db "$T/jp4" --workspace "$T/wsp" --model fake/m <<'EOF2' ||
+expect pic fake/m
+send start hold\r
+expect $ touch started
+send /skill:tuipar steered\r
+expect Steering: /skill:tuipar steered
+expect held
+expect Hello, "world"
+wait 200
+send \x04\x04
+EOF2
+    fail "parity4: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/parity4.tx" | grep -v '^\s*$' | tail -8)"
+wait "$rpid" 2>/dev/null || :
+grep -q '/skill:tuipar steered' "$T/logp/6.req" || fail "enableSkillCommands=false steer: missing literal /skill:"
+! grep -q 'PARITY_SKILL_BODY_TOKEN' "$T/logp/6.req" || fail "enableSkillCommands=false steer: leaked skill body"
+! grep -q '/skill:tuipar steered' "$T/logp/5.req" || fail "enableSkillCommands=false steer: leaked into request 5"
+
+# TUI !cmd with missing shellPath reports non-zero exit code, and external_editor honors tabs & quotes.
+printf 'printf "tab-quoted-ed\\n" > "$1"\n' > "$T/ext ed.sh"
+"$PIC" settings shellPath "$T/no-such-shell" > /dev/null
+VISUAL=$(printf "'sh'\t\"%s\"" "$T/ext ed.sh")
+export VISUAL
+drivep parity5 <<'EOF2'
+expect pic fake/m
+send !echo nope\r
+expect Shell not found or not executable:
+expect (exit 1)
+send \x07
+expect > tab-quoted-ed
+send \x15
+wait 100
+send \x04\x04
+EOF2
+unset VISUAL
+"$PIC" settings --unset shellPath > /dev/null
+"$PIC" settings --unset enableSkillCommands > /dev/null
 if [ -n "$old_term" ]; then export TERM="$old_term"; else unset TERM; fi
 kill "$opid" 2> /dev/null || :
 opid=

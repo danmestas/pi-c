@@ -86,9 +86,6 @@ static const pic_setting_def pst_rows[] = {
     /* app.c thinking_hidden: only true hides */
     {"hideThinking", "false", "hideThinking", NULL, G_DISPLAY, "Hide thinking", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0,
      NULL, NULL, "Show a one-line marker instead of a reply's thinking. Ctrl+T switches it.", PIC_APPLY_NOW},
-    /* app.c pic_tui_main: only true skips startup_header */
-    {"quietStartup", "false", "quietStartup", NULL, G_DISPLAY, "Quiet startup", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0,
-     NULL, NULL, "Skip the startup header and hints when opening the terminal interface.", PIC_APPLY_NEXT_USE},
     /* markdown.c tui_hyperlinks_supported */
     {"hyperlinks", "auto", "hyperlinks", NULL, G_DISPLAY, "Hyperlinks", PIC_SET_CHOICE, {"auto", "on", "off"}, {NULL}, 0,
      0, NULL, NULL, "Links in the conversation. auto is on except where the terminal is known to show or drop them.",
@@ -106,6 +103,11 @@ static const pic_setting_def pst_rows[] = {
      PIC_SET_CHOICE, {"transcript", "resume-hint"}, {NULL}, 0, 0, NULL, NULL,
      "What fullscreen leaves in the terminal when pic exits: the transcript, or only how to resume.",
      PIC_APPLY_EXIT},
+    /* app.c startup_header: true hides the header and resource lists, header hides only the lists; --verbose overrides */
+    {"quietStartup", "false", "quietStartup", NULL, G_DISPLAY, "Quiet startup",
+     PIC_SET_CHOICE, {"false", "header", "true"}, {NULL}, 0, 0, NULL, NULL,
+     "Hide the startup header or loaded resource lists; --verbose shows them.",
+     PIC_APPLY_NEXT_USE},
 
     /* app.c mouse_apply: auto is on except in Apple's Terminal (mouse_auto) */
     {"mouse", "auto", "mouse", NULL, G_MOUSE, "Mouse", PIC_SET_CHOICE, {"auto", "on", "off"}, {NULL}, 0, 0, NULL, NULL,
@@ -164,7 +166,7 @@ static const pic_setting_def pst_rows[] = {
     /* settings.c pic_project_trusted */
     {"defaultProjectTrust", "ask", "defaultProjectTrust", NULL, G_BEHAVIOUR, "Default project trust", PIC_SET_CHOICE,
      {"ask", "always", "never"}, {NULL}, 0, 0, NULL, NULL,
-     "Fallback trust for workspaces without a saved decision (--trust and --no-trust override).",
+     "Fallback trust for workspaces without a saved decision (--approve and --no-approve override).",
      PIC_APPLY_NEXT_USE},
     /* app.c on_key: Esc twice on an empty editor */
     {"doubleEscapeAction", "rewind", "doubleEscapeAction", NULL, G_BEHAVIOUR, "Esc twice opens", PIC_SET_CHOICE,
@@ -722,19 +724,10 @@ long pic_thinking_budget(const char *level, long fallback) {
     return v > 0 && v <= LONG_MAX ? (long)v : fallback;
 }
 
-static int pst_trust_flag = -1;
-
-void pic_trust_override(int mode) { pst_trust_flag = mode < 0 ? -1 : mode ? 1 : 0; }
-
 int pic_project_trusted(const char *workspace) {
     char real[PATH_MAX], *def;
-    const char *ws;
-    int saved, trusted;
-    if (pst_trust_flag >= 0) {
-        return pst_trust_flag;
-    }
-    ws = workspace ? (realpath(workspace, real) ? real : workspace) : NULL;
-    saved = ws ? pic_trust_get(ws) : -1;
+    const char *ws = workspace ? (realpath(workspace, real) ? real : workspace) : NULL;
+    int saved = ws ? pic_trust_get(ws) : -1, trusted;
     if (saved >= 0) {
         return saved;
     }

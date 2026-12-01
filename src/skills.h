@@ -25,6 +25,12 @@ typedef struct {
     size_t n;
 } pic_skills;
 
+/* Per-process skill discovery options (--no-skills, --skill PATH).
+ * EXTRA paths (file or directory) are loaded even when NO_DISCOVER is set.
+ * The paths must outlive calls to pic_skills_load. */
+#define PIC_SKILLS_EXTRA_MAX 64
+void pic_skills_configure(int no_discover, const char *const *extra, size_t nextra);
+
 /* Loads the user's skills, then the workspace's when PROJECT (the caller has
  * checked trust). A folder holding SKILL.md is a skill and is not searched
  * further; otherwise root .md files with a description and subfolders are.

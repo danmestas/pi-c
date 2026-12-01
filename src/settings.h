@@ -82,9 +82,7 @@ long long pic_settings_long(const char *id, long long fallback);
  * "high"; "xhigh"/"max" map to "high"), returning FALLBACK when configured as 0. */
 long pic_thinking_budget(const char *level, long fallback);
 
-/* Process-level trust override from --trust (1) / --no-trust (0), or -1 none. */
-void pic_trust_override(int mode);
-/* Effective workspace trust: CLI override > saved picu_trust row > defaultProjectTrust. */
+/* Effective workspace trust: CLI override (--approve/--no-approve via userdb) > saved row > defaultProjectTrust. */
 int pic_project_trusted(const char *workspace);
 
 /* The user database's change counter as this process sees it: it moves when

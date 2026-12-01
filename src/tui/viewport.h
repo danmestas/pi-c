@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 
+#include "term.h"
 #include "width.h"
 
 /* Pi's ScrollView with follow "end": while it follows, new content keeps the
@@ -163,12 +164,26 @@ char *tui_line_style(const char *line, size_t c0, size_t c1, const char *open, c
  * the line is padded with spaces up to col. malloc'd. */
 char *tui_line_splice(const char *line, size_t col, size_t width, const char *text);
 
+/* Column spans [x0, x1) inside the search box's bottom row (row 2) for the prev/next arrows,
+ * or 0/0 when the box is too narrow to show them. */
+typedef struct {
+    size_t prev_x0, prev_x1;
+    size_t next_x0, next_x1;
+} tui_search_hit_cols;
+
 /* Pi's AltScreenSearchComponent: the three rows of the search box width
- * columns wide, appended to out: the query with a reverse-video cursor after
- * it (a dim placeholder when empty), a dim "i/n" or "No matches" once there
- * is a query (idx < 0: no hit selected), and the key hints in the bottom
- * border. Key names are as shown ("Shift+Enter"). 0 or -1. */
-int tui_search_box(const char *query, long idx, size_t count, const char *prev_key, const char *next_key, size_t width,
-                   tui_lines *out);
+ * columns wide, appended to out: the query with a reverse-video cursor at
+ * byte offset `cursor` (a dim placeholder when empty), a dim "i/n" or
+ * "No matches" once there is a query (idx < 0: no hit selected), and the
+ * key hints in the bottom border. Key names are as shown ("Shift+Enter").
+ * If hits is non-NULL it receives the column spans of the prev/next arrows
+ * inside the box's bottom row. 0 or -1. */
+int tui_search_box(const char *query, size_t cursor, long idx, size_t count, const char *prev_key, const char *next_key,
+                   size_t width, tui_lines *out, tui_search_hit_cols *hits);
+
+/* Edits a search query buffer in place with a byte cursor *cur (0..strlen(buf)), handling
+ * text/paste insertion at cursor, Left/Right/Home/End/word motion, Backspace/Delete,
+ * word deletion and Ctrl+U/K. 1 when k was handled, 0 otherwise. */
+int tui_search_edit(char *buf, size_t cap, size_t *cur, const tui_key *k);
 
 #endif

@@ -5,7 +5,24 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-12-01
 
-- Added Pi settings parity in `~/.pic/pic.sqlite`, `pic settings`, and `/settings`: `externalEditor`, `shellPath`, `shellCommandPrefix`, `defaultProjectTrust` (plus `--trust` and `--no-trust`), persisted `steeringMode` and `followUpMode` startup defaults, `enableSkillCommands`, `thinkingBudgets.*`, `quietStartup`, `treeFilterMode`, `terminal.showTerminalProgress`, `codemode.mode`, and `codemode.inlineBudget`.
+- Added Pi settings parity in `~/.pic/pic.sqlite`, `pic settings`, and `/settings`: `externalEditor`, `shellPath`, `shellCommandPrefix`, `defaultProjectTrust`, persisted `steeringMode` and `followUpMode` startup defaults, `enableSkillCommands`, `thinkingBudgets.*`, `treeFilterMode`, `terminal.showTerminalProgress`, `codemode.mode`, and `codemode.inlineBudget`.
+- Parity polish for `tool_search`, fullscreen transcript search, and `codemode`: `tool_search` now
+  indexes MCP server descriptions/instructions and resolves local JSON Schema `$ref` definitions
+  (`#/$defs/...` and `#/definitions/...`, with cycle/depth guards); fullscreen transcript search now
+  supports full cursor movement and mid-query editing as well as clickable previous/next arrows; and
+  `codemode` now forwards multiple images from a single script up to pic's image limits.
+- Added Pi-compatible per-run CLI flags (`--offline` / `PI_OFFLINE`, `--name`/`-n`, `--approve`/`-a`, `--no-approve`/`-na`, `--no-skills`/`-ns`, `--skill`, `--no-prompt-templates`/`-np`, `--prompt-template`, `--no-context-files`/`-nc`, `--no-themes`, `--models`, `--fork`, top-level `--provider`, `--list-models`, and `--verbose` with `quietStartup`) without mutating saved user state.
+- `--json` and `--mode rpc` now emit the remaining Pi lifecycle events: `auto_retry_end` after a
+  retried reply succeeds, exhausts retries or is interrupted, `entry_appended` as journal entries
+  commit, and `summarization_retry_scheduled`, `summarization_retry_attempt_start` and
+  `summarization_retry_finished` when compaction or branch-summary requests retry.
+- The default `system` theme now queries the terminal's foreground, background and 16-colour ANSI
+  palette (OSC 10, OSC 11 and OSC 4) at startup and generates Pi's OKHSL terminal-palette theme with
+  contrast floors, falling back to the built-in `dark` or `light` theme when OSC 4 goes unanswered.
+- `pic import` and `/import` now bring in full Pi v3 sessions instead of text alone: tool calls and
+  results (with images), thinking blocks and signatures, user images, compactions, branch
+  summaries, custom messages, session names, per-reply usage for context calibration, and
+  multi-branch trees you can navigate with `/tree` and `/fork`.
 - `edit` now falls back to fuzzy matching when exact text is not found (ignoring trailing
   horizontal whitespace and matching curly quotes, Unicode dashes and Unicode spaces to ASCII)
   and preserves mixed LF and CRLF line endings per line instead of converting the whole file.

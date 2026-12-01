@@ -1184,7 +1184,7 @@ static int usable_shell(const char *path) {
 }
 
 static char *resolve_shell(const char *spec) {
-    char expanded[PATH_MAX];
+    char expanded[PATH_MAX], abs[PATH_MAX];
     const char *raw = spec;
     if (!raw || !raw[strspn(raw, " \t")]) {
         return strdup(access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh");
@@ -1196,7 +1196,14 @@ static char *resolve_shell(const char *spec) {
         }
     }
     if (strchr(raw, '/')) {
-        return usable_shell(raw) ? strdup(raw) : NULL;
+        if (!usable_shell(raw)) {
+            return NULL;
+        }
+        /* Resolve relative slash paths before child chdir(workspace). */
+        if (realpath(raw, abs)) {
+            return strdup(abs);
+        }
+        return raw[0] == '/' ? strdup(raw) : NULL;
     }
     {
         const char *path = getenv("PATH");
@@ -1204,9 +1211,10 @@ static char *resolve_shell(const char *spec) {
         while (*p) {
             size_t seg = strcspn(p, ":");
             char cand[PATH_MAX];
-            if (seg > 0 && snprintf(cand, sizeof cand, "%.*s/%s", (int)seg, p, raw) < (int)sizeof cand &&
+            /* Skip relative PATH entries (e.g. "." or empty) so chdir(workspace) never executes inside workspace. */
+            if (p[0] == '/' && seg > 0 && snprintf(cand, sizeof cand, "%.*s/%s", (int)seg, p, raw) < (int)sizeof cand &&
                 usable_shell(cand)) {
-                return strdup(cand);
+                return strdup(realpath(cand, abs) ? abs : cand);
             }
             p += seg + (p[seg] == ':');
         }

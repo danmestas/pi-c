@@ -12,6 +12,7 @@
 #include <stddef.h>
 
 #include "highlight.h"
+#include "term.h"
 
 /* Pi's THEME_TOKENS, in its order. S marks the foreground/background slot. */
 #define TUI_TOKENS(X) \
@@ -71,6 +72,13 @@ int tui_color_parse(const char *s, tui_color *out, char *err, size_t errcap);
 int tui_theme_parse(const char *json, size_t n, const char *label, tui_theme *out, char *err, size_t errcap);
 /* Pi's built-in "dark" or "light": 0, or -1 for another name. */
 int tui_theme_builtin(const char *name, tui_theme *out);
+/* Generates Pi's `system` theme from the terminal's probed palette (OSC 11 background, optional OSC 10
+ * foreground, and all 16 OSC 4 ANSI 0-15 colours) in OKHSL. Returns 0 with the generated theme in *out
+ * (name "system", appearance 0 dark or 1 light), or -1 when the palette is incomplete (missing background
+ * or any ANSI 0-15 slot), in which case callers fall back to the built-in dark or light theme. */
+int tui_theme_from_palette(const tui_term_palette *pal, tui_theme *out);
+/* WCAG 2 contrast ratio between two sRGB colours (1.0 to 21.0). */
+double tui_wcag_contrast(tui_rgb a, tui_rgb b);
 
 /* Makes T the current theme; truecolor 0 renders in 256 colours. */
 void tui_theme_use(const tui_theme *t, int truecolor);
