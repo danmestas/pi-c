@@ -1,0 +1,1 @@
+- Track rolling quota windows (5h/7d, RPM/TPM, monthly tokens) from response headers and explicit ChatGPT OAuth checks, plus per-credential local spend and optional `pic auth budget` caps in `/auth`, `pic auth status`, and `get_credentials`.

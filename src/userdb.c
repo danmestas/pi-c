@@ -87,13 +87,14 @@ static const char schema[] =
     "CREATE TABLE IF NOT EXISTS picu_credential_health(name TEXT PRIMARY KEY, state TEXT NOT NULL"
     " CHECK(state IN ('ok', 'invalid', 'credit', 'limited', 'transient', 'other')), reason TEXT, status INTEGER,"
     " until_ms INTEGER, checked_ms INTEGER NOT NULL, remaining REAL, unit TEXT, probed_ms INTEGER, answered_ms INTEGER,"
-    " valid_ms INTEGER);"
+    " valid_ms INTEGER, windows_json TEXT);"
     /* What pic records of a credential besides its health (cred.c), by its name: when it expires
-     * (expires_ms; source provider, read from it, or recorded, typed once), and for a command key
-     * a salted hash of the value it last printed and when that value last changed. Gone with the
-     * key, and with a new value. */
+     * (expires_ms; source provider, read from it, or recorded, typed once), an optional local
+     * spend cap (budget_amount, budget_period), and for a command key a salted hash of the value
+     * it last printed and when that value last changed. Gone with the key, and with a new value. */
     "CREATE TABLE IF NOT EXISTS picu_credential_meta(name TEXT PRIMARY KEY, expires_ms INTEGER,"
-    " expiry_source TEXT CHECK(expiry_source IN ('provider', 'recorded')), value_hash TEXT, rotated_ms INTEGER);"
+    " expiry_source TEXT CHECK(expiry_source IN ('provider', 'recorded')), value_hash TEXT, rotated_ms INTEGER,"
+    " budget_amount REAL, budget_period TEXT CHECK(budget_period IN ('monthly', 'total')));"
     /* Remote control (docs/design/remote-protocol.md): pic's keys (static, vapid, mailbox; the
      * public half in the clear, the secret sealed under the credential store's key with the AAD
      * remote-key:NAME) and the paired phones (a JSON object sealed with the AAD remote-device:
@@ -306,30 +307,19 @@ static int mcp_columns(sqlite3 *db) {
 /* A picu_credential_health made before free checks has no unit (what
  * remaining is counted in) or probed_ms (when a check last ran); one made
  * before the swap prompt ordered keys, no answered_ms (a request's reply
- * came back) or valid_ms (a check said valid). */
+ * came back) or valid_ms (a check said valid); one made before quota
+ * tracking, no windows_json or budget columns on picu_credential_meta. */
 static int health_columns(sqlite3 *db) {
-    static const char *const cols[][2] = {
-        {"unit", "TEXT"}, {"probed_ms", "INTEGER"}, {"answered_ms", "INTEGER"}, {"valid_ms", "INTEGER"}};
-    for (size_t i = 0; i < sizeof cols / sizeof cols[0]; i++) {
-        sqlite3_stmt *q = NULL;
-        int have = 0;
-        if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('picu_credential_health') WHERE name = ?1", -1, &q,
-                               NULL) != SQLITE_OK) {
-            return -1;
-        }
-        sqlite3_bind_text(q, 1, cols[i][0], -1, SQLITE_STATIC);
-        have = sqlite3_step(q) == SQLITE_ROW;
-        sqlite3_finalize(q);
-        if (!have) {
-            char sql[128];
-            (void)snprintf(sql, sizeof sql, "ALTER TABLE picu_credential_health ADD COLUMN %s %s", cols[i][0], cols[i][1]);
-            /* two openers may both get here: the loser's "duplicate column" is no failure */
-            if (sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK && sqlite3_errcode(db) != SQLITE_ERROR) {
-                return -1;
-            }
-        }
-    }
-    return 0;
+    static const char *const cols[][2] = {{"unit", "TEXT"},
+                                          {"probed_ms", "INTEGER"},
+                                          {"answered_ms", "INTEGER"},
+                                          {"valid_ms", "INTEGER"},
+                                          {"windows_json", "TEXT"}};
+    static const char *const meta[][2] = {{"budget_amount", "REAL"}, {"budget_period", "TEXT"}};
+    return add_columns(db, "picu_credential_health", cols, sizeof cols / sizeof cols[0]) == 0 &&
+                   add_columns(db, "picu_credential_meta", meta, sizeof meta / sizeof meta[0]) == 0
+               ? 0
+               : -1;
 }
 
 /* The legacy JSON files, imported in one transaction, then deleted. A file
