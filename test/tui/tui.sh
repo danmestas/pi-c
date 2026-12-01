@@ -2355,3 +2355,112 @@ exec 4>&-
 kill "$wdp" 2> /dev/null || :
 kill "$wpid" 2> /dev/null || :
 printf 'PASS: an idle terminal holds the presence marker, draws a request a peer wakes, and lets the marker go on exit or crash\n'
+
+# Practical Pi settings parity in TUI: quietStartup, externalEditor, terminal.showTerminalProgress,
+# treeFilterMode (+ ^O cycling), and enableSkillCommands.
+mkdir -p "$T/wsp" "$T/logp" "$HOME/.pic/skills/tuipar"
+printf -- '---\nname: tuipar\ndescription: Parity skill demo\n---\nPARITY_SKILL_BODY_TOKEN\n' > "$HOME/.pic/skills/tuipar/SKILL.md"
+kill "$opid" 2> /dev/null || :
+"$SERVER" "$T/portp" "$T/logp" 120 "sse:$S/thinking_tool.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
+opid=$!
+i=0
+while [ ! -s "$T/portp" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server p"; sleep 0.05; done
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \
+    "$(cat "$T/portp")" > "$T/modelsp.json"
+export PIC_MODELS_FILE="$T/modelsp.json"
+old_term=${TERM:-}
+export TERM=xterm-256color
+drivep() {
+    name=$1
+    shift
+    "$DRIVE" "$T/$name.tx" 90 28 "$PIC" --tui-mode regular --db "$T/jp" --workspace "$T/wsp" --model fake/m "$@" ||
+        fail "$name: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/$name.tx" | grep -v '^\s*$' | tail -8)"
+}
+
+printf 'printf "from-ext-editor\\n" > "$1"\n' > "$T/ext-ed.sh"
+"$PIC" settings quietStartup true > /dev/null
+"$PIC" settings terminal.showTerminalProgress true > /dev/null
+"$PIC" settings externalEditor "sh $T/ext-ed.sh" > /dev/null
+export VISUAL=false EDITOR=false
+drivep parity1 <<'EOF2'
+expect >
+send make file\r
+expectraw \x1b]9;4;3\x07
+expect ✓ write
+expect Hello, "world"
+expectraw \x1b]9;4;0\x07
+send \x07
+expect > from-ext-editor
+send \x15
+wait 100
+send \x04\x04
+expect pic: conversation
+EOF2
+unset VISUAL EDITOR
+[ -f "$T/wsp/t.txt" ] || fail "parity1: write tool did not create t.txt"
+! perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/parity1.tx" | grep -q '/help for all keys' || fail "quietStartup: hints shown"
+! perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/parity1.tx" | grep -q 'pic fake/m' || fail "quietStartup: banner shown"
+grep -aq "$(printf '\033]9;4;3\007')" "$T/parity1.tx" || fail "terminal.showTerminalProgress: no OSC 9;4;3 start"
+grep -aq "$(printf '\033]9;4;0\007')" "$T/parity1.tx" || fail "terminal.showTerminalProgress: no OSC 9;4;0 clear"
+
+"$PIC" settings --unset quietStartup > /dev/null
+"$PIC" settings --unset terminal.showTerminalProgress > /dev/null
+"$PIC" settings --unset externalEditor > /dev/null
+"$PIC" settings enableSkillCommands false > /dev/null
+"$PIC" settings treeFilterMode no-tools > /dev/null
+drivep parity2 tui -c <<'EOF2'
+expect pic fake/m
+expect continuing
+expect Hello, "world"
+send /tree\r
+expect [no-tools]
+send \x0f
+expect [user]
+send \x0f
+expect [labeled]
+expect nothing to show
+send \x0f
+expect [all]
+expect [tool result: write]
+send \e
+wait 200
+send /skill:tuip
+wait 300
+send ar\r
+waitfile $T/logp/3.req
+expect Hello, "world"
+wait 200
+send \x04\x04
+EOF2
+! grep -aq "$(printf '\033]9;4;')" "$T/parity2.tx" || fail "terminal.showTerminalProgress=false: emitted OSC 9;4"
+! perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g' "$T/parity2.tx" | grep -q 'Parity skill demo' || fail "enableSkillCommands=false: skill autocomplete shown"
+! grep -q 'PARITY_SKILL_BODY_TOKEN' "$T/logp/3.req" || fail "enableSkillCommands=false: expanded skill body"
+grep -q '/skill:tuipar' "$T/logp/3.req" || fail "enableSkillCommands=false: /skill:tuipar missing from request"
+
+"$PIC" settings enableSkillCommands true > /dev/null
+"$PIC" settings treeFilterMode user-only > /dev/null
+drivep parity3 tui -c <<'EOF2'
+expect pic fake/m
+expect continuing
+expect Hello, "world"
+expect Hello, "world"
+send /tree\r
+expect [user]
+send \e
+wait 200
+send /skill:tuip
+expect Parity skill demo
+send \x15
+send /skill:tuipar\r
+waitfile $T/logp/4.req
+expect Hello, "world"
+wait 200
+send \x04\x04
+EOF2
+grep -q 'PARITY_SKILL_BODY_TOKEN' "$T/logp/4.req" || fail "enableSkillCommands=true: did not expand /skill:tuipar"
+"$PIC" settings --unset enableSkillCommands > /dev/null
+"$PIC" settings --unset treeFilterMode > /dev/null
+if [ -n "$old_term" ]; then export TERM="$old_term"; else unset TERM; fi
+kill "$opid" 2> /dev/null || :
+opid=
+printf 'PASS: quietStartup, externalEditor, terminal.showTerminalProgress, treeFilterMode and enableSkillCommands work in TUI\n'

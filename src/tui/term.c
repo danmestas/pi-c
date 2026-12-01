@@ -141,6 +141,18 @@ size_t tui_term_done_signal(char *out, size_t cap, int focus, long turn_ms, cons
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
 
+size_t tui_term_progress(char *out, size_t cap, int active)
+{
+    const char *term = getenv("TERM");
+    int n;
+    if (cap)
+        out[0] = '\0';
+    if (!term || !*term || strcmp(term, "dumb") == 0)
+        return 0;
+    n = snprintf(out, cap, active ? "\x1b]9;4;3\x07" : "\x1b]9;4;0\x07");
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+
 void tui_keys_free(tui_keys *k)
 {
     if (!k)
@@ -697,11 +709,26 @@ static volatile sig_atomic_t alt_fd = -1; /* fullscreen is on, on this fd */
 static volatile sig_atomic_t mouse_want = 1;   /* tracking while fullscreen */
 static volatile sig_atomic_t alt_scroll_on;    /* the terminal reported alternate scroll on */
 static volatile sig_atomic_t alt_scroll_off;   /* pic turned it off since entering */
+static volatile sig_atomic_t progress_active;  /* OSC 9;4 progress was started on stdout */
 
 static void term_write(int fd, const char *s, size_t n)
 {
     if (write(fd, s, n) < 0) {
         /* the next frame is drawn anyway */
+    }
+}
+
+void tui_term_progress_write(int fd, int active)
+{
+    char buf[32];
+    int want = active != 0;
+    size_t n;
+    if (fd < 0 || !isatty(fd) || want == progress_active)
+        return;
+    n = tui_term_progress(buf, sizeof buf, want);
+    if (n) {
+        term_write(fd, buf, n);
+        progress_active = want;
     }
 }
 
@@ -845,6 +872,10 @@ int tui_term_raw(int fd)
 
 void tui_term_restore(void)
 {
+    if (progress_active) {
+        progress_active = 0;
+        term_write(STDOUT_FILENO, "\x1b]9;4;0\x07", 8);
+    }
     if (alt_fd >= 0)
         tui_term_alt(alt_fd, 0);
     int fd = saved_fd;

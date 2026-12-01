@@ -332,3 +332,26 @@ printf 'PASS: steering across a compaction: before it, and no second delivery af
 # Without --json there is no command channel.
 if "$PIC" --db "$DB" --workspace "$WS" --commands ask x < /dev/null > /dev/null 2>&1; then fail "--commands without --json accepted"; fi
 printf 'PASS: --commands needs --json\n'
+
+# Persisted steeringMode and followUpMode startup defaults in CLI --commands ask.
+"$PIC" settings steeringMode all > /dev/null
+"$PIC" settings followUpMode all > /dev/null
+serve "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+start ask 'hold default all'
+exists "$WS/started"
+send '{"type":"steer","message":"def-s1"}'
+send '{"type":"steer","message":"def-s2"}'
+send '{"type":"follow_up","message":"def-f1"}'
+send '{"type":"follow_up","message":"def-f2"}'
+await "$T/ev$n" '"followUp":["def-f1","def-f2"]'
+touch "$WS/release"
+finish
+[ "$rc" = 0 ] || fail "default all modes: exit $rc: $(cat "$T/err$n")"
+s1=$(at "$LOG/2.req" 'def-s1'); s2=$(at "$LOG/2.req" 'def-s2')
+[ "$s1" -gt 0 ] && [ "$s2" -gt "$s1" ] || fail "steeringMode=all startup default did not deliver both steers together: $(cat "$LOG/2.req")"
+f1=$(at "$LOG/3.req" 'def-f1'); f2=$(at "$LOG/3.req" 'def-f2')
+[ "$f1" -gt 0 ] && [ "$f2" -gt "$f1" ] || fail "followUpMode=all startup default did not deliver both followUps together: $(cat "$LOG/3.req")"
+[ ! -e "$LOG/4.req" ] || fail "default all modes: unexpected 4th request"
+"$PIC" settings --unset steeringMode > /dev/null
+"$PIC" settings --unset followUpMode > /dev/null
+printf 'PASS: steeringMode and followUpMode startup defaults apply to CLI ask sessions\n'

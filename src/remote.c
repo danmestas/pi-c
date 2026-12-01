@@ -40,6 +40,7 @@
 #include "remote.h"
 #include "rewind.h"
 #include "rpc.h"
+#include "settings.h"
 #include "sqlar.h"
 #include "skills.h"
 #include "sse.h"
@@ -4889,18 +4890,19 @@ static char *rmt_prompt_files(rmt_journal *j, const char *payload, const char *t
  * workspace WS expanded in *OUT, else *OUT NULL (an unknown name is sent as typed, as Pi's). -1
  * with WHY when the skill named is gone. Reads the trust list: a job of the user lane. */
 static int rmt_expand(const char *ws, const char *text, char **out, char *why, size_t cap) {
-    char real[PATH_MAX];
     int project, rc = 0;
     *out = NULL;
     if (text[0] != '/') {
         return 0;
     }
-    project = pic_trust_get(realpath(ws, real) ? real : ws) == 1;
+    project = pic_project_trusted(ws);
     if (strncmp(text, "/skill:", 7) == 0) {
-        pic_skills k;
-        if (pic_skills_load(&k, ws, project, NULL) == 0) {
-            rc = pic_skills_expand(&k, text, out, why, cap) < 0 ? -1 : 0;
-            pic_skills_free(&k);
+        if (pic_settings_bool("enableSkillCommands")) {
+            pic_skills k;
+            if (pic_skills_load(&k, ws, project, NULL) == 0) {
+                rc = pic_skills_expand(&k, text, out, why, cap) < 0 ? -1 : 0;
+                pic_skills_free(&k);
+            }
         }
     } else {
         pic_prompts p;

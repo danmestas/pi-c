@@ -9,6 +9,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,7 @@
 #define T_URL "address"
 #define T_LINE "text"
 #define T_THEME "theme"
+#define T_CMD "command"
 
 static const pic_setting_def pst_rows[] = {
     /* main.c: the model when --model is not given (pic models --default) */
@@ -44,6 +46,19 @@ static const pic_setting_def pst_rows[] = {
     {"defaultThinkingLevel", "medium", "defaultThinkingLevel", NULL, G_MODEL, "Default thinking level", PIC_SET_CHOICE,
      {"off", "minimal", "low", "medium", "high", "xhigh", "max"}, {NULL}, 0, 0, NULL, NULL,
      "The thinking level when none is saved for the model. A model without a level uses its nearest one.",
+     PIC_APPLY_NEXT_REQUEST},
+    /* provider adapters: 0 uses the provider's own default */
+    {"thinkingBudgets.minimal", "0", "thinkingBudgets", "minimal", G_MODEL, "Thinking budget: minimal", PIC_SET_NUMBER,
+     {NULL}, {NULL}, 0, BIG, "tokens", NULL, "Token budget for minimal thinking (0 uses the provider default).",
+     PIC_APPLY_NEXT_REQUEST},
+    {"thinkingBudgets.low", "0", "thinkingBudgets", "low", G_MODEL, "Thinking budget: low", PIC_SET_NUMBER, {NULL},
+     {NULL}, 0, BIG, "tokens", NULL, "Token budget for low thinking (0 uses the provider default).",
+     PIC_APPLY_NEXT_REQUEST},
+    {"thinkingBudgets.medium", "0", "thinkingBudgets", "medium", G_MODEL, "Thinking budget: medium", PIC_SET_NUMBER,
+     {NULL}, {NULL}, 0, BIG, "tokens", NULL, "Token budget for medium thinking (0 uses the provider default).",
+     PIC_APPLY_NEXT_REQUEST},
+    {"thinkingBudgets.high", "0", "thinkingBudgets", "high", G_MODEL, "Thinking budget: high", PIC_SET_NUMBER, {NULL},
+     {NULL}, 0, BIG, "tokens", NULL, "Token budget for high thinking (0 uses the provider default; xhigh and max use it too).",
      PIC_APPLY_NEXT_REQUEST},
     /* app.c remember_model: anything but false is on */
     {"rememberModel", "true", "rememberModel", NULL, G_MODEL, "Remember chosen model", PIC_SET_CHOICE, TRUE_FALSE, {NULL},
@@ -71,10 +86,17 @@ static const pic_setting_def pst_rows[] = {
     /* app.c thinking_hidden: only true hides */
     {"hideThinking", "false", "hideThinking", NULL, G_DISPLAY, "Hide thinking", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0,
      NULL, NULL, "Show a one-line marker instead of a reply's thinking. Ctrl+T switches it.", PIC_APPLY_NOW},
+    /* app.c pic_tui_main: only true skips startup_header */
+    {"quietStartup", "false", "quietStartup", NULL, G_DISPLAY, "Quiet startup", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0,
+     NULL, NULL, "Skip the startup header and hints when opening the terminal interface.", PIC_APPLY_NEXT_USE},
     /* markdown.c tui_hyperlinks_supported */
     {"hyperlinks", "auto", "hyperlinks", NULL, G_DISPLAY, "Hyperlinks", PIC_SET_CHOICE, {"auto", "on", "off"}, {NULL}, 0,
      0, NULL, NULL, "Links in the conversation. auto is on except where the terminal is known to show or drop them.",
      PIC_APPLY_NOW},
+    /* term.c tui_term_progress, app.c */
+    {"terminal.showTerminalProgress", "false", "terminal", "showTerminalProgress", G_DISPLAY, "Terminal progress bar",
+     PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
+     "Send OSC 9;4 progress while a request runs in supported terminals.", PIC_APPLY_NOW},
     /* viewport.c tui_scrollbar_mode */
     {"fullscreenScrollbar", "auto", "fullscreenScrollbar", NULL, G_DISPLAY, "Fullscreen scrollbar", PIC_SET_CHOICE,
      {"auto", "always", "hidden"}, {NULL}, 0, 0, NULL, NULL,
@@ -102,10 +124,48 @@ static const pic_setting_def pst_rows[] = {
     {"toolExecution", "parallel", "toolExecution", NULL, G_BEHAVIOUR, "Tool execution", PIC_SET_CHOICE,
      {"parallel", "sequential"}, {NULL}, 0, 0, NULL, NULL,
      "Whether a reply's tool calls run at once or one by one.", PIC_APPLY_NEXT_REQUEST},
+    /* main.c open_store, rpc.c pic_rpc_main */
+    {"steeringMode", "one-at-a-time", "steeringMode", NULL, G_BEHAVIOUR, "Steering delivery", PIC_SET_CHOICE,
+     {"one-at-a-time", "all"}, {NULL}, 0, 0, NULL, NULL,
+     "Whether queued steers arrive one per turn or all at once (RPC can switch per run).", PIC_APPLY_NEXT_USE},
+    {"followUpMode", "one-at-a-time", "followUpMode", NULL, G_BEHAVIOUR, "Follow-up delivery", PIC_SET_CHOICE,
+     {"one-at-a-time", "all"}, {NULL}, 0, 0, NULL, NULL,
+     "Whether queued follow-ups arrive one per turn or all at once (RPC can switch per run).", PIC_APPLY_NEXT_USE},
     /* codemode.c cm_on: only true is on (PIC_CODEMODE, the terminal's /codemode, wins) */
     {"codemode", "false", "codemode", NULL, G_BEHAVIOUR, "Code mode", PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
      "Offer the codemode tool: the model writes a script that calls the other tools. /codemode switches it for this session.",
      PIC_APPLY_NEW_CONVERSATION},
+    /* toolreg.c pic_toolset_schemas */
+    {"codemode.mode", "on", "codemode.mode", NULL, G_BEHAVIOUR, "Code mode tools", PIC_SET_CHOICE, {"on", "only"}, {NULL},
+     0, 0, NULL, NULL,
+     "With codemode on: offer the other tools beside codemode (on), or codemode alone (only).",
+     PIC_APPLY_NEW_CONVERSATION},
+    /* codemode.c pic_codemode_prepare */
+    {"codemode.inlineBudget", "3000", "codemode.inlineBudget", NULL, G_BEHAVIOUR, "Code mode inline budget",
+     PIC_SET_NUMBER, {NULL}, {NULL}, 1, BIG, "tokens", NULL,
+     "Token budget for tool declarations placed inline in codemode's description.", PIC_APPLY_NEW_CONVERSATION},
+    /* main.c, remote.c, app.c */
+    {"enableSkillCommands", "true", "enableSkillCommands", NULL, G_BEHAVIOUR, "Skill slash commands", PIC_SET_CHOICE,
+     TRUE_FALSE, {NULL}, 0, 0, NULL, NULL,
+     "Enable /skill:NAME slash commands (skills stay listed in the system prompt).", PIC_APPLY_NOW},
+    /* app.c tree_open */
+    {"treeFilterMode", "default", "treeFilterMode", NULL, G_BEHAVIOUR, "Tree default filter", PIC_SET_CHOICE,
+     {"default", "no-tools", "user-only", "labeled-only", "all"}, {NULL}, 0, 0, NULL, NULL,
+     "Initial filter when opening /tree.", PIC_APPLY_NOW},
+    /* app.c external_editor */
+    {"externalEditor", "", "externalEditor", NULL, G_BEHAVIOUR, "External editor", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0,
+     T_CMD, "$VISUAL / $EDITOR", "Command Ctrl+G runs instead of $VISUAL or $EDITOR.", PIC_APPLY_NEXT_USE},
+    /* tools.c host_run */
+    {"shellPath", "", "shellPath", NULL, G_BEHAVIOUR, "Shell path", PIC_SET_TEXT, {NULL}, {NULL}, 0, 0, T_CMD,
+     "bash or /bin/sh", "Shell binary for bash tool calls and ! commands (unset uses bash or /bin/sh).",
+     PIC_APPLY_NEXT_USE},
+    {"shellCommandPrefix", "", "shellCommandPrefix", NULL, G_BEHAVIOUR, "Shell command prefix", PIC_SET_TEXT, {NULL},
+     {NULL}, 0, 0, T_CMD, "none", "Preamble prepended before each bash tool and ! command.", PIC_APPLY_NEXT_USE},
+    /* settings.c pic_project_trusted */
+    {"defaultProjectTrust", "ask", "defaultProjectTrust", NULL, G_BEHAVIOUR, "Default project trust", PIC_SET_CHOICE,
+     {"ask", "always", "never"}, {NULL}, 0, 0, NULL, NULL,
+     "Fallback trust for workspaces without a saved decision (--trust and --no-trust override).",
+     PIC_APPLY_NEXT_USE},
     /* app.c on_key: Esc twice on an empty editor */
     {"doubleEscapeAction", "rewind", "doubleEscapeAction", NULL, G_BEHAVIOUR, "Esc twice opens", PIC_SET_CHOICE,
      {"rewind", "tree", "fork", "none"}, {NULL}, 0, 0, NULL, NULL,
@@ -412,6 +472,10 @@ int pic_settings_check(const pic_setting_def *d, const char *value, char *err, s
             if (!*value || !pst_line(value, 63)) {
                 why = "a theme's name";
             }
+        } else if (strcmp(d->unit, T_CMD) == 0) {
+            if (!pst_line(value, 1024) || !value[strspn(value, " \t")]) {
+                why = "a non-empty command with no control characters";
+            }
         } else if (!pst_line(value, 1024)) {
             why = "one line of text";
         }
@@ -609,4 +673,73 @@ long long pic_settings_version(void) {
     }
     sqlite3_finalize(q);
     return v;
+}
+
+char *pic_settings_get(const char *id) {
+    const pic_setting_def *d = id ? pic_settings_find(id) : NULL;
+    return d ? pic_settings_effective(d, NULL) : id ? pic_setting(id) : NULL;
+}
+
+int pic_settings_bool(const char *id) {
+    char *v = pic_settings_get(id);
+    int on = v && (strcmp(v, "true") == 0 || strcmp(v, "on") == 0 || strcmp(v, "1") == 0);
+    free(v);
+    return on;
+}
+
+long long pic_settings_long(const char *id, long long fallback) {
+    char *v = pic_settings_get(id), *end = NULL;
+    long long n;
+    if (!v || !*v) {
+        free(v);
+        return fallback;
+    }
+    errno = 0;
+    n = strtoll(v, &end, 10);
+    if (errno || !end || *end || n < 1) {
+        free(v);
+        return fallback;
+    }
+    free(v);
+    return n;
+}
+
+long pic_thinking_budget(const char *level, long fallback) {
+    const char *norm = !level ? NULL
+                       : strcmp(level, "minimal") == 0 ? "minimal"
+                       : strcmp(level, "low") == 0 ? "low"
+                       : strcmp(level, "medium") == 0 ? "medium"
+                       : (strcmp(level, "high") == 0 || strcmp(level, "xhigh") == 0 || strcmp(level, "max") == 0)
+                           ? "high"
+                           : NULL;
+    char key[32];
+    long long v;
+    if (!norm) {
+        return fallback;
+    }
+    (void)snprintf(key, sizeof key, "thinkingBudgets.%s", norm);
+    v = pic_settings_long(key, 0);
+    return v > 0 && v <= LONG_MAX ? (long)v : fallback;
+}
+
+static int pst_trust_flag = -1;
+
+void pic_trust_override(int mode) { pst_trust_flag = mode < 0 ? -1 : mode ? 1 : 0; }
+
+int pic_project_trusted(const char *workspace) {
+    char real[PATH_MAX], *def;
+    const char *ws;
+    int saved, trusted;
+    if (pst_trust_flag >= 0) {
+        return pst_trust_flag;
+    }
+    ws = workspace ? (realpath(workspace, real) ? real : workspace) : NULL;
+    saved = ws ? pic_trust_get(ws) : -1;
+    if (saved >= 0) {
+        return saved;
+    }
+    def = pic_settings_get("defaultProjectTrust");
+    trusted = def && strcmp(def, "always") == 0;
+    free(def);
+    return trusted;
 }

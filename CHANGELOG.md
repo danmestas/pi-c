@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-12-01
 
+- Added Pi settings parity in `~/.pic/pic.sqlite`, `pic settings`, and `/settings`: `externalEditor`, `shellPath`, `shellCommandPrefix`, `defaultProjectTrust` (plus `--trust` and `--no-trust`), persisted `steeringMode` and `followUpMode` startup defaults, `enableSkillCommands`, `thinkingBudgets.*`, `quietStartup`, `treeFilterMode`, `terminal.showTerminalProgress`, `codemode.mode`, and `codemode.inlineBudget`.
 - `edit` now falls back to fuzzy matching when exact text is not found (ignoring trailing
   horizontal whitespace and matching curly quotes, Unicode dashes and Unicode spaces to ASCII)
   and preserves mixed LF and CRLF line endings per line instead of converting the whole file.

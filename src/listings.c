@@ -15,6 +15,7 @@
 #include "mcp.h"
 #include "models.h"
 #include "prompts.h"
+#include "settings.h"
 #include "skills.h"
 #include "userdb.h"
 
@@ -216,9 +217,7 @@ static const char *ls_clean(const char *in, char *out) {
 static int ls_commands_answer(pic_rpc_call *c) {
     pic_prompts p;
     pic_skills k;
-    char real[PATH_MAX];
-    const char *ws = realpath(c->workspace, real) ? real : c->workspace;
-    int trusted = pic_trust_get(ws) == 1;
+    int trusted = pic_project_trusted(c->workspace);
     char *warning = NULL;
     sqlite3 *db;
     sqlite3_str *t;

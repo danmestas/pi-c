@@ -114,8 +114,9 @@ here.
 - Codemode's input is `{"script": ...}` JSON, where Pi takes the raw source. It is off until the
   setting `codemode` or `/codemode` turns it on, where Pi adds it to `defaultTools`. Each call a
   script makes is journaled and hooked as a call nested in the script's, and a script interrupted
-  by a crash is never run again: its result lists its calls. Its description lists every tool in
-  play (Pi's `codemode.mode` `only` listing, with the tools still declared). Calls return their
+  by a crash is never run again: its result lists its calls. By default (`codemode.mode` `on`), its
+  description lists tools up to `codemode.inlineBudget` with the direct tools still declared;
+  setting `codemode.mode` `only` offers `codemode` alone. Calls return their
   values, where Pi's return promises: `parallel([...])` runs calls at once, and `await` or
   `Promise.all` over calls still works but runs them one after another (so `Promise.allSettled`
   over failing calls throws; use `parallel(..., { settled: true })`). Every tool returns its text

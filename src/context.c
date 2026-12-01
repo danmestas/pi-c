@@ -18,6 +18,7 @@
 #include "input.h"
 #include "mcp.h"
 #include "pic.h"
+#include "settings.h"
 #include "skills.h"
 #include "toolreg.h"
 #include "userdb.h"
@@ -225,7 +226,7 @@ static char *prompt_input(const char *input) {
  * trusted, else ~/.pic/NAME. */
 static char *discovered(const char *real, const char *name) {
     char path[PATH_MAX], *home = getenv("HOME"), *ctx_text = NULL;
-    if (pic_trust_get(real) == 1 && snprintf(path, sizeof path, "%s/.pic/%s", real, name) < (int)sizeof path) {
+    if (pic_project_trusted(real) && snprintf(path, sizeof path, "%s/.pic/%s", real, name) < (int)sizeof path) {
         ctx_text = read_text(path);
     }
     if (!ctx_text && home && *home && snprintf(path, sizeof path, "%s/.pic/%s", home, name) < (int)sizeof path) {
@@ -302,7 +303,7 @@ char *pic_system_prompt(const char *workspace, long context_window) {
     {
         pic_skills skills;
         char *listing;
-        if (pic_skills_load(&skills, real, pic_trust_get(real) == 1, NULL) == 0) {
+        if (pic_skills_load(&skills, real, pic_project_trusted(real), NULL) == 0) {
             listing = pic_skills_prompt(&skills, context_window, NULL);
             if (listing && *listing) {
                 adds(&t, "\n\n");

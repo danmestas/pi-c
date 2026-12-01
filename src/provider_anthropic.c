@@ -15,6 +15,7 @@
 #include "anthropic.h"
 #include "provider_http.h"
 #include "models.h"
+#include "settings.h"
 #include "websearch_native.h"
 
 #define API_VERSION PIC_ANTHROPIC_VERSION
@@ -115,7 +116,11 @@ static char *build_messages(pic_store *s, const anth_state *st, int64_t submissi
 
 /* Pi's thinking budgets (simple-options.ts); xhigh and max take high's. */
 static long thinking_budget(const char *level) {
-    return strcmp(level, "minimal") == 0 ? 1024 : strcmp(level, "low") == 0 ? 2048 : strcmp(level, "medium") == 0 ? 8192 : 16384;
+    long base = strcmp(level, "minimal") == 0 ? 1024
+                : strcmp(level, "low") == 0 ? 2048
+                : strcmp(level, "medium") == 0 ? 8192
+                                               : 16384;
+    return pic_thinking_budget(level, base);
 }
 
 /* Pi's mapThinkingLevelToEffort for adaptive-thinking models. */

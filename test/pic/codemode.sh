@@ -256,3 +256,32 @@ i=0
 while workers && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 [ "$i" -lt 50 ] || fail "killed: the worker outlived its pic"
 printf 'PASS: a killed pic leaves the script unknown, its inner calls listed, nothing run twice\n'
+
+# codemode.mode (only vs on) and codemode.inlineBudget: only leaves out direct tools from
+# request schemas while keeping scripts callable, and inlineBudget limits inline declarations.
+fresh mode_only
+"$PIC" settings codemode true > /dev/null
+"$PIC" settings codemode.mode only > /dev/null
+script mode_only '{"script":"return await tools.read({path: \"notes.txt\"})"}'
+pic submit job-1 'read notes' > /dev/null
+pic run --script "$T/mode_only.script" 2> /dev/null || fail "mode_only: run"
+has 'hello' mode_only
+names=$(sqlite3 "$DB" "SELECT group_concat(json_extract(value, '\$.name'), ',') FROM pic_session, json_each(tools)")
+[ "$names" = codemode ] || fail "mode_only: expected only codemode schema, got '$names'"
+"$PIC" settings codemode.inlineBudget 1 > /dev/null
+"$PIC" settings codemode.mode on > /dev/null
+fresh budget1
+script budget1 '{"script":"return await tools.read({path: \"notes.txt\"})"}'
+pic submit job-1 'budget test' > /dev/null
+pic run --script "$T/budget1.script" 2> /dev/null || fail "budget1: run"
+names1=$(sqlite3 "$DB" "SELECT group_concat(json_extract(value, '\$.name'), ',') FROM pic_session, json_each(tools)")
+case ,$names1, in
+*,read,*) ;;
+*) fail "budget on: missing direct read schema in '$names1'" ;;
+esac
+desc1=$(sqlite3 "$DB" "SELECT json_extract(value, '\$.description') FROM pic_session, json_each(tools) WHERE json_extract(value, '\$.name') = 'codemode'")
+if printf '%s' "$desc1" | grep -q '### `bash`'; then fail "budget1: bash declaration exceeded tiny budget=1: $desc1"; fi
+"$PIC" settings --unset codemode.mode > /dev/null
+"$PIC" settings --unset codemode.inlineBudget > /dev/null
+"$PIC" settings --unset codemode > /dev/null
+printf 'PASS: codemode.mode only hides direct schemas and codemode.inlineBudget caps inline listings\n'

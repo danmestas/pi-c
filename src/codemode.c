@@ -23,6 +23,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -40,6 +41,7 @@
 #include "jsengine.h"
 #include "net.h"
 #include "rpc.h"
+#include "settings.h"
 #include "sqlite3.h"
 #include "userdb.h"
 
@@ -52,7 +54,6 @@
 #define CM_MAX_CALLS 256
 #define CM_DEFAULT_TOKENS 10000
 #define CM_CHARS_PER_TOKEN 4
-#define CM_INLINE_BUDGET 3000 /* Pi's codemode.inlineBudget, in estimated tokens */
 
 /* ---- frames ------------------------------------------------------------------------------------ */
 
@@ -420,7 +421,10 @@ void pic_codemode_prepare(void) {
     sqlite3 *db = NULL;
     cm_entry *ents = calloc(n ? n : 1, sizeof *ents);
     cm_buf desc = {NULL, 0, 0, 0}, catalog = {NULL, 0, 0, 0};
-    long budget = (long)CM_INLINE_BUDGET;
+    long long budget_ll = pic_settings_long("codemode.inlineBudget", PIC_CODEMODE_INLINE_BUDGET);
+    long budget = budget_ll < 1 ? (long)PIC_CODEMODE_INLINE_BUDGET
+                  : budget_ll > (long long)INT_MAX ? (long)INT_MAX
+                  : (long)budget_ll;
     if (!ents || sqlite3_open(":memory:", &db) != SQLITE_OK) {
         free(ents);
         sqlite3_close(db);

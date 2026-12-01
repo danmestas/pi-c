@@ -131,6 +131,13 @@ static int open_store(pic_store *s, const char *db) {
     s->hold_key_failures = hold_key_failures_opt;
     s->permission_set = permission_opt;
     s->permission_default = permission_setting;
+    {
+        char *sm = pic_settings_get("steeringMode"), *fm = pic_settings_get("followUpMode");
+        s->steer_all = sm && strcmp(sm, "all") == 0;
+        s->follow_up_all = fm && strcmp(fm, "all") == 0;
+        free(sm);
+        free(fm);
+    }
     pic_lapse_configure(bench.lapse, bench.lapse_seconds, bench.lapse_floor);
     return rc;
 }
@@ -1201,14 +1208,12 @@ static int print_bug(void *ctx, long long id, long long ms, const char *workspac
 
 /* The user's templates, and the workspace's when it is trusted. */
 static int load_prompts(pic_prompts *p, const char *workspace) {
-    char real[PATH_MAX];
-    return pic_prompts_load(p, workspace, pic_trust_get(realpath(workspace, real) ? real : workspace) == 1);
+    return pic_prompts_load(p, workspace, pic_project_trusted(workspace));
 }
 
 /* The user's skills, and the workspace's when it is trusted. */
 static int load_skills(pic_skills *s, const char *workspace, FILE *warn) {
-    char real[PATH_MAX];
-    return pic_skills_load(s, workspace, pic_trust_get(realpath(workspace, real) ? real : workspace) == 1, warn);
+    return pic_skills_load(s, workspace, pic_project_trusted(workspace), warn);
 }
 
 /* On stderr, once, what the skill listing's budget cuts for a model with WINDOW
@@ -2516,13 +2521,15 @@ static char *expand_command(void *workspace, const char *text) {
     pic_prompts templates;
     char *expanded = NULL;
     if (strncmp(text, "/skill:", 7) == 0) {
-        pic_skills skills;
-        char err[256];
-        if (load_skills(&skills, workspace, NULL) == 0) {
-            if (pic_skills_expand(&skills, text, &expanded, err, sizeof err) < 0) {
-                expanded = NULL;
+        if (pic_settings_bool("enableSkillCommands")) {
+            pic_skills skills;
+            char err[256];
+            if (load_skills(&skills, workspace, NULL) == 0) {
+                if (pic_skills_expand(&skills, text, &expanded, err, sizeof err) < 0) {
+                    expanded = NULL;
+                }
+                pic_skills_free(&skills);
             }
-            pic_skills_free(&skills);
         }
         return expanded;
     }
@@ -3211,15 +3218,17 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         }
     }
     if (strncmp(text, "/skill:", 7) == 0) { /* a skill: submit its instructions and the arguments */
-        pic_skills skills;
-        int found = 0;
-        if (load_skills(&skills, workspace, NULL) == 0) {
-            found = pic_skills_expand(&skills, text, &expanded, s->err, sizeof s->err);
-            pic_skills_free(&skills);
-        }
-        if (found < 0) {
-            provider.free(&provider);
-            return -1;
+        if (pic_settings_bool("enableSkillCommands")) {
+            pic_skills skills;
+            int found = 0;
+            if (load_skills(&skills, workspace, NULL) == 0) {
+                found = pic_skills_expand(&skills, text, &expanded, s->err, sizeof s->err);
+                pic_skills_free(&skills);
+            }
+            if (found < 0) {
+                provider.free(&provider);
+                return -1;
+            }
         }
     } else if (strncmp(text, "/mcp__", 6) == 0) { /* an MCP server's prompt: one that cannot be had is an error */
         if (pic_mcp_prompt_expand(workspace, text, &expanded, s->err, sizeof s->err) < 0) {
@@ -3687,10 +3696,12 @@ static int is_template(const char *workspace, const char *cmd) {
     pic_prompts p;
     int found = 0;
     if (strncmp(cmd, "/skill:", 7) == 0) {
-        pic_skills k;
-        if (load_skills(&k, workspace, NULL) == 0) {
-            found = pic_skills_find(&k, cmd + 7) != NULL;
-            pic_skills_free(&k);
+        if (pic_settings_bool("enableSkillCommands")) {
+            pic_skills k;
+            if (load_skills(&k, workspace, NULL) == 0) {
+                found = pic_skills_find(&k, cmd + 7) != NULL;
+                pic_skills_free(&k);
+            }
         }
         return found;
     }
@@ -4031,6 +4042,9 @@ static int tool_switch(const char *a) {
 }
 
 /* -r, --resume and --no-session take no value. */
+static int trust_switch(const char *a) {
+    return strcmp(a, "--trust") == 0 ? 1 : strcmp(a, "--no-trust") == 0 ? 0 : -1;
+}
 static int session_switch(const char *a) {
     return strcmp(a, "-r") == 0 || strcmp(a, "--resume") == 0 || strcmp(a, "--no-session") == 0;
 }
@@ -5018,7 +5032,7 @@ int main(int argc, char **argv) {
     size_t system_nappend = 0;
     char *print_argv[] = {"ask", NULL};
     const char *tools_opt = NULL, *exclude_opt = NULL;
-    int no_tools_opt = 0, no_builtin_opt = 0, no_mcp_opt = 0, strict_mcp_opt = 0;
+    int no_tools_opt = 0, no_builtin_opt = 0, no_mcp_opt = 0, strict_mcp_opt = 0, trust_opt = -1;
     const char *mcp_config_opt[16]; /* --mcp-config, Claude Code's: files or JSON of mcpServers */
     size_t mcp_config_n = 0;
     /* A codemode script's worker: no environment, no journal, descriptor 3 its socket (codemode.c). */
@@ -5093,8 +5107,11 @@ int main(int argc, char **argv) {
         }
     }
     while (i < argc && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 ||
-                        strcmp(argv[i], "--commands") == 0 || strcmp(argv[i], "--hold-key-failures") == 0 || tool_switch(argv[i]))) {
-        if (strcmp(argv[i], "--hold-key-failures") == 0) {
+                        strcmp(argv[i], "--commands") == 0 || strcmp(argv[i], "--hold-key-failures") == 0 ||
+                        tool_switch(argv[i]) || trust_switch(argv[i]) >= 0)) {
+        if (trust_switch(argv[i]) >= 0) {
+            trust_opt = trust_switch(argv[i]);
+        } else if (strcmp(argv[i], "--hold-key-failures") == 0) {
             hold_key_failures_opt = 1;
         } else if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
             *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &main_commands) = 1;
@@ -5106,10 +5123,10 @@ int main(int argc, char **argv) {
         }
         i++;
     }
-    while (i < argc && (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "-c") == 0 || strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]) || tool_switch(argv[i]) || session_switch(argv[i])) &&
+    while (i < argc && (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "-c") == 0 || strncmp(argv[i], "--", 2) == 0 || tool_option(argv[i]) || tool_switch(argv[i]) || session_switch(argv[i]) || trust_switch(argv[i]) >= 0) &&
            (i + 1 < argc || strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--print") == 0 || strcmp(argv[i], "-c") == 0 ||
             strcmp(argv[i], "--continue") == 0 || strcmp(argv[i], "--") == 0 ||
-            tool_switch(argv[i]) || session_switch(argv[i]))) {
+            tool_switch(argv[i]) || session_switch(argv[i]) || trust_switch(argv[i]) >= 0)) {
         if (strcmp(argv[i], "--") == 0) { /* what follows is messages and files, whatever it looks like */
             i++;
             dashdash = 1;
@@ -5143,6 +5160,11 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0 || strcmp(argv[i], "--commands") == 0) {
             *(strcmp(argv[i], "--json") == 0 ? &json_events : strcmp(argv[i], "--stream") == 0 ? &force_stream : &main_commands) = 1;
+            i++;
+            continue;
+        }
+        if (trust_switch(argv[i]) >= 0) {
+            trust_opt = trust_switch(argv[i]);
             i++;
             continue;
         }
@@ -5302,7 +5324,9 @@ int main(int argc, char **argv) {
      * before anything is opened: a typo must not create a journal here. */
     if (print_mode) { /* the rest are messages and @files (and the output flags), in any order */
         for (; i < argc; i++) {
-            if (!dashdash && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0)) {
+            if (!dashdash && trust_switch(argv[i]) >= 0) {
+                trust_opt = trust_switch(argv[i]);
+            } else if (!dashdash && (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "--stream") == 0)) {
                 *(argv[i][2] == 'j' ? &json_events : &force_stream) = 1;
             } else if (!dashdash && argv[i][0] == '-' && argv[i][1]) {
                 fprintf(stderr, "pic: unknown option %s\n", argv[i]);
@@ -5534,6 +5558,7 @@ int main(int argc, char **argv) {
         }
         workspace = cwd;
     }
+    pic_trust_override(trust_opt);
     if (!no_mcp_opt) {
         (void)pic_mcp_register(workspace); /* the MCP servers' tools, from their saved lists (mcp.c) */
     }
@@ -5702,6 +5727,7 @@ int main(int argc, char **argv) {
         t.mcp_configs = pic_mcp_config_texts(&t.mcp_nconfigs);
         t.strict_mcp = strict_mcp_opt;
         t.permission_mode = permission_opt;
+        t.trust = trust_opt;
         t.key = key_opt;
         t.model_named = model_flag != NULL;
         tui_host.db = db;
@@ -5876,8 +5902,15 @@ int main(int argc, char **argv) {
                 rc = -1;
             }
         }
-    } else if (strcmp(argv[i], "tree") == 0 && argc - i >= 2 && argc - i <= 3 && strcmp(argv[i + 1], "--json") == 0) {
-        rc = pic_tree_json(&s, argc - i == 3 ? argv[i + 2] : "latest", stdout);
+    } else if (strcmp(argv[i], "tree") == 0 && argc - i >= 2 && argc - i <= 4 && strcmp(argv[i + 1], "--json") == 0) {
+        if (argc - i >= 3 && strcmp(argv[i + 2], "--all") == 0) {
+            rc = pic_tree_all_json(&s, argc - i == 4 ? argv[i + 3] : "latest", stdout);
+        } else if (argc - i <= 3) {
+            rc = pic_tree_json(&s, argc - i == 3 ? argv[i + 2] : "latest", stdout);
+        } else {
+            pic_close(&s);
+            return usage();
+        }
     } else if (claude_path) {
         pic_claude_import made_by;
         char made[64];

@@ -15,10 +15,12 @@ pic settings codemode true
 
 `/codemode` in the terminal switches it on or off for the session you are in, the conversation open
 now included, and says which. `PIC_CODEMODE=on` or `off` decides it for one process, before the
-setting. `--tools +codemode` and `--exclude-tools codemode` choose it like any tool. An [MCP
-server](mcp.md#exposure) with exposure `codemode` turns it on as well, unless the setting or
-`PIC_CODEMODE` is set to off; its tools are not listed in the description, and scripts find them
-with `searchTools()`.
+setting. `--tools +codemode` and `--exclude-tools codemode` choose it like any tool. Setting
+`codemode.mode` to `only` (default `on`) offers only `codemode` directly so the other tools are
+reached solely from scripts; `codemode.inlineBudget` (default 3000 tokens) sets how many tool
+declarations fit inline in `codemode`'s description. An [MCP server](mcp.md#exposure) with exposure
+`codemode` turns it on as well, unless the setting or `PIC_CODEMODE` is set to off; its tools are
+not listed in the description, and scripts find them with `searchTools()`.
 
 ## Scripts
 

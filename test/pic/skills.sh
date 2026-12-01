@@ -146,3 +146,54 @@ printf 'PASS: the budget warning goes to stderr in print and JSON modes\n'
 pic ask 'unlimited' > "$T/out" 2> "$T/err" || fail "ask unlimited"
 ! grep -q 'budget' "$T/err" || fail "a warning with no limit: $(cat "$T/err")"
 printf 'PASS: a budget of 0 is no limit, and silent\n'
+
+# enableSkillCommands=false disables /skill:name expansion while keeping <available_skills>.
+"$PIC" settings --unset skillBudget > /dev/null
+"$PIC" settings enableSkillCommands false > /dev/null
+pic ask '/skill:alpha do not expand' > /dev/null 2>&1 || fail "ask with skill commands disabled"
+n=$(ls "$LOG"/*.req | wc -l | tr -d ' ')
+req="$LOG/$n.req"
+grep -q '<available_skills>' "$req" || fail "enableSkillCommands false dropped available_skills"
+grep -qF '/skill:alpha do not expand' "$req" || fail "enableSkillCommands false expanded /skill: $(cat "$req")"
+! grep -qF 'Skill alpha step' "$req" || fail "enableSkillCommands false leaked skill body"
+"$PIC" settings --unset enableSkillCommands > /dev/null
+printf 'PASS: enableSkillCommands=false disables /skill: expansion while keeping system prompt skills\n'
+
+# defaultProjectTrust (ask|always|never) and explicit --trust / --no-trust flags.
+TWS="$T/trust-ws"
+mkdir -p "$TWS/.pic/skills/projonly"
+cat > "$TWS/.pic/skills/projonly/SKILL.md" <<'EOF'
+---
+name: projonly
+description: Only in trusted projects
+---
+secret project instruction
+EOF
+tpic() { "$PIC" --db "$T/tj.sqlite" --workspace "$TWS" --model fake/m "$@"; }
+tpic ask 'trust default ask' > /dev/null 2>&1 || fail "trust default ask"
+ln=$(ls "$LOG"/*.req | wc -l | tr -d ' ')
+! grep -q 'projonly' "$LOG/$ln.req" || fail "ask mode loaded project skill"
+
+"$PIC" settings defaultProjectTrust always > /dev/null
+[ "$(tpic trust)" = undecided ] || fail "defaultProjectTrust=always changed pic trust output"
+tpic ask 'trust default always' > /dev/null 2>&1 || fail "trust default always"
+ln=$(ls "$LOG"/*.req | wc -l | tr -d ' ')
+grep -q 'projonly' "$LOG/$ln.req" || fail "defaultProjectTrust=always did not load project skill"
+
+tpic trust no > /dev/null
+tpic ask 'explicit no overrides always' > /dev/null 2>&1 || fail "explicit no"
+ln=$(ls "$LOG"/*.req | wc -l | tr -d ' ')
+! grep -q 'projonly' "$LOG/$ln.req" || fail "explicit trust no overridden by defaultProjectTrust=always"
+
+"$PIC" --db "$T/tj.sqlite" --workspace "$TWS" --model fake/m --trust ask 'cli trust wins' > /dev/null 2>&1 || fail "cli --trust"
+ln=$(ls "$LOG"/*.req | wc -l | tr -d ' ')
+grep -q 'projonly' "$LOG/$ln.req" || fail "--trust did not override trust no"
+
+tpic trust yes > /dev/null
+"$PIC" --db "$T/tj.sqlite" --workspace "$TWS" --model fake/m --no-trust ask 'cli no-trust wins' > /dev/null 2>&1 || fail "cli --no-trust"
+ln=$(ls "$LOG"/*.req | wc -l | tr -d ' ')
+! grep -q 'projonly' "$LOG/$ln.req" || fail "--no-trust did not override trust yes"
+
+"$PIC" settings defaultProjectTrust never > /dev/null
+"$PIC" settings --unset defaultProjectTrust > /dev/null
+printf 'PASS: defaultProjectTrust and --trust / --no-trust follow precedence\n'

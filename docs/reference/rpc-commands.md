@@ -74,7 +74,7 @@ mode](../manual/rpc.md).
 | `get_setting` | pic's: `key`; `data.value`, or null when unset |
 | `set_setting` | pic's: `key` and `value` (null removes it), or `key`, `path` and `json` for one field of a JSON setting; a key in the settings list takes only what it allows (a field by its dotted name too), others pass |
 | `get_settings` | pic's: `since`, `setting` (optional); `data.version` and `data.settings`, each row's `id`, `key`, `field`, `group`, `name`, `kind` (choice, number, text, picker), `values` and `labels` or `min` and `max`, `unit`, `default`, `defaultLabel`, `description`, `applies`, `stored`, `value` and `valid`; `data.unchanged` true when `version` still equals `since` |
-| `get_trust` | pic's: `path`; `data.trusted`: 1, 0, or -1 undecided |
+| `get_trust` | pic's: `path`; `data.trusted`: 1, 0, or -1 undecided; `data.effective`: true or false |
 | `set_trust` | pic's: `path`, `trusted` |
 | `get_scoped_models` | pic's: `data.patterns`, Ctrl+P's scope |
 | `set_scoped_models` | pic's: `patterns` replaces the scope; `[]` clears it |

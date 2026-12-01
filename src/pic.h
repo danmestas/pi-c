@@ -616,6 +616,8 @@ char *pic_pi_entries(pic_store *s, const char *session, int most);
 int pic_export_html(pic_store *s, const char *session, FILE *out);
 /* The requests of SESSION's conversation tree as JSON lines (tree.c). */
 int pic_tree_json(pic_store *s, const char *session, FILE *out);
+/* Every entry of SESSION's conversation tree (kind, text, end) for /tree filtering. */
+int pic_tree_all_json(pic_store *s, const char *session, FILE *out);
 /* A Pi v3 session JSONL from IN as a new conversation (import_pi.c); its id
  * goes to session_out, the requests imported to *turns. */
 int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *turns);

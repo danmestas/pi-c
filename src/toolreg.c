@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "settings.h"
 #include "toolreg.h"
 
 #define TR_MAX 256
@@ -497,7 +498,13 @@ size_t pic_toolset_names(const char **out, size_t cap) {
 char *pic_toolset_schemas(void) {
     size_t len = 3;
     char *out, *p;
+    int cm_only = 0;
     tr_select();
+    if (pic_toolset_on("codemode")) {
+        char *m = pic_settings_get("codemode.mode");
+        cm_only = m && strcmp(m, "only") == 0;
+        free(m);
+    }
     for (size_t i = 0; i < tr_nactive; i++) {
         len += strlen(tr_active[i]->schema) + 1;
     }
@@ -508,7 +515,7 @@ char *pic_toolset_schemas(void) {
     *p++ = '[';
     for (size_t i = 0, first = 1; i < tr_nactive; i++) {
         size_t n = strlen(tr_active[i]->schema);
-        if (tr_is_deferred(tr_active[i])) {
+        if (tr_is_deferred(tr_active[i]) || (cm_only && strcmp(tr_active[i]->name, "codemode") != 0)) {
             continue;
         }
         if (!first) {

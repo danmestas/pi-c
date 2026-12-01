@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "codemode.h"
 #include "compact.h"
 #include "model.h"
 #include "pic.h"
@@ -35,20 +36,36 @@ static const struct {
 } when[] = {
     {"defaultModel", PIC_APPLY_NEW_CONVERSATION},
     {"defaultThinkingLevel", PIC_APPLY_NEXT_REQUEST},
+    {"thinkingBudgets.minimal", PIC_APPLY_NEXT_REQUEST},
+    {"thinkingBudgets.low", PIC_APPLY_NEXT_REQUEST},
+    {"thinkingBudgets.medium", PIC_APPLY_NEXT_REQUEST},
+    {"thinkingBudgets.high", PIC_APPLY_NEXT_REQUEST},
     {"rememberModel", PIC_APPLY_NOW},
     {"scopedModels", PIC_APPLY_NOW},
     {"defaultTools", PIC_APPLY_NEXT_REQUEST},
     {"theme", PIC_APPLY_NOW},
     {"tuiMode", PIC_APPLY_NOW},
     {"hideThinking", PIC_APPLY_NOW},
+    {"quietStartup", PIC_APPLY_NEXT_USE},
     {"hyperlinks", PIC_APPLY_NOW},
+    {"terminal.showTerminalProgress", PIC_APPLY_NOW},
     {"fullscreenScrollbar", PIC_APPLY_NOW},
     {"fullscreenExitOutput", PIC_APPLY_EXIT},
     {"mouse", PIC_APPLY_NOW},
     {"fullscreenCopyOnSelect", PIC_APPLY_NOW},
     {"fullscreenWheelScrollLines", PIC_APPLY_NOW},
     {"toolExecution", PIC_APPLY_NEXT_REQUEST},
+    {"steeringMode", PIC_APPLY_NEXT_USE},
+    {"followUpMode", PIC_APPLY_NEXT_USE},
     {"codemode", PIC_APPLY_NEW_CONVERSATION},
+    {"codemode.mode", PIC_APPLY_NEW_CONVERSATION},
+    {"codemode.inlineBudget", PIC_APPLY_NEW_CONVERSATION},
+    {"enableSkillCommands", PIC_APPLY_NOW},
+    {"treeFilterMode", PIC_APPLY_NOW},
+    {"externalEditor", PIC_APPLY_NEXT_USE},
+    {"shellPath", PIC_APPLY_NEXT_USE},
+    {"shellCommandPrefix", PIC_APPLY_NEXT_USE},
+    {"defaultProjectTrust", PIC_APPLY_NEXT_USE},
     {"doubleEscapeAction", PIC_APPLY_NOW},
     {"notifyWhenDone", PIC_APPLY_REPLY_END},
     {"cacheRetention", PIC_APPLY_NEXT_REQUEST},
@@ -156,8 +173,23 @@ static void defaults_match_the_code(void) {
     assert(strcmp(row("lapseFloorTokens")->def, b) == 0);
     (void)snprintf(b, sizeof b, "%lld", PIC_REWIND_MAX_BYTES);
     assert(strcmp(row("rewindMaxBytes")->def, b) == 0);
+    (void)snprintf(b, sizeof b, "%d", PIC_CODEMODE_INLINE_BUDGET);
+    assert(strcmp(row("codemode.inlineBudget")->def, b) == 0);
+    assert(strcmp(row("codemode.mode")->def, "on") == 0);
+    assert(strcmp(row("quietStartup")->def, "false") == 0);
+    assert(strcmp(row("terminal.showTerminalProgress")->def, "false") == 0);
+    assert(strcmp(row("steeringMode")->def, "one-at-a-time") == 0);
+    assert(strcmp(row("followUpMode")->def, "one-at-a-time") == 0);
+    assert(strcmp(row("enableSkillCommands")->def, "true") == 0);
+    assert(strcmp(row("treeFilterMode")->def, "default") == 0);
+    assert(strcmp(row("defaultProjectTrust")->def, "ask") == 0);
+    assert(strcmp(row("thinkingBudgets.minimal")->def, "0") == 0);
+    assert(strcmp(row("thinkingBudgets.low")->def, "0") == 0);
+    assert(strcmp(row("thinkingBudgets.medium")->def, "0") == 0);
+    assert(strcmp(row("thinkingBudgets.high")->def, "0") == 0);
     assert(strcmp(row("remote.relay")->def, PIC_REMOTE_RELAY) == 0);
-    assert(row("lapseSeconds")->min == 1 && row("lapseFloorTokens")->min == 0 && row("skillBudget")->min == 0);
+    assert(row("lapseSeconds")->min == 1 && row("lapseFloorTokens")->min == 0 && row("skillBudget")->min == 0 &&
+           row("codemode.inlineBudget")->min == 1 && row("thinkingBudgets.minimal")->min == 0);
     printf("PASS: the defaults are the code's constants\n");
 }
 
@@ -171,6 +203,11 @@ static void text_checks(void) {
            !ok(row("remote.relay"), "ftp://x") && !ok(row("remote.relay"), "https://") &&
            !ok(row("remote.relay"), "https://a b"));
     assert(ok(row("theme"), "light/dark") && !ok(row("theme"), ""));
+    assert(ok(row("externalEditor"), "nvim --") && !ok(row("externalEditor"), "") && !ok(row("externalEditor"), "   "));
+    assert(ok(row("shellPath"), "/bin/sh") && ok(row("shellPath"), "zsh") && !ok(row("shellPath"), "") &&
+           !ok(row("shellPath"), " \t "));
+    assert(ok(row("shellCommandPrefix"), "set -eu") && !ok(row("shellCommandPrefix"), "") &&
+           !ok(row("shellCommandPrefix"), "   "));
     assert(ok(row("passphraseCommand"), "security find-generic-password -w -s pic"));
     assert(!ok(row("scopedModels"), "anything"));
     printf("PASS: text rows check their kind\n");
@@ -234,6 +271,66 @@ static void writes(void) {
     assert(v && strcmp(v, "") == 0 && valid == 1);
     free(v);
     assert(pic_settings_write(row("scopedModels"), "x", err, sizeof err) != 0);
+
+    /* round-trips, object storage, corrupt fallbacks, trust precedence, and thinking budgets */
+    assert(pic_settings_write(row("thinkingBudgets.low"), "4096", err, sizeof err) == 0);
+    assert(pic_settings_write(row("thinkingBudgets.high"), "24000", err, sizeof err) == 0);
+    json = pic_setting("thinkingBudgets");
+    assert(json && strstr(json, "\"low\":4096") && strstr(json, "\"high\":24000"));
+    free(json);
+    assert(pic_thinking_budget("low", 2048) == 4096);
+    assert(pic_thinking_budget("medium", 8192) == 8192); /* 0 = provider fallback */
+    assert(pic_thinking_budget("xhigh", 16384) == 24000 && pic_thinking_budget("max", 16384) == 24000);
+    assert(pic_settings_check_object("thinkingBudgets", "{\"minimal\":512,\"high\":\"bad\"}", err, sizeof err) != 0);
+    assert(pic_setting_set("thinkingBudgets", "{\"low\":\"corrupt\",\"high\":1234}") == 0);
+    v = pic_settings_effective(row("thinkingBudgets.low"), &valid);
+    assert(strcmp(v, "0") == 0 && valid == 0);
+    free(v);
+    assert(pic_thinking_budget("low", 2048) == 2048);
+    assert(pic_thinking_budget("high", 16384) == 1234);
+    assert(pic_setting_set("thinkingBudgets", NULL) == 0);
+
+    assert(pic_settings_write(row("terminal.showTerminalProgress"), "true", err, sizeof err) == 0);
+    json = pic_setting("terminal");
+    assert(json && strcmp(json, "{\"showTerminalProgress\":true}") == 0);
+    free(json);
+    assert(pic_settings_bool("terminal.showTerminalProgress") == 1);
+    assert(pic_setting_set("terminal", "{\"showTerminalProgress\":\"yes\"}") == 0);
+    assert(pic_settings_bool("terminal.showTerminalProgress") == 0);
+    assert(pic_setting_set("terminal", NULL) == 0);
+
+    {
+        static const char *const pairs[][2] = {
+            {"externalEditor", "vi -n"},   {"shellPath", "/bin/sh"},          {"shellCommandPrefix", "set -e"},
+            {"steeringMode", "all"},       {"followUpMode", "all"},           {"enableSkillCommands", "false"},
+            {"quietStartup", "true"},      {"treeFilterMode", "no-tools"},    {"defaultProjectTrust", "always"},
+            {"codemode.mode", "only"},     {"codemode.inlineBudget", "512"},
+        };
+        for (size_t k = 0; k < sizeof pairs / sizeof pairs[0]; k++) {
+            assert(pic_settings_write(row(pairs[k][0]), pairs[k][1], err, sizeof err) == 0);
+            v = pic_settings_get(pairs[k][0]);
+            assert(v && strcmp(v, pairs[k][1]) == 0);
+            free(v);
+            assert(pic_settings_write(row(pairs[k][0]), NULL, err, sizeof err) == 0);
+        }
+    }
+    assert(pic_setting_set("codemode.inlineBudget", "-9") == 0);
+    assert(pic_settings_long("codemode.inlineBudget", 3000) == 3000);
+    assert(pic_setting_set("codemode.inlineBudget", NULL) == 0);
+
+    /* defaultProjectTrust vs saved picu_trust vs --trust / --no-trust override */
+    assert(pic_project_trusted("/tmp/ws-parity-none") == 0);
+    assert(pic_settings_write(row("defaultProjectTrust"), "always", err, sizeof err) == 0);
+    assert(pic_project_trusted("/tmp/ws-parity-none") == 1);
+    assert(pic_trust_set("/tmp/ws-parity-explicit", 0) == 0);
+    assert(pic_project_trusted("/tmp/ws-parity-explicit") == 0);
+    pic_trust_override(1);
+    assert(pic_project_trusted("/tmp/ws-parity-explicit") == 1);
+    pic_trust_override(0);
+    assert(pic_project_trusted("/tmp/ws-parity-none") == 0);
+    pic_trust_override(-1);
+    assert(pic_settings_write(row("defaultProjectTrust"), NULL, err, sizeof err) == 0);
+
     printf("PASS: writes go in as the readers take them; a bad stored value reads as the default\n");
 }
 

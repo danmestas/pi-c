@@ -149,3 +149,10 @@ run > /dev/null || fail "disabled: run failed: $(cat "$T/stderr")"
 grep -q '"type":"tool_result","tool_use_id":"toolu_01","content":"Tool write not found","is_error":true' "$LOG/2.req" ||
     fail "disabled: the call did not get Pi's error"
 printf 'PASS: a tool not in play answers "Tool write not found"\n'
+
+# codemode.mode only keeps only the codemode schema in outgoing requests.
+"$PIC" settings codemode true > /dev/null
+"$PIC" settings codemode.mode only > /dev/null
+check 'codemode.mode only declares only codemode' 'codemode'
+"$PIC" settings --unset codemode.mode > /dev/null
+"$PIC" settings --unset codemode > /dev/null

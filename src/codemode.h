@@ -6,6 +6,9 @@
 
 #include "toolreg.h"
 
+/* Inline tool-listing budget in estimated tokens (codemode.inlineBudget default). */
+#define PIC_CODEMODE_INLINE_BUDGET 3000
+
 /* The registration; main.c registers it after the other bundled tools. */
 extern pic_tool_def pic_codemode_tool;
 /* Once the tools in play are known (pic_toolset_configure): codemode's description lists them,

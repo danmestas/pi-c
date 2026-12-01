@@ -118,3 +118,38 @@ case $last in
 *) fail "json: response: $last" ;;
 esac
 printf 'PASS: pic --json bash streams updates and answers in Pi'"'"'s bash response shape\n'
+
+# shellPath and shellCommandPrefix: custom shell binary and preamble for both pic bash and the
+# model's bash tool, while the recorded command keeps what the user/model asked for.
+cat > "$T/custom-sh" <<'EOF'
+#!/bin/sh
+if [ "$1" != "-c" ]; then exit 99; fi
+printf '%s\n' "$2" > "${PIC_CUSTOM_SH_SEEN:?}"
+exec /bin/sh -c "PIC_FROM_CUSTOM_SH=1; $2"
+EOF
+chmod +x "$T/custom-sh"
+export PIC_CUSTOM_SH_SEEN="$T/seen-cmd"
+"$PIC" settings shellPath "$T/custom-sh" > /dev/null
+"$PIC" settings shellCommandPrefix 'PIC_PREAMBLE=from-prefix' > /dev/null
+out=$(pic bash 'printf "%s:%s" "$PIC_FROM_CUSTOM_SH" "$PIC_PREAMBLE"' 2> /dev/null) || fail "custom shell bash"
+[ "$out" = "1:from-prefix" ] || fail "custom shell output: $out"
+[ "$(cat "$T/seen-cmd")" = 'PIC_PREAMBLE=from-prefix
+printf "%s:%s" "$PIC_FROM_CUSTOM_SH" "$PIC_PREAMBLE"' ] || fail "custom shell saw: $(cat "$T/seen-cmd")"
+pic log --json | grep -qF '"command":"printf \"%s:%s\" \"$PIC_FROM_CUSTOM_SH\" \"$PIC_PREAMBLE\""' ||
+    fail "custom shell: recorded command was prefixed: $(pic log --json | tail -1)"
+
+# Model bash tool also uses shellPath and shellCommandPrefix.
+DBSH="$T/toolsh.sqlite"
+printf 'tool raw bash {"command":"printf \\"%%s:%%s\\" \\"$PIC_FROM_CUSTOM_SH\\" \\"$PIC_PREAMBLE\\""}\ntext done\n' > "$T/toolsh.script"
+"$PIC" --db "$DBSH" --workspace "$T/ws" submit job 'go' > /dev/null
+"$PIC" --db "$DBSH" --workspace "$T/ws" run --script "$T/toolsh.script" 2> /dev/null || fail "tool custom shell run"
+[ "$(sqlite3 "$DBSH" "SELECT result FROM pic_effect WHERE tool = 'bash'")" = "1:from-prefix" ] ||
+    fail "tool custom shell output: $(sqlite3 "$DBSH" "SELECT result FROM pic_effect WHERE tool = 'bash'")"
+
+"$PIC" settings shellPath "$T/no-such-shell" > /dev/null
+rc=0
+pic bash 'echo nope' > "$T/badsh.out" 2>&1 || rc=$?
+[ "$rc" != 0 ] && grep -q 'Shell not found or not executable:' "$T/badsh.out" || fail "bad shell: rc=$rc $(cat "$T/badsh.out")"
+"$PIC" settings --unset shellPath > /dev/null
+"$PIC" settings --unset shellCommandPrefix > /dev/null
+printf 'PASS: shellPath and shellCommandPrefix wrap execution cleanly and fail on missing shell\n'

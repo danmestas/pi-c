@@ -31,6 +31,7 @@ typedef struct {
     int strict_mcp;                    /* --strict-mcp-config */
     const char *key;                   /* --key: the label the model's provider uses this run; NULL: none */
     const char *permission_mode;       /* --permission-mode: the conversation's from its next request; NULL: none */
+    int trust;                         /* --trust (1) / --no-trust (0), or -1 default */
     int model_named;                   /* --model was given: a conversation taken up keeps this model */
     const char *model_note;            /* under the banner: why this model, or that there is no key; NULL: none */
     /* Answers a command (Pi's RPC JSON, with pic's own commands) in this process, for the

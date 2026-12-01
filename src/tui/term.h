@@ -121,6 +121,12 @@ int tui_color_spec_light(const char *spec, size_t n);
  * terminals, which have that one instead. Nothing (0) while the window has focus (1), or when focus is
  * unknown (-1) and the turn took under TUI_DONE_UNKNOWN_FOCUS_MS. The length written, NUL not counted. */
 size_t tui_term_done_signal(char *out, size_t cap, int focus, long turn_ms, const char *what);
+/* OSC 9;4 terminal progress indicator: active != 0 starts indeterminate progress, active == 0
+ * clears it. Returns 0 without writing when TERM is unset or "dumb". */
+size_t tui_term_progress(char *out, size_t cap, int active);
+/* Writes tui_term_progress to fd when fd is a terminal and the state changes, and ensures
+ * tui_term_restore clears any active progress bar on exit or signal. */
+void tui_term_progress_write(int fd, int active);
 
 /* Raw mode on fd (no echo, no canonical input, no signals from keys, no
  * CR translation) plus bracketed paste and focus reports (DECSET 1004); the

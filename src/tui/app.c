@@ -449,6 +449,9 @@ typedef struct {
     unsigned reply_seq;  /* the decoder's reply count last acted on */
     long turn_t0;        /* when the running request started */
     int done_kind;       /* the request ended waiting for the user: 1, or 2 when it failed; 0 otherwise */
+    int skill_commands;  /* enableSkillCommands setting cache */
+    int show_progress;   /* terminal.showTerminalProgress setting cache */
+    char tree_filter[16]; /* active /tree filter mode */
 } app;
 
 /* How long a stopping request gets after SIGINT before SIGTERM, and after
@@ -792,6 +795,13 @@ static int cl_setting_set(const char *key, const char *value) {
 static int cl_trust_get(const char *path) {
     char *v = cl_field("get_trust", "path", path, "$.trusted");
     int t = v ? atoi(v) : -1;
+    free(v);
+    return t;
+}
+
+static int cl_trust_effective(const char *path) {
+    char *v = cl_field("get_trust", "path", path, "$.effective");
+    int t = v ? atoi(v) : 0;
     free(v);
     return t;
 }
@@ -1703,6 +1713,9 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
     if (a->o->strict_mcp) {
         argv[n++] = "--strict-mcp-config";
     }
+    if (a->o->trust >= 0) {
+        argv[n++] = a->o->trust ? "--trust" : "--no-trust";
+    }
     if (a->key_run[0]) { /* --key, or what replaced it: for requests to its provider only */
         pic_model km;
         char why[256];
@@ -2294,10 +2307,15 @@ static void compact_start(app *a, const char *focus) {
 }
 
 /* The bookkeeping of a request child just started (a->run). */
+static void sync_progress(app *a) {
+    tui_term_progress_write(STDOUT_FILENO, a->show_progress && a->working);
+}
+
 static void request_started(app *a, const char *what) {
     child_pid = a->run.pid;
     a->run.proc = cl_proc_start("tui-request", what, (long)a->run.pid);
     a->working = 1;
+    sync_progress(a);
     a->turn_t0 = now_ms();
     a->done_kind = 0;
     a->interrupted = a->seen_end = 0;
@@ -3206,7 +3224,8 @@ static void run_queued(app *a) {
         a->nqueue--;
         if (run_bang(a, next)) {
             /* a command: started above */
-        } else if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next)) {
+        } else if (next[0] == '/' && !template_for(a, next) && !skill_for(a, next) &&
+                   (a->skill_commands || strncmp(next, "/skill:", 7) != 0)) {
             app_command(a, next);
         } else {
             start_request(a, next, NULL, 0);
@@ -3320,6 +3339,7 @@ static void app_pump(app *a) {
         memset(&a->run, 0, sizeof a->run);
         a->run.in = a->run.out = a->run.err = -1;
         a->working = 0;
+        sync_progress(a);
         restore_held(a, 1); /* sent or queued, and never run: back to the editor */
         blocks_flush(a, 1);
         a->status[0] = '\0';
@@ -5453,7 +5473,7 @@ static void theme_use(app *a, const char *setting) {
 static void themes_load(app *a) {
     char real[PATH_MAX], *w = NULL, *set;
     tui_themeset_free(&a->themes);
-    if (tui_themeset_load(&a->themes, home_dir(), a->o->workspace, cl_trust_get(trust_path(a, real)) == 1, &w) != 0) {
+    if (tui_themeset_load(&a->themes, home_dir(), a->o->workspace, cl_trust_effective(trust_path(a, real)) == 1, &w) != 0) {
         warn_add(a, "could not read the themes\n");
     }
     warn_add(a, w);
@@ -5785,30 +5805,59 @@ static void thinking_open(app *a) {
 
 /* /tree, the request ending at entry SELECT chosen (NULL: the newest on
  * the path), as Pi re-shows it after "Summarize branch?" is left. */
-static void tree_open(app *a, const char *select) {
-    const char *args[] = {"tree", "--json", a->conversation, NULL};
-    char *out = NULL;
-    int active = 0;
-    if (run_sync(a, args, &out) != 0 || !out || !*out) {
-        free(out);
-        notice(a, DIM, "no conversation tree yet");
-        return;
+static void tree_open(app *a, const char *select, int keep_mode) {
+    char *out = NULL, title[160];
+    int active = 0, all_entries;
+    const char *mode, *tag;
+    if (!keep_mode) {
+        char *def = cl_effective("treeFilterMode");
+        (void)snprintf(a->tree_filter, sizeof a->tree_filter, "%s", def && *def ? def : "default");
+        free(def);
     }
-    ov_open(a, OV_TREE, "Conversation tree  (type to filter \xc2\xb7 enter: continue from there \xc2\xb7 esc)",
+    mode = a->tree_filter[0] ? a->tree_filter : "default";
+    all_entries = strcmp(mode, "default") != 0;
+    {
+        const char *args_def[] = {"tree", "--json", a->conversation, NULL};
+        const char *args_all[] = {"tree", "--json", "--all", a->conversation, NULL};
+        if (run_sync(a, all_entries ? args_all : args_def, &out) != 0 || !out || !*out) {
+            free(out);
+            notice(a, DIM, "no conversation tree yet");
+            return;
+        }
+    }
+    tag = strcmp(mode, "no-tools") == 0       ? " [no-tools]"
+          : strcmp(mode, "user-only") == 0  ? " [user]"
+          : strcmp(mode, "labeled-only") == 0 ? " [labeled]"
+          : strcmp(mode, "all") == 0        ? " [all]"
+                                            : "";
+    (void)snprintf(title, sizeof title,
+                   "Conversation tree%s  (type to filter \xc2\xb7 ^O: view \xc2\xb7 enter: continue from there \xc2\xb7 esc)", tag);
+    ov_open(a, OV_TREE, title,
             "\xe2\x80\xa2 is the path you are on; indented rows are branches; [id] is a conversation that ends there.");
     for (char *line = out, *nl; *line; line = nl ? nl + 1 : line + strlen(line)) {
-        char *end, *indent, *act, *said, *sessions, label[512], id[160];
-        int n;
+        char *end, *indent, *act, *said, *sessions, *kind = NULL, *bash = NULL, label[512], id[160];
+        int n, keep = 1;
         nl = strchr(line, '\n');
         if (nl) {
             *nl = '\0';
         }
-        end = jget(a, line, "$.end");
-        indent = jget(a, line, "$.indent");
-        act = jget(a, line, "$.active");
-        said = jget(a, line, "$.text");
-        sessions = jget(a, line, "$.sessions");
-        if (end && said) {
+        if (all_entries) {
+            kind = jget(a, line, "$.kind");
+            bash = jget(a, line, "$.bash");
+            if (strcmp(mode, "labeled-only") == 0) {
+                keep = 0;
+            } else if (strcmp(mode, "user-only") == 0) {
+                keep = kind && strcmp(kind, "user") == 0 && (!bash || strcmp(bash, "1") != 0);
+            } else if (strcmp(mode, "no-tools") == 0) {
+                keep = !kind || strcmp(kind, "tool_result") != 0;
+            }
+        }
+        end = keep ? jget(a, line, "$.end") : NULL;
+        indent = keep ? jget(a, line, "$.indent") : NULL;
+        act = keep ? jget(a, line, "$.active") : NULL;
+        said = keep ? jget(a, line, "$.text") : NULL;
+        sessions = keep ? jget(a, line, "$.sessions") : NULL;
+        if (keep && end && said) {
             int depth = indent ? atoi(indent) : 0;
             size_t first = strcspn(said, "\n");
             n = snprintf(label, sizeof label, "%*s%s %.*s", depth * 2 > 20 ? 20 : depth * 2, "",
@@ -5822,6 +5871,8 @@ static void tree_open(app *a, const char *select) {
                 active = a->ov_n - 1;
             }
         }
+        free(kind);
+        free(bash);
         free(end);
         free(indent);
         free(act);
@@ -8277,6 +8328,18 @@ static void overlay_key(app *a, const tui_key *k) {
             scoped_save(a);
         }
         break;
+    case TUI_KEY_CTRL_O:
+        if (a->ov == OV_TREE) {
+            static const char *const modes[] = {"default", "no-tools", "user-only", "labeled-only", "all"};
+            size_t idx = 0;
+            while (idx < 5 && strcmp(modes[idx], a->tree_filter) != 0) {
+                idx++;
+            }
+            (void)snprintf(a->tree_filter, sizeof a->tree_filter, "%s", modes[(idx + 1) % 5]);
+            ov_free(a);
+            tree_open(a, NULL, 1);
+        }
+        break;
     case TUI_KEY_ESC:
     case TUI_KEY_CTRL_C:
         if (a->ov == OV_THEME) { /* the earlier theme comes back (and the settings panel, when it opened this) */
@@ -8286,7 +8349,7 @@ static void overlay_key(app *a, const tui_key *k) {
         }
         if (a->ov == OV_SUMMARY) { /* Pi: back to the tree */
             ov_free(a);
-            tree_open(a, a->branch_at);
+            tree_open(a, a->branch_at, 1);
             break;
         }
         if (a->ov == OV_REMOTE && a->rc_pairing) { /* the pairing stops; the page stays */
@@ -8498,10 +8561,10 @@ static const tui_command *template_for(const app *a, const char *line) {
     return NULL;
 }
 
-/* Whether LINE ("/skill:name ARGS") names a skill. */
+/* Whether LINE ("/skill:name ARGS") names a skill when skill slash commands are enabled. */
 static int skill_for(const app *a, const char *line) {
     size_t len;
-    if (strncmp(line, "/skill:", 7) != 0) {
+    if (!a->skill_commands || strncmp(line, "/skill:", 7) != 0) {
         return 0;
     }
     len = strcspn(line + 7, " \t\r\n");
@@ -8691,10 +8754,11 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         return 0;
     }
     if (!strpbrk(s, " \t")) {
-        size_t total = NCOMMANDS + a->tpl.n + a->skl.n;
+        size_t skl_n = a->skill_commands ? a->skl.n : 0;
+        size_t total = NCOMMANDS + a->tpl.n + skl_n;
         const char **names = malloc(total * sizeof *names);
         size_t *ord = malloc(total * sizeof *ord);
-        char (*skill_names)[80] = malloc((a->skl.n + 1) * sizeof *skill_names);
+        char (*skill_names)[80] = malloc((skl_n + 1) * sizeof *skill_names);
         char query[128];
         size_t shown = 0;
         if (!names || !ord || !skill_names) {
@@ -8710,7 +8774,7 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         for (size_t i = 0; i < a->tpl.n; i++) { /* a built-in of the same name hides the template */
             names[NCOMMANDS + i] = is_builtin(a->tpl.v[i].name, strlen(a->tpl.v[i].name)) ? "" : a->tpl.v[i].name;
         }
-        for (size_t i = 0; i < a->skl.n; i++) {
+        for (size_t i = 0; i < skl_n; i++) {
             (void)snprintf(skill_names[i], sizeof skill_names[i], "skill:%s", a->skl.v[i].name);
             names[NCOMMANDS + a->tpl.n + i] = skill_names[i];
         }
@@ -11756,7 +11820,7 @@ static void app_command(app *a, char *line) {
             }
         }
     } else if (strcmp(line, "/tree") == 0) {
-        tree_open(a, NULL);
+        tree_open(a, NULL, 0);
     } else if (strcmp(line, "/share") == 0) {
         share_confirm(a);
     } else if (strcmp(line, "/session") == 0) {
@@ -11808,7 +11872,8 @@ static void submit_mode(app *a, char *msg, int follow, const tui_attachment *ima
     if (run_bang(a, msg)) {
         return;
     }
-    if (msg[0] == '/' && !a->working && !template_for(a, msg) && !skill_for(a, msg)) {
+    if (msg[0] == '/' && !a->working && !template_for(a, msg) && !skill_for(a, msg) &&
+        (a->skill_commands || strncmp(msg, "/skill:", 7) != 0)) {
         app_command(a, msg);
     } else if (a->working) {
         int plain = msg[0] != '/' || template_for(a, msg) || skill_for(a, msg);
@@ -11895,6 +11960,7 @@ static void reset_screen(app *a) {
     tui_render_size(a->r, a->cols, a->rows);
     (void)tui_render_resume(a->r);
     a->title[0] = '\0';
+    sync_progress(a);
 }
 
 /* Ctrl+Z: put the terminal back, stop, and come back on SIGCONT. */
@@ -11909,7 +11975,8 @@ static void suspend_ui(app *a) {
 /* Ctrl+G: the editor's text in a temporary file for $VISUAL / $EDITOR; what
  * it holds afterwards replaces the text (Pi's external-editor.ts). */
 static void external_editor(app *a) {
-    const char *cmd = getenv("VISUAL");
+    char *ext = cl_effective("externalEditor");
+    const char *cmd = ext && ext[strspn(ext, " \t")] ? ext : getenv("VISUAL");
     char dir[PATH_MAX], file[PATH_MAX + 16], *content, *argv[16], *copy;
     const char *tmp = getenv("TMPDIR");
     int n = 0, status = 0;
@@ -11919,11 +11986,13 @@ static void external_editor(app *a) {
         cmd = getenv("EDITOR");
     }
     if (!cmd || !*cmd) {
+        free(ext);
         notice(a, YELLOW, "No editor configured. Set $VISUAL or $EDITOR environment variable.");
         return;
     }
     (void)snprintf(dir, sizeof dir, "%s/pic-editor-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(dir)) {
+        free(ext);
         notice(a, RED, "could not create a temporary file: %s", strerror(errno));
         return;
     }
@@ -11936,6 +12005,7 @@ static void external_editor(app *a) {
             (void)fclose(f);
         }
         free(content);
+        free(ext);
         (void)unlink(file);
         (void)rmdir(dir);
         return;
@@ -11997,6 +12067,7 @@ static void external_editor(app *a) {
         }
     }
     free(copy);
+    free(ext);
     (void)unlink(file);
     (void)rmdir(dir);
 }
@@ -12284,6 +12355,11 @@ static void stg_apply(app *a, const tui_setting *was, const tui_setting *now) {
         fs_apply(a);
     } else if (strcmp(id, "defaultThinkingLevel") == 0) {
         a->lvl_for[0] = '\0'; /* worked out again for the model */
+    } else if (strcmp(id, "enableSkillCommands") == 0) {
+        a->skill_commands = strcmp(v, "false") != 0;
+    } else if (strcmp(id, "terminal.showTerminalProgress") == 0) {
+        a->show_progress = strcmp(v, "true") == 0;
+        sync_progress(a);
     }
 }
 
@@ -13174,7 +13250,7 @@ static void up_pump(app *a) {
  * in a pipe (cred.h's pic_cred_handoff, as pic remote does). Returns only when it could not. */
 static void up_exec(const app *a) {
     const pic_tui_options *o = a->o;
-    const char *argv[16];
+    const char *argv[20];
     int n = 0, keyfd;
     argv[n++] = a->up_exe;
     if (o->tui_mode) {
@@ -13184,6 +13260,9 @@ static void up_exec(const app *a) {
     if (o->theme) {
         argv[n++] = "--theme";
         argv[n++] = o->theme;
+    }
+    if (o->trust >= 0) {
+        argv[n++] = o->trust ? "--trust" : "--no-trust";
     }
     argv[n++] = "--db";
     argv[n++] = o->db;
@@ -13227,11 +13306,24 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
     { /* what stop_check runs, when there are hooks to end conversations for */
         if (cl_hooks_configured()) {
-            const char *argv[] = {o->self, "--db", o->db, "--workspace", o->workspace, "hooks", "end", "other", NULL};
+            const char *argv[10];
             char owner[96];
+            int k = 0;
+            argv[k++] = o->self;
+            if (o->trust >= 0) {
+                argv[k++] = o->trust ? "--trust" : "--no-trust";
+            }
+            argv[k++] = "--db";
+            argv[k++] = o->db;
+            argv[k++] = "--workspace";
+            argv[k++] = o->workspace;
+            argv[k++] = "hooks";
+            argv[k++] = "end";
+            argv[k++] = "other";
+            argv[k] = NULL;
             (void)snprintf(owner, sizeof owner, "PIC_HOOK_OWNER=%s", hook_owner);
             (void)pic_host_exec_prepare(&stop_exec, argv, owner);
-            argv[7] = "prompt_input_exit";
+            argv[k - 1] = "prompt_input_exit";
             (void)pic_host_exec_prepare(&quit_exec, argv, owner);
         }
     }
@@ -13248,8 +13340,14 @@ int pic_tui_main(const pic_tui_options *o) {
     a.keychk.out = a.keychk.err = -1;
     {
         char *hide = cl_setting("hideThinking");
+        char *sk = cl_effective("enableSkillCommands");
+        char *tp = cl_effective("terminal.showTerminalProgress");
         a.hide_thinking = hide && strcmp(hide, "true") == 0;
+        a.skill_commands = !sk || strcmp(sk, "false") != 0;
+        a.show_progress = tp && strcmp(tp, "true") == 0;
         free(hide);
+        free(sk);
+        free(tp);
     }
     if (sqlite3_open(":memory:", &a.db) != SQLITE_OK ||
         sqlite3_prepare_v2(a.db, "SELECT json_extract(?1, ?2) WHERE json_valid(?1)", -1, &a.get, NULL) != SQLITE_OK ||
@@ -13293,7 +13391,13 @@ int pic_tui_main(const pic_tui_options *o) {
     }
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
     launch_model(&a);
-    startup_header(&a);
+    {
+        char *qs = cl_effective("quietStartup");
+        if (!qs || strcmp(qs, "true") != 0) {
+            startup_header(&a);
+        }
+        free(qs);
+    }
     warn_flush(&a);
     char *told = full && mouse_left ? cl_setting("mouseNoticeShown") : NULL;
     if (full && mouse_left && !(told && strcmp(told, "true") == 0) && cl_setting_set("mouseNoticeShown", "true") == 0) {

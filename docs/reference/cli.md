@@ -16,6 +16,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--exclude-tools`, `-xt` | LIST | any command | leave these tools out |
 | `--no-tools`, `-nt` | | any command | no tools |
 | `--no-builtin-tools`, `-nbt` | | any command | no built-in tools |
+| `--trust` | | any command | treat workspaces as trusted for this run without saving a trust row |
+| `--no-trust` | | any command | treat workspaces as untrusted for this run without saving a trust row |
 | `--no-mcp` | | any command | no [MCP server](../manual/mcp.md)'s tools or resources this run |
 | `--mcp-config` | FILE or JSON | any command | as Claude Code's: MCP servers (an `mcpServers` object) for this run beside yours; repeatable ([MCP servers](../manual/mcp.md#for-one-run)) |
 | `--strict-mcp-config` | | any command | only `--mcp-config`'s MCP servers this run, not yours nor a project's |
@@ -50,7 +52,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--force` | | `auth import`, `login`, `auth login` | `auth import`: seal a variable that is not the provider's own (nor a variant such as `ANTHROPIC_API_KEY_2`); the others: save a key that looks like a web address or a file path |
 | `--yes` | | `auth reset` | forget the credential store without asking (needed with no terminal) |
 | `--no-browser` | | `auth login` | print the sign-in address and take the pasted redirect; open no browser |
-| `--all` | | `models`, `ps`, `loop` | every model, not only those with a key; finished processes too; ended loops too |
+| `--all` | | `models`, `ps`, `loop`, `tree` | every model, not only those with a key; finished processes too; ended loops too; with `tree --json`, every entry with its kind for filtering |
 | `--refresh` | | `models`, `auth status` | `models`: fetch the model catalog now; `auth status`: check the keys not checked in ten minutes, never asking for the passphrase |
 | `--check` | CMD, or none | `goal`, `auth status` | `goal`: the command that exits 0 once the goal is met, run after each round; `auth status`: first ask each provider's free check about every key, all at once |
 | `--rounds` | N | `goal` | the most rounds before the goal needs you (default 50) |

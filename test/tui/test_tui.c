@@ -4235,6 +4235,22 @@ static void test_replies(void)
     check_int("#000 dark", tui_color_spec_light("#000", 4), 0);
     check_int("garbage", tui_color_spec_light("blue", 4), -1);
     check_int("too many digits", tui_color_spec_light("rgb:fffff/0/0", 13), -1);
+    {
+        char p[32];
+        size_t n;
+        setenv("TERM", "xterm-256color", 1);
+        n = tui_term_progress(p, sizeof p, 1);
+        check_int("progress start len", (long)n, 8);
+        check_str("progress start seq", p, "\x1b]9;4;3\x07");
+        n = tui_term_progress(p, sizeof p, 0);
+        check_int("progress clear len", (long)n, 8);
+        check_str("progress clear seq", p, "\x1b]9;4;0\x07");
+        check_int("progress small buf", (long)tui_term_progress(p, 8, 1), 0);
+        setenv("TERM", "dumb", 1);
+        check_int("progress dumb terminal", (long)tui_term_progress(p, sizeof p, 1), 0);
+        unsetenv("TERM");
+        check_int("progress unset TERM", (long)tui_term_progress(p, sizeof p, 1), 0);
+    }
     pass("replies: OSC/DCS/APC and CSI replies consumed while expected, DA1 ends the window, focus, colour specs");
 
     {

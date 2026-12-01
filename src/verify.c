@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "input.h"
+#include "settings.h"
 #include "sqlite3.h"
 #include "userdb.h"
 #include "verify.h"
@@ -19,7 +20,7 @@ char *pic_verify_load(const char *workspace, FILE *warn) {
     size_t len = 0;
     sqlite3 *db = NULL;
     sqlite3_stmt *q = NULL;
-    if (!realpath(workspace, real) || pic_trust_get(real) != 1 ||
+    if (!realpath(workspace, real) || !pic_project_trusted(real) ||
         snprintf(path, sizeof path, "%s/.pic/verify.json", real) >= (int)sizeof path) {
         return NULL;
     }

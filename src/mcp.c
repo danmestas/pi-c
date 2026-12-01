@@ -19,6 +19,7 @@
 #include "mcp_wire.h"
 #include "noise.h"
 #include "platform.h"
+#include "settings.h"
 #include "toolreg.h"
 #include "userdb.h"
 
@@ -1032,7 +1033,7 @@ static int mcp_project_merge(const char *workspace, const char *only, mcp_row **
     char real[PATH_MAX];
     sqlite3 *db = mcp_jdb();
     mcp_file_warnings[0] = '\0';
-    if (!workspace || !db || !realpath(workspace, real) || pic_trust_get(real) != 1) {
+    if (!workspace || !db || !realpath(workspace, real) || !pic_project_trusted(real)) {
         return 0;
     }
     for (size_t f = 0; f < sizeof mcp_project_files / sizeof mcp_project_files[0]; f++) {
