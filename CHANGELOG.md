@@ -6,6 +6,10 @@ here with each landing; `/changelog` shows this file.
 ## 2026-12-01
 
 - `pic remote` now sends a `hello` message with its wire protocol version and build date first on every confirmed phone session so the phone page can detect version mismatches (remote vectors SHA-256 `d1c28f315ddc8e9148d877eee9c88cf759ddfaa7fbc2c9da7b9309ac2f1c19fd`).
+- `pic import` and `/import` now bring in full Pi v3 sessions instead of text alone: tool calls and
+  results (with images), thinking blocks and signatures, user images, compactions, branch
+  summaries, custom messages, session names, per-reply usage for context calibration, and
+  multi-branch trees you can navigate with `/tree` and `/fork`.
 - `edit` now falls back to fuzzy matching when exact text is not found (ignoring trailing
   horizontal whitespace and matching curly quotes, Unicode dashes and Unicode spaces to ASCII)
   and preserves mixed LF and CRLF line endings per line instead of converting the whole file.

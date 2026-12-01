@@ -166,5 +166,6 @@ of fewer compactions.
 ## Exporting
 
 `pic export --html ID` writes a conversation as one self-contained HTML page, `pic export --pi`
-writes conversations as Pi session lines, and `pic import PATH` reads a Pi session back as a new
-conversation.
+writes conversations as Pi session lines, and `pic import PATH` (or `/import PATH`) reads a Pi
+session back as a new conversation with its messages, images, thinking, tool calls and results,
+compactions, branch summaries, names, usage and branch tree intact.
