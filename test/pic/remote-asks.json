@@ -1,5 +1,5 @@
 {
-  "about": "pic's questions as they cross the relay (docs/design/remote-protocol.md, Questions), one record a line, as pic builds them. down: what a phone is sent (ask, ask_settled); up: what it sends (answer, under the key ask-ID); responses: pic's response to an answer, nulls kept; state: get_state's asks and settledAsks. Made by test/pic/remote.sh from a running pic remote.",
+  "about": "pic's questions as they cross the relay (docs/design/remote-protocol.md, Questions), one record a line, as pic builds them. down: what a phone is sent (ask, ask_settled); up: what it sends (answer, under the key ask-ID); responses: pic's response to an answer, nulls kept; state: get_state's asks and settledAsks. Made by test/pic/remote_notify.sh from a running pic remote.",
   "down": [
     {"type":"ask","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxconfirmyes0000000001","kind":"confirm","title":"Delete the build folder?","createdMs":1795665600000,"expiresMs":1795669200000,"state":"open","body":"It holds 212 files from the last build."}},
     {"type":"ask","session":"/Users/me/.pic/journal.db/c1a0b7e4","payload":{"id":"fxwakeloop000000000008","kind":"confirm","title":"Start loop L1, every 5m?","createdMs":1795665600000,"expiresMs":1795669200000,"state":"open","body":"Look again at the deploy.","wake":"L1"}},

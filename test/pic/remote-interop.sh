@@ -13,7 +13,7 @@
 # Env: PIC, PHONE, SERVER (required), SQLITE3, PIC_RELAY_DIR (default $HOME/pic-relay), PIC_NODE,
 # PIC_INTEROP_DEADLINE (seconds the whole run may take, default 420).
 set -eu
-# The release build has no PIC_TEST_PASSPHRASE: remote.sh covers it without a terminal.
+# The release build has no PIC_TEST_PASSPHRASE: remote_pair.sh covers it without a terminal.
 [ "${1:-}" = --no-faults ] && { printf 'SKIP: remote-interop: the release build takes the passphrase only from a terminal\n'; exit 0; }
 RELAY_DIR=${PIC_RELAY_DIR:-$HOME/pic-relay} # before HOME is replaced
 command -v node > /dev/null 2>&1 || { printf 'SKIP: remote-interop: no node\n'; exit 0; }

@@ -8,7 +8,7 @@ unexport HTML_PUBLISHER_TOKEN HTML_PUBLISHER_URL
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-pic-run test-docs test-sqlite3 test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-xfer test-prompts test-skills test-provider test-mcp-oauth fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-pic-ci test-pic-ci-run test-pic-ci-changed test-docs test-changelog test-sqlite3 test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-xfer test-prompts test-skills test-provider test-mcp-oauth fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -91,11 +91,23 @@ PIC_SRC := src/store.c src/prune.c src/trash.c src/image.c src/platform.c src/in
 # The wildcard misses the two generated .inc on a clean tree, so they are named.
 PIC_HDR := $(wildcard src/*.h src/tui/*.h src/*.inc src/tui/*.inc) src/changelog.inc src/manual.inc
 
-# /changelog's text is compiled in; CHANGELOG.md is the source. The .inc is
+# /changelog's text is compiled in; CHANGELOG.md and changelog.d/ fragments are the source. The .inc is
 # built, never committed, so landings do not conflict on it. pic.c lists it as a
-# prerequisite, so a clean tree builds it first.
-src/changelog.inc: CHANGELOG.md tools/changelog-inc.sh
-	sh tools/changelog-inc.sh CHANGELOG.md > $@.tmp && mv -f $@.tmp $@
+# prerequisite, so a clean tree builds it first. Deleting a fragment triggers regeneration via the
+# recorded fragment list while keeping src/changelog.inc's timestamp intact when unchanged.
+PIC_CHANGELOG_FRAGS := $(sort $(wildcard changelog.d/*.md))
+PIC_CHANGELOG_LIST := build/pic/.changelog.d.list
+.PHONY: pic-changelog-force
+pic-changelog-force:
+ifneq ($(wildcard src/changelog.inc),)
+ifneq ($(strip $(shell printf '%s\n' $(PIC_CHANGELOG_FRAGS) | cmp -s - $(PIC_CHANGELOG_LIST) 2>/dev/null && echo ok)),ok)
+PIC_CHANGELOG_FORCE := pic-changelog-force
+endif
+endif
+src/changelog.inc: CHANGELOG.md $(PIC_CHANGELOG_FRAGS) tools/changelog-inc.sh $(PIC_CHANGELOG_FORCE)
+	@mkdir -p $(@D) build/pic
+	@printf '%s\n' $(PIC_CHANGELOG_FRAGS) > $(PIC_CHANGELOG_LIST).tmp && mv -f $(PIC_CHANGELOG_LIST).tmp $(PIC_CHANGELOG_LIST)
+	sh tools/changelog-inc.sh CHANGELOG.md > $@.tmp && if cmp -s $@.tmp $@ 2>/dev/null; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
 
 # PIC_SRC, one per line, for the Fil-C run (tools/remote/payload.sh), which builds pic from it as
 # make does. Generated, never committed.
@@ -109,7 +121,7 @@ src/manual.inc: $(wildcard docs/manual/*.md docs/reference/*.md) tools/manual-in
 # The release bundle: pic.c (all of pic's sources as one translation unit) beside the vendored
 # dependency sources, built with one plain cc line (docs/dev/amalgamation.md). VERSION is the
 # newest CHANGELOG date.
-PIC_AMAL_VERSION ?= $(shell awk '/^\#\# [0-9]/ { gsub(/[^0-9]/, "", $$2); print $$2; exit }' CHANGELOG.md)
+PIC_AMAL_VERSION ?= $(shell { awk '/^\#\# [0-9]/ { print $$2; exit }' CHANGELOG.md; for f in changelog.d/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*.md; do [ -f "$$f" ] && basename "$$f" | cut -c1-10; done; } | LC_ALL=C sort -r | head -1 | tr -d -)
 PIC_AMAL_NAME := pic-amalgamation-$(PIC_AMAL_VERSION)
 PIC_AMAL_OUT := build/amalgamation
 PIC_AMAL_RUNS := crash print tools
@@ -434,7 +446,7 @@ build/pic/dev/test_cred: test/pic/test_cred.c src/cred.c src/cred.h src/userdb.c
 	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_cred.c src/cred.c src/userdb.c src/sqlar.c \
 		src/input.c src/platform.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
-# The loopback relay and the scripted phone that test/pic/remote.sh drives pic remote with.
+# The loopback relay and the scripted phone that test/pic/remote_*.sh drive pic remote with.
 build/pic/fake_relay: test/pic/fake_relay.c src/noise.c src/noise.h src/platform.c src/input.c $(PIC_REL_V) build/pic/release/vendor/libbearssl.a
 	@mkdir -p $(@D)
 	$(CC) $(PIC_WARN) -O1 $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/fake_relay.c src/noise.c src/platform.c src/input.c \
@@ -444,8 +456,6 @@ build/pic/fake_phone: test/pic/fake_phone.c src/noise.c src/noise.h $(PIC_NET) s
 	@mkdir -p $(@D)
 	$(CC) $(PIC_WARN) -O1 $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/fake_phone.c src/noise.c src/sse.c $(PIC_NET) \
 		$(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
-
-run-remote-dev run-remote-rel: build/pic/fake_relay build/pic/fake_phone
 
 # pic remote against the real relay Worker under wrangler dev (a pic-relay checkout, PIC_RELAY_DIR,
 # default ~/pic-relay), local only; skipped without node or wrangler. Dev build: its passphrase seam.
@@ -566,10 +576,10 @@ build/pic/inproc/pic: build/pic/inproc/pic.o $(PIC_REL_V) build/pic/release/vend
 pic-inproc: build/pic/inproc/pic
 
 # Tests and benchmarks never touch the real ~/.pic: a private HOME, no network catalog.
-test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-keyhealth test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
-test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
-test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider test-sqlite3 bench-pic bench-pic-record: export SQLITE3 := $(CURDIR)/build/pic/sqlite3
-test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PATH := $(CURDIR)/build/pic:$(PATH)
+test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-pic-ci test-pic-ci-run test-pic-ci-changed test-sqlite3 test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-keyhealth test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-provider bench-pic bench-pic-record: export HOME := $(CURDIR)/build/pic
+test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-pic-ci test-pic-ci-run test-pic-ci-changed test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PIC_MODEL_CATALOG := offline
+test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-pic-ci test-pic-ci-run test-pic-ci-changed test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider test-sqlite3 bench-pic bench-pic-record: export SQLITE3 := $(CURDIR)/build/pic/sqlite3
+test-amal $(PIC_AMAL_RUNS:%=run-amal-%) test-pic test-pic-run test-pic-ci test-pic-ci-run test-pic-ci-changed test-sqlite3 test-sse test-tui test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-cred test-xfer test-prompts test-skills test-hooks test-provider bench-pic bench-pic-record: export PATH := $(CURDIR)/build/pic:$(PATH)
 
 # test-pic builds everything and runs every suite in parallel, one job per
 # core by default (JOBS=1 restores the serial order). Each script owns a
@@ -589,12 +599,20 @@ PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pi
 	events:test/pic/events.sh interrupt:test/pic/interrupt.sh steer:test/pic/steer.sh \
 	bash:test/pic/bash.sh chat:test/pic/chat.sh export_pi:test/pic/export_pi.sh import_pi:test/pic/import_pi.sh import_claude:test/pic/import_claude.sh \
 	catalog:test/pic/catalog.sh cost:test/pic/cost.sh slash:test/pic/slash.sh identity!:test/pic/identity.sh projects:test/pic/projects.sh \
-	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh guard!:test/pic/guard.sh tui!:test/tui/tui.sh paste:test/tui/paste.sh themes:test/tui/themes.sh search:test/tui/search.sh settings:test/tui/settings.sh replies:test/tui/replies.sh mouse!:test/tui/mouse.sh links!:test/tui/links.sh share:test/tui/share.sh \
+	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh guard!:test/pic/guard.sh \
+	tui_session!:test/tui/tui_session.sh tui_editor!:test/tui/tui_editor.sh tui_screen!:test/tui/tui_screen.sh tui_recovery!:test/tui/tui_recovery.sh \
+	paste:test/tui/paste.sh themes:test/tui/themes.sh search:test/tui/search.sh settings:test/tui/settings.sh replies:test/tui/replies.sh mouse!:test/tui/mouse.sh links!:test/tui/links.sh share:test/tui/share.sh \
 	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh cliflags:test/pic/cli_flags.sh modelchoice:test/pic/modelchoice.sh sessionmodel:test/pic/sessionmodel.sh authcmd!:test/pic/authcmd.sh keyexpiry!:test/pic/keyexpiry.sh endpoints!:test/pic/endpoints.sh toolset:test/pic/toolset.sh codemode!:test/pic/codemode.sh \
 	creds!:test/pic/creds.sh keysource!:test/pic/keysource.sh keys!:test/pic/keys.sh probes!:test/pic/probes.sh footerclick!:test/tui/footerclick.sh keyprompt!:test/tui/keyprompt.sh auth!:test/tui/auth.sh mcptui:test/tui/mcp.sh keyprobe:test/tui/keyprobe.sh modelpick:test/tui/modelchoice.sh lastmodel:test/tui/lastmodel.sh oauth!:test/pic/oauth.sh rpc:test/pic/rpc.sh help:test/pic/help.sh parallel!:test/pic/parallel.sh shared!:test/pic/shared.sh \
-	rewind!:test/pic/rewind.sh registry!:test/pic/registry.sh mcp!:test/pic/mcp.sh mcpreach:test/pic/mcp_reach.sh mcpmore:test/pic/mcp_more.sh mcpoauth:test/pic/mcp_oauth.sh toolsearch!:test/pic/toolsearch.sh grapevine!:test/pic/grapevine.sh remote!:test/pic/remote.sh agent!:test/pic/remote-agent.sh rc!:test/tui/rc.sh wake!:test/pic/wake.sh webfetch!:test/pic/webfetch.sh websearch!:test/pic/websearch.sh websearchnative!:test/pic/websearchnative.sh monitor!:test/pic/monitor.sh goal!:test/pic/goal.sh ask!:test/pic/ask.sh perms!:test/pic/permissions.sh permtui:test/tui/permissions.sh loop!:test/tui/loop.sh update!:test/tui/update.sh ergo!:test/tui/ergo.sh autoupdate:test/pic/autoupdate.sh
+	rewind!:test/pic/rewind.sh registry!:test/pic/registry.sh mcp!:test/pic/mcp.sh mcpreach:test/pic/mcp_reach.sh mcpmore:test/pic/mcp_more.sh mcpoauth:test/pic/mcp_oauth.sh toolsearch!:test/pic/toolsearch.sh grapevine!:test/pic/grapevine.sh \
+	remote_pair!:test/pic/remote_pair.sh remote_session!:test/pic/remote_session.sh remote_fork!:test/pic/remote_fork.sh remote_folders!:test/pic/remote_folders.sh remote_files!:test/pic/remote_files.sh remote_notify!:test/pic/remote_notify.sh remote_ops!:test/pic/remote_ops.sh remote_stream!:test/pic/remote_stream.sh \
+	agent!:test/pic/remote-agent.sh rc!:test/tui/rc.sh wake!:test/pic/wake.sh webfetch!:test/pic/webfetch.sh websearch!:test/pic/websearch.sh websearchnative!:test/pic/websearchnative.sh monitor!:test/pic/monitor.sh goal!:test/pic/goal.sh ask!:test/pic/ask.sh perms!:test/pic/permissions.sh permtui:test/tui/permissions.sh loop!:test/tui/loop.sh update!:test/tui/update.sh ergo!:test/tui/ergo.sh autoupdate:test/pic/autoupdate.sh
 PIC_SCRIPT_NAMES := $(foreach e,$(PIC_SCRIPTS),$(subst !,,$(firstword $(subst :, ,$(e)))))
+PIC_DEV_TARGETS := $(foreach n,$(PIC_SCRIPT_NAMES),run-$(n)-dev)
+PIC_REL_TARGETS := $(foreach n,$(PIC_SCRIPT_NAMES),run-$(n)-rel)
 PIC_RUN_TARGETS := $(foreach n,$(PIC_SCRIPT_NAMES),run-$(n)-dev run-$(n)-rel)
+PIC_REMOTE_SHARDS := remote_pair remote_session remote_fork remote_folders remote_files remote_notify remote_ops remote_stream
+PIC_TUI_SHARDS := tui_session tui_editor tui_screen tui_recovery
 
 define pic_script_rules
 run-$(1)-dev: build/pic/dev/pic build/pic/fake_server build/pic/fake_mcp build/pic/fake_oauth build/pic/pty_drive build/pic/sqlite3 build/pic/fake_relay build/pic/fake_phone
@@ -604,15 +622,28 @@ run-$(1)-rel: build/pic/release/pic build/pic/fake_server build/pic/fake_mcp bui
 endef
 $(foreach e,$(PIC_SCRIPTS),$(eval $(call pic_script_rules,$(subst !,,$(firstword $(subst :, ,$(e)))),$(lastword $(subst :, ,$(e))),$(if $(findstring !,$(firstword $(subst :, ,$(e)))),--no-faults))))
 
-.PHONY: $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev test-pic-run run-engines pic-inproc
+.PHONY: $(PIC_RUN_TARGETS) run-remote-dev run-remote-rel run-tui-dev run-tui-rel run-remote-interop-dev run-remote-soak-dev test-pic-run run-engines pic-inproc
+run-remote-dev: $(PIC_REMOTE_SHARDS:%=run-%-dev)
+run-remote-rel: $(PIC_REMOTE_SHARDS:%=run-%-rel)
+run-tui-dev: $(PIC_TUI_SHARDS:%=run-%-dev)
+run-tui-rel: $(PIC_TUI_SHARDS:%=run-%-rel)
+
 test-pic:
 	@rm -rf $(PIC_LOGDIR) && mkdir -p $(PIC_LOGDIR)
 	$(MAKE) -k -j$(JOBS) test-pic-run PIC_RELAY_DIR="$(PIC_RELAY_DIR)" PIC_NODE="$(PIC_NODE)"
 
+test-pic-ci:
+	@rm -rf $(PIC_LOGDIR) && mkdir -p $(PIC_LOGDIR)
+	$(MAKE) -k -j$(JOBS) test-pic-ci-run PIC_RELAY_DIR="$(PIC_RELAY_DIR)" PIC_NODE="$(PIC_NODE)"
+
+test-pic-ci-changed:
+	@rm -rf $(PIC_LOGDIR) && mkdir -p $(PIC_LOGDIR)
+	@sh tools/ci-select.sh --explain
+	$(MAKE) -k -j$(JOBS) $$(sh tools/ci-select.sh) PIC_RELAY_DIR="$(PIC_RELAY_DIR)" PIC_NODE="$(PIC_NODE)"
+
 test-provider: run-provider-dev run-provider-rel
 
 # The release build's half of test-pic: pic update --full runs it before it installs a build over itself.
-PIC_REL_TARGETS := $(foreach n,$(PIC_SCRIPT_NAMES),run-$(n)-rel)
 # The light gate pic update uses: the docs checks and the quickest release suites that open a journal,
 # run pic -p against the fake provider and chat. Trunk's landings already passed everything on the forge.
 test-smoke:
@@ -629,18 +660,28 @@ test-release-run: test-docs $(PIC_REL_TARGETS)
 # The reference in docs/reference/ against src/, the README budget, links and
 # the generated key table (docs/dev/testing.md).
 # Check 5 links the core files alone with the vendored libraries (docs/dev/tiers.md).
+test-changelog:
+	sh test/pic/changelog.sh
+
 test-docs: export TIERS_CORE_LINK := $(PIC_REL_V) build/pic/release/vendor/libbearssl.a $(PIC_LIBS)
 test-docs: export TIERS_LINK_ROOT := $(CURDIR)
 test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a build/pic/release/pic
 	sh test/pic/docs.sh
 	sh test/pic/tiers.sh
 	sh test/pic/tiers.sh --selftest
+	sh test/pic/changelog.sh
+	sh tools/ci-select.sh --selftest
 
 # The same codemode scripts on QuickJS in its worker (the release build) and in process (the no-OS shape).
 run-engines: build/pic/release/pic build/pic/inproc/pic build/pic/sqlite3
 	@$(PIC_RUN) engines $(PIC_REL_ENV) PIC_INPROC="$(CURDIR)/build/pic/inproc/pic" sh test/pic/codemode_engines.sh
 
 test-pic-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp test-mcp-oauth test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
+
+# Landing CI skips duplicate -rel copies of scripts that already ran under ASan/UBSan (-dev),
+# while keeping full -dev coverage plus release/amalgamation verification.
+PIC_CI_REL_TARGETS := run-grapevine-rel run-remote_pair-rel run-tui_session-rel
+test-pic-ci-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp test-mcp-oauth test-sqlite3 test-smoke-run $(PIC_DEV_TARGETS) $(PIC_CI_REL_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

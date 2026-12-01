@@ -1,0 +1,1 @@
+- Sped up landing CI (`make test-pic-ci-changed` with `QUARRY_CHANGED` selection, `make test-pic-ci`, parallel fuzz smoke runs), sharded `remote.sh` and `tui.sh` for parallel runs, fixed load-sensitive test flakes, and added conflict-free `changelog.d/` fragments.

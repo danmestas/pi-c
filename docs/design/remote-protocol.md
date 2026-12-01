@@ -1019,7 +1019,7 @@ the end-to-end test.
 
 **The end-to-end test** lives in `pic-relay`: the Worker under `wrangler dev`, the page's protocol
 module (no DOM in it) driven from Node, and a real `pic` (named by `PIC`) with the scripted
-provider and a private `HOME`. pic's own suite needs no Worker: `test/pic/remote.sh` runs
+provider and a private `HOME`. pic's own suite needs no Worker: `test/pic/remote_*.sh` runs
 `pic remote` against a small loopback relay in the test harness that implements section 6 without
 limits, with the dev build's initiator playing the phone.
 
@@ -1290,7 +1290,7 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     cancelled), `up` (the `answer` payloads, including two that are refused), `responses` (the
     payload of each reply: `answered`, `already_answered`, `expired`, two `bad_answer` and a
     `no_ask`, none acknowledged first) and `state` (`get_state`'s `asks` and `settledAsks`).
-    `test/pic/remote.sh` makes it from a running `pic remote` and fails when it differs
+    `test/pic/remote_notify.sh` makes it from a running `pic remote` and fails when it differs
     (`PIC_UPDATE_FIXTURES=1` rewrites it); ids, times, paths and the device's id are fixed in it.
     `pic-relay` copies the file byte for byte, as section 8's vectors.
   - A new question is one notification (section 5) whose `B` is pic's fixed text, `T needs your
