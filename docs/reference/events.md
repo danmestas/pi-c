@@ -17,10 +17,15 @@ one JSON object with a `type`.
 | `tool_execution_update` | a tool call's partial output (`parentToolCallId` as above) |
 | `tool_execution_end` | a tool call's result (`parentToolCallId` as above) |
 | `auto_retry_start` | a failed reply request will be retried |
+| `auto_retry_end` | a retried reply request succeeded (`success` true, `attempt`) or stopped retrying (`success` false, `finalError`) |
+| `entry_appended` | a journal entry committed during a run, in Pi's session entry shape (`entry`) |
 | `credential_locked` | pic's, RPC mode: the model's key is sealed in the credential store, which is locked; `provider`; the prompt or compaction fails at once, and `unlock` opens the store |
 | `key_failure` | pic's, with `--hold-key-failures`: a reply was refused for its key; `request`, `provider`, `credential`, `label`, `state` (invalid, credit, limited), `status`, `until`, `errorMessage`; the request stays unfinished |
 | `compaction_start` | a compaction starts; `reason` (such as `lapse`) |
 | `compaction_end` | a compaction ends |
+| `summarization_retry_scheduled` | a failed compaction or branch-summary request will be retried (`attempt`, `maxAttempts`, `delayMs`, `errorMessage`) |
+| `summarization_retry_attempt_start` | a scheduled compaction or branch-summary retry attempt starts (`source`, plus `reason` for compaction) |
+| `summarization_retry_finished` | a compaction or branch-summary retry sequence ended |
 | `queue_update` | the steering and follow-up queues changed |
 | `queue_returned` | a queued message came back, for example because a hook blocked it |
 | `bash_execution_update` | a bash command's output so far |

@@ -587,7 +587,7 @@ PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pi
 	sessions!:test/pic/sessions.sh compact!:test/pic/compact.sh images!:test/pic/images.sh \
 	branch!:test/pic/branch.sh compact_settings:test/pic/compact_settings.sh \
 	events:test/pic/events.sh interrupt:test/pic/interrupt.sh steer:test/pic/steer.sh \
-	bash:test/pic/bash.sh chat:test/pic/chat.sh export_pi:test/pic/export_pi.sh import_claude:test/pic/import_claude.sh \
+	bash:test/pic/bash.sh chat:test/pic/chat.sh export_pi:test/pic/export_pi.sh import_pi:test/pic/import_pi.sh import_claude:test/pic/import_claude.sh \
 	catalog:test/pic/catalog.sh cost:test/pic/cost.sh slash:test/pic/slash.sh identity!:test/pic/identity.sh projects:test/pic/projects.sh \
 	prompts:test/pic/prompts.sh skills:test/pic/skills.sh hooks!:test/pic/hooks.sh guard!:test/pic/guard.sh tui!:test/tui/tui.sh paste:test/tui/paste.sh themes:test/tui/themes.sh search:test/tui/search.sh settings:test/tui/settings.sh replies:test/tui/replies.sh mouse!:test/tui/mouse.sh links!:test/tui/links.sh share:test/tui/share.sh \
 	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh cliflags:test/pic/cli_flags.sh modelchoice:test/pic/modelchoice.sh sessionmodel:test/pic/sessionmodel.sh authcmd!:test/pic/authcmd.sh keyexpiry!:test/pic/keyexpiry.sh endpoints!:test/pic/endpoints.sh toolset:test/pic/toolset.sh codemode!:test/pic/codemode.sh \

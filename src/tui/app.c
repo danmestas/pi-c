@@ -439,6 +439,9 @@ typedef struct {
     unsigned focus_in;   /* the focus-in reports seen */
     /* Pi's themes and keybindings (tui/theme.h, tui/keymap.h) */
     tui_themeset themes;
+    tui_theme system_theme;
+    int has_system_theme;
+    tui_term_palette last_palette; /* the probed palette last turned into system_theme */
     char theme_cli[64];  /* --theme: for this run, until a theme is chosen in /settings */
     char theme_prev[64]; /* the theme before the picker previewed others */
     tui_keymap *km;
@@ -5475,16 +5478,66 @@ static char *theme_setting(const app *a) {
     return a->theme_cli[0] ? strdup(a->theme_cli) : cl_setting("theme");
 }
 
+static int app_rgb_eq(tui_rgb a, tui_rgb b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+
+static int app_palette_eq(const tui_term_palette *a, const tui_term_palette *b) {
+    if (a->has_fg != b->has_fg || a->has_bg != b->has_bg || a->ansi_mask != b->ansi_mask) {
+        return 0;
+    }
+    if (a->has_fg && !app_rgb_eq(a->fg, b->fg)) {
+        return 0;
+    }
+    if (a->has_bg && !app_rgb_eq(a->bg, b->bg)) {
+        return 0;
+    }
+    for (int i = 0; i < 16; i++) {
+        if ((a->ansi_mask & (1u << (unsigned)i)) && !app_rgb_eq(a->ansi[i], b->ansi[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Rebuilds the generated system theme when the terminal's probed palette changes. Returns 1 when it did. */
+static int system_theme_refresh(app *a) {
+    const tui_term_replies *r = tui_keys_replies(a->keys);
+    tui_theme gen;
+    if (app_palette_eq(&a->last_palette, &r->palette)) {
+        return 0;
+    }
+    a->last_palette = r->palette;
+    if (tui_theme_from_palette(&r->palette, &gen) == 0) {
+        a->system_theme = gen;
+        a->has_system_theme = 1;
+        return 1;
+    }
+    if (a->has_system_theme) {
+        a->has_system_theme = 0;
+        return 1;
+    }
+    return 0;
+}
+
 /* Makes the theme a setting names (see tui_theme_setting_name) the current one. A name nobody defines falls
  * back to the system theme, with a warning. */
 static void theme_use(app *a, const char *setting) {
     char name[64];
     const tui_theme *t;
+    if (tui_theme_setting_is_system(setting) && a->has_system_theme) {
+        tui_theme_use(&a->system_theme, tui_terminal_truecolor());
+        return;
+    }
     (void)tui_theme_setting_name(setting, tui_terminal_light(NULL), name, sizeof name);
     if (!(t = tui_themeset_find(&a->themes, name))) {
         char msg[160];
         (void)snprintf(msg, sizeof msg, "Theme \"%s\" not found; using the system theme\n", name);
         warn_add(a, msg);
+        if (a->has_system_theme) {
+            tui_theme_use(&a->system_theme, tui_terminal_truecolor());
+            return;
+        }
         (void)tui_theme_setting_name("system", tui_terminal_light(NULL), name, sizeof name);
         t = tui_themeset_find(&a->themes, name);
     }
@@ -5537,7 +5590,7 @@ static void probe_start(app *a) {
     until = now_ms() + PROBE_WAIT_MS;
     while (!r->da1) {
         struct pollfd p = {STDIN_FILENO, POLLIN, 0};
-        char buf[512];
+        char buf[1024];
         long left = until - now_ms();
         ssize_t got;
         if (left <= 0) {
@@ -5554,6 +5607,7 @@ static void probe_start(app *a) {
     if (r->light >= 0) {
         tui_terminal_light_set(r->light);
     }
+    (void)system_theme_refresh(a);
     if (r->da1) {
         a->probe_until = 0;
     }
@@ -5563,8 +5617,8 @@ static void probe_start(app *a) {
     modes_apply(r);
 }
 
-/* After the decoder took in replies: a background answer that turns light into dark or back re-picks a
- * theme that follows the terminal (system, or a light/dark pair); the reply window closes on DA1 or its
+/* After the decoder took in replies: a background or palette answer that changes a terminal-following
+ * theme (system, or a light/dark pair) reapplies it and redraws; the reply window closes on DA1 or its
  * timeout. */
 static void replies_apply(app *a) {
     const tui_term_replies *r = tui_keys_replies(a->keys);
@@ -5589,15 +5643,31 @@ static void replies_apply(app *a) {
         a->focus_in = r->focus_in;
         mouse_take_back(a);
     }
-    if (r->light >= 0 && r->light != tui_terminal_light(NULL)) {
-        char *set = theme_setting(a), before[64], after[64];
-        (void)tui_theme_setting_name(set, tui_terminal_light(NULL), before, sizeof before);
-        tui_terminal_light_set(r->light);
-        (void)tui_theme_setting_name(set, r->light, after, sizeof after);
-        if (strcmp(before, after) != 0 && a->ov != OV_THEME) {
-            theme_use(a, set);
+    {
+        int light_changed = r->light >= 0 && r->light != tui_terminal_light(NULL);
+        int pal_changed = system_theme_refresh(a);
+        if (light_changed || pal_changed) {
+            char *set = theme_setting(a);
+            int reapply = 0;
+            if (light_changed) {
+                char before[64], after[64];
+                (void)tui_theme_setting_name(set, tui_terminal_light(NULL), before, sizeof before);
+                tui_terminal_light_set(r->light);
+                (void)tui_theme_setting_name(set, r->light, after, sizeof after);
+                if (strcmp(before, after) != 0) {
+                    reapply = 1;
+                }
+            }
+            if (pal_changed && tui_theme_setting_is_system(set)) {
+                reapply = 1;
+            }
+            if (reapply && a->ov != OV_THEME) {
+                theme_use(a, set);
+                redraw_transcript(a);
+                tui_render_invalidate(a->r);
+            }
+            free(set);
         }
-        free(set);
     }
 }
 
@@ -5746,9 +5816,9 @@ static void fs_apply(app *a) {
 static void theme_open(app *a) {
     char *cur = theme_setting(a);
     ov_open(a, OV_THEME, "Theme  (up/down: preview \xc2\xb7 enter: choose \xc2\xb7 esc: cancel)",
-            "system and light/dark follow the terminal (COLORFGBG); themes are read from ~/.pic/themes (and, in a trusted workspace, .pic/themes).");
+            "system derives from the terminal's palette (or dark/light); themes are read from ~/.pic/themes (and, in a trusted workspace, .pic/themes).");
     (void)snprintf(a->theme_prev, sizeof a->theme_prev, "%s", cur && *cur ? cur : "system");
-    ov_add(a, "system (dark or light, by the terminal)", "system", 0);
+    ov_add(a, "system (terminal palette, or dark/light)", "system", 0);
     ov_add(a, "light/dark (automatic)", "light/dark", 0);
     for (size_t i = 0; i < a->themes.n; i++) {
         char label[160];
@@ -11713,7 +11783,7 @@ static void app_command(app *a, char *line) {
             const char *args[] = {"import", arg, NULL};
             if (run_sync(a, args, &out) == 0 && out) {
                 out[strcspn(out, "\n")] = '\0';
-                notice(a, DIM, "\xe2\x94\x80 imported %s as conversation %s (the text of its messages) \xe2\x94\x80", arg, out);
+                notice(a, DIM, "\xe2\x94\x80 imported %s as conversation %s \xe2\x94\x80", arg, out);
                 resume(a, out);
             }
         }

@@ -258,7 +258,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic export --pi [DIR | -]`: conversations as Pi session lines, as rows in `~/.pic/pic.sqlite` (for
   ctx; ask, chat and the terminal write them after each request unless `PIC_PI_EXPORT=0`), and
   `~/.pic/sessions` files only with `piSessionFiles=1`. DIR writes files there, `-` to stdout.
-- `pic import PATH | -`: a Pi v3 session JSONL as a new conversation (the text of its messages).
+- `pic import PATH | -`: a Pi v3 session JSONL as a new conversation (messages, images, thinking,
+  tool calls and results, compactions, branch summaries, usage and branches).
 - `pic import --claude PATH [--until UUID] [--workspace DIR] [--count]`: a Claude Code transcript as a
   new conversation in its cwd's workspace (or DIR), its main thread before the record UUID. It prints
   the id, counts, pic's estimate of the next request's context and the transcript's own at the cut.

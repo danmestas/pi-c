@@ -31,8 +31,6 @@ here.
   shows only a name there.
 - A conversation can have a [permission mode](permissions.md) that asks before tool calls, or
   refuses changes; Pi has no permission prompts. The default, `allow`, runs every call as Pi does.
-- `/import` and `pic import` keep the text of a Pi session's messages, not its tool calls, images or
-  other entries.
 - Deleting a conversation in the picker is `d`, Delete or Backspace with no question asked, where Pi
   asks to confirm Ctrl+D and removes the file; pic hides it, `u` undoes it, and it is purged for good
   30 days later or with `pic sessions empty-trash` ([deleting](sessions.md#deleting)).
@@ -62,6 +60,8 @@ here.
   text, when another conversation running in the same project changed the file after this one last
   saw it; writing again replaces it ([tools](tools.md#a-file-another-conversation-changed)). It
   cannot happen with one conversation at a time.
+- `edit`'s fuzzy fallback strips trailing horizontal whitespace and normalizes curly quotes,
+  Unicode dashes and Unicode spaces to ASCII, without full Unicode NFKC folding.
 - `grep` and `find` return files that ignore files list. Pi's run rg and fd, which honour
   `.gitignore`, `.ignore` and `.fdignore`; pic's also read what `.zitignore`, `.fslignore` and the
   ignore-glob settings list, because those files keep files out of commits, not out of a search.
@@ -170,9 +170,8 @@ refused key stops the terminal interface's request with a prompt to switch key, 
   transcript in fullscreen; Pi's replaces the editor and waits for an idle editor. It groups the
   settings, edits numbers and text in checked fields, and shows a change made elsewhere ([the
   settings panel](settings-panel.md)).
-- pic does not generate Pi's terminal-palette `system` theme ([themes](themes.md)).
-- `system` and `light/dark` ask the terminal for its background colour before falling back to Pi's
-  `COLORFGBG` rule ([themes](themes.md)).
+- `system` and `light/dark` ask the terminal for its palette and background colour before falling
+  back to Pi's `COLORFGBG` rule ([themes](themes.md)).
 - When a reply is ready and the window is not focused, pic rings the bell and asks for a desktop
   notification; Pi sends neither ([the terminal interface](tui.md#when-a-reply-is-ready)).
 - Links are on in any terminal not known to lack them, where Pi lists the terminals that have them;

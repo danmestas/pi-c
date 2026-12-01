@@ -570,3 +570,94 @@ r=$(send '{"id":"m","type":"get_messages"}'; resp m)
 printf '%s' "$r" | grep -q '"text":"crash me"' || fail "crash: -c lost the conversation: $r"
 finish
 printf 'PASS: a crash mid-prompt recovers; --mode rpc -c continues the conversation\n'
+
+# RPC lifecycle events: entry_appended on first entry (after == 0), auto_retry_end (success,
+# abort_retry, exhaustion), and summarization_retry_* (success and aborted retry).
+serve "retry:503:1" "sse:$S/text.sse" "sse:$S/text.sse" \
+    "retry:503:3" "retry:503:1" "sse:$S/text.sse" "sse:$S/text.sse" \
+    "retry:503:3" \
+    "cut:$S/text.sse:420" "cut:$S/text.sse:420" "cut:$S/text.sse:420"
+"$PIC" settings --unset retry
+pic settings compaction '{"keepRecentTokens":1}' > /dev/null
+start
+# First entry on a fresh journal (seq=1, after=0): bash emits entry_appended.
+r=$(send '{"id":"b0","type":"bash","command":"echo first"}'; resp b0)
+[ "$(get "$r" '$.success')" = 1 ] || fail "rpc first bash: $r"
+grep -q '"type":"entry_appended","entry":{"type":"message","id":"1",.*"role":"bashExecution"' "$EV" ||
+    fail "rpc first bash: no entry_appended for seq 1: $(cat "$EV")"
+send '{"id":"er1","type":"prompt","message":"retry once"}'
+resp er1 > /dev/null
+await "$EV" '{"type":"agent_settled","aborted":false}'
+grep -q '"type":"auto_retry_start","attempt":2,"maxAttempts":4,"delayMs":1000' "$EV" ||
+    fail "rpc retry: no auto_retry_start: $(grep retry "$EV")"
+grep -qxF '{"type":"auto_retry_end","success":true,"attempt":2}' "$EV" ||
+    fail "rpc retry: no auto_retry_end: $(grep retry "$EV")"
+r=$(send '{"id":"ge1","type":"get_entries"}'; resp ge1)
+appended_ids=$(grep '"type":"entry_appended"' "$EV" | sed 's/.*"entry":{"type":"[^"]*","id":"\([0-9]*\)".*/\1/' | tr '\n' ' ')
+[ "$appended_ids" = "1 2 3 " ] || fail "rpc entry_appended: got '$appended_ids'"
+[ "$(get "$r" '$.data.entries[0].id')" = 1 ] && [ "$(get "$r" '$.data.entries[2].id')" = 3 ] ||
+    fail "rpc entry_appended: get_entries mismatch: $r"
+send '{"id":"er2","type":"prompt","message":"second turn"}'
+resp er2 > /dev/null
+i=0
+until [ "$(grep -c '"type":"agent_settled"' "$EV")" = 2 ]; do
+    i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc retry: second turn did not settle"; sleep 0.05
+done
+# Abort a compaction during its retry wait: closes summarization_retry_finished + compaction_end,
+# and a subsequent compaction starts clean without leaking stale sum_retrying.
+c0=$(wc -l < "$EV" | tr -d ' ')
+send '{"id":"rcmp0","type":"compact"}'
+i=0
+until tail -n +"$((c0 + 1))" "$EV" | grep -q '"type":"summarization_retry_scheduled"'; do
+    i=$((i + 1)); [ "$i" -lt 200 ] || fail "rpc compact abort: no summarization_retry_scheduled"; sleep 0.05
+done
+send '{"id":"cab0","type":"abort"}'
+r=$(resp rcmp0)
+[ "$(get "$r" '$.success')" = 0 ] || fail "rpc compact abort: succeeded unexpectedly: $r"
+tail -n +"$((c0 + 1))" "$EV" > "$T/cmp0.ev"
+grep -qxF '{"type":"summarization_retry_finished"}' "$T/cmp0.ev" ||
+    fail "rpc compact abort: no summarization_retry_finished: $(cat "$T/cmp0.ev")"
+grep -q '"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"errorMessage":"Compaction cancelled"' "$T/cmp0.ev" ||
+    fail "rpc compact abort: no compaction_end: $(cat "$T/cmp0.ev")"
+cstart=$(wc -l < "$EV" | tr -d ' ')
+r=$(send '{"id":"rcmp","type":"compact"}'; resp rcmp)
+[ "$(get "$r" '$.success')" = 1 ] || fail "rpc compact retry: $r"
+tail -n +"$((cstart + 1))" "$EV" > "$T/cmp.ev"
+grep -q '"type":"auto_retry_' "$T/cmp.ev" && fail "rpc compact retry: leaked auto_retry: $(cat "$T/cmp.ev")"
+cs=$(grep -n '"type":"compaction_start","reason":"manual"' "$T/cmp.ev" | head -1 | cut -d: -f1)
+sr=$(grep -n '"type":"summarization_retry_scheduled","attempt":2,"maxAttempts":4,"delayMs":1000' "$T/cmp.ev" | head -1 | cut -d: -f1)
+sa=$(grep -n '{"type":"summarization_retry_attempt_start","source":"compaction","reason":"manual"}' "$T/cmp.ev" | head -1 | cut -d: -f1)
+sf=$(grep -n '{"type":"summarization_retry_finished"}' "$T/cmp.ev" | head -1 | cut -d: -f1)
+ce=$(grep -n '"type":"compaction_end","reason":"manual","result":' "$T/cmp.ev" | head -1 | cut -d: -f1)
+ea=$(grep -n '"type":"entry_appended","entry":{"type":"compaction"' "$T/cmp.ev" | head -1 | cut -d: -f1)
+[ -n "$cs" ] && [ -n "$sr" ] && [ -n "$sa" ] && [ -n "$sf" ] && [ -n "$ce" ] && [ -n "$ea" ] &&
+    [ "$cs" -lt "$sr" ] && [ "$sr" -lt "$sa" ] && [ "$sa" -lt "$sf" ] && [ "$sf" -lt "$ce" ] && [ "$ce" -lt "$ea" ] ||
+    fail "rpc compact retry: order cs=$cs sr=$sr sa=$sa sf=$sf ce=$ce ea=$ea"
+# abort_retry during a reply retry wait emits auto_retry_end with finalError "Retry cancelled".
+ar0=$(wc -l < "$EV" | tr -d ' ')
+send '{"id":"era","type":"prompt","message":"abort retry"}'
+resp era > /dev/null
+i=0
+until tail -n +"$((ar0 + 1))" "$EV" | grep -q '"type":"auto_retry_start"'; do
+    i=$((i + 1)); [ "$i" -lt 200 ] || fail "rpc abort_retry: no auto_retry_start"; sleep 0.05
+done
+r=$(send '{"id":"abr","type":"abort_retry"}'; resp abr)
+[ "$r" = '{"id":"abr","type":"response","command":"abort_retry","success":true}' ] || fail "rpc abort_retry resp: $r"
+i=0
+until [ "$(grep -c '"type":"agent_settled"' "$EV")" = 3 ]; do
+    i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc abort_retry: did not settle"; sleep 0.05
+done
+tail -n +"$((ar0 + 1))" "$EV" | grep -qxF '{"type":"auto_retry_end","success":false,"attempt":2,"finalError":"Retry cancelled"}' ||
+    fail "rpc abort_retry: bad auto_retry_end: $(tail -n +"$((ar0 + 1))" "$EV" | grep auto_retry)"
+send '{"id":"er3","type":"prompt","message":"exhaust retries"}'
+resp er3 > /dev/null
+i=0
+until [ "$(grep -c '"type":"agent_settled"' "$EV")" = 4 ]; do
+    i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc exhaust: did not settle"; sleep 0.05
+done
+grep -q '"type":"auto_retry_end","success":false,"attempt":3,"finalError":"stream failed:' "$EV" ||
+    fail "rpc exhaust: no auto_retry_end(success:false): $(grep auto_retry "$EV")"
+finish
+"$PIC" settings --unset compaction
+[ "$rc" = 0 ] || fail "rpc events: exit $rc: $(cat "$T/err$n")"
+printf 'PASS: RPC emits auto_retry_end, entry_appended, and summarization_retry_* events in order\n'
