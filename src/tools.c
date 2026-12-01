@@ -829,6 +829,9 @@ static char *plan_edit(const char *path_shown, const char *orig, size_t orig_len
             if (n == 1) {
                 size_t fend = ffirst + fold_len;
                 lf_start = fmap_start[ffirst];
+                if (fuzzy[ffirst] == '\n' && (ffirst == 0 || fuzzy[ffirst - 1] == '\n')) {
+                    lf_start = ffirst == 0 ? 0 : fmap_end[ffirst - 1];
+                }
                 lf_end = fmap_end[fend - 1];
                 if (fuzzy[fend - 1] != '\n' && (fend == fuzzy_len || fuzzy[fend] == '\n')) {
                     lf_end = fend == fuzzy_len ? lf_len : fmap_start[fend];
@@ -883,7 +886,7 @@ static char *plan_edit(const char *path_shown, const char *orig, size_t orig_len
                     rep += m[i].new_lf[k] == '\n';
                 }
             }
-            if (keep > SIZE_MAX - total || rep > SIZE_MAX - total - keep) {
+            if (keep > SIZE_MAX - 1 - total || rep > SIZE_MAX - 1 - total - keep) {
                 goto done;
             }
             total += keep + rep;

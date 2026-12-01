@@ -310,6 +310,22 @@ static void edit_fuzzy_and_crlf(const char *dir) {
         const char *news[] = {"C1\nC2"};
         run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, NULL, want, strlen(want));
     }
+    /* Fuzzy match starting on a whitespace-only leading line (byte 0 and mid-file)
+     * must consume that line's stripped spaces rather than gluing newText onto them. */
+    {
+        const char *orig = "    \n\xE2\x80\x98" "x\xE2\x80\x99\n";
+        const char *want = "Y\n";
+        const char *olds[] = {"\n'x'\n"};
+        const char *news[] = {"Y\n"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, NULL, want, strlen(want));
+    }
+    {
+        const char *orig = "void f() {\n    \n    // \xE2\x80\x98" "x\xE2\x80\x99\n}\n";
+        const char *want = "void f() {\n    // 'y'\n}\n";
+        const char *olds[] = {"\n    // 'x'\n"};
+        const char *news[] = {"    // 'y'\n"};
+        run_edit_case(dir, orig, strlen(orig), olds, news, 1, 0, NULL, want, strlen(want));
+    }
     /* Truncated UTF-8 lead bytes at end of line must not read out of bounds during fuzzy scan. */
     {
         const char *orig = "bad\xE2\nmid\xE2\x80\n\xE2\x80\x98" "end\xE2\x80\x99\xC2";

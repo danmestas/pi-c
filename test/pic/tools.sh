@@ -140,6 +140,16 @@ call edit '{"path":"f.txt","edits":[{"oldText":"line one\nline two\n","newText":
 printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect 'edit: fuzzy trailing whitespace' 0
 printf 'keep  \nreplaced\nline three\t\n' | cmp -s - "$WS/f.txt" || fail 'edit: fuzzy trailing whitespace content'
 
+setup; printf '    \n\342\200\230x\342\200\231\n' > "$WS/f.txt"
+call edit '{"path":"f.txt","edits":[{"oldText":"\n'\''x'\''\n","newText":"Y\n"}]}'
+printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect 'edit: fuzzy match on byte-0 whitespace-only line' 0
+printf 'Y\n' | cmp -s - "$WS/f.txt" || fail 'edit: byte-0 whitespace-only line content'
+
+setup; printf 'void f() {\n    \n    // \342\200\230x\342\200\231\n}\n' > "$WS/f.txt"
+call edit '{"path":"f.txt","edits":[{"oldText":"\n    // '\''x'\''\n","newText":"    // '\''y'\''\n"}]}'
+printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect 'edit: fuzzy match on mid-file whitespace-only line' 0
+printf 'void f() {\n    // '"'"'y'"'"'\n}\n' | cmp -s - "$WS/f.txt" || fail 'edit: mid-file whitespace-only line content'
+
 setup; printf 'log(\342\200\230hi\342\200\231, \342\200\234there\342\200\235);\n' > "$WS/f.txt"
 call edit '{"path":"f.txt","edits":[{"oldText":"log('\''hi'\'', \"there\");","newText":"log('\''ok'\'', \"now\");"}]}'
 printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect 'edit: fuzzy smart quotes' 0
