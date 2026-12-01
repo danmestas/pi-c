@@ -72,7 +72,8 @@ static void respond(const char *line, const char *command, int ok, const char *d
  * text, as Pi's. */
 static int enqueue(const char *line, const char *command, const char *type, const char *message) {
     pic_store *s = cmd_cmd.s;
-    char *expanded = message[0] == '/' && cmd_cmd.expand ? cmd_cmd.expand(cmd_cmd.ctx, message) : NULL, *text = NULL;
+    char *expanded = (message[0] == '/' || strchr(message, '@')) && cmd_cmd.expand ? cmd_cmd.expand(cmd_cmd.ctx, message) : NULL,
+         *text = NULL;
     const char *error = NULL;
     char why[PIC_ERR_CAP];
     int rc = -1;

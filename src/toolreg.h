@@ -106,4 +106,10 @@ char *pic_toolset_schemas(void);                        /* malloc'd JSON array, 
 char *pic_toolset_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,
                       int *is_error);
 
+/* Registers FN to be called at the start of each request, before its tools run (for per-request
+ * tool state, such as MCP list_changed caps). 0, or -1 when the table is full or FN is NULL. */
+int pic_tool_on_request(void (*fn)(void));
+/* Calls every callback registered with pic_tool_on_request (called by loop.c per request). */
+void pic_toolset_request_start(void);
+
 #endif

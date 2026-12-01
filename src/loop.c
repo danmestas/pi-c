@@ -4416,6 +4416,7 @@ static int run_requests(pic_store *s, const char *workspace, pic_provider *provi
                 return -1;
             }
             s->run_since = last;
+            pic_toolset_request_start();
             request_event(s, provider, submission, 1);
         }
         open = submission;

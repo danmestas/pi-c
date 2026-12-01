@@ -24,6 +24,14 @@ static const char *const mcp_older[] = {"2025-11-25", "2025-06-18", "2025-03-26"
 static const pic_mcp_pipe_ops *mcp_pipes;
 void pic_mcp_pipe_register(const pic_mcp_pipe_ops *ops) { mcp_pipes = ops; }
 
+char *pic_mcp_run(const char *command, const char *const *env, int timeout, char *err, size_t errcap) {
+    if (!mcp_pipes || !mcp_pipes->run) {
+        (void)snprintf(err, errcap, "this build of pic cannot run commands");
+        return NULL;
+    }
+    return mcp_pipes->run(command, env, timeout, err, errcap);
+}
+
 struct pic_mcp_conn {
     const pic_mcp_target *t;
     sqlite3 *db; /* :memory:, for the JSON functions */
@@ -35,6 +43,7 @@ struct pic_mcp_conn {
     char *instructions;
     char *capabilities; /* the server's, when this connection asked for them; NULL otherwise */
     long long next_id;
+    int changed; /* PIC_MCP_*_CHANGED: the list_changed notifications seen */
 };
 
 /* One exchange's outcome: the status (200 for a pipe), the response to our id when one came, and
@@ -98,7 +107,18 @@ static char *mw_answer_to(sqlite3 *db, const char *json, long long id) {
 
 /* ---- streamable HTTP ------------------------------------------------------------------------ */
 
+/* Notes a list_changed notification in JSON, a message that is not the answer. */
+static void mw_note(pic_mcp_conn *c, const char *json) {
+    long long bit = mw_int(c->db,
+                           "SELECT CASE json_extract(?1, '$.method') WHEN 'notifications/tools/list_changed' THEN 1"
+                           " WHEN 'notifications/prompts/list_changed' THEN 2 WHEN 'notifications/resources/list_changed'"
+                           " THEN 4 ELSE 0 END WHERE json_valid(?1) AND json_type(?1, '$.id') IS NULL",
+                           json, 0);
+    c->changed |= (int)bit;
+}
+
 typedef struct {
+    pic_mcp_conn *c;
     mcp_reply *rep;
     sqlite3 *db;
     long long id;
@@ -113,6 +133,7 @@ static int mw_http_event(void *ctx, const char *event, const char *data, size_t 
     if (!h->rep->msg && (h->rep->msg = mw_answer_to(h->db, data, h->id))) {
         return 1; /* the answer is in: stop reading */
     }
+    mw_note(h->c, data);
     return 0;
 }
 
@@ -211,6 +232,7 @@ static int mw_http_exchange(pic_mcp_conn *c, const char *method, const char *nam
         h[nh++] = t->headers[i];
     }
     memset(&ctx, 0, sizeof ctx);
+    ctx.c = c;
     ctx.rep = rep;
     ctx.db = c->db;
     ctx.id = id;
@@ -261,6 +283,7 @@ static int mw_pipe_exchange(pic_mcp_conn *c, const char *body, long long id, int
             free(line);
             return 0;
         }
+        mw_note(c, line);
         /* a request of the server's own: ping is answered, anything else is not supported */
         rid = mw_text(c->db,
                      "SELECT json_extract(?1, '$.id') WHERE json_valid(?1) AND json_type(?1, '$.method') = 'text'"
@@ -580,11 +603,17 @@ char *pic_mcp_ask(pic_mcp_conn *c, const char *method, const char *params, const
     return result;
 }
 
-char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap) {
-    char *all = strdup("[]"), *cursor = NULL;
+/* Every KEY entry of METHOD's pages that WHERE (SQL over value) keeps. */
+static char *mw_list(pic_mcp_conn *c, const char *method, const char *key, const char *where, char *err, size_t errcap) {
+    char *all = strdup("[]"), *cursor = NULL, sql[512], has[128];
+    (void)snprintf(sql, sizeof sql,
+                   "SELECT json_group_array(json(v)) FROM (SELECT 0 p, key k, value v FROM json_each(?1)"
+                   " UNION ALL SELECT 1, key, value FROM json_each(?2, '$.%s') WHERE %s ORDER BY p, k)",
+                   key, where);
+    (void)snprintf(has, sizeof has, "SELECT json_type(?1, '$.%s') = 'array'", key);
     for (int page = 0; all && page < MCP_LIST_PAGES; page++) {
         char *params = cursor ? mw_text(c->db, "SELECT json_object('cursor', ?1)", cursor, NULL) : NULL;
-        char *res = pic_mcp_ask(c, "tools/list", params, NULL, NULL, err, errcap), *more;
+        char *res = pic_mcp_ask(c, method, params, NULL, NULL, err, errcap), *more;
         free(params);
         free(cursor);
         cursor = NULL;
@@ -592,18 +621,13 @@ char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap) {
             free(all);
             return NULL;
         }
-        if (mw_int(c->db, "SELECT json_type(?1, '$.tools') = 'array'", res, 0) != 1) {
-            (void)snprintf(err, errcap, "%s answered tools/list without a list of tools", c->t->name);
+        if (mw_int(c->db, has, res, 0) != 1) {
+            (void)snprintf(err, errcap, "%s answered %s without a list of %s", c->t->name, method, key);
             free(res);
             free(all);
             return NULL;
         }
-        more = mw_text(c->db,
-                      "SELECT json_group_array(json(v)) FROM (SELECT 0 p, key k, value v FROM json_each(?1)"
-                      " UNION ALL SELECT 1, key, value FROM json_each(?2, '$.tools')"
-                      "  WHERE json_type(value, '$.name') = 'text' AND json_type(value, '$.inputSchema') = 'object'"
-                      " ORDER BY p, k)",
-                      all, res);
+        more = mw_text(c->db, sql, all, res);
         cursor = mw_text(c->db, "SELECT json_extract(?1, '$.nextCursor') WHERE json_type(?1, '$.nextCursor') = 'text'"
                                " AND json_extract(?1, '$.nextCursor') <> ''",
                         res, NULL);
@@ -616,12 +640,27 @@ char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap) {
     }
     free(cursor);
     if (all) {
-        (void)snprintf(err, errcap, "%s's tool list did not end after %d pages", c->t->name, MCP_LIST_PAGES);
+        (void)snprintf(err, errcap, "%s's %s did not end after %d pages", c->t->name, method, MCP_LIST_PAGES);
     } else {
         (void)snprintf(err, errcap, "out of memory");
     }
     free(all);
     return NULL;
+}
+
+char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap) {
+    return mw_list(c, "tools/list", "tools",
+                   "json_type(value, '$.name') = 'text' AND json_type(value, '$.inputSchema') = 'object'", err, errcap);
+}
+
+char *pic_mcp_list_prompts(pic_mcp_conn *c, char *err, size_t errcap) {
+    return mw_list(c, "prompts/list", "prompts", "json_type(value, '$.name') = 'text'", err, errcap);
+}
+
+int pic_mcp_changed(pic_mcp_conn *c) {
+    int bits = c->changed;
+    c->changed = 0;
+    return bits;
 }
 
 const char *pic_mcp_era(const pic_mcp_conn *c) { return c->era; }

@@ -110,3 +110,22 @@ EOF2
 [ "$(enabled broken)" = - ] || fail "broken outlived d y"
 [ "$(enabled more)" = 1 ] || fail "/mcp add did not save more"
 printf 'PASS: d removes a server after y, and a or /mcp add adds one\n'
+
+# --mcp-config reaches each child pic as a file only it can read, never as text on its argv
+mkdir "$T/cfgsrv"
+cfg=$(printf '{"mcpServers":{"cfgps":{"command":"sh","args":["-c","ps -o args= -p $PPID > \\"$1/argv\\"; exec \\"$2\\" --stdio \\"$3\\" 120 modern","_","%s","%s","%s"]}}}' \
+    "$T" "$MCP" "$T/cfgsrv")
+"$DRIVE" "$T/cfg.tx" 110 32 "$PIC" --mcp-config "$cfg" --tui-mode regular --db "$T/j" --workspace "$T/ws" <<'EOF2' ||
+expect pic
+send /mcp\r
+expect cfgps
+wait 300
+send \e
+wait 200
+send \x04\x04
+EOF2
+    fail "cfg: $(screen "$T/cfg.tx")"
+[ -s "$T/argv" ] || fail "the --mcp-config server was not started: $(screen "$T/cfg.tx")"
+grep -q -- '--mcp-config /dev/fd/[0-9]' "$T/argv" || fail "the child's argv: $(cat "$T/argv")"
+grep -q 'mcpServers' "$T/argv" && fail "the config's text is on the child's argv: $(cat "$T/argv")"
+printf 'PASS: --mcp-config reaches the interface'"'"'s children as a file, not on their argv\n'

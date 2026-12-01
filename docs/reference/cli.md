@@ -17,6 +17,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--no-tools`, `-nt` | | any command | no tools |
 | `--no-builtin-tools`, `-nbt` | | any command | no built-in tools |
 | `--no-mcp` | | any command | no [MCP server](../manual/mcp.md)'s tools or resources this run |
+| `--mcp-config` | FILE or JSON | any command | as Claude Code's: MCP servers (an `mcpServers` object) for this run beside yours; repeatable ([MCP servers](../manual/mcp.md#for-one-run)) |
+| `--strict-mcp-config` | | any command | only `--mcp-config`'s MCP servers this run, not yours nor a project's |
 | `--tui-mode` | MODE | `tui` | fullscreen (the default) or regular; setting `tuiMode` |
 | `--theme`, `--use-theme` | NAME | `tui` | the colour theme for this run; setting `theme` |
 | `--json` | | `ask`, `run`, `bash`, `rewind`, listings | Pi's JSON events on stdout, or JSON output for a listing |
@@ -274,7 +276,9 @@ See [remote control](../manual/remote-control.md) for the relay.
   `--scope`/`-s` user or local; `pic mcp add JSON` (an `mcpServers` snippet), `pic mcp add-json
   NAME JSON`: save an MCP server, sealing its headers and environment, and list its tools ([MCP
   servers](../manual/mcp.md)). `pic mcp list` connects to each and exits 1 when one is not
-  connected; `pic mcp get NAME`, `pic mcp remove NAME`, `pic mcp call SERVER TOOL [JSON]`.
+  connected; `pic mcp get NAME`, `pic mcp remove NAME`, `pic mcp call SERVER TOOL [JSON]`;
+  `pic mcp add-from-claude-desktop [NAME...]` adds Claude Desktop's servers (the named ones, or
+  all), a name you have already taken getting `_1`; `pic mcp serve` offers pic's own tools to an MCP client over stdio.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser] [--json]`: sign in with
   PROVIDER's subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with
   `--api-key` (and for a provider with no sign-in). `--as LABEL` stores another API key beside the provider's

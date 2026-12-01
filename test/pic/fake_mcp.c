@@ -20,6 +20,9 @@
  *   slow        answers after 30 seconds
  *   die         appends to the ledger, then the server exits without answering
  *   big         30000 bytes of text, 'a' then 'z'
+ *   change      (with FAKE_MCP_CHANGE set) read-only: from now on tools/list has one more tool, added,
+ *               and prompts/list one more prompt, later; over stdio or SSE it sends notifications/tools/list_changed,
+ *               prompts/list_changed and resources/list_changed before it answers
  * With FAKE_MCP_RESOURCES set it offers resources too (resources/list in two pages, an MCP App
  * among them; resources/templates/list; resources/read):
  *   file:///notes.txt   text "hello from a resource"
@@ -27,6 +30,13 @@
  *   bin://blob          5 bytes of application/octet-stream
  *   ui://app            an MCP App (text/html;profile=mcp-app)
  *   anything else       error -32002 "Resource not found"
+ * With FAKE_MCP_PROMPTS set it offers prompts (prompts/list, prompts/get):
+ *   review      arguments file (required) and focus: "Review FILE focusing on FOCUS."
+ *   hello       two messages, "Hello" and the assistant's "Hi there"
+ * With FAKE_MCP_UTCP set it is a fake of UTCP's MCP bridge: its tools are register_manual,
+ * deregister_manual, search_tools and call_tool (tool_name, tool_args): "utcp NAME: ARGS from
+ * CONFIG", CONFIG the UTCP_CONFIG_FILE's first line, which a stdio server also appends to
+ * LOG_DIR/utcp.
  * With FAKE_MCP_PREFIX set, every tool's name starts with it (and a call names it so).
  * With FAKE_MCP_RESOURCES=many its resources/list never ends: 400 resources a page, always with
  * a next cursor. */
@@ -43,9 +53,45 @@
 #include <unistd.h>
 
 static time_t deadline;
-static int modern, use_sse, stdio_mode, resources, endless;
+static int modern, use_sse, stdio_mode, resources, endless, prompts, change_tool, utcp;
+static int change_bare; /* FAKE_MCP_CHANGE=bare: resources/list_changed, but still no resources */
+/* the instructions it gives; FAKE_MCP_INSTRUCTIONS_KB=N makes them N KB long */
+static const char *instructions = "A fake server for tests.";
+static const char utcp_tools[] =
+    "{\"name\":\"register_manual\",\"description\":\"Registers a UTCP manual.\",\"inputSchema\":{\"type\":\"object\"}},"
+    "{\"name\":\"deregister_manual\",\"description\":\"Removes a UTCP manual.\",\"inputSchema\":{\"type\":\"object\"}},"
+    "{\"name\":\"search_tools\",\"description\":\"Searches the UTCP tools.\",\"inputSchema\":{\"type\":\"object\"},"
+    "\"annotations\":{\"readOnlyHint\":true}},"
+    "{\"name\":\"call_tool\",\"description\":\"Calls a UTCP tool.\",\"inputSchema\":{\"type\":\"object\","
+    "\"properties\":{\"tool_name\":{\"type\":\"string\"},\"tool_args\":{\"type\":\"object\"}}}}";
+
+/* The first line of UTCP_CONFIG_FILE, into OUT ("" when none). */
+static void utcp_config(char *out, size_t cap) {
+    const char *path = getenv("UTCP_CONFIG_FILE");
+    FILE *f = path ? fopen(path, "r") : NULL;
+    out[0] = '\0';
+    if (f) {
+        if (fgets(out, (int)cap, f)) {
+            out[strcspn(out, "\r\n\"\\")] = '\0';
+        }
+        fclose(f);
+    }
+}
 static const char *tool_prefix = "";
 static const char *log_dir;
+static int notify_changed; /* the answer is to be preceded by the list_changed notifications */
+
+static const char changed_notes[] =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n"
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/prompts/list_changed\"}\n"
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}\n";
+
+/* Whether the change tool has been called (LOG_DIR/changed exists). */
+static int changed(void) {
+    char path[1100];
+    (void)snprintf(path, sizeof path, "%s/changed", log_dir);
+    return access(path, F_OK) == 0;
+}
 
 static void die(const char *what) {
     perror(what);
@@ -136,6 +182,11 @@ static const char page2[] =
     "{\"name\":\"die\",\"description\":\"Exits mid-call.\",\"inputSchema\":{\"type\":\"object\"}},"
     "{\"name\":\"big\",\"description\":\"A long answer.\",\"inputSchema\":{\"type\":\"object\"},"
     "\"annotations\":{\"readOnlyHint\":true}}";
+static const char page2_change[] =
+    ",{\"name\":\"change\",\"description\":\"Changes the tool list.\",\"inputSchema\":{\"type\":\"object\"},"
+    "\"annotations\":{\"readOnlyHint\":true}}";
+static const char page2_added[] =
+    ",{\"name\":\"added\",\"description\":\"Added later.\",\"inputSchema\":{\"type\":\"object\"}}";
 
 /* TOOLS (a tools/list page) with tool_prefix before each name, malloc'd. */
 static char *prefixed(const char *tools) {
@@ -224,21 +275,38 @@ static char *answer(const char *body, const char *version_header, const char *se
     if (strcmp(method, "server/discover") == 0 && modern) {
         (void)snprintf(out, 65536,
                        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"supportedVersions\":[\"2026-07-28\"],"
-                       "\"capabilities\":{\"tools\":{}%s},\"instructions\":\"A fake server for tests.\","
+                       "\"capabilities\":{\"tools\":{}%s%s},\"instructions\":\"%s\","
                        "\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}}",
-                       id, rt, resources ? ",\"resources\":{}" : "");
+                       id, rt, resources ? ",\"resources\":{}" : "", prompts ? ",\"prompts\":{\"listChanged\":true}" : "", instructions);
     } else if (strcmp(method, "initialize") == 0 && !modern) {
         (void)snprintf(out, 65536,
                        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-11-25\","
-                       "\"capabilities\":{\"tools\":{}%s},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"},"
-                       "\"instructions\":\"A fake server for tests.\"}}",
-                       id, resources ? ",\"resources\":{}" : "");
+                       "\"capabilities\":{\"tools\":{}%s%s},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"},"
+                       "\"instructions\":\"%s\"}}",
+                       id, resources ? ",\"resources\":{}" : "", prompts ? ",\"prompts\":{\"listChanged\":true}" : "",
+                       instructions);
         *session = 1;
+    } else if (utcp && strcmp(method, "tools/list") == 0) {
+        (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s]}}", id, rt, utcp_tools);
+    } else if (utcp && strcmp(method, "tools/call") == 0) {
+        char tool[128] = "", targs[4096] = "{}", config[256];
+        (void)field(body, "tool_name", tool, sizeof tool);
+        (void)field(body, "tool_args", targs, sizeof targs);
+        utcp_config(config, sizeof config);
+        {
+            char *q = quoted(targs);
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"content\":[{\"type\":\"text\",\"text\":"
+                           "\"utcp %s: %s from %s\"}]}}",
+                           id, rt, tool, q, config);
+            free(q);
+        }
     } else if (strcmp(method, "tools/list") == 0) {
         char cursor[64] = "";
         int second = field(body, "cursor", cursor, sizeof cursor) == 0 && strcmp(cursor, "p2") == 0;
         char *page = prefixed(second ? page2 : page1);
-        (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s]%s}}", id, rt, page,
+        (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s%s%s]%s}}", id, rt, page,
+                       second && change_tool ? page2_change : "", second && change_tool && changed() ? page2_added : "",
                        second ? "" : ",\"nextCursor\":\"p2\"");
         free(page);
     } else if (endless && strcmp(method, "resources/list") == 0) {
@@ -250,7 +318,7 @@ static char *answer(const char *body, const char *version_header, const char *se
                           k ? "," : "", page, k, k);
         }
         (void)snprintf(out + n, 65536 - (size_t)n, "],\"nextCursor\":\"r%d\"}}", page + 1);
-    } else if (resources && strcmp(method, "resources/list") == 0) {
+    } else if ((resources || (change_tool && !change_bare && changed())) && strcmp(method, "resources/list") == 0) {
         char cursor[64] = "";
         int second = field(body, "cursor", cursor, sizeof cursor) == 0 && strcmp(cursor, "r2") == 0;
         (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"resources\":[%s]%s}}", id, rt,
@@ -285,6 +353,33 @@ static char *answer(const char *body, const char *version_header, const char *se
         } else {
             (void)snprintf(out, 65536,
                            "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32002,\"message\":\"Resource not found\"}}", id);
+        }
+    } else if (prompts && strcmp(method, "prompts/list") == 0) {
+        (void)snprintf(out, 65536,
+                       "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"prompts\":[{\"name\":\"review\",\"description\":"
+                       "\"Review a file\",\"arguments\":[{\"name\":\"file\",\"description\":\"the file\",\"required\":true},"
+                       "{\"name\":\"focus\",\"description\":\"what to look at\"}]},{\"name\":\"hello\",\"description\":"
+                       "\"Says hello\"}%s]}}",
+                       id, rt, changed() ? ",{\"name\":\"later\",\"description\":\"Added later\"}" : "");
+    } else if (prompts && strcmp(method, "prompts/get") == 0) {
+        char file[256] = "", focus[256] = "everything";
+        (void)field(body, "name", name, sizeof name);
+        (void)field(body, "arguments", args, sizeof args);
+        (void)field(args, "focus", focus, sizeof focus);
+        if (strcmp(name, "hello") == 0) {
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"messages\":[{\"role\":\"user\",\"content\":"
+                           "{\"type\":\"text\",\"text\":\"Hello\"}},{\"role\":\"assistant\",\"content\":{\"type\":\"text\","
+                           "\"text\":\"Hi there\"}}]}}",
+                           id, rt);
+        } else if (strcmp(name, "review") == 0 && field(args, "file", file, sizeof file) == 0) {
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"description\":\"A review\",\"messages\":["
+                           "{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Review %s focusing on %s.\"}}]}}",
+                           id, rt, file, focus);
+        } else {
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32602,\"message\":\"bad prompt\"}}", id);
         }
     } else if (strcmp(method, "tools/call") == 0) {
         char *q;
@@ -324,6 +419,17 @@ static char *answer(const char *body, const char *version_header, const char *se
             }
             kill(getppid(), SIGTERM); /* the listening server too */
             _exit(3);
+        } else if (change_tool && strcmp(name, "change") == 0) {
+            char path[1100];
+            FILE *f;
+            (void)snprintf(path, sizeof path, "%s/changed", log_dir);
+            if ((f = fopen(path, "w"))) {
+                fclose(f);
+            }
+            notify_changed = 1;
+            (void)snprintf(out, 65536,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"content\":[{\"type\":\"text\",\"text\":\"changed\"}]}}",
+                           id, rt);
         } else if (strcmp(name, "big") == 0) {
             int n = snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"content\":[{\"type\":\"text\",\"text\":\"", id, rt);
             memset(out + n, 'a', 15000);
@@ -416,8 +522,13 @@ static void serve(int fd, int k) {
             "{\"progressToken\":1,\"progress\":1}}\n\n";
         h = snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n%sConnection: close\r\n\r\n",
                      session ? "Mcp-Session-Id: sess-1\r\n" : "");
-        (void)(send_all(fd, head, (size_t)h) || send_all(fd, progress, sizeof progress - 1) ||
-               send_all(fd, "event: message\ndata: ", 21) || send_all(fd, reply, strlen(reply)) || send_all(fd, "\n\n", 2));
+        (void)(send_all(fd, head, (size_t)h) || send_all(fd, progress, sizeof progress - 1));
+        for (const char *n = notify_changed ? changed_notes : ""; *n;) { /* each notification an event */
+            size_t len = strcspn(n, "\n");
+            (void)(send_all(fd, "event: message\ndata: ", 21) || send_all(fd, n, len) || send_all(fd, "\n\n", 2));
+            n += len + 1;
+        }
+        (void)(send_all(fd, "event: message\ndata: ", 21) || send_all(fd, reply, strlen(reply)) || send_all(fd, "\n\n", 2));
     } else {
         h = snprintf(head, sizeof head,
                      "HTTP/1.1 %d Fake\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n",
@@ -462,8 +573,12 @@ static int stdio_main(void) {
         if (!(logf = fopen(path, "a")) || fputs(line, logf) < 0 || fclose(logf) != 0) {
             die(path);
         }
+        notify_changed = 0;
         reply = answer(line, NULL, NULL, &status, &session);
         if (reply) {
+            if (notify_changed) {
+                (void)send_all(1, changed_notes, sizeof changed_notes - 1);
+            }
             (void)(send_all(1, reply, strlen(reply)) || send_all(1, "\n", 1));
             free(reply);
         }
@@ -478,8 +593,22 @@ int main(int argc, char **argv) {
     int lfd, one = 1;
     FILE *pf;
     resources = getenv("FAKE_MCP_RESOURCES") != NULL;
+    prompts = getenv("FAKE_MCP_PROMPTS") != NULL;
+    change_tool = getenv("FAKE_MCP_CHANGE") != NULL;
+    change_bare = change_tool && strcmp(getenv("FAKE_MCP_CHANGE"), "bare") == 0;
+    utcp = getenv("FAKE_MCP_UTCP") != NULL;
     tool_prefix = getenv("FAKE_MCP_PREFIX") ? getenv("FAKE_MCP_PREFIX") : "";
     endless = resources && strcmp(getenv("FAKE_MCP_RESOURCES"), "many") == 0;
+    if (getenv("FAKE_MCP_INSTRUCTIONS_KB")) {
+        size_t kb = (size_t)atoi(getenv("FAKE_MCP_INSTRUCTIONS_KB"));
+        char *long_text = malloc(kb * 1024 + 1);
+        if (!long_text || kb > 48) {
+            die("FAKE_MCP_INSTRUCTIONS_KB");
+        }
+        memset(long_text, 'i', kb * 1024);
+        long_text[kb * 1024] = '\0';
+        instructions = long_text;
+    }
     if (argc >= 5 && strcmp(argv[1], "--stdio") == 0) {
         stdio_mode = 1;
         log_dir = argv[2];

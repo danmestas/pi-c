@@ -44,6 +44,8 @@ Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 | `PIC_MODEL_CATALOG` | offline | `offline` never fetches the model catalog; the built-in snapshot is used |
 | `PIC_CA` | builtin | `builtin` skips the system certificate bundles and trusts only pic's built-in roots |
 | `PIC_NO_NATIVE_CLIPBOARD` | any | the terminal interface does not use the system clipboard tools |
+| `MAX_MCP_OUTPUT_TOKENS` | tokens | as Claude Code's: an MCP tool's result past this many tokens (four bytes each) reaches the model with its middle cut out; unset, 20 KB |
+| `MCP_TOOL_TIMEOUT` | milliseconds | as Claude Code's: how long an MCP tool's call may go without an answer, for every server, instead of each server's `--timeout` |
 | `PIC_CODEMODE` | on, off | whether the codemode tool is offered, before the setting `codemode`; the terminal sets it for its requests after `/codemode` |
 | `PIC_HOOK_OWNER` | id | set by the terminal interface for its request children, so `pic hooks end` ends what it began |
 | `PIC_ORIGIN` | person, phone, agent, wake, headless | what starts this pic's conversations; unset, a person when one is at a terminal, else headless. pic sets it for what it starts, and only a person's and a phone's are listed on a phone |

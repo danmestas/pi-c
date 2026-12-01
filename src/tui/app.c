@@ -1615,12 +1615,40 @@ footer_done:
  * once per conversation, and the interface ends them (hook_end). */
 static char hook_owner[64];
 
+/* A file descriptor holding TEXT, at offset 0 and close-on-exec: an unlinked
+ * temporary file (mode 0600), so a child reads it as /dev/fd/N and neither
+ * argv, where ps shows it, nor the disk keeps it. -1 when it cannot be made. */
+static int text_fd(const char *text) {
+    FILE *f = tmpfile();
+    size_t len = strlen(text);
+    int fd = -1;
+    if (!f) {
+        return -1;
+    }
+    if (fwrite(text, 1, len, f) == len && fflush(f) == 0 && (fd = dup(fileno(f))) >= 0 &&
+        (lseek(fd, 0, SEEK_SET) != 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) != 0)) {
+        close(fd);
+        fd = -1;
+    }
+    (void)fclose(f);
+    return fd;
+}
+
+static void close_fds(const int *fds, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        close(fds[i]);
+    }
+}
+
+#define SPAWN_CONFIGS 16 /* --mcp-config's, at most (main.c) */
+
 /* argv for this pic with the journal, workspace and model, then ARGS. commands:
  * its stdin is a pipe (c->in) for Pi's RPC lines, else /dev/null. */
 static int spawn_in(app *a, app_child *c, const char *const *args, int commands) {
     const char *argv[200];
-    char exec_s[16], window_s[24];
-    int n = 0, out[2], err[2], in[2] = {-1, -1}, keyfd;
+    char exec_s[16], window_s[24], cfg_path[SPAWN_CONFIGS][32];
+    int n = 0, out[2], err[2], in[2] = {-1, -1}, keyfd, cfg_fd[SPAWN_CONFIGS];
+    size_t ncfg = 0;
     argv[n++] = a->o->self;
     argv[n++] = "--db";
     argv[n++] = a->o->db;
@@ -1661,6 +1689,20 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
     if (a->o->no_mcp) {
         argv[n++] = "--no-mcp";
     }
+    /* --mcp-config's servers, secrets and all, go as files only this child can
+     * read (text_fd), not as text on its argv; it closes each once read (mcp.c). */
+    for (size_t k = 0; k < a->o->mcp_nconfigs && k < SPAWN_CONFIGS && n < 150; k++) {
+        if ((cfg_fd[ncfg] = text_fd(a->o->mcp_configs[k])) < 0) {
+            close_fds(cfg_fd, ncfg);
+            return -1;
+        }
+        (void)snprintf(cfg_path[ncfg], sizeof cfg_path[ncfg], "/dev/fd/%d", cfg_fd[ncfg]);
+        argv[n++] = "--mcp-config";
+        argv[n++] = cfg_path[ncfg++];
+    }
+    if (a->o->strict_mcp) {
+        argv[n++] = "--strict-mcp-config";
+    }
     if (a->key_run[0]) { /* --key, or what replaced it: for requests to its provider only */
         pic_model km;
         char why[256];
@@ -1683,11 +1725,13 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
     memset(c, 0, sizeof *c);
     c->in = c->out = c->err = -1;
     if (pipe(out) != 0) {
+        close_fds(cfg_fd, ncfg);
         return -1;
     }
     if (pipe(err) != 0) {
         close(out[0]);
         close(out[1]);
+        close_fds(cfg_fd, ncfg);
         return -1;
     }
     if (commands && pipe(in) != 0) {
@@ -1695,6 +1739,7 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
         close(out[1]);
         close(err[0]);
         close(err[1]);
+        close_fds(cfg_fd, ncfg);
         return -1;
     }
     /* Our ends must not leak into later children. */
@@ -1718,6 +1763,9 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
             (void)fcntl(keyfd, F_SETFD, 0);
             (void)snprintf(num, sizeof num, "%d", keyfd);
             (void)setenv("PIC_KEY_FD", num, 1);
+        }
+        for (size_t k = 0; k < ncfg; k++) {
+            (void)fcntl(cfg_fd[k], F_SETFD, 0);
         }
         /* Its own session: no controlling terminal, so nothing it runs can
          * read the keyboard from under the interface. */
@@ -1747,6 +1795,7 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
     if (keyfd >= 0) {
         close(keyfd);
     }
+    close_fds(cfg_fd, ncfg);
     close(out[1]);
     close(err[1]);
     if (commands) {

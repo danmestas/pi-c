@@ -27,9 +27,29 @@ Headers (`-H "Name: value"` or `--header Name=value`) and environment values (`-
 are sealed in the [credential store](credentials.md), bound to the server and its address, and are
 never printed: `pic mcp list` and `pic mcp get` name them and say they are sealed. A value may name
 a variable as `${NAME}`, read when the server is called; `--bearer-token-env-var NAME` is
-`Authorization: Bearer ${NAME}`. `--timeout SECONDS` (default 60) is how long a call may go without
-an answer, and `--description` keeps a line about the server. A program's arguments are kept as
+`Authorization: Bearer ${NAME}`. As in Pi, a value given to `pic mcp add`'s flags that starts
+with `!` is a shell command, run each time the server is reached, and what it prints (trimmed) is
+the value: `-H 'Authorization: !vault read -field=token mcp/docs'`. `pic mcp add` prints each
+command such a value will run. It has 10 seconds, and one that fails or prints nothing stops the
+call; `$!` at the start is a literal `!`. Pi's rule holds where Pi's format is used, `pic mcp
+add`'s flags and a project's `.pic/mcp.json`. In Claude Code's JSON (a snippet, `add-json`,
+Claude Desktop's servers, `.mcp.json` and `--mcp-config`) a leading `!` is part of the value, as
+there, and so is one in a value saved by a pic older than this rule.
+
+Claude Code's `headersHelper`, in a snippet, `add-json` or a project's file, is a command that
+prints a JSON object of headers when pic connects: `{"type": "http", "url": "...",
+"headersHelper": "~/bin/mcp-headers.sh"}`, with fixed headers or without. It runs with
+`CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL` set and has 10 seconds in all (one
+still running then is stopped, with what it started), and a header it prints replaces a fixed one
+of the same name. `--timeout SECONDS` (default 60) is how long a call may go without an answer,
+and `--description` keeps a line about the server. A program's arguments are kept as
 given, not sealed: give its secrets with `--env`.
+
+`pic mcp add-from-claude-desktop` adds the servers in Claude Desktop's configuration
+(`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, else
+`~/.config/Claude/claude_desktop_config.json`), as `add-json` would, sealing their environment:
+the names given, or every one. A name one of yours already has gets `_1` (then `_2`), as Claude
+Code does it.
 
 pic keeps servers for you, not per project: `-s user` and `-s local` are accepted, and `-s project`
 and Pi's `-l` are refused, since pic does not write a project's files.
@@ -63,6 +83,15 @@ a name one of your tools has, and is left out instead. They are on by default an
 `defaultTools` choose among them as among any tools. pic uses the tool list the server gave when it
 was added or last listed, so starting a request connects to nothing; a call connects to its server.
 `--no-mcp` leaves every server out of one run: no MCP tools and no resources.
+
+A server whose tools change says so with `notifications/tools/list_changed`, on its pipe or in the
+event stream of an answer. pic then lists its tools again at once and keeps the new list; requests
+from the next one on are offered it (one already running keeps the tools it started with). A
+request lists a server again once at most, however often it says so.
+`notifications/prompts/list_changed` lists its [prompts](#prompts) again the same way, and
+`notifications/resources/list_changed` from a server pic did not think had resources starts
+offering the resource tools for it when the server then lists resources; resources themselves are
+always listed fresh.
 
 ### Exposure
 
@@ -107,7 +136,9 @@ crashes while it runs; any other tool's call becomes "outcome unknown" and is ne
 because the server may already have acted on it. A server's error, a tool's own error and a call
 that gets no answer in time all reach the model as the tool's error. A result longer than 20 KB
 reaches the model with its middle cut out, and the whole text is kept: the notice names it, and the
-`read` tool reads it.
+`read` tool reads it. As in Claude Code, `MAX_MCP_OUTPUT_TOKENS` sets that limit in tokens (four
+bytes each), and `MCP_TOOL_TIMEOUT` (milliseconds) how long any server's tool call may take, instead
+of the server's `--timeout`.
 
 ### Deferred tools
 
@@ -134,6 +165,31 @@ finished is not.
 Under the `offline` setting MCP servers are still called: a server is something you added, not a
 request pic makes on its own.
 
+## Prompts
+
+A server may offer prompts: messages it writes for you, filled in with arguments. pic lists them
+when the server is added or listed, and offers each as a slash command named as Claude Code names
+it, `/mcp__SERVER__PROMPT`, beside your [prompt templates](prompts-and-skills.md), with its
+arguments as the hint (`<file> [focus]`: `file` is required):
+
+```
+/mcp__github__review_pr 123 "security and tests"
+```
+
+The words after the name fill the prompt's arguments in order, a quoted phrase as one word and any
+words left over joined into the last argument. pic asks the server for the prompt as you send it,
+and the messages it gives, joined, are what you send. A prompt that cannot be had (the server down,
+a required argument missing) is not sent, and the message says why. A hidden or disabled server's
+prompts are not offered.
+
+## Instructions
+
+A server may give instructions for its tools when pic connects. pic keeps what each server gave
+when it was added or last listed, and puts them in the system prompt under `# MCP Server
+Instructions`, one `## SERVER` heading each, as Claude Code does: up to 8 KB of each enabled server
+that is not `hidden`, and 32 KB in all; a note says how many servers' instructions did not fit.
+`--no-mcp` leaves them out with the tools.
+
 ## Resources
 
 A server may offer resources: files, records or pages it shares by URI. When it is added or listed,
@@ -153,6 +209,16 @@ run again after a crash. A [permission mode](permissions.md) counts them as chan
 call, unless `readOnlyTools` names each server the call reaches. A server's apps (`ui://`
 resources) are left out, since pic does not show them.
 
+### Mentions
+
+As in Claude Code, `@SERVER:URI` in a message names a resource: `Sum up @docs:file:///notes.txt`.
+pic reads each one (up to 16, from servers that have resources and are not `hidden`) as you send
+the message, and adds it after your words as `<resource server="docs" uri="file:///notes.txt">`
+with its text, cut in the middle like a tool's result; binary content is named, not shown. Your
+words are sent as you typed them. A resource that cannot be read stops the message, and the error
+names it. An `@` inside a word, as in an email address, or before a name that is none of your
+servers with resources, is left alone.
+
 ## A project's servers
 
 In a [trusted](prompts-and-skills.md#trust) workspace pic also reads the project's own servers from
@@ -163,17 +229,30 @@ and `pic mcp get` names the file and the server. An entry with no `command`, `ur
 only your server of its name: `"enabled": false` turns it off in this project (it cannot turn on one
 you turned off), and `exposure` and `toolExposure` narrow how its tools are offered
 ([exposure](#exposure)); when both files have such an entry, each narrows. An entry of that kind
-naming none of your servers (nor one defined above it) changes nothing, and a third one for the same server is dropped; both get
-a warning. `readOnlyTools` covers your own servers only, never a project's. A file that is not valid
-JSON, or a `toolExposure` that is not an object (which leaves that server's tools out), gets a
-warning from `pic mcp list` and `pic mcp get`, which also says when a project narrowed a tool and in
-which file. pic never writes these files, and its own commands cannot remove or turn off a project's
-server: change the file. Their headers and environment are the file's, so keep secrets out of them
-with `${NAME}` references, read when the server is called. In a workspace that is not trusted they
-are ignored.
+naming none of your servers (nor one defined above it) changes nothing, and a third one for the
+same server is dropped; both get a warning. `readOnlyTools` covers your own servers only, never a
+project's. A file that is not valid JSON, or a `toolExposure` that is not an object (which leaves
+that server's tools out), gets a warning from `pic mcp list` and `pic mcp get`, which also says
+when a project narrowed a tool and in which file. pic never writes these files, and its own
+commands cannot remove or turn off a project's server: change the file. Their headers and
+environment are the file's, so keep secrets out of them with `${NAME}` references, read when the
+server is called. In a workspace that is not trusted they are ignored.
 
 A project's server is listed, and its tools saved for that workspace, by `pic mcp list` or `r` in
 `/mcp`; until then, and again after its entry changes, its tools are not offered.
+
+## For one run
+
+As in Claude Code, `--mcp-config FILE` (or the JSON itself, `--mcp-config '{"mcpServers": {...}}'`)
+adds servers for one run, beside yours; give it again for more. A server there replaces one of
+yours of the same name for that run, and its values are used as written. Nothing of it is saved,
+its tool list included, so a run lists each server when it starts. With `--strict-mcp-config`,
+only those servers are used: not yours, and not a project's. `pic --mcp-config FILE mcp list`
+shows them, marked `config`. The terminal interface passes both flags to each request it starts,
+the servers as a file only that request can read, not on its command line, where other programs
+could see them; because each request runs in its own process and nothing of `--mcp-config` is
+saved, every turn in the terminal interface lists those servers again (use `pic mcp add` for
+servers you want cached across turns).
 
 ## The /mcp screen
 
@@ -185,6 +264,40 @@ offers it again and Esc goes back; `r` reconnects every server, `e` turns one of
 leave or join requests from the next one), `d` removes one after `y`, and `a` (or the last row) puts
 `/mcp add ` in the editor: `/mcp add` takes the same arguments as `pic mcp add` and waits while it
 connects.
+
+## UTCP manuals (experimental)
+
+A [UTCP](https://www.utcp.io) manual describes tools a service offers over its own protocol (HTTP,
+a command line, and others) instead of through an MCP server. pic reaches them, for now, through
+UTCP's MCP bridge, added like any stdio server, with its configuration file (which lists the
+manuals) in `UTCP_CONFIG_FILE`:
+
+```sh
+pic mcp add utcp -e UTCP_CONFIG_FILE=$HOME/.utcp_config.json -- npx -y @utcp/mcp-bridge
+```
+
+The model then gets the bridge's own tools, `mcp__utcp__call_tool` (a manual's tool by
+`tool_name`, with `tool_args`), `mcp__utcp__search_tools`, `mcp__utcp__register_manual` and
+`mcp__utcp__deregister_manual`, rather than one tool per manual's tool; `--exposure deferred` keeps
+them out of requests until `tool_search` finds them. The bridge is a separate program, and how its
+tools are named may change with its versions: this is experimental. A reader of HTTP manuals inside
+pic, without the bridge, may come later.
+
+## pic as a server
+
+`pic mcp serve` is pic as an MCP server over stdio, as `claude mcp serve` is Claude Code: another
+client (Claude Desktop, Claude Code, an editor, or pic itself) starts it and calls pic's own tools,
+`read`, `bash`, `edit`, `write` and the rest that are on, in the workspace it starts in (or
+`--workspace`). The tool flags choose them as for a request: `pic --tools read,grep,find,ls mcp
+serve` offers only those. It answers the 2025 handshake and the current revision. Nothing is
+journaled and no hook or permission mode runs: the client asks its person before a call. MCP
+servers' tools, `send_message` and `wake` are not offered. Flags it would ignore, such as
+`--permission-mode`, `--model` or `--no-mcp`, are refused.
+
+```sh
+claude mcp add pic -- pic mcp serve
+pic mcp add self -- pic --workspace ~/src/app mcp serve
+```
 
 ## Commands
 

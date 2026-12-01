@@ -47,6 +47,12 @@ const char *pic_mcp_instructions(const pic_mcp_conn *c);
 /* The server's capabilities object as server/discover or initialize gave it, or NULL when this
  * connection did not ask (a cached revision: open with T->era NULL to ask). */
 const char *pic_mcp_capabilities(const pic_mcp_conn *c);
+/* The list_changed notifications the server sent on this connection since the last call, as
+ * bits, and forgets them. */
+#define PIC_MCP_TOOLS_CHANGED 1
+#define PIC_MCP_PROMPTS_CHANGED 2
+#define PIC_MCP_RESOURCES_CHANGED 4
+int pic_mcp_changed(pic_mcp_conn *c);
 /* Ends the connection: a 2025 session is ended with DELETE (best effort), a stdio server is
  * stopped. NULL is ignored. */
 void pic_mcp_close(pic_mcp_conn *c);
@@ -54,19 +60,26 @@ void pic_mcp_close(pic_mcp_conn *c);
 /* Every tool of the server, following nextCursor: a JSON array of the tools/list entries
  * (malloc'd), or NULL with err. */
 char *pic_mcp_list_tools(pic_mcp_conn *c, char *err, size_t errcap);
+/* Every prompt of the server, the same way: a JSON array of prompts/list's entries. */
+char *pic_mcp_list_prompts(pic_mcp_conn *c, char *err, size_t errcap);
 
 /* The stdio transport's seam (mcp_stdio.c on hosts; a build without processes has none and
  * refuses stdio servers). start runs T's program with pipes on its stdin and stdout; send
  * writes one line; recv reads one line within T->timeout seconds (malloc'd, NULL with err at the
  * end, a timeout or an interrupt); stop closes its stdin, then SIGTERM and SIGKILL to its
- * process group. */
+ * process group. run runs COMMAND through /bin/sh with ENV ("NAME=VALUE", NULL-ended; may be
+ * NULL) added, and gives what it wrote on stdout (malloc'd, at most 64 KB) when it exits 0 within
+ * TIMEOUT seconds, else NULL with err; its stdin is empty and its stderr is dropped. */
 typedef struct pic_mcp_pipe pic_mcp_pipe;
 typedef struct {
     pic_mcp_pipe *(*start)(const pic_mcp_target *t, char *err, size_t errcap);
     int (*send)(pic_mcp_pipe *p, const char *line, size_t n, char *err, size_t errcap);
     char *(*recv)(pic_mcp_pipe *p, int timeout, char *err, size_t errcap);
     void (*stop)(pic_mcp_pipe *p);
+    char *(*run)(const char *command, const char *const *env, int timeout, char *err, size_t errcap);
 } pic_mcp_pipe_ops;
 void pic_mcp_pipe_register(const pic_mcp_pipe_ops *ops);
+/* The registered seam's run, or NULL with err in a build that cannot run programs. */
+char *pic_mcp_run(const char *command, const char *const *env, int timeout, char *err, size_t errcap);
 
 #endif

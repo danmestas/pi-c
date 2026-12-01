@@ -544,3 +544,28 @@ char *pic_toolset_run(const char *workspace, const char *tool, const pic_tool_ar
     }
     return d->run(d->state, workspace, tool, args, hooks, is_error);
 }
+
+static void (*tr_req_fn[16])(void);
+static size_t tr_nreq_fn;
+
+int pic_tool_on_request(void (*fn)(void)) {
+    if (!fn) {
+        return -1;
+    }
+    for (size_t i = 0; i < tr_nreq_fn; i++) {
+        if (tr_req_fn[i] == fn) {
+            return 0;
+        }
+    }
+    if (tr_nreq_fn == sizeof tr_req_fn / sizeof tr_req_fn[0]) {
+        return -1;
+    }
+    tr_req_fn[tr_nreq_fn++] = fn;
+    return 0;
+}
+
+void pic_toolset_request_start(void) {
+    for (size_t i = 0; i < tr_nreq_fn; i++) {
+        tr_req_fn[i]();
+    }
+}

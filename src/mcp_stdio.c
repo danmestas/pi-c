@@ -340,4 +340,109 @@ static char *ms_recv(pic_mcp_pipe *p, int timeout, char *err, size_t errcap) {
     }
 }
 
-const pic_mcp_pipe_ops pic_mcp_host_pipes = {ms_start, ms_send, ms_recv, ms_stop};
+#define MS_RUN_CAP 65536
+
+/* COMMAND through /bin/sh in a process group of its own, ENV added: its stdout when it exits 0
+ * within TIMEOUT seconds (malloc'd), else NULL with err. The group is killed at the deadline. */
+static char *ms_run(const char *command, const char *const *env, int timeout, char *err, size_t errcap) {
+    int out[2], status = 0, late = 0;
+    long long until = ms_now() + (long long)timeout * 1000;
+    char *buf = malloc(MS_RUN_CAP + 1);
+    size_t len = 0;
+    pid_t pid;
+    if (!buf || pipe(out) != 0) {
+        free(buf);
+        (void)snprintf(err, errcap, "cannot run the command: %s", buf ? strerror(errno) : "out of memory");
+        return NULL;
+    }
+    if ((pid = fork()) < 0) {
+        (void)snprintf(err, errcap, "cannot run the command: %s", strerror(errno));
+        close(out[0]);
+        close(out[1]);
+        free(buf);
+        return NULL;
+    }
+    if (pid == 0) {
+        int nul = open("/dev/null", O_RDWR);
+        (void)setpgid(0, 0);
+        (void)signal(SIGPIPE, SIG_DFL);
+        (void)dup2(nul, 0);
+        (void)dup2(out[1], 1);
+        (void)dup2(nul, 2);
+        for (int fd = 3; fd < 256; fd++) {
+            (void)close(fd);
+        }
+        for (size_t i = 0; env && env[i]; i++) {
+            const char *eq = strchr(env[i], '=');
+            char name[256];
+            if (eq && (size_t)(eq - env[i]) < sizeof name) {
+                (void)snprintf(name, sizeof name, "%.*s", (int)(eq - env[i]), env[i]);
+                (void)setenv(name, eq + 1, 1);
+            }
+        }
+        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+        _exit(127);
+    }
+    (void)setpgid(pid, pid);
+    close(out[1]);
+    for (;;) {
+        struct pollfd f = {out[0], POLLIN, 0};
+        long long left = until - ms_now();
+        ssize_t got;
+        int r;
+        if (left <= 0 || pic_interrupted) {
+            break;
+        }
+        r = poll(&f, 1, left > 200 ? 200 : (int)left);
+        if (r < 0 && errno != EINTR) {
+            break;
+        }
+        if (r <= 0) {
+            continue;
+        }
+        got = read(out[0], buf + len, len < MS_RUN_CAP ? MS_RUN_CAP - len : 1);
+        if (got == 0 || (got < 0 && errno != EINTR)) {
+            break;
+        }
+        if (got > 0 && len + (size_t)got > MS_RUN_CAP) {
+            len = MS_RUN_CAP + 1; /* too much */
+            break;
+        }
+        len += got > 0 ? (size_t)got : 0;
+    }
+    close(out[0]);
+    /* The deadline holds for the whole run, not only its output: one that closed its stdout and
+     * kept going is killed at the limit too. */
+    for (;;) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid || (w < 0 && errno != EINTR)) {
+            break;
+        }
+        if (ms_now() >= until || pic_interrupted || len > MS_RUN_CAP) {
+            late = ms_now() >= until;
+            (void)kill(-pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            break;
+        }
+        (void)poll(NULL, 0, 20);
+    }
+    (void)kill(-pid, SIGKILL); /* what it left behind in its group */
+    if (len > MS_RUN_CAP) {
+        (void)snprintf(err, errcap, "the command wrote more than %d KB", MS_RUN_CAP / 1024);
+    } else if (late) {
+        (void)snprintf(err, errcap, "the command did not finish within %d seconds", timeout);
+    } else if (pic_interrupted) {
+        (void)snprintf(err, errcap, "interrupted");
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        (void)snprintf(err, errcap, "the command failed (%s %d)", WIFEXITED(status) ? "exit" : "signal",
+                       WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    } else {
+        buf[len] = '\0';
+        return buf;
+    }
+    free(buf);
+    return NULL;
+}
+
+const pic_mcp_pipe_ops pic_mcp_host_pipes = {ms_start, ms_send, ms_recv, ms_stop, ms_run};

@@ -26,6 +26,9 @@ typedef struct {
     const char *tools, *exclude_tools; /* --tools, --exclude-tools; NULL: none */
     int no_tools, no_builtin_tools;    /* --no-tools, --no-builtin-tools */
     int no_mcp;                        /* --no-mcp */
+    const char *const *mcp_configs;    /* --mcp-config, each as JSON text */
+    size_t mcp_nconfigs;
+    int strict_mcp;                    /* --strict-mcp-config */
     const char *key;                   /* --key: the label the model's provider uses this run; NULL: none */
     const char *permission_mode;       /* --permission-mode: the conversation's from its next request; NULL: none */
     int model_named;                   /* --model was given: a conversation taken up keeps this model */

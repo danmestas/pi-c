@@ -5,6 +5,7 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-30
 
+- MCP follow-up fixes: `list_changed` notifications now reset once per request (including across requests in `pic --mode rpc` and past 64 servers), leftover `--mcp-config` rows in `~/.pic/pic.sqlite` are cleaned on every start, `pic mcp add` prints each `!` command a value will run, and `--mcp-config` closes remaining `/dev/fd` handles on error.
 - For maintainers: `sh test/live/websearch-live.sh` checks each web search provider's real reply format with your own keys, one cheap search each (exits 2 under `CI` or when a named source lacks credentials). It is not part of `make test-pic`.
 - With a ChatGPT sign-in, `web_search` now uses OpenAI's own search, as an API key does, since OpenAI allows it for signed-in agents. If your workspace forbids it, `pic settings webSearch brave` switches back to pic's search.
 - Gemini 3 models now search the web with Google Search, their provider's own search, beside pic's tools; searches and their sources show in the transcript and are sent back as they came. Earlier Gemini models keep pic's search.
@@ -12,6 +13,17 @@ here with each landing; `/changelog` shows this file.
 
 ## 2026-11-29
 
+- MCP fixes: a `headersHelper` now runs on a server with no fixed headers too, and is stopped after 10 seconds even when it has closed its output; a leading `!` runs a command only in values given to `pic mcp add` or in `.pic/mcp.json`, as Pi's format has it, and stays literal in Claude Code's JSON and in values saved before; `--mcp-config` servers, secrets included, are never written to `~/.pic` and reach the terminal's requests as a file rather than on their command line; the servers' instructions take 32 KB of the prompt at most; a server is listed again once per request at most; `pic mcp serve` refuses flags it would ignore.
+- UTCP manuals can be used, experimentally, through UTCP's MCP bridge added with `pic mcp add`; `pic help mcp` says how.
+- `pic mcp serve` runs pic as an MCP server over stdio, as `claude mcp serve` does: another client can call pic's own tools in a workspace.
+- An MCP server that says its tools, prompts or resources changed (`list_changed`) is listed again at once, and the next request has the new ones.
+- `@server:uri` in a message now reads that MCP resource and sends it with the message, as in Claude Code.
+- An MCP server's prompts are now slash commands, `/mcp__SERVER__PROMPT ARGS`, as in Claude Code: the words fill the prompt's arguments and the server's messages are what you send.
+- `--mcp-config` and `--strict-mcp-config` work as in Claude Code: MCP servers from a file or JSON for one run, and only those when strict.
+- `pic mcp add-from-claude-desktop [NAME...]` adds the MCP servers from Claude Desktop's configuration, as Claude Code's command does; a name you already use gets `_1`.
+- An MCP server's header or environment value given to `pic mcp add` that starts with `!` is now a shell command whose output is the value, as in Pi, and Claude Code's `headersHelper` adds headers from a command's output each time pic connects.
+- `MAX_MCP_OUTPUT_TOKENS` and `MCP_TOOL_TIMEOUT` work as in Claude Code: how long an MCP tool's result may be before its middle is cut, and how long its call may take.
+- The instructions an MCP server gives now reach the system prompt, under "MCP Server Instructions", as in Claude Code; a hidden server's do not, nor any with `--no-mcp`.
 - A paired phone's token and cost totals now cover the whole conversation, however long, without pic remote reading it all: pic keeps running totals as each reply is written. A ping or an answer to a phone is no longer held up behind a long page of history going to the same phone, and an OpenAI reply's usage is stored without its per-item breakdown (about 50 KB a reply), keeping only what pic reads.
 - `pic remote` no longer stays deaf after a relay deploy when no phone was open: a connection that has brought nothing for two minutes is opened again quietly, so a phone that opens later is answered, and a message to the relay that gets no answer reconnects at once, without waiting out the 45-second timeout. `pic remote status` says how long ago it last heard from the relay and, apart from that, how long ago a message last came through it.
 - A tool result withheld because a required PostToolUse hook did not finish no longer sends its images to the model, and a hook that replaces a result's output replaces its images too (the replacement is text only).
