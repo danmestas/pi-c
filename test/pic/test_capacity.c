@@ -38,6 +38,7 @@
 void pic_ev_retry_wait(pic_store *s, int attempt, int max_attempts, long delay_ms, const char *error) {
     (void)s, (void)attempt, (void)max_attempts, (void)delay_ms, (void)error;
 }
+void pic_ev_retry_attempt_start(pic_store *s) { (void)s; }
 
 /* A heap buffer of exactly N bytes (never 0), filled so a short write shows. */
 static unsigned char *hb(size_t n) {
