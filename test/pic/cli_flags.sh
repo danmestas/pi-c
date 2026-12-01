@@ -50,8 +50,8 @@ JSON
     export PIC_MODELS_FILE="$T/models$n.json"
 }
 pic() { "$PIC" --db "$DB" --workspace "$WS" --model va/see "$@"; }
-has() { grep -qF -- "$2" "$1" || fail "$3: $(cut -c1-400 "$1")"; }
-hasnt() { ! grep -qF -- "$2" "$1" || fail "$3"; }
+has() { [ -s "$1" ] || fail "$3: request file $1 missing"; grep -qF -- "$2" "$1" || fail "$3: $(cut -c1-400 "$1")"; }
+hasnt() { [ -s "$1" ] || fail "$3: request file $1 missing"; ! grep -qF -- "$2" "$1" || fail "$3"; }
 plain() { perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\e\][^\a\e]*(\a|\e\\)//g; s/\r//g' "$1"; }
 
 # ---- 1. --offline and PI_OFFLINE -------------------------------------------
@@ -352,8 +352,7 @@ printf 'TUI Workspace Agents.\n' > "$WS/AGENTS.md"
 expect pic va/see
 expect Tui Named
 send /efprompt forwarded\r
-expect Tui Named
-wait 500
+expect Hello, "world"
 send \x04\x04
 EOF
     fail "tui approve/forward: $(plain "$T/tui-approve.tx" | grep -v '^\s*$' | tail -10)"
@@ -371,7 +370,7 @@ pic trust yes > /dev/null
     --no-approve <<'EOF' ||
 expect pic va/see
 send plain msg\r
-wait 500
+expect Hello, "world"
 send \x04\x04
 EOF
     fail "tui no-approve: $(plain "$T/tui-noapprove.tx" | grep -v '^\s*$' | tail -10)"
@@ -476,7 +475,7 @@ expect pic va/see
 send /trust yes\r
 expect saved trust decision: trusted
 send after trust msg\r
-wait 500
+expect Hello, "world"
 send \x04\x04
 EOF
     fail "tui /trust clears override: $(plain "$T/tui-trust-clear.tx" | grep -v '^\s*$' | tail -10)"
@@ -508,7 +507,7 @@ done
 "$DRIVE" "$T/tui-many.tx" 100 30 "$PIC" "$@" <<'EOF' ||
 expect pic va/see
 send /mpr64 not-dropped\r
-wait 600
+expect Hello, "world"
 send \x04\x04
 EOF
     fail "tui many argv: $(plain "$T/tui-many.tx" | grep -v '^\s*$' | tail -10)"
