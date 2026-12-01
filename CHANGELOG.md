@@ -3,6 +3,13 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-12-01
+
+- `pic import` and `/import` now bring in full Pi v3 sessions instead of text alone: tool calls and
+  results (with images), thinking blocks and signatures, user images, compactions, branch
+  summaries, custom messages, session names, per-reply usage for context calibration, and
+  multi-branch trees you can navigate with `/tree` and `/fork`.
+
 ## 2026-11-30
 
 - MCP follow-up fixes: `list_changed` notifications now reset once per request (including across requests in `pic --mode rpc` and past 64 servers), leftover `--mcp-config` rows in `~/.pic/pic.sqlite` are cleaned on every start, `pic mcp add` prints each `!` command a value will run, and `--mcp-config` closes remaining `/dev/fd` handles on error.
