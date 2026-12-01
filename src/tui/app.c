@@ -11624,7 +11624,7 @@ static void app_command(app *a, char *line) {
             const char *args[] = {"import", arg, NULL};
             if (run_sync(a, args, &out) == 0 && out) {
                 out[strcspn(out, "\n")] = '\0';
-                notice(a, DIM, "\xe2\x94\x80 imported %s as conversation %s (the text of its messages) \xe2\x94\x80", arg, out);
+                notice(a, DIM, "\xe2\x94\x80 imported %s as conversation %s \xe2\x94\x80", arg, out);
                 resume(a, out);
             }
         }

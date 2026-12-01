@@ -28,8 +28,6 @@ here.
   shows only a name there.
 - A conversation can have a [permission mode](permissions.md) that asks before tool calls, or
   refuses changes; Pi has no permission prompts. The default, `allow`, runs every call as Pi does.
-- `/import` and `pic import` keep the text of a Pi session's messages, not its tool calls, images or
-  other entries.
 - Deleting a conversation in the picker is `d`, Delete or Backspace with no question asked, where Pi
   asks to confirm Ctrl+D and removes the file; pic hides it, `u` undoes it, and it is purged for good
   30 days later or with `pic sessions empty-trash` ([deleting](sessions.md#deleting)).
