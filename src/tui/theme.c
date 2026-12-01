@@ -64,6 +64,16 @@ static void mul(const double m[3][3], const double v[3], double out[3])
         out[i] = m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2];
 }
 
+static const double LINEAR_SRGB_TO_LMS[3][3] = {
+    {0.4122214694707629, 0.5363325372617349, 0.0514459932675022},
+    {0.2119034958178251, 0.6806995506452344, 0.1073969535369405},
+    {0.0883024591900564, 0.2817188391361215, 0.6299787016738222},
+};
+static const double LMS_TO_LAB[3][3] = {
+    {0.210454268309314, 0.793617774702305, -0.0040720430116193},
+    {1.9779985324311684, -2.42859224204858, 0.450593709617411},
+    {0.0259040424655478, 0.7827717124575296, -0.8086757549230774},
+};
 static const double LAB_TO_LMS[3][3] = {
     {1, 0.3963377773761749, 0.2158037573099136},
     {1, -0.1055613458156586, -0.0638541728258133},
@@ -89,9 +99,23 @@ static double okhsl_to_oklab_l(double x)
     return (x * x + K1 * x) / (K3 * (x + K2));
 }
 
+static double th_oklab_to_okhsl_l(double x)
+{
+    double d = K3 * x - K1;
+    double disc = d * d + 4.0 * K2 * K3 * x;
+    if (disc < 0.0)
+        disc = 0.0;
+    return 0.5 * (d + sqrt(disc));
+}
+
 static double linear_to_srgb(double v)
 {
     return v > 0.0031308 ? 1.055 * pow(v, 1 / 2.4) - 0.055 : 12.92 * v;
+}
+
+static double th_srgb_to_linear(double v)
+{
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
 }
 
 static void oklab_to_linear_srgb(const double lab[3], double out[3])
@@ -101,6 +125,32 @@ static void oklab_to_linear_srgb(const double lab[3], double out[3])
     for (int i = 0; i < 3; i++)
         lms[i] = pow(lms[i], 3);
     mul(LMS_TO_LINEAR_SRGB, lms, out);
+}
+
+static void th_rgb_to_oklab(tui_rgb c, double lab[3])
+{
+    double lin[3] = {th_srgb_to_linear(c.r / 255.0), th_srgb_to_linear(c.g / 255.0), th_srgb_to_linear(c.b / 255.0)};
+    double lms[3];
+    mul(LINEAR_SRGB_TO_LMS, lin, lms);
+    for (int i = 0; i < 3; i++)
+        lms[i] = cbrt(lms[i]);
+    mul(LMS_TO_LAB, lms, lab);
+}
+
+static double th_oklab_lightness(tui_rgb c)
+{
+    double lab[3];
+    th_rgb_to_oklab(c, lab);
+    return lab[0];
+}
+
+static void th_rgb_to_oklch(tui_rgb c, double *l, double *ch, double *h)
+{
+    double lab[3];
+    th_rgb_to_oklab(c, lab);
+    *l = lab[0];
+    *ch = hypot(lab[1], lab[2]);
+    *h = *ch < 1e-9 ? 0.0 : fmod(atan2(lab[2], lab[1]) * 180.0 / M_PI + 360.0, 360.0);
 }
 
 /* JS Math.round for the non-negative values here. */
@@ -113,8 +163,8 @@ static void linear_to_rgb(const double lin[3], int *r, int *g, int *b)
 {
     int *o[3] = {r, g, b};
     for (int i = 0; i < 3; i++) {
-        double v = linear_to_srgb(lin[i]);
-        v = v < 0 ? 0 : v > 1 ? 1 : v;
+        double v = isfinite(lin[i]) ? linear_to_srgb(lin[i]) : 0.0;
+        v = !isfinite(v) || v < 0 ? 0 : v > 1 ? 1 : v;
         *o[i] = js_round(v * 255);
     }
 }
@@ -203,22 +253,64 @@ static void chroma_stops(double l, double a, double b, double out[3])
 
 void tui_okhsl_to_rgb(double h, double s, double l, int *r, int *g, int *b)
 {
-    double L = okhsl_to_oklab_l(l), lab[3] = {L, 0, 0}, lin[3];
-    if (L > 0 && L < 1 && s > 0) {
+    double cl = !isfinite(l) || l < 0.0 ? 0.0 : l > 1.0 ? 1.0 : l;
+    double cs = !isfinite(s) || s < 0.0 ? 0.0 : s > 1.0 ? 1.0 : s;
+    double L = okhsl_to_oklab_l(cl), lab[3] = {L, 0, 0}, lin[3];
+    if (L > 0 && L < 1 && cs > 0 && isfinite(h)) {
         double deg = fmod(fmod(h, 360) + 360, 360), angle = (2 * M_PI * deg) / 360, a = cos(angle), bb = sin(angle), st[3], chroma;
         chroma_stops(L, a, bb, st);
-        if (s < 0.8) {
-            double t = 1.25 * s, k1 = 0.8 * st[0];
-            chroma = (t * k1) / (1 - (1 - k1 / st[1]) * t);
+        if (cs < 0.8) {
+            double t = 1.25 * cs, k1 = 0.8 * st[0];
+            double denom = st[1] > 1e-12 ? 1 - (1 - k1 / st[1]) * t : 1.0;
+            chroma = fabs(denom) > 1e-12 ? (t * k1) / denom : 0.0;
         } else {
-            double t = 5 * (s - 0.8), k1 = (0.2 * pow(st[1], 2) * pow(1.25, 2)) / st[0];
-            chroma = st[1] + (t * k1) / (1 - (1 - k1 / (st[2] - st[1])) * t);
+            double t = 5 * (cs - 0.8);
+            double span = st[2] - st[1];
+            if (st[0] > 1e-12 && span > 1e-12) {
+                double k1 = (0.2 * pow(st[1], 2) * pow(1.25, 2)) / st[0];
+                double denom = 1 - (1 - k1 / span) * t;
+                chroma = fabs(denom) > 1e-12 ? st[1] + (t * k1) / denom : st[2];
+            } else {
+                chroma = st[1];
+            }
         }
         lab[1] = chroma * a;
         lab[2] = chroma * bb;
     }
     oklab_to_linear_srgb(lab, lin);
     linear_to_rgb(lin, r, g, b);
+}
+
+static void th_rgb_to_okhsl(tui_rgb c, double *h, double *s, double *l)
+{
+    double lab[3];
+    th_rgb_to_oklab(c, lab);
+    double chroma = hypot(lab[1], lab[2]);
+    double lightness = th_oklab_to_okhsl_l(lab[0]);
+    if (chroma < 1e-9 || lightness <= 0.0 || lightness >= 1.0 || lab[0] <= 0.0 || lab[0] >= 1.0) {
+        *h = 0.0;
+        *s = 0.0;
+        *l = lightness < 0.0 ? 0.0 : lightness > 1.0 ? 1.0 : lightness;
+        return;
+    }
+    double hue = fmod(atan2(lab[2], lab[1]) * 180.0 / M_PI + 360.0, 360.0);
+    double st[3];
+    chroma_stops(lab[0], lab[1] / chroma, lab[2] / chroma, st);
+    double c0 = st[0], cmid = st[1], cmax = st[2], sat;
+    if (chroma < cmid) {
+        double k1 = 0.8 * c0;
+        double denom = cmid > 1e-12 ? k1 + (1.0 - k1 / cmid) * chroma : k1;
+        sat = denom > 1e-12 ? 0.8 * (chroma / denom) : 0.0;
+    } else {
+        double k1 = c0 > 1e-12 ? (0.2 * cmid * cmid * 1.25 * 1.25) / c0 : 1.0;
+        double offset = chroma - cmid;
+        double span = cmax - cmid;
+        double denom = span > 1e-12 ? k1 + (1.0 - k1 / span) * offset : k1;
+        sat = denom > 1e-12 ? 0.8 + 0.2 * (offset / denom) : 1.0;
+    }
+    *h = hue;
+    *s = sat < 0.0 ? 0.0 : sat > 1.0 ? 1.0 : sat;
+    *l = lightness;
 }
 
 /* oklch -> sRGB, gamut-mapped by reducing chroma as Pi's oklchToRgb does. */
@@ -557,6 +649,587 @@ int tui_theme_builtin(const char *name, tui_theme *out)
     char err[256];
     if (!src || tui_theme_parse(src, strlen(src), name, out, err, sizeof err) != 0)
         return -1;
+    return 0;
+}
+
+/* ---- generated terminal-palette system theme (Pi's system-theme.ts) ------- */
+
+enum {
+    SYS_FAM_NEUTRAL,
+    SYS_FAM_BLUE,
+    SYS_FAM_GREEN,
+    SYS_FAM_RED,
+    SYS_FAM_YELLOW,
+    SYS_FAM_ORANGE,
+    SYS_FAM_VIOLET,
+    SYS_FAM_CALAMINE,
+    SYS_FAM_THINKING_SLATE,
+    SYS_FAM_THINKING_BLUE,
+    SYS_FAM_THINKING_PERIWINKLE,
+    SYS_FAM_THINKING_VIOLET,
+    SYS_FAM_THINKING_MAGENTA,
+    SYS_FAM_THINKING_RED,
+    SYS_FAM_N
+};
+
+typedef struct {
+    double hue;
+    double sat_min;
+    double sat_max;
+    int slot;
+} sys_family;
+
+static const sys_family sys_families[SYS_FAM_N] = {
+    [SYS_FAM_NEUTRAL] = {231.49, 0.02, 0.08, 8},
+    [SYS_FAM_BLUE] = {231.49, 0.1, 0.68, 4},
+    [SYS_FAM_GREEN] = {158.68, 0.1, 0.76, 2},
+    [SYS_FAM_RED] = {20.0, 0.1, 0.92, 1},
+    [SYS_FAM_YELLOW] = {82.36, 0.5, 1.0, 3},
+    [SYS_FAM_ORANGE] = {52.0, 0.12, 0.85, 3},
+    [SYS_FAM_VIOLET] = {295.0, 0.2, 0.6, 5},
+    [SYS_FAM_CALAMINE] = {202.43, 0.1, 0.74, 6},
+    [SYS_FAM_THINKING_SLATE] = {231.49, 0.08, 0.2, 4},
+    [SYS_FAM_THINKING_BLUE] = {231.49, 0.2, 0.45, 4},
+    [SYS_FAM_THINKING_PERIWINKLE] = {263.25, 0.3, 0.6, 6},
+    [SYS_FAM_THINKING_VIOLET] = {295.0, 0.4, 0.75, 5},
+    [SYS_FAM_THINKING_MAGENTA] = {337.5, 0.5, 0.85, 13},
+    [SYS_FAM_THINKING_RED] = {20.0, 0.95, 1.0, 1},
+};
+
+static const unsigned char sys_token_family[TUI_T_N] = {
+    [TUI_T_ACCENT] = SYS_FAM_VIOLET,
+    [TUI_T_BORDER] = SYS_FAM_BLUE,
+    [TUI_T_BORDER_ACCENT] = SYS_FAM_VIOLET,
+    [TUI_T_BORDER_MUTED] = SYS_FAM_NEUTRAL,
+    [TUI_T_SUCCESS] = SYS_FAM_GREEN,
+    [TUI_T_ERROR] = SYS_FAM_RED,
+    [TUI_T_WARNING] = SYS_FAM_YELLOW,
+    [TUI_T_MUTED] = SYS_FAM_NEUTRAL,
+    [TUI_T_DIM] = SYS_FAM_NEUTRAL,
+    [TUI_T_TEXT] = SYS_FAM_NEUTRAL,
+    [TUI_T_THINKING_TEXT] = SYS_FAM_NEUTRAL,
+    [TUI_T_SCROLLBAR_TRACK] = SYS_FAM_NEUTRAL,
+    [TUI_T_SCROLLBAR_THUMB] = SYS_FAM_NEUTRAL,
+    [TUI_T_SELECTED_BG] = SYS_FAM_BLUE,
+    [TUI_T_SEARCH_MATCH_BG] = SYS_FAM_ORANGE,
+    [TUI_T_SEARCH_MATCH_TEXT] = SYS_FAM_NEUTRAL,
+    [TUI_T_USER_MESSAGE_BG] = SYS_FAM_BLUE,
+    [TUI_T_USER_MESSAGE_TEXT] = SYS_FAM_NEUTRAL,
+    [TUI_T_CUSTOM_MESSAGE_BG] = SYS_FAM_VIOLET,
+    [TUI_T_CUSTOM_MESSAGE_TEXT] = SYS_FAM_NEUTRAL,
+    [TUI_T_CUSTOM_MESSAGE_LABEL] = SYS_FAM_VIOLET,
+    [TUI_T_TOOL_PENDING_BG] = SYS_FAM_NEUTRAL,
+    [TUI_T_TOOL_SUCCESS_BG] = SYS_FAM_GREEN,
+    [TUI_T_TOOL_ERROR_BG] = SYS_FAM_RED,
+    [TUI_T_TOOL_TITLE] = SYS_FAM_NEUTRAL,
+    [TUI_T_TOOL_OUTPUT] = SYS_FAM_NEUTRAL,
+    [TUI_T_MD_HEADING] = SYS_FAM_YELLOW,
+    [TUI_T_MD_LINK] = SYS_FAM_BLUE,
+    [TUI_T_MD_LINK_URL] = SYS_FAM_NEUTRAL,
+    [TUI_T_MD_CODE] = SYS_FAM_VIOLET,
+    [TUI_T_MD_CODE_BLOCK] = SYS_FAM_GREEN,
+    [TUI_T_MD_CODE_BLOCK_BORDER] = SYS_FAM_NEUTRAL,
+    [TUI_T_MD_QUOTE] = SYS_FAM_NEUTRAL,
+    [TUI_T_MD_QUOTE_BORDER] = SYS_FAM_NEUTRAL,
+    [TUI_T_MD_HR] = SYS_FAM_NEUTRAL,
+    [TUI_T_MD_LIST_BULLET] = SYS_FAM_VIOLET,
+    [TUI_T_TOOL_DIFF_ADDED] = SYS_FAM_GREEN,
+    [TUI_T_TOOL_DIFF_REMOVED] = SYS_FAM_RED,
+    [TUI_T_TOOL_DIFF_CONTEXT] = SYS_FAM_NEUTRAL,
+    [TUI_T_SYNTAX_COMMENT] = SYS_FAM_NEUTRAL,
+    [TUI_T_SYNTAX_KEYWORD] = SYS_FAM_BLUE,
+    [TUI_T_SYNTAX_FUNCTION] = SYS_FAM_YELLOW,
+    [TUI_T_SYNTAX_VARIABLE] = SYS_FAM_CALAMINE,
+    [TUI_T_SYNTAX_STRING] = SYS_FAM_ORANGE,
+    [TUI_T_SYNTAX_NUMBER] = SYS_FAM_GREEN,
+    [TUI_T_SYNTAX_TYPE] = SYS_FAM_VIOLET,
+    [TUI_T_SYNTAX_OPERATOR] = SYS_FAM_NEUTRAL,
+    [TUI_T_SYNTAX_PUNCTUATION] = SYS_FAM_NEUTRAL,
+    [TUI_T_THINKING_OFF] = SYS_FAM_NEUTRAL,
+    [TUI_T_THINKING_MINIMAL] = SYS_FAM_THINKING_SLATE,
+    [TUI_T_THINKING_LOW] = SYS_FAM_THINKING_BLUE,
+    [TUI_T_THINKING_MEDIUM] = SYS_FAM_THINKING_PERIWINKLE,
+    [TUI_T_THINKING_HIGH] = SYS_FAM_THINKING_VIOLET,
+    [TUI_T_THINKING_XHIGH] = SYS_FAM_THINKING_MAGENTA,
+    [TUI_T_THINKING_MAX] = SYS_FAM_THINKING_RED,
+    [TUI_T_BASH_MODE] = SYS_FAM_GREEN,
+};
+
+enum {
+    SYS_LVL_PANEL,
+    SYS_LVL_TRACK,
+    SYS_LVL_THINKING0,
+    SYS_LVL_THINKING1,
+    SYS_LVL_THINKING2,
+    SYS_LVL_THINKING3,
+    SYS_LVL_THINKING4,
+    SYS_LVL_THINKING5,
+    SYS_LVL_THINKING6,
+    SYS_LVL_SUBTLE,
+    SYS_LVL_THUMB,
+    SYS_LVL_READABLE,
+    SYS_LVL_EMPHASIS,
+    SYS_LVL_TEXT_ON_PANEL,
+    SYS_LVL_TEXT,
+    SYS_LVL_N
+};
+
+typedef struct {
+    double c[6];
+    double lo, hi;
+} sys_curve;
+
+/* [level][0 = dark, 1 = light] */
+static const sys_curve sys_levels[SYS_LVL_N][2] = {
+    [SYS_LVL_PANEL] = {
+        {{0.29131, -0.39746, 2.33185, -0.85524, -1.2076, 0.86276}, 0.0, 0.979},
+        {{-3.74073, 27.94549, -78.44258, 112.6798, -79.60015, 22.11277}, 0.348, 1.0},
+    },
+    [SYS_LVL_TRACK] = {
+        {{0.39028, -0.23015, 0.83573, 2.43829, -4.38292, 2.01582}, 0.0, 0.946},
+        {{-5.24921, 38.37322, -107.28833, 152.10005, -106.17127, 29.18061}, 0.368, 1.0},
+    },
+    [SYS_LVL_THINKING0] = {
+        {{0.52988, -0.05809, -0.30924, 4.63567, -6.52933, 2.89108}, 0.0, 0.873},
+        {{-28.27749, 182.85284, -469.62416, 603.15916, -384.59976, 97.35147}, 0.51, 1.0},
+    },
+    [SYS_LVL_THINKING1] = {
+        {{0.55278, -0.03667, -0.45659, 4.95347, -6.90265, 3.0706}, 0.0, 0.858},
+        {{-37.10484, 235.86282, -596.62344, 754.3633, -474.00763, 118.3551}, 0.535, 1.0},
+    },
+    [SYS_LVL_THINKING2] = {
+        {{0.57486, -0.01765, -0.58987, 5.25227, -7.27175, 3.25532}, 0.0, 0.842},
+        {{-59.89653, 377.05024, -945.07843, 1182.03145, -734.96375, 181.68658}, 0.556, 1.0},
+    },
+    [SYS_LVL_THINKING3] = {
+        {{0.59621, -0.00062, -0.71148, 5.53588, -7.6392, 3.44606}, 0.0, 0.827},
+        {{-72.07122, 445.84082, -1099.57352, 1353.88793, -829.53392, 202.26164}, 0.58, 1.0},
+    },
+    [SYS_LVL_THINKING4] = {
+        {{0.61691, 0.01462, -0.82288, 5.80651, -8.00641, 3.64333}, 0.0, 0.811},
+        {{-110.14338, 674.21488, -1645.75941, 2004.32367, -1215.15899, 293.3183}, 0.6, 1.0},
+    },
+    [SYS_LVL_THINKING5] = {
+        {{0.63702, 0.02826, -0.92498, 6.06465, -8.37246, 3.84651}, 0.0, 0.795},
+        {{-175.47701, 1063.54495, -2570.70594, 3098.80776, -1860.15527, 444.76392}, 0.62, 1.0},
+    },
+    [SYS_LVL_THINKING6] = {
+        {{0.65658, 0.04044, -1.01835, 6.30989, -8.73529, 4.05439}, 0.0, 0.779},
+        {{-183.81712, 1094.70055, -2602.68539, 3088.71276, -1826.91131, 430.75931}, 0.643, 1.0},
+    },
+    [SYS_LVL_SUBTLE] = {
+        {{0.56762, -0.02475, -0.5383, 5.12628, -7.10931, 3.17324}, 0.0, 0.848},
+        {{-232.85459, 1376.54473, -3249.11801, 3827.91186, -2248.29472, 526.55751}, 0.657, 1.0},
+    },
+    [SYS_LVL_THUMB] = {
+        {{0.60323, 0.00278, -0.73328, 5.57157, -7.68067, 3.46933}, 0.0, 0.823},
+        {{-82.89897, 511.01355, -1255.98095, 1540.76821, -940.68087, 228.58523}, 0.586, 1.0},
+    },
+    [SYS_LVL_READABLE] = {
+        {{0.66937, 0.04704, -1.06871, 6.43941, -8.9332, 4.17229}, 0.0, 0.77},
+        {{-1554.52576, 8733.56817, -19604.93507, 21977.72696, -12300.99599, 2749.81288}, 0.751, 1.0},
+    },
+    [SYS_LVL_EMPHASIS] = {
+        {{0.7303, 0.07695, -1.31626, 7.1681, -10.14436, 4.92846}, 0.0, 0.712},
+        {{-4948.31942, 26870.91986, -58334.48399, 63280.17197, -34298.01053, 7430.30146}, 0.811, 1.0},
+    },
+    [SYS_LVL_TEXT_ON_PANEL] = {
+        {{0.86713, 0.05232, -0.89428, 4.79014, -5.5432, 1.75023}, 0.0, 0.542},
+        {{-8570.89457, 43954.60805, -90084.00702, 92220.6791, -47152.15802, 9632.27113}, 0.867, 1.0},
+    },
+    [SYS_LVL_TEXT] = {
+        {{0.89242, 0.02311, -0.44862, 2.34417, -0.06084, -2.63844}, 0.0, 0.5},
+        {{-2004.67048, 6664.47299, -6060.70202, -1792.61209, 5133.82359, -1939.85583}, 0.894, 1.0},
+    },
+};
+
+#define SYS_BG (-1)
+#define SYS_ON_BG 1, {SYS_BG}
+#define SYS_ON_TOOL 3, {TUI_T_TOOL_PENDING_BG, TUI_T_TOOL_SUCCESS_BG, TUI_T_TOOL_ERROR_BG}
+#define SYS_ON_BG_TOOL 4, {SYS_BG, TUI_T_TOOL_PENDING_BG, TUI_T_TOOL_SUCCESS_BG, TUI_T_TOOL_ERROR_BG}
+#define SYS_ON_BG_SEL_TOOL 5, {SYS_BG, TUI_T_SELECTED_BG, TUI_T_TOOL_PENDING_BG, TUI_T_TOOL_SUCCESS_BG, TUI_T_TOOL_ERROR_BG}
+#define SYS_ON_BG_SEL_CUST_TOOL \
+    6, {SYS_BG, TUI_T_SELECTED_BG, TUI_T_CUSTOM_MESSAGE_BG, TUI_T_TOOL_PENDING_BG, TUI_T_TOOL_SUCCESS_BG, TUI_T_TOOL_ERROR_BG}
+#define SYS_ON_CUST_TOOL 4, {TUI_T_CUSTOM_MESSAGE_BG, TUI_T_TOOL_PENDING_BG, TUI_T_TOOL_SUCCESS_BG, TUI_T_TOOL_ERROR_BG}
+#define SYS_ON_BG_MSG 3, {SYS_BG, TUI_T_USER_MESSAGE_BG, TUI_T_CUSTOM_MESSAGE_BG}
+#define SYS_ON_BG_MSG_TOOL \
+    6, {SYS_BG, TUI_T_USER_MESSAGE_BG, TUI_T_CUSTOM_MESSAGE_BG, TUI_T_TOOL_PENDING_BG, TUI_T_TOOL_SUCCESS_BG, TUI_T_TOOL_ERROR_BG}
+
+typedef struct {
+    tui_token token;
+    int level;
+    int n_on;
+    int on[6];
+} sys_rule;
+
+static const sys_rule sys_rules[] = {
+    {TUI_T_USER_MESSAGE_BG, SYS_LVL_PANEL, SYS_ON_BG},
+    {TUI_T_TOOL_PENDING_BG, SYS_LVL_PANEL, SYS_ON_BG},
+    {TUI_T_TOOL_SUCCESS_BG, SYS_LVL_PANEL, SYS_ON_BG},
+    {TUI_T_TOOL_ERROR_BG, SYS_LVL_PANEL, SYS_ON_BG},
+    {TUI_T_SELECTED_BG, SYS_LVL_PANEL, SYS_ON_BG},
+    {TUI_T_SEARCH_MATCH_BG, SYS_LVL_PANEL, SYS_ON_BG},
+    {TUI_T_CUSTOM_MESSAGE_BG, SYS_LVL_PANEL, SYS_ON_BG},
+    {TUI_T_TEXT, SYS_LVL_TEXT, SYS_ON_BG},
+    {TUI_T_TEXT, SYS_LVL_TEXT_ON_PANEL, 1, {TUI_T_SELECTED_BG}},
+    {TUI_T_USER_MESSAGE_TEXT, SYS_LVL_TEXT_ON_PANEL, 1, {TUI_T_USER_MESSAGE_BG}},
+    {TUI_T_TOOL_TITLE, SYS_LVL_TEXT_ON_PANEL, SYS_ON_TOOL},
+    {TUI_T_ACCENT, SYS_LVL_READABLE, SYS_ON_BG_SEL_TOOL},
+    {TUI_T_SUCCESS, SYS_LVL_READABLE, SYS_ON_BG_SEL_TOOL},
+    {TUI_T_ERROR, SYS_LVL_READABLE, SYS_ON_BG_SEL_TOOL},
+    {TUI_T_WARNING, SYS_LVL_READABLE, SYS_ON_BG_SEL_TOOL},
+    {TUI_T_MUTED, SYS_LVL_READABLE, SYS_ON_BG_SEL_CUST_TOOL},
+    {TUI_T_DIM, SYS_LVL_SUBTLE, SYS_ON_BG_SEL_CUST_TOOL},
+    {TUI_T_THINKING_TEXT, SYS_LVL_READABLE, SYS_ON_BG},
+    {TUI_T_CUSTOM_MESSAGE_TEXT, SYS_LVL_READABLE, SYS_ON_CUST_TOOL},
+    {TUI_T_CUSTOM_MESSAGE_LABEL, SYS_LVL_READABLE, SYS_ON_BG_SEL_CUST_TOOL},
+    {TUI_T_TOOL_OUTPUT, SYS_LVL_READABLE, SYS_ON_BG_TOOL},
+    {TUI_T_MD_HEADING, SYS_LVL_READABLE, SYS_ON_BG_MSG},
+    {TUI_T_MD_LINK, SYS_LVL_READABLE, SYS_ON_BG_MSG},
+    {TUI_T_MD_LINK_URL, SYS_LVL_READABLE, SYS_ON_BG_MSG},
+    {TUI_T_MD_CODE, SYS_LVL_READABLE, SYS_ON_BG_MSG},
+    {TUI_T_MD_QUOTE, SYS_LVL_READABLE, SYS_ON_BG_MSG},
+    {TUI_T_MD_CODE_BLOCK_BORDER, SYS_LVL_READABLE, SYS_ON_BG_MSG},
+    {TUI_T_MD_LIST_BULLET, SYS_LVL_READABLE, SYS_ON_BG_MSG},
+    {TUI_T_MD_CODE_BLOCK, SYS_LVL_READABLE, SYS_ON_BG_MSG_TOOL},
+    {TUI_T_TOOL_DIFF_ADDED, SYS_LVL_READABLE, SYS_ON_BG_TOOL},
+    {TUI_T_TOOL_DIFF_REMOVED, SYS_LVL_READABLE, SYS_ON_BG_TOOL},
+    {TUI_T_TOOL_DIFF_CONTEXT, SYS_LVL_READABLE, SYS_ON_BG_TOOL},
+    {TUI_T_SYNTAX_COMMENT, SYS_LVL_READABLE, SYS_ON_BG_MSG_TOOL},
+    {TUI_T_SYNTAX_KEYWORD, SYS_LVL_READABLE, SYS_ON_BG_MSG_TOOL},
+    {TUI_T_SYNTAX_FUNCTION, SYS_LVL_READABLE, SYS_ON_BG_MSG_TOOL},
+    {TUI_T_SYNTAX_VARIABLE, SYS_LVL_READABLE, SYS_ON_BG_MSG_TOOL},
+    {TUI_T_SYNTAX_STRING, SYS_LVL_READABLE, SYS_ON_BG_MSG_TOOL},
+    {TUI_T_SYNTAX_NUMBER, SYS_LVL_READABLE, SYS_ON_BG_MSG_TOOL},
+    {TUI_T_SYNTAX_TYPE, SYS_LVL_READABLE, SYS_ON_BG_MSG_TOOL},
+    {TUI_T_SYNTAX_OPERATOR, SYS_LVL_READABLE, SYS_ON_BG_MSG_TOOL},
+    {TUI_T_SYNTAX_PUNCTUATION, SYS_LVL_READABLE, SYS_ON_BG_MSG_TOOL},
+    {TUI_T_SEARCH_MATCH_TEXT, SYS_LVL_READABLE, 1, {TUI_T_SEARCH_MATCH_BG}},
+    {TUI_T_BASH_MODE, SYS_LVL_READABLE, SYS_ON_BG},
+    {TUI_T_BORDER, SYS_LVL_READABLE, SYS_ON_BG},
+    {TUI_T_BORDER_ACCENT, SYS_LVL_READABLE, SYS_ON_BG},
+    {TUI_T_BORDER_MUTED, SYS_LVL_SUBTLE, SYS_ON_BG},
+    {TUI_T_MD_QUOTE_BORDER, SYS_LVL_READABLE, SYS_ON_BG_MSG_TOOL},
+    {TUI_T_MD_HR, SYS_LVL_READABLE, SYS_ON_BG_MSG_TOOL},
+    {TUI_T_SCROLLBAR_TRACK, SYS_LVL_TRACK, SYS_ON_BG},
+    {TUI_T_SCROLLBAR_THUMB, SYS_LVL_THUMB, 1, {TUI_T_SCROLLBAR_TRACK}},
+    {TUI_T_THINKING_OFF, SYS_LVL_THINKING0, SYS_ON_BG},
+    {TUI_T_THINKING_MINIMAL, SYS_LVL_THINKING1, SYS_ON_BG},
+    {TUI_T_THINKING_LOW, SYS_LVL_THINKING2, SYS_ON_BG},
+    {TUI_T_THINKING_MEDIUM, SYS_LVL_THINKING3, SYS_ON_BG},
+    {TUI_T_THINKING_HIGH, SYS_LVL_THINKING4, SYS_ON_BG},
+    {TUI_T_THINKING_XHIGH, SYS_LVL_THINKING5, SYS_ON_BG},
+    {TUI_T_THINKING_MAX, SYS_LVL_THINKING6, SYS_ON_BG},
+};
+
+static int sys_is_panel(tui_token tok)
+{
+    switch (tok) {
+    case TUI_T_USER_MESSAGE_BG:
+    case TUI_T_TOOL_PENDING_BG:
+    case TUI_T_TOOL_SUCCESS_BG:
+    case TUI_T_TOOL_ERROR_BG:
+    case TUI_T_SELECTED_BG:
+    case TUI_T_SEARCH_MATCH_BG:
+    case TUI_T_CUSTOM_MESSAGE_BG: return 1;
+    default: return 0;
+    }
+}
+
+static int sys_token_slot(tui_token tok)
+{
+    if (tok == TUI_T_SYNTAX_STRING)
+        return 2;
+    if (tok == TUI_T_SYNTAX_NUMBER)
+        return 5;
+    if (tok == TUI_T_SEARCH_MATCH_BG)
+        return 3;
+    return sys_families[sys_token_family[tok]].slot;
+}
+
+static double sys_rel_lum(tui_rgb c)
+{
+    return 0.2126 * th_srgb_to_linear(c.r / 255.0) + 0.7152 * th_srgb_to_linear(c.g / 255.0) +
+           0.0722 * th_srgb_to_linear(c.b / 255.0);
+}
+
+double tui_wcag_contrast(tui_rgb a, tui_rgb b)
+{
+    double la = sys_rel_lum(a), lb = sys_rel_lum(b);
+    double hi = la > lb ? la : lb, lo = la < lb ? la : lb;
+    return (hi + 0.05) / (lo + 0.05);
+}
+
+static int sys_appearance(tui_rgb bg, int has_fg, tui_rgb fg)
+{
+    tui_rgb white = {255, 255, 255}, black = {0, 0, 0};
+    double wc = tui_wcag_contrast(white, bg);
+    double bc = tui_wcag_contrast(black, bg);
+    if (has_fg) {
+        double fg_l = th_oklab_lightness(fg);
+        double bg_l = th_oklab_lightness(bg);
+        if (fabs(fg_l - bg_l) > 0.05) {
+            int is_light = fg_l < bg_l;
+            double best = is_light ? bc : wc;
+            if (best >= 4.5)
+                return is_light;
+        }
+    }
+    return wc >= bc ? 0 : 1;
+}
+
+static double sys_gauss(double x)
+{
+    double d = x - 0.5;
+    return exp(-(d * d) / (2.0 * 0.25 * 0.25));
+}
+
+static double sys_bell(double l)
+{
+    double g0 = sys_gauss(0.0);
+    return (sys_gauss(l) - g0) / (1.0 - g0);
+}
+
+static double sys_sat_curve(const sys_family *f, double l)
+{
+    double fl = f->sat_max > 0.0 ? f->sat_min / f->sat_max : 1.0;
+    return fl + (1.0 - fl) * sys_bell(l);
+}
+
+static int sys_level_target(int level, int is_light, double surface_l, double *out)
+{
+    const sys_curve *cv = &sys_levels[level][is_light ? 1 : 0];
+    double x = surface_l;
+    if (x < cv->lo || x > cv->hi)
+        return 0;
+    *out = cv->c[0] + x * (cv->c[1] + x * (cv->c[2] + x * (cv->c[3] + x * (cv->c[4] + x * cv->c[5]))));
+    return 1;
+}
+
+typedef struct {
+    double h, s, l, chroma;
+} sys_source;
+
+static sys_source sys_source_of(tui_rgb c)
+{
+    sys_source src;
+    double l_ok, h_ok;
+    th_rgb_to_okhsl(c, &src.h, &src.s, &src.l);
+    th_rgb_to_oklch(c, &l_ok, &src.chroma, &h_ok);
+    return src;
+}
+
+static tui_rgb sys_okhsl_rgb(double h, double s, double l)
+{
+    int r, g, b;
+    tui_okhsl_to_rgb(h, s, l, &r, &g, &b);
+    return (tui_rgb){(unsigned char)r, (unsigned char)g, (unsigned char)b};
+}
+
+static tui_rgb sys_anchored(const sys_source *src, const sys_family *f, double lightness)
+{
+    double anchor = sys_sat_curve(f, src->l);
+    double falloff = anchor > 0.0 ? fmin(1.0, sys_sat_curve(f, lightness) / anchor) : 1.0;
+    tui_rgb color = sys_okhsl_rgb(src->h, src->s * falloff, lightness);
+    double cap = src->chroma * falloff;
+    double l_ok, c_ok, h_ok;
+    th_rgb_to_oklch(color, &l_ok, &c_ok, &h_ok);
+    if (c_ok <= cap)
+        return color;
+    int r, g, b;
+    oklch_to_rgb(l_ok, cap, src->h, &r, &g, &b);
+    return (tui_rgb){(unsigned char)r, (unsigned char)g, (unsigned char)b};
+}
+
+static int sys_target(int level, int is_light, double surface_l, double t, double *out)
+{
+    double extreme = is_light ? 0.0 : 1.0;
+    double reached = 0.0;
+    int ok = sys_level_target(level, is_light, surface_l, &reached);
+    if (!ok && t == 0.0)
+        return 0;
+    double distance = (ok ? reached : extreme) - surface_l;
+    int floor_lvl = is_light ? SYS_LVL_SUBTLE : SYS_LVL_READABLE;
+    double fl_val = 0.0;
+    int fl_ok = sys_level_target(floor_lvl, is_light, surface_l, &fl_val);
+    double fl = (fl_ok ? fl_val : extreme) - surface_l;
+    double t1 = t < 1.0 ? t : 1.0;
+    double compressed = fabs(distance) > fabs(fl) ? distance - (distance - fl) * t1 : distance;
+    double t2 = t > 1.0 ? t - 1.0 : 0.0;
+    *out = surface_l + compressed * (1.0 - t2);
+    return 1;
+}
+
+static tui_rgb sys_paint(tui_token tok, double oklab_l, const sys_source sources[16])
+{
+    const sys_family *f = &sys_families[sys_token_family[tok]];
+    int slot = sys_token_slot(tok);
+    return sys_anchored(&sources[slot], f, th_oklab_to_okhsl_l(oklab_l));
+}
+
+static tui_rgb sys_limit_panel(tui_token tok, double l, double bg_l, const sys_source sources[16], int is_light)
+{
+    tui_rgb extreme_text = is_light ? (tui_rgb){0, 0, 0} : (tui_rgb){255, 255, 255};
+    tui_rgb color = sys_paint(tok, l, sources);
+    if (tui_wcag_contrast(extreme_text, color) >= 4.5)
+        return color;
+    double lo = bg_l, hi = l;
+    for (int i = 0; i < 20; i++) {
+        double mid = (lo + hi) * 0.5;
+        if (tui_wcag_contrast(extreme_text, sys_paint(tok, mid, sources)) >= 4.5)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return sys_paint(tok, lo, sources);
+}
+
+static int sys_solve(tui_rgb bg, double bg_l, const sys_source sources[16], int is_light, double t, tui_rgb solved[TUI_T_N])
+{
+    int lighter = !is_light;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int tok_i = 0; tok_i < TUI_T_N; tok_i++) {
+            tui_token tok = (tui_token)tok_i;
+            int is_surface = sys_is_panel(tok) || tok == TUI_T_SCROLLBAR_TRACK;
+            if ((pass == 0) != is_surface)
+                continue;
+            double best_l = 0.0;
+            int have = 0;
+            for (size_t ri = 0; ri < sizeof sys_rules / sizeof sys_rules[0]; ri++) {
+                const sys_rule *r = &sys_rules[ri];
+                if (r->token != tok)
+                    continue;
+                for (int si = 0; si < r->n_on; si++) {
+                    tui_rgb surf = r->on[si] == SYS_BG ? bg : solved[r->on[si]];
+                    double val = 0.0;
+                    if (!sys_target(r->level, is_light, th_oklab_lightness(surf), t, &val) || val < 0.0 || val > 1.0)
+                        return 0;
+                    if (!have) {
+                        best_l = val;
+                        have = 1;
+                    } else {
+                        best_l = lighter ? fmax(best_l, val) : fmin(best_l, val);
+                    }
+                }
+            }
+            if (!have)
+                return 0;
+            solved[tok] = sys_is_panel(tok) ? sys_limit_panel(tok, best_l, bg_l, sources, is_light)
+                                            : sys_paint(tok, best_l, sources);
+        }
+    }
+    return 1;
+}
+
+static int sys_meets_wcag(tui_rgb c, const tui_rgb *surfaces, int nsurf)
+{
+    for (int i = 0; i < nsurf; i++)
+        if (tui_wcag_contrast(c, surfaces[i]) < 4.5)
+            return 0;
+    return 1;
+}
+
+static tui_rgb sys_with_text_contrast(tui_rgb color, const tui_rgb *surfaces, int nsurf, int lighter)
+{
+    if (sys_meets_wcag(color, surfaces, nsurf))
+        return color;
+    double h, s, l;
+    th_rgb_to_okhsl(color, &h, &s, &l);
+    double extreme = lighter ? 1.0 : 0.0;
+    tui_rgb ext = sys_okhsl_rgb(h, s, extreme);
+    if (!sys_meets_wcag(ext, surfaces, nsurf))
+        return ext;
+    double lo = l, hi = extreme;
+    for (int i = 0; i < 20; i++) {
+        double mid = (lo + hi) * 0.5;
+        if (sys_meets_wcag(sys_okhsl_rgb(h, s, mid), surfaces, nsurf))
+            hi = mid;
+        else
+            lo = mid;
+    }
+    return sys_okhsl_rgb(h, s, hi);
+}
+
+int tui_theme_from_palette(const tui_term_palette *pal, tui_theme *out)
+{
+    static const tui_token fg_tokens[3] = {TUI_T_TEXT, TUI_T_USER_MESSAGE_TEXT, TUI_T_TOOL_TITLE};
+    sys_source sources[16];
+    tui_rgb solved[TUI_T_N];
+    double bg_l, relaxation = 0.0;
+    int is_light, lighter;
+    if (!pal || !out || !pal->has_bg || (pal->ansi_mask & 0xFFFFu) != 0xFFFFu)
+        return -1;
+    for (int i = 0; i < 16; i++)
+        sources[i] = sys_source_of(pal->ansi[i]);
+    is_light = sys_appearance(pal->bg, pal->has_fg, pal->fg);
+    lighter = !is_light;
+    bg_l = th_oklab_lightness(pal->bg);
+    if (!sys_solve(pal->bg, bg_l, sources, is_light, 0.0, solved)) {
+        double lo = 0.0, hi = 2.0;
+        if (!sys_solve(pal->bg, bg_l, sources, is_light, hi, solved))
+            return -1;
+        for (int i = 0; i < 20; i++) {
+            double mid = (lo + hi) * 0.5;
+            tui_rgb attempt[TUI_T_N];
+            if (sys_solve(pal->bg, bg_l, sources, is_light, mid, attempt)) {
+                hi = mid;
+                memcpy(solved, attempt, sizeof solved);
+            } else {
+                lo = mid;
+            }
+        }
+        relaxation = hi;
+    }
+    memset(out, 0, sizeof *out);
+    (void)snprintf(out->name, sizeof out->name, "system");
+    out->appearance = is_light;
+    for (int i = 0; i < TUI_T_N; i++) {
+        out->c[i].kind = TUI_COLOR_RGB;
+        out->c[i].r = solved[i].r;
+        out->c[i].g = solved[i].g;
+        out->c[i].b = solved[i].b;
+    }
+    for (size_t fi = 0; fi < sizeof fg_tokens / sizeof fg_tokens[0]; fi++) {
+        tui_token tok = fg_tokens[fi];
+        tui_rgb surfaces[6];
+        int nsurf = 0;
+        for (size_t ri = 0; ri < sizeof sys_rules / sizeof sys_rules[0]; ri++) {
+            const sys_rule *r = &sys_rules[ri];
+            if (r->token != tok)
+                continue;
+            for (int si = 0; si < r->n_on && nsurf < 6; si++)
+                surfaces[nsurf++] = r->on[si] == SYS_BG ? pal->bg : solved[r->on[si]];
+        }
+        tui_rgb text_col = solved[tok];
+        if (pal->has_fg) {
+            double needed = 0.0;
+            int all_ok = nsurf > 0;
+            for (int si = 0; si < nsurf; si++) {
+                double val = 0.0;
+                if (!sys_target(SYS_LVL_EMPHASIS, is_light, th_oklab_lightness(surfaces[si]), relaxation, &val) ||
+                    val < 0.0 || val > 1.0) {
+                    all_ok = 0;
+                    break;
+                }
+                needed = si == 0 ? val : (lighter ? fmax(needed, val) : fmin(needed, val));
+            }
+            if (all_ok) {
+                double fg_l = th_oklab_lightness(pal->fg);
+                if ((lighter ? fg_l >= needed : fg_l <= needed) && sys_meets_wcag(pal->fg, surfaces, nsurf)) {
+                    out->c[tok].kind = TUI_COLOR_DEFAULT;
+                    out->c[tok].r = out->c[tok].g = out->c[tok].b = 0;
+                    continue;
+                }
+                sys_source fg_src = sys_source_of(pal->fg);
+                text_col = sys_anchored(&fg_src, &sys_families[SYS_FAM_NEUTRAL], th_oklab_to_okhsl_l(needed));
+            }
+        }
+        text_col = sys_with_text_contrast(text_col, surfaces, nsurf, lighter);
+        out->c[tok].kind = TUI_COLOR_RGB;
+        out->c[tok].r = text_col.r;
+        out->c[tok].g = text_col.g;
+        out->c[tok].b = text_col.b;
+    }
     return 0;
 }
 

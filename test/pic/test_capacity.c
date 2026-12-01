@@ -1281,7 +1281,48 @@ static void term_and_keys(void) {
     }
     assert(shown > 20);
     tui_keymap_free(m);
-    puts("ok tui_term_done_signal and tui_keymap_keys at their exact sizes");
+    /* tui_color_spec_rgb / tui_color_spec_light and OSC 4/10/11 reply decoding on exact-length buffers */
+    {
+        static const char *specs[] = {
+            "rgb:ffff/8000/0000", "rgb:fd/f6/e3", "rgb:f/8/0", "rgb:fff/800/000",
+            "rgba:eeee/cccc/aaaa/ffff", "#f80", "#123456", "#123456789abc",
+            "rgb:fffff/0/0", "rgba:ff/ff/ff/zzzz", "rgb:ff/ff/ff/", "blue", "",
+        };
+        static const char *oscs[] = {
+            "\x1b]10;rgb:ebeb/dbdb/b2b2\x1b\\",
+            "\x1b]11;rgb:2828/2828/2828\x07",
+            "\x1b]4;0;rgb:28/28/28\x1b\\",
+            "\x1b]4;15;rgb:ebeb/dbdb/b2b2\x07",
+            "\x1b]4;1;rgb:aa/bb/cc;2;rgb:11/22/33\x1b\\",
+            "\x1b]4;16;rgb:ff/ff/ff\x1b\\",
+            "\x1b]4;999999;rgb:ff/ff/ff\x1b\\",
+            "\x1b]4;;rgb:ff/ff/ff\x1b\\",
+            "\x1b]4;0;rgb:ff/ff\x1b\\",
+        };
+        for (size_t i = 0; i < sizeof specs / sizeof specs[0]; i++) {
+            size_t len = strlen(specs[i]);
+            for (size_t k = 0; k <= len; k++) {
+                char *in = exact(specs[i], k, 0);
+                tui_rgb rgb;
+                (void)tui_color_spec_rgb(in, k, &rgb);
+                (void)tui_color_spec_light(in, k);
+                free(in);
+            }
+        }
+        for (size_t i = 0; i < sizeof oscs / sizeof oscs[0]; i++) {
+            size_t len = strlen(oscs[i]);
+            for (size_t k = 0; k <= len; k++) {
+                tui_keys *tk = tui_keys_new();
+                char *in = exact(oscs[i], k, 0);
+                assert(tk);
+                tui_keys_expect(tk, 1);
+                tui_keys_feed(tk, in, k);
+                free(in);
+                tui_keys_free(tk);
+            }
+        }
+    }
+    puts("ok tui_term_done_signal, tui_keymap_keys, tui_color_spec_rgb and OSC 4/10/11 replies at their exact sizes");
 }
 
 static void atfile_tokens(void) {

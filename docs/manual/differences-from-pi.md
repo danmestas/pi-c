@@ -166,9 +166,8 @@ refused key stops the terminal interface's request with a prompt to switch key, 
   transcript in fullscreen; Pi's replaces the editor and waits for an idle editor. It groups the
   settings, edits numbers and text in checked fields, and shows a change made elsewhere ([the
   settings panel](settings-panel.md)).
-- pic does not generate Pi's terminal-palette `system` theme ([themes](themes.md)).
-- `system` and `light/dark` ask the terminal for its background colour before falling back to Pi's
-  `COLORFGBG` rule ([themes](themes.md)).
+- `system` and `light/dark` ask the terminal for its palette and background colour before falling
+  back to Pi's `COLORFGBG` rule ([themes](themes.md)).
 - When a reply is ready and the window is not focused, pic rings the bell and asks for a desktop
   notification; Pi sends neither ([the terminal interface](tui.md#when-a-reply-is-ready)).
 - Links are on in any terminal not known to lack them, where Pi lists the terminals that have them;

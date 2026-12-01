@@ -3,6 +3,12 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-12-01
+
+- The default `system` theme now queries the terminal's foreground, background and 16-colour ANSI
+  palette (OSC 10, OSC 11 and OSC 4) at startup and generates Pi's OKHSL terminal-palette theme with
+  contrast floors, falling back to the built-in `dark` or `light` theme when OSC 4 goes unanswered.
+
 ## 2026-11-30
 
 - MCP follow-up fixes: `list_changed` notifications now reset once per request (including across requests in `pic --mode rpc` and past 64 servers), leftover `--mcp-config` rows in `~/.pic/pic.sqlite` are cleaned on every start, `pic mcp add` prints each `!` command a value will run, and `--mcp-config` closes remaining `/dev/fd` handles on error.
