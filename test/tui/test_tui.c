@@ -3570,6 +3570,14 @@ static void test_theme(void)
     check_int("okhsl(233 41% 24%) b", b, 73);
     tui_okhsl_to_rgb(0, 0, 0.5, &r, &g, &b);
     check_int("okhsl gray r=g", r == g && g == b, 1);
+    tui_okhsl_to_rgb(120, 0.8, 1e-100, &r, &g, &b);
+    check_int("okhsl extreme low L=1e-100", r == 0 && g == 0 && b == 0, 1);
+    tui_okhsl_to_rgb(120, 0.8, 1.0 - 1e-100, &r, &g, &b);
+    check_int("okhsl extreme high L=1-1e-100", r == 255 && g == 255 && b == 255, 1);
+    tui_okhsl_to_rgb(120, 0.8, 1e-12, &r, &g, &b);
+    check_int("okhsl near-zero L=1e-12", r == 0 && g == 0 && b == 0, 1);
+    tui_okhsl_to_rgb(120, 0.8, 1.0 - 1e-12, &r, &g, &b);
+    check_int("okhsl near-one L=1-1e-12", r == 255 && g == 255 && b == 255, 1);
     pass("theme: okhsl conversion");
 
     if (tui_theme_builtin("dark", &dark) != 0 || tui_theme_builtin("light", &light) != 0)
@@ -3721,8 +3729,218 @@ static void test_theme(void)
         check_str("setting: light/dark in a dark terminal", tui_theme_setting_name("sol-light / sol-dark", 0, buf, sizeof buf), "sol-dark");
         check_str("setting: a/b/c is invalid", tui_theme_setting_name("a/b/c", 1, buf, sizeof buf), "light");
         check_str("setting: /b is invalid", tui_theme_setting_name("/b", 0, buf, sizeof buf), "dark");
+        check_int("is_system: NULL", tui_theme_setting_is_system(NULL), 1);
+        check_int("is_system: empty", tui_theme_setting_is_system(""), 1);
+        check_int("is_system: system", tui_theme_setting_is_system("system"), 1);
+        check_int("is_system: invalid pair", tui_theme_setting_is_system("a/b/c"), 1);
+        check_int("is_system: light/dark", tui_theme_setting_is_system("light/dark"), 0);
+        check_int("is_system: dark", tui_theme_setting_is_system("dark"), 0);
     }
     pass("theme: the theme setting's forms");
+}
+
+static tui_rgb effective_fg(const tui_theme *t, tui_token tok, tui_rgb term_fg)
+{
+    if (t->c[tok].kind == TUI_COLOR_DEFAULT)
+        return term_fg;
+    return (tui_rgb){t->c[tok].r, t->c[tok].g, t->c[tok].b};
+}
+
+static int rgb_eq(tui_rgb a, tui_rgb b)
+{
+    return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+
+static void check_generated_theme(const char *what, const tui_term_palette *pal, int want_light)
+{
+    tui_theme t;
+    static const tui_token readable_on_bg[] = {
+        TUI_T_ACCENT, TUI_T_BORDER, TUI_T_BORDER_ACCENT, TUI_T_SUCCESS, TUI_T_ERROR, TUI_T_WARNING,
+        TUI_T_MUTED, TUI_T_THINKING_TEXT, TUI_T_TOOL_OUTPUT, TUI_T_MD_HEADING, TUI_T_MD_LINK,
+        TUI_T_MD_CODE, TUI_T_MD_CODE_BLOCK, TUI_T_TOOL_DIFF_ADDED, TUI_T_TOOL_DIFF_REMOVED,
+        TUI_T_SYNTAX_KEYWORD, TUI_T_SYNTAX_FUNCTION, TUI_T_SYNTAX_VARIABLE, TUI_T_SYNTAX_STRING,
+        TUI_T_SYNTAX_NUMBER, TUI_T_SYNTAX_TYPE, TUI_T_BASH_MODE,
+    };
+    static const tui_token panels[] = {
+        TUI_T_USER_MESSAGE_BG, TUI_T_TOOL_PENDING_BG, TUI_T_TOOL_SUCCESS_BG, TUI_T_TOOL_ERROR_BG,
+        TUI_T_SELECTED_BG, TUI_T_SEARCH_MATCH_BG, TUI_T_CUSTOM_MESSAGE_BG,
+    };
+    if (tui_theme_from_palette(pal, &t) != 0)
+        fail(what, "tui_theme_from_palette failed");
+    check_str(what, t.name, "system");
+    check_int(what, t.appearance, want_light);
+    for (int i = 0; i < TUI_T_N; i++) {
+        int is_fg_tok = i == TUI_T_TEXT || i == TUI_T_USER_MESSAGE_TEXT || i == TUI_T_TOOL_TITLE;
+        if (t.c[i].kind != TUI_COLOR_RGB && !(is_fg_tok && pal->has_fg && t.c[i].kind == TUI_COLOR_DEFAULT))
+            fail(what, "token %s has unexpected kind %d", tui_token_name((tui_token)i), t.c[i].kind);
+    }
+    /* body text meets WCAG 4.5:1 on bg and its panels */
+    {
+        tui_rgb tx = effective_fg(&t, TUI_T_TEXT, pal->fg);
+        tui_rgb utx = effective_fg(&t, TUI_T_USER_MESSAGE_TEXT, pal->fg);
+        tui_rgb ttx = effective_fg(&t, TUI_T_TOOL_TITLE, pal->fg);
+        tui_rgb sel_bg = {t.c[TUI_T_SELECTED_BG].r, t.c[TUI_T_SELECTED_BG].g, t.c[TUI_T_SELECTED_BG].b};
+        tui_rgb usr_bg = {t.c[TUI_T_USER_MESSAGE_BG].r, t.c[TUI_T_USER_MESSAGE_BG].g, t.c[TUI_T_USER_MESSAGE_BG].b};
+        tui_rgb tp_bg = {t.c[TUI_T_TOOL_PENDING_BG].r, t.c[TUI_T_TOOL_PENDING_BG].g, t.c[TUI_T_TOOL_PENDING_BG].b};
+        tui_rgb ts_bg = {t.c[TUI_T_TOOL_SUCCESS_BG].r, t.c[TUI_T_TOOL_SUCCESS_BG].g, t.c[TUI_T_TOOL_SUCCESS_BG].b};
+        tui_rgb te_bg = {t.c[TUI_T_TOOL_ERROR_BG].r, t.c[TUI_T_TOOL_ERROR_BG].g, t.c[TUI_T_TOOL_ERROR_BG].b};
+        if (tui_wcag_contrast(tx, pal->bg) < 4.5)
+            fail(what, "text contrast on bg %.2f < 4.5", tui_wcag_contrast(tx, pal->bg));
+        if (tui_wcag_contrast(tx, sel_bg) < 4.5)
+            fail(what, "text contrast on selectedBg %.2f < 4.5", tui_wcag_contrast(tx, sel_bg));
+        if (tui_wcag_contrast(utx, usr_bg) < 4.5)
+            fail(what, "userMessageText contrast on userMessageBg %.2f < 4.5", tui_wcag_contrast(utx, usr_bg));
+        if (tui_wcag_contrast(ttx, tp_bg) < 4.5 || tui_wcag_contrast(ttx, ts_bg) < 4.5 || tui_wcag_contrast(ttx, te_bg) < 4.5)
+            fail(what, "toolTitle contrast on tool panels < 4.5");
+    }
+    /* readable tokens stay readable on bg */
+    for (size_t i = 0; i < sizeof readable_on_bg / sizeof readable_on_bg[0]; i++) {
+        tui_rgb c = {t.c[readable_on_bg[i]].r, t.c[readable_on_bg[i]].g, t.c[readable_on_bg[i]].b};
+        if (tui_wcag_contrast(c, pal->bg) < 3.0)
+            fail(what, "%s contrast on bg %.2f < 3.0", tui_token_name(readable_on_bg[i]), tui_wcag_contrast(c, pal->bg));
+    }
+    /* panels are distinct from bg, and semantic families are distinct from one another */
+    for (size_t i = 0; i < sizeof panels / sizeof panels[0]; i++) {
+        tui_rgb p = {t.c[panels[i]].r, t.c[panels[i]].g, t.c[panels[i]].b};
+        if (rgb_eq(p, pal->bg))
+            fail(what, "panel %s equals bg", tui_token_name(panels[i]));
+    }
+    if (rgb_eq((tui_rgb){t.c[TUI_T_TOOL_DIFF_ADDED].r, t.c[TUI_T_TOOL_DIFF_ADDED].g, t.c[TUI_T_TOOL_DIFF_ADDED].b},
+               (tui_rgb){t.c[TUI_T_TOOL_DIFF_REMOVED].r, t.c[TUI_T_TOOL_DIFF_REMOVED].g, t.c[TUI_T_TOOL_DIFF_REMOVED].b}))
+        fail(what, "toolDiffAdded equals toolDiffRemoved");
+    if (rgb_eq((tui_rgb){t.c[TUI_T_TOOL_SUCCESS_BG].r, t.c[TUI_T_TOOL_SUCCESS_BG].g, t.c[TUI_T_TOOL_SUCCESS_BG].b},
+               (tui_rgb){t.c[TUI_T_TOOL_ERROR_BG].r, t.c[TUI_T_TOOL_ERROR_BG].g, t.c[TUI_T_TOOL_ERROR_BG].b}))
+        fail(what, "toolSuccessBg equals toolErrorBg");
+    if (rgb_eq((tui_rgb){t.c[TUI_T_SYNTAX_KEYWORD].r, t.c[TUI_T_SYNTAX_KEYWORD].g, t.c[TUI_T_SYNTAX_KEYWORD].b},
+               (tui_rgb){t.c[TUI_T_SYNTAX_STRING].r, t.c[TUI_T_SYNTAX_STRING].g, t.c[TUI_T_SYNTAX_STRING].b}))
+        fail(what, "syntaxKeyword equals syntaxString");
+    if (rgb_eq((tui_rgb){t.c[TUI_T_ERROR].r, t.c[TUI_T_ERROR].g, t.c[TUI_T_ERROR].b},
+               (tui_rgb){t.c[TUI_T_SUCCESS].r, t.c[TUI_T_SUCCESS].g, t.c[TUI_T_SUCCESS].b}))
+        fail(what, "error equals success");
+}
+
+static void test_system_theme(void)
+{
+    /* Gruvbox Dark */
+    static const tui_term_palette gruvbox = {
+        .has_fg = 1, .fg = {0xeb, 0xdb, 0xb2},
+        .has_bg = 1, .bg = {0x28, 0x28, 0x28},
+        .ansi_mask = 0xFFFFu,
+        .ansi = {
+            {0x28, 0x28, 0x28}, {0xcc, 0x24, 0x1d}, {0x98, 0x97, 0x1a}, {0xd7, 0x99, 0x21},
+            {0x45, 0x85, 0x88}, {0xb1, 0x62, 0x86}, {0x68, 0x9d, 0x6a}, {0xa8, 0x99, 0x84},
+            {0x92, 0x83, 0x74}, {0xfb, 0x49, 0x34}, {0xb8, 0xbb, 0x26}, {0xfa, 0xbd, 0x2f},
+            {0x83, 0xa5, 0x98}, {0xd3, 0x86, 0x9b}, {0x8e, 0xc0, 0x7c}, {0xeb, 0xdb, 0xb2},
+        },
+    };
+    /* Catppuccin Mocha */
+    static const tui_term_palette mocha = {
+        .has_fg = 1, .fg = {0xcd, 0xd6, 0xf4},
+        .has_bg = 1, .bg = {0x1e, 0x1e, 0x2e},
+        .ansi_mask = 0xFFFFu,
+        .ansi = {
+            {0x45, 0x47, 0x5a}, {0xf3, 0x8b, 0xa8}, {0xa6, 0xe3, 0xa1}, {0xf9, 0xe2, 0xaf},
+            {0x89, 0xb4, 0xfa}, {0xf5, 0xc2, 0xe7}, {0x94, 0xe2, 0xd5}, {0xba, 0xc2, 0xde},
+            {0x58, 0x5b, 0x70}, {0xf3, 0x8b, 0xa8}, {0xa6, 0xe3, 0xa1}, {0xf9, 0xe2, 0xaf},
+            {0x89, 0xb4, 0xfa}, {0xf5, 0xc2, 0xe7}, {0x94, 0xe2, 0xd5}, {0xa6, 0xad, 0xc8},
+        },
+    };
+    /* Solarized Light */
+    static const tui_term_palette solarized_light = {
+        .has_fg = 1, .fg = {0x65, 0x7b, 0x83},
+        .has_bg = 1, .bg = {0xfd, 0xf6, 0xe3},
+        .ansi_mask = 0xFFFFu,
+        .ansi = {
+            {0x07, 0x36, 0x42}, {0xdc, 0x32, 0x2f}, {0x85, 0x99, 0x00}, {0xb5, 0x89, 0x00},
+            {0x26, 0x8b, 0xd2}, {0xd3, 0x36, 0x82}, {0x2a, 0xa1, 0x98}, {0xee, 0xe8, 0xd5},
+            {0x00, 0x2b, 0x36}, {0xcb, 0x4b, 0x16}, {0x58, 0x6e, 0x75}, {0x65, 0x7b, 0x83},
+            {0x83, 0x94, 0x96}, {0x6c, 0x71, 0xc4}, {0x93, 0xa1, 0xa1}, {0xfd, 0xf6, 0xe3},
+        },
+    };
+    tui_theme t, dark, light;
+
+    check_generated_theme("system theme: gruvbox dark", &gruvbox, 0);
+    check_generated_theme("system theme: catppuccin mocha", &mocha, 0);
+    check_generated_theme("system theme: solarized light", &solarized_light, 1);
+
+    /* exact RGB parity with Pi's system-theme.ts for Gruvbox Dark */
+    check_int("builtin dark", tui_theme_builtin("dark", &dark), 0);
+    check_int("builtin light", tui_theme_builtin("light", &light), 0);
+    check_int("gruvbox generates", tui_theme_from_palette(&gruvbox, &t), 0);
+    rgb_is("gruvbox userMessageBg", &t, TUI_T_USER_MESSAGE_BG, 0x25, 0x3b, 0x3c);
+    rgb_is("gruvbox border", &t, TUI_T_BORDER, 0x71, 0xa6, 0xa9);
+    rgb_is("gruvbox accent", &t, TUI_T_ACCENT, 0xcb, 0x8d, 0xa8);
+    rgb_is("gruvbox mdHeading", &t, TUI_T_MD_HEADING, 0xd2, 0x96, 0x1f);
+    rgb_is("gruvbox syntaxKeyword", &t, TUI_T_SYNTAX_KEYWORD, 0x7b, 0xad, 0xaf);
+    rgb_is("gruvbox syntaxString", &t, TUI_T_SYNTAX_STRING, 0xa8, 0xa8, 0x4a);
+    rgb_is("gruvbox toolDiffAdded", &t, TUI_T_TOOL_DIFF_ADDED, 0xa8, 0xa8, 0x4a);
+    rgb_is("gruvbox toolDiffRemoved", &t, TUI_T_TOOL_DIFF_REMOVED, 0xeb, 0x7f, 0x70);
+    check_int("gruvbox userMessageBg differs from built-in dark",
+              t.c[TUI_T_USER_MESSAGE_BG].r != dark.c[TUI_T_USER_MESSAGE_BG].r ||
+                  t.c[TUI_T_USER_MESSAGE_BG].g != dark.c[TUI_T_USER_MESSAGE_BG].g ||
+                  t.c[TUI_T_USER_MESSAGE_BG].b != dark.c[TUI_T_USER_MESSAGE_BG].b,
+              1);
+    /* Gruvbox fg (#ebdbb2) already clears emphasis & WCAG 4.5:1, so body text uses terminal default */
+    check_int("gruvbox text uses terminal default", t.c[TUI_T_TEXT].kind, TUI_COLOR_DEFAULT);
+    check_int("gruvbox userMessageText uses terminal default", t.c[TUI_T_USER_MESSAGE_TEXT].kind, TUI_COLOR_DEFAULT);
+    check_int("gruvbox toolTitle uses terminal default", t.c[TUI_T_TOOL_TITLE].kind, TUI_COLOR_DEFAULT);
+
+    /* exact RGB parity with Pi's system-theme.ts for Solarized Light: fg (#657b83) is ~4.1:1 on #fdf6e3,
+     * so it is darkened to RGB >= 4.5:1 */
+    check_int("solarized light generates", tui_theme_from_palette(&solarized_light, &t), 0);
+    rgb_is("solarized userMessageBg", &t, TUI_T_USER_MESSAGE_BG, 0xdf, 0xe7, 0xee);
+    rgb_is("solarized border", &t, TUI_T_BORDER, 0x25, 0x89, 0xd0);
+    rgb_is("solarized accent", &t, TUI_T_ACCENT, 0xbd, 0x29, 0x73);
+    rgb_is("solarized mdHeading", &t, TUI_T_MD_HEADING, 0x8c, 0x69, 0x00);
+    rgb_is("solarized syntaxKeyword", &t, TUI_T_SYNTAX_KEYWORD, 0x18, 0x74, 0xb3);
+    rgb_is("solarized syntaxString", &t, TUI_T_SYNTAX_STRING, 0x68, 0x78, 0x00);
+    rgb_is("solarized toolDiffAdded", &t, TUI_T_TOOL_DIFF_ADDED, 0x68, 0x78, 0x00);
+    rgb_is("solarized toolDiffRemoved", &t, TUI_T_TOOL_DIFF_REMOVED, 0xc6, 0x2a, 0x28);
+    rgb_is("solarized text", &t, TUI_T_TEXT, 0x4a, 0x5b, 0x61);
+    rgb_is("solarized userMessageText", &t, TUI_T_USER_MESSAGE_TEXT, 0x4a, 0x5b, 0x61);
+    rgb_is("solarized toolTitle", &t, TUI_T_TOOL_TITLE, 0x4a, 0x5a, 0x60);
+    check_int("solarized light accent differs from built-in light",
+              t.c[TUI_T_ACCENT].r != light.c[TUI_T_ACCENT].r ||
+                  t.c[TUI_T_ACCENT].g != light.c[TUI_T_ACCENT].g ||
+                  t.c[TUI_T_ACCENT].b != light.c[TUI_T_ACCENT].b,
+              1);
+
+    /* mid-gray background with fg == bg exercises relaxation and WCAG text enforcement */
+    {
+        tui_term_palette mid = gruvbox;
+        mid.bg = (tui_rgb){0x80, 0x80, 0x80};
+        mid.fg = (tui_rgb){0x80, 0x80, 0x80};
+        check_int("mid-gray generates cleanly", tui_theme_from_palette(&mid, &t), 0);
+        check_int("mid-gray text forced to RGB", t.c[TUI_T_TEXT].kind, TUI_COLOR_RGB);
+        if (tui_wcag_contrast((tui_rgb){t.c[TUI_T_TEXT].r, t.c[TUI_T_TEXT].g, t.c[TUI_T_TEXT].b}, mid.bg) < 4.5)
+            fail("mid-gray text contrast", "< 4.5");
+    }
+
+    /* missing OSC 10 (has_fg == 0) still works when OSC 11 + OSC 4;0..15 are present */
+    {
+        tui_term_palette no_fg = gruvbox;
+        no_fg.has_fg = 0;
+        check_generated_theme("system theme: no OSC 10 fg", &no_fg, 0);
+    }
+
+    /* incomplete palettes return -1 so callers fall back cleanly to built-in dark/light */
+    {
+        tui_term_palette p = gruvbox;
+        check_int("NULL palette fails", tui_theme_from_palette(NULL, &t), -1);
+        check_int("NULL out fails", tui_theme_from_palette(&p, NULL), -1);
+        p.has_bg = 0;
+        check_int("no bg fails", tui_theme_from_palette(&p, &t), -1);
+        p = gruvbox;
+        p.ansi_mask = 0;
+        check_int("no OSC 4 fails", tui_theme_from_palette(&p, &t), -1);
+        p.ansi_mask = 0x00FFu;
+        check_int("partial OSC 4 (0..7 only) fails", tui_theme_from_palette(&p, &t), -1);
+        p.ansi_mask = 0xFFFEu;
+        check_int("missing slot 0 fails", tui_theme_from_palette(&p, &t), -1);
+        p.ansi_mask = 0x7FFFu;
+        check_int("missing slot 15 fails", tui_theme_from_palette(&p, &t), -1);
+    }
+    pass("theme: generated OKHSL system theme for dark, light, mid-gray, and incomplete palette fallback");
 }
 
 static void write_file(const char *path, const char *text)
@@ -4235,7 +4453,70 @@ static void test_replies(void)
     check_int("#000 dark", tui_color_spec_light("#000", 4), 0);
     check_int("garbage", tui_color_spec_light("blue", 4), -1);
     check_int("too many digits", tui_color_spec_light("rgb:fffff/0/0", 13), -1);
-    pass("replies: OSC/DCS/APC and CSI replies consumed while expected, DA1 ends the window, focus, colour specs");
+    {
+        tui_rgb c;
+        check_int("rgb 4-bit", tui_color_spec_rgb("rgb:f/8/0", 9, &c), 0);
+        check_int("rgb 4-bit channels", c.r == 255 && c.g == 136 && c.b == 0, 1);
+        check_int("rgb 8-bit", tui_color_spec_rgb("rgb:fd/f6/e3", 12, &c), 0);
+        check_int("rgb 8-bit channels", c.r == 253 && c.g == 246 && c.b == 227, 1);
+        check_int("rgb 12-bit", tui_color_spec_rgb("rgb:fff/800/000", 15, &c), 0);
+        check_int("rgb 12-bit channels", c.r == 255 && c.g == 128 && c.b == 0, 1);
+        check_int("rgb 16-bit", tui_color_spec_rgb("rgb:1e1e/1e1e/2e2e", 18, &c), 0);
+        check_int("rgb 16-bit channels", c.r == 30 && c.g == 30 && c.b == 46, 1);
+        check_int("rgba 16-bit", tui_color_spec_rgb("rgba:eeee/cccc/aaaa/ffff", 24, &c), 0);
+        check_int("rgba channels", c.r == 238 && c.g == 204 && c.b == 170, 1);
+        check_int("#RGB", tui_color_spec_rgb("#f80", 4, &c), 0);
+        check_int("#RGB channels", c.r == 255 && c.g == 136 && c.b == 0, 1);
+        check_int("#RRRRGGGGBBBB", tui_color_spec_rgb("#ffff00008000", 13, &c), 0);
+        check_int("#RRRRGGGGBBBB channels", c.r == 255 && c.g == 0 && c.b == 128, 1);
+        check_int("bad rgba alpha", tui_color_spec_rgb("rgba:ff/ff/ff/zzzz", 18, &c), -1);
+        check_int("bad trailing slash", tui_color_spec_rgb("rgb:ff/ff/ff/", 13, &c), -1);
+        check_int("bad empty", tui_color_spec_rgb("", 0, &c), -1);
+    }
+    {
+        /* OSC 10, OSC 11, and OSC 4;0..15 replies: ST and BEL, split across reads, chained, and malformed */
+        tui_keys *k = tui_keys_new();
+        const tui_term_replies *r = tui_keys_replies(k);
+        tui_keys_expect(k, 1);
+        check_int("probe queries OSC 10, OSC 4;0..15, OSC 11 and ends on DA1",
+                  strstr(TUI_TERM_PROBE, "\x1b]10;?\x1b\\") != NULL &&
+                      strstr(TUI_TERM_PROBE, "\x1b]4;0;?\x1b\\") != NULL &&
+                      strstr(TUI_TERM_PROBE, "\x1b]4;15;?\x1b\\") != NULL &&
+                      strstr(TUI_TERM_PROBE, "\x1b]11;?\x1b\\\x1b[c") != NULL,
+                  1);
+        REPLY("OSC 10 ST", k, "\x1b]10;rgb:ebeb/dbdb/b2b2\x1b\\", "");
+        check_int("OSC 10 parsed", r->palette.has_fg && r->palette.fg.r == 0xeb && r->palette.fg.g == 0xdb && r->palette.fg.b == 0xb2, 1);
+        REPLY("OSC 11 BEL", k, "\x1b]11;rgb:28/28/28\x07", "");
+        check_int("OSC 11 parsed", r->palette.has_bg && r->palette.bg.r == 0x28 && r->palette.bg.g == 0x28 && r->palette.bg.b == 0x28 && r->light == 0, 1);
+        for (int i = 0; i < 16; i++) {
+            char seqbuf[64];
+            int sn = snprintf(seqbuf, sizeof seqbuf, "\x1b]4;%d;rgb:%02x%02x/%02x%02x/%02x%02x%s", i, i * 16, i * 16,
+                              255 - i * 16, 255 - i * 16, i * 10, i * 10, (i & 1) ? "\x07" : "\x1b\\");
+            for (int j = 0; j < sn; j++)
+                reply_check("OSC 4 byte-by-byte", k, seqbuf + j, 1, "");
+        }
+        check_int("all 16 OSC 4 slots set", r->palette.ansi_mask == 0xFFFFu, 1);
+        check_int("OSC 4 slot 0", r->palette.ansi[0].r == 0 && r->palette.ansi[0].g == 255 && r->palette.ansi[0].b == 0, 1);
+        check_int("OSC 4 slot 15", r->palette.ansi[15].r == 240 && r->palette.ansi[15].g == 15 && r->palette.ansi[15].b == 150, 1);
+        /* chained OSC 4 pair updates both slots */
+        REPLY("OSC 4 chained", k, "\x1b]4;1;rgb:aa/bb/cc;2;rgb:11/22/33\x1b\\", "");
+        check_int("chained slot 1", r->palette.ansi[1].r == 0xaa && r->palette.ansi[1].g == 0xbb && r->palette.ansi[1].b == 0xcc, 1);
+        check_int("chained slot 2", r->palette.ansi[2].r == 0x11 && r->palette.ansi[2].g == 0x22 && r->palette.ansi[2].b == 0x33, 1);
+        /* malformed / OOB OSC 4 and OSC 10 do not corrupt state */
+        {
+            unsigned before_seq = r->seq;
+            REPLY("OSC 4 idx 16 ignored", k, "\x1b]4;16;rgb:ff/ff/ff\x1b\\", "");
+            REPLY("OSC 4 huge idx ignored", k, "\x1b]4;999999999;rgb:ff/ff/ff\x1b\\", "");
+            REPLY("OSC 4 neg idx ignored", k, "\x1b]4;-1;rgb:ff/ff/ff\x1b\\", "");
+            REPLY("OSC 4 empty idx ignored", k, "\x1b]4;;rgb:ff/ff/ff\x1b\\", "");
+            REPLY("OSC 4 bad color ignored", k, "\x1b]4;0;notacolor\x1b\\", "");
+            REPLY("OSC 10 bad color ignored", k, "\x1b]10;notacolor\x1b\\", "");
+            check_int("malformed replies left seq unchanged", r->seq == before_seq, 1);
+            REPLY("cut-off OSC 4 drops, next key stays", k, "\x1b]4;0;rgb:ff\x1b[A", "UP");
+        }
+        tui_keys_free(k);
+    }
+    pass("replies: OSC/DCS/APC and CSI replies consumed while expected, DA1 ends the window, focus, colour specs, OSC 4/10/11 palette");
 
     {
         char out[256];
@@ -5153,6 +5434,7 @@ int main(void)
     test_search();
     test_render_search();
     test_theme();
+    test_system_theme();
     test_themeset();
     test_keymap();
     test_key_ids();

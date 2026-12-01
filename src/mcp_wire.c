@@ -55,7 +55,37 @@ typedef struct {
     size_t len;
     int too_big;
     char session[256];
+    char www_auth[2048];
+    char auth_err[256];
 } mcp_reply;
+
+static void mw_wipe(void *p, size_t n) {
+    volatile unsigned char *v = p;
+    while (n--) {
+        *v++ = 0;
+    }
+}
+
+static int mw_has_auth_header(const pic_mcp_target *t) {
+    for (size_t i = 0; i < t->nheaders; i++) {
+        if (t->headers[i] && strncasecmp(t->headers[i], "Authorization:", 14) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int mw_is_insufficient_scope(const char *www_auth) {
+    if (!www_auth || !*www_auth) {
+        return 0;
+    }
+    for (const char *p = www_auth; *p; p++) {
+        if (strncasecmp(p, "insufficient_scope", 18) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static void mw_reply_free(mcp_reply *r) {
     free(r->msg);
@@ -193,11 +223,11 @@ static char *mw_header(const char *prefix, const char *v) {
     return out;
 }
 
-static int mw_http_exchange(pic_mcp_conn *c, const char *method, const char *name, const char *body, long long id,
-                         int notify, mcp_reply *rep, char *err, size_t errcap) {
+static int mw_http_once(pic_mcp_conn *c, const char *method, const char *name, const char *body, long long id,
+                        int notify, const char *bearer, mcp_reply *rep, char *err, size_t errcap) {
     const pic_mcp_target *t = c->t;
-    const char **h = calloc(t->nheaders + 8, sizeof *h);
-    char version[64], mmethod[160], *mname = NULL, sess[300];
+    const char **h = calloc(t->nheaders + 9, sizeof *h);
+    char version[64], mmethod[160], *mname = NULL, sess[300], *auth_hdr = NULL;
     size_t nh = 0;
     pic_http_resp r;
     mw_http_ctx ctx;
@@ -228,6 +258,17 @@ static int mw_http_exchange(pic_mcp_conn *c, const char *method, const char *nam
         (void)snprintf(sess, sizeof sess, "Mcp-Session-Id: %s", c->session);
         h[nh++] = sess;
     }
+    if (bearer && *bearer) {
+        size_t blen = strlen(bearer) + 24;
+        if (!(auth_hdr = malloc(blen))) {
+            free(mname);
+            free(h);
+            (void)snprintf(err, errcap, "out of memory");
+            return -1;
+        }
+        (void)snprintf(auth_hdr, blen, "Authorization: Bearer %s", bearer);
+        h[nh++] = auth_hdr;
+    }
     for (size_t i = 0; i < t->nheaders; i++) {
         h[nh++] = t->headers[i];
     }
@@ -241,6 +282,10 @@ static int mw_http_exchange(pic_mcp_conn *c, const char *method, const char *nam
     r.want = "Mcp-Session-Id";
     rc = pic_http_post(c->net, t->url, h, nh, body, strlen(body), &r, t->timeout,
                        t->timeout > 60 ? t->timeout * 10 : 600, err, errcap);
+    if (auth_hdr) {
+        mw_wipe(auth_hdr, strlen(auth_hdr));
+        free(auth_hdr);
+    }
     free(h);
     free(mname);
     if (ctx.sse_on) {
@@ -248,6 +293,7 @@ static int mw_http_exchange(pic_mcp_conn *c, const char *method, const char *nam
     }
     rep->status = r.status;
     (void)snprintf(rep->session, sizeof rep->session, "%s", r.wanted);
+    (void)snprintf(rep->www_auth, sizeof rep->www_auth, "%s", r.www_authenticate);
     if (rc != 0 && rep->msg) {
         return 0; /* stopped once the answer was in */
     }
@@ -263,6 +309,41 @@ static int mw_http_exchange(pic_mcp_conn *c, const char *method, const char *nam
         rep->msg = mw_answer_to(c->db, rep->body, id);
     }
     return 0;
+}
+
+static int mw_http_exchange(pic_mcp_conn *c, const char *method, const char *name, const char *body, long long id,
+                            int notify, mcp_reply *rep, char *err, size_t errcap) {
+    const pic_mcp_target *t = c->t;
+    int explicit_auth = mw_has_auth_header(t);
+    char token[8192];
+    int has_tok = 0, rc;
+    token[0] = '\0';
+    if (!explicit_auth && t->auth.bearer) {
+        int brc = t->auth.bearer(t->auth.ctx, token, sizeof token, err, errcap);
+        if (brc < 0) {
+            mw_wipe(token, sizeof token);
+            return -1;
+        }
+        has_tok = brc > 0 && token[0] != '\0';
+    }
+    rc = mw_http_once(c, method, name, body, id, notify, has_tok ? token : NULL, rep, err, errcap);
+    if (rc == 0 && !explicit_auth && t->auth.on_unauth &&
+        (rep->status == 401 || (rep->status == 403 && mw_is_insufficient_scope(rep->www_auth)))) {
+        char fresh[8192], aerr[256] = "";
+        int urc;
+        fresh[0] = '\0';
+        urc = t->auth.on_unauth(t->auth.ctx, rep->status, rep->www_auth, has_tok ? token : NULL, fresh, sizeof fresh,
+                                aerr, sizeof aerr);
+        if (urc == 1 && fresh[0]) {
+            mw_reply_free(rep);
+            rc = mw_http_once(c, method, name, body, id, notify, fresh, rep, err, errcap);
+        } else if (aerr[0]) {
+            (void)snprintf(rep->auth_err, sizeof rep->auth_err, "%s", aerr);
+        }
+        mw_wipe(fresh, sizeof fresh);
+    }
+    mw_wipe(token, sizeof token);
+    return rc;
 }
 
 /* ---- the pipe --------------------------------------------------------------------------------- */
@@ -397,11 +478,30 @@ static void mw_say_refusal(pic_mcp_conn *c, const mcp_reply *rep, char *err, siz
                                 " WHERE json_valid(?1) AND json_type(?1, '$.error') = 'object'",
                                 json, NULL)
                        : NULL;
-    if (rep->status == 401 || rep->status == 403) {
-        (void)snprintf(err, errcap,
-                       "%s refused the request (HTTP %d): it needs a token. Give one with -H \"Authorization: Bearer ...\""
-                       " (pic mcp add again); pic does not sign in to MCP servers itself yet",
-                       c->t->name, rep->status);
+    if (rep->status == 401) {
+        if (rep->auth_err[0]) {
+            (void)snprintf(err, errcap, "%s requires sign-in (HTTP 401: %.200s): run `pic mcp login %s`", c->t->name,
+                           rep->auth_err, c->t->name);
+        } else {
+            (void)snprintf(err, errcap, "%s requires sign-in (HTTP 401): run `pic mcp login %s`", c->t->name, c->t->name);
+        }
+    } else if (rep->status == 403) {
+        if (mw_is_insufficient_scope(rep->www_auth)) {
+            if (rep->auth_err[0]) {
+                (void)snprintf(err, errcap, "%s requires additional permissions (HTTP 403: %.200s): run `pic mcp login %s`",
+                               c->t->name, rep->auth_err, c->t->name);
+            } else {
+                (void)snprintf(err, errcap,
+                               "%s requires additional permissions (HTTP 403 insufficient_scope): run `pic mcp login %s`",
+                               c->t->name, c->t->name);
+            }
+        } else if (rep->auth_err[0]) {
+            (void)snprintf(err, errcap, "%s refused the request (HTTP 403: %.200s): run `pic mcp login %s`", c->t->name,
+                           rep->auth_err, c->t->name);
+        } else {
+            (void)snprintf(err, errcap, "%s refused the request (HTTP 403): run `pic mcp login %s` or check your credentials",
+                           c->t->name, c->t->name);
+        }
     } else if (words && rep->msg) {
         (void)snprintf(err, errcap, "%.300s", words);
     } else if (words) {

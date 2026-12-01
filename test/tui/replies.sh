@@ -23,7 +23,7 @@ export PIC_NO_NATIVE_CLIPBOARD=1
 unset COLORFGBG COLORTERM VTE_VERSION
 export TERM=xterm-256color
 "$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
-    "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
+    "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
 spid=$!
 i=0
 while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
@@ -113,3 +113,37 @@ printf 'PASS: kitty flag 1 is pushed again after Ctrl+Z and fg, and popped on a 
 printf 'clusterlate\nexpect pic fake/m\nsend hello\\r\nexpect Hello, "world"\nsend /name x\\r\nexpect named x\nsend zqzq\nexpect zqzq\nanswer2027\nexpect zqzq\nsend \\x15\\x04\\x04\nexpect pic: conversation\n' | drive late
 has late "$(printf '\033[?2027h')" || fail "late answer: mode 2027 was not set"
 printf 'PASS: a late mode 2027 answer redraws the screen\n'
+
+# Full OSC 4 + OSC 10 + OSC 11 terminal palette (Gruvbox Dark): generates Pi's OKHSL system theme
+# (userMessageBg #253b3c = 37;59;60, not built-in dark 33;59;73), and --theme dark still overrides it.
+gruvbox_bg=$(sgr '48;2;37;59;60')
+gruvbox_replies() {
+    cat <<'EOF2'
+fg rgb:ebeb/dbdb/b2b2
+bg rgb:2828/2828/2828
+pal 0 rgb:28/28/28
+pal 1 rgb:cc/24/1d
+pal 2 rgb:98/97/1a
+pal 3 rgb:d7/99/21
+pal 4 rgb:45/85/88
+pal 5 rgb:b1/62/86
+pal 6 rgb:68/9d/6a
+pal 7 rgb:a8/99/84
+pal 8 rgb:92/83/74
+pal 9 rgb:fb/49/34
+pal 10 rgb:b8/bb/26
+pal 11 rgb:fa/bd/2f
+pal 12 rgb:83/a5/98
+pal 13 rgb:d3/86/9b
+pal 14 rgb:8e/c0/7c
+pal 15 rgb:eb/db/b2
+EOF2
+}
+{ gruvbox_replies; say; } | drive palette
+has palette "$gruvbox_bg" || fail "palette: OSC 4+10+11 did not generate the Gruvbox system theme userMessageBg"
+has palette "$dark_bg" && fail "palette: built-in dark background appeared instead of generated system theme"
+grep -aq 'rgb' "$T"/log/*.req && fail "palette: an OSC palette reply leaked into the request as typed text"
+{ gruvbox_replies; say; } | drive palette_explicit --theme dark
+has palette_explicit "$dark_bg" || fail "palette: --theme dark lost to the terminal palette"
+has palette_explicit "$gruvbox_bg" && fail "palette: generated system theme overrode --theme dark"
+printf 'PASS: OSC 4+10+11 generates the terminal-palette system theme, never over an explicit theme\n'
