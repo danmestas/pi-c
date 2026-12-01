@@ -26,6 +26,7 @@ struct pic_http_resp {
     char etag[128];          /* ETag, if any */
     char last_modified[64];  /* Last-Modified, if any */
     char peer[8];            /* Pic-Peer, if any (remote control's relay) */
+    char www_authenticate[2048]; /* WWW-Authenticate header, if any */
     /* The rate-limit headers (every one whose name has "ratelimit" in it,
      * the vendors' prefixes alike), one "name: value" line each, the name
      * lowercased; what does not fit is dropped whole. */

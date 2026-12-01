@@ -8,7 +8,8 @@
  * A server's exposure, and toolExposure for single tools, say whether a tool is declared, waits
  * for tool_search or for codemode, or is left out. Servers whose capabilities name resources are reached
  * through list_mcp_resources, list_mcp_resource_templates and read_mcp_resource.
- * pic does not sign in to servers (OAuth): a token is given as a header. */
+ * Streamable HTTP servers can also sign in with OAuth (mcp_oauth.c), sealing their tokens and
+ * client credentials in picu_mcp_oauth. */
 #ifndef PIC_MCP_H
 #define PIC_MCP_H
 
@@ -47,13 +48,14 @@ int pic_mcp_mentions(const char *workspace, const char *text, char **out, char *
  * NULL when none gave any. */
 char *pic_mcp_prompt_section(void);
 
-/* pic mcp add | add-json | list | get | remove | call in WORKSPACE (NULL: the current directory):
- * the process's exit status. */
+/* pic mcp add | add-json | list | get | remove | login | logout | call in WORKSPACE (NULL: the
+ * current directory): the process's exit status. */
 int pic_mcp_command(int argc, char **argv, const char *workspace);
 
 /* The RPC commands: get_mcp_servers, add_mcp_server, remove_mcp_server, refresh_mcp_servers,
- * set_mcp_server_enabled, set_mcp_tool_exposure. */
+ * set_mcp_server_enabled, set_mcp_tool_exposure, logout_mcp_server. */
 extern const pic_rpc_command pic_get_mcp_servers_rpc, pic_add_mcp_server_rpc, pic_remove_mcp_server_rpc,
-    pic_refresh_mcp_servers_rpc, pic_set_mcp_server_enabled_rpc, pic_set_mcp_tool_exposure_rpc;
+    pic_refresh_mcp_servers_rpc, pic_set_mcp_server_enabled_rpc, pic_set_mcp_tool_exposure_rpc,
+    pic_logout_mcp_server_rpc;
 
 #endif

@@ -129,6 +129,59 @@ setup; printf 'a\n' > "$WS/f.txt"
 call edit '{"path":"f.txt","edits":[]}'
 printf 'Edit tool input is invalid. edits must contain at least one replacement.\n' | expect 'edit: no edits' 1
 
+# edit: fuzzy matching fallback and per-region mixed CRLF preservation
+setup; printf 'say \342\200\230hi\342\200\231\nsay '"'"'hi'"'"'\n' > "$WS/f.txt"
+call edit '{"path":"f.txt","edits":[{"oldText":"say '\''hi'\''","newText":"say '\''bye'\''"}]}'
+printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect 'edit: exact match preferred over fuzzy' 0
+printf 'say \342\200\230hi\342\200\231\nsay '"'"'bye'"'"'\n' | cmp -s - "$WS/f.txt" || fail 'edit: exact preference content'
+
+setup; printf 'keep  \nline one  \t\nline two \nline three\t\n' > "$WS/f.txt"
+call edit '{"path":"f.txt","edits":[{"oldText":"line one\nline two\n","newText":"replaced\n"}]}'
+printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect 'edit: fuzzy trailing whitespace' 0
+printf 'keep  \nreplaced\nline three\t\n' | cmp -s - "$WS/f.txt" || fail 'edit: fuzzy trailing whitespace content'
+
+setup; printf '    \n\342\200\230x\342\200\231\n' > "$WS/f.txt"
+call edit '{"path":"f.txt","edits":[{"oldText":"\n'\''x'\''\n","newText":"Y\n"}]}'
+printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect 'edit: fuzzy match on byte-0 whitespace-only line' 0
+printf 'Y\n' | cmp -s - "$WS/f.txt" || fail 'edit: byte-0 whitespace-only line content'
+
+setup; printf 'void f() {\n    \n    // \342\200\230x\342\200\231\n}\n' > "$WS/f.txt"
+call edit '{"path":"f.txt","edits":[{"oldText":"\n    // '\''x'\''\n","newText":"    // '\''y'\''\n"}]}'
+printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect 'edit: fuzzy match on mid-file whitespace-only line' 0
+printf 'void f() {\n    // '"'"'y'"'"'\n}\n' | cmp -s - "$WS/f.txt" || fail 'edit: mid-file whitespace-only line content'
+
+setup; printf 'log(\342\200\230hi\342\200\231, \342\200\234there\342\200\235);\n' > "$WS/f.txt"
+call edit '{"path":"f.txt","edits":[{"oldText":"log('\''hi'\'', \"there\");","newText":"log('\''ok'\'', \"now\");"}]}'
+printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect 'edit: fuzzy smart quotes' 0
+printf 'log('"'"'ok'"'"', "now");\n' | cmp -s - "$WS/f.txt" || fail 'edit: fuzzy smart quotes content'
+
+setup; printf 'range: 1\342\200\2235\nbreak\342\200\224here\nminus: a\342\210\222b\n' > "$WS/f.txt"
+call edit '{"path":"f.txt","edits":[{"oldText":"range: 1-5\nbreak-here\nminus: a-b","newText":"range: 10-50\nbreak--here\nminus: a-c"}]}'
+printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect 'edit: fuzzy Unicode dashes' 0
+printf 'range: 10-50\nbreak--here\nminus: a-c\n' | cmp -s - "$WS/f.txt" || fail 'edit: fuzzy Unicode dashes content'
+
+setup; printf 'hello\302\240world\343\200\200here\n' > "$WS/f.txt"
+call edit '{"path":"f.txt","edits":[{"oldText":"hello world here","newText":"hello universe"}]}'
+printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect 'edit: fuzzy Unicode spaces (NBSP and ideographic)' 0
+printf 'hello universe\n' | cmp -s - "$WS/f.txt" || fail 'edit: fuzzy Unicode spaces content'
+
+setup; printf 'a\342\200\223b\na\342\200\224b\n' > "$WS/f.txt"
+call edit '{"path":"f.txt","edits":[{"oldText":"a-b","newText":"x"}]}'
+printf 'Found 2 occurrences of the text in f.txt. The text must be unique. Please provide more context to make it unique.\n' |
+    expect 'edit: fuzzy duplicate rejection' 1
+
+setup; printf 'say \342\200\230hello world\342\200\231\n' > "$WS/f.txt"
+call edit '{"path":"f.txt","edits":[{"oldText":"hello world","newText":"HI"},{"oldText":"'\''hello world'\''","newText":"'\''BYE'\''"}]}'
+printf 'edits[0] and edits[1] overlap in f.txt. Merge them into one edit or target disjoint regions.\n' |
+    expect 'edit: overlap between exact and fuzzy edit' 1
+
+setup; printf '\357\273\277lf1\nlf2\ncr1\r\ncr2\r\n\342\200\230fz\342\200\231  \r\nend\n' > "$WS/f.txt"
+call edit '{"path":"f.txt","edits":[{"oldText":"lf1\n","newText":"A\nB\n"},{"oldText":"'\''fz'\''\n","newText":"F1\nF2\n"}]}'
+printf 'Successfully replaced 2 block(s) in f.txt.\n' | expect 'edit: multi-edit mixing exact and fuzzy with mixed LF/CRLF and BOM' 0
+printf '\357\273\277A\nB\nlf2\ncr1\r\ncr2\r\nF1\r\nF2\r\nend\n' | cmp -s - "$WS/f.txt" ||
+    fail 'edit: mixed LF/CRLF and BOM bytes not preserved per region'
+printf 'PASS: edit: untouched LF/CRLF lines and BOM preserved per region\n'
+
 # ---- bash
 setup
 call bash '{"command":"echo hi; exit 3"}'
@@ -361,6 +414,22 @@ for point in after-started:1 after-exec:1; do
     "$PIC" --db "$DB" result 1 > "$T/result"
     printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect "edit replayed from its plan after a crash at $point" 0
     [ "$(cat "$WS/f.txt")" = "$(printf 'alpha\nBETA')" ] || fail "edit $point: content"
+done
+
+# Fuzzy + mixed-CRLF edit replayed after a crash writes the identical journaled
+# plan bytes without re-matching.
+for point in after-started:1 after-exec:1; do
+    setup; printf 'keep\n\342\200\230beta\342\200\231  \r\ntail\r\n' > "$WS/f.txt"
+    printf 'tool raw edit {"path":"f.txt","edits":[{"oldText":"'\''beta'\''\\n","newText":"B1\\nB2\\n"}]}\ntext done\n' > "$T/script"
+    "$PIC" --db "$DB" --workspace "$WS" submit job 'go' > /dev/null
+    if env PIC_CRASH_AT="$point" "$PIC" --db "$DB" --workspace "$WS" run --script "$T/script" 2>/dev/null; then
+        fail "edit fuzzy $point: no crash"
+    fi
+    "$PIC" --db "$DB" --workspace "$WS" run --script "$T/script"
+    "$PIC" --db "$DB" check > /dev/null || fail "edit fuzzy $point: integrity"
+    "$PIC" --db "$DB" result 1 > "$T/result"
+    printf 'Successfully replaced 1 block(s) in f.txt.\n' | expect "fuzzy mixed-CRLF edit replayed after crash at $point" 0
+    printf 'keep\nB1\r\nB2\r\ntail\r\n' | cmp -s - "$WS/f.txt" || fail "edit fuzzy $point: content"
 done
 
 # A relative --workspace: the file key is built from a relative path, which

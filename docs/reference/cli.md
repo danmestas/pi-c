@@ -244,7 +244,8 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic export --pi [DIR | -]`: conversations as Pi session lines, as rows in `~/.pic/pic.sqlite` (for
   ctx; ask, chat and the terminal write them after each request unless `PIC_PI_EXPORT=0`), and
   `~/.pic/sessions` files only with `piSessionFiles=1`. DIR writes files there, `-` to stdout.
-- `pic import PATH | -`: a Pi v3 session JSONL as a new conversation (the text of its messages).
+- `pic import PATH | -`: a Pi v3 session JSONL as a new conversation (messages, images, thinking,
+  tool calls and results, compactions, branch summaries, usage and branches).
 - `pic import --claude PATH [--until UUID] [--workspace DIR] [--count]`: a Claude Code transcript as a
   new conversation in its cwd's workspace (or DIR), its main thread before the record UUID. It prints
   the id, counts, pic's estimate of the next request's context and the transcript's own at the cut.
@@ -275,12 +276,17 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic mcp add NAME URL | NAME --url URL | NAME -- COMMAND [ARGS...]`, with `--transport`/`-t`
   http or stdio, `--header`/`-H` "Name: value" or Name=value, `--env`/`-e` NAME=value, `--cwd DIR`,
   `--bearer-token-env-var NAME`, `--timeout SECONDS`, `--description TEXT`, `--exposure MODE` (`direct`, `deferred`, `codemode` or `hidden`),
-  `--scope`/`-s` user or local; `pic mcp add JSON` (an `mcpServers` snippet), `pic mcp add-json
-  NAME JSON`: save an MCP server, sealing its headers and environment, and list its tools ([MCP
-  servers](../manual/mcp.md)). `pic mcp list` connects to each and exits 1 when one is not
-  connected; `pic mcp get NAME`, `pic mcp remove NAME`, `pic mcp call SERVER TOOL [JSON]`;
-  `pic mcp add-from-claude-desktop [NAME...]` adds Claude Desktop's servers (the named ones, or
-  all), a name you have already taken getting `_1`; `pic mcp serve` offers pic's own tools to an MCP client over stdio.
+  `--oauth-client-id ID`, `--oauth-client-secret SECRET`, `--oauth-callback-port PORT`,
+  `--oauth-callback-url URL`, `--oauth-scope SCOPE`, `--oauth-client-name NAME`,
+  `--oauth-auth-server-metadata-url URL`, `--scope`/`-s` user or local; `pic mcp add JSON` (an
+  `mcpServers` snippet), `pic mcp add-json NAME JSON`: save an MCP server, sealing its headers,
+  environment and OAuth client secret, and list its tools ([MCP servers](../manual/mcp.md)). `pic
+  mcp login NAME [--no-browser] [--timeout S]` signs in to an OAuth-protected HTTP server and
+  refreshes its tools; `pic mcp logout NAME` removes its stored OAuth tokens. `pic mcp list`
+  connects to each and exits 1 when one is not connected; `pic mcp get NAME`, `pic mcp remove
+  NAME`, `pic mcp call SERVER TOOL [JSON]`; `pic mcp add-from-claude-desktop [NAME...]` adds Claude
+  Desktop's servers (the named ones, or all), a name you have already taken getting `_1`; `pic mcp
+  serve` offers pic's own tools to an MCP client over stdio.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser] [--json]`: sign in with
   PROVIDER's subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with
   `--api-key` (and for a provider with no sign-in). `--as LABEL` stores another API key beside the provider's
