@@ -33,6 +33,7 @@ the list. When the model's provider has no key at all, it gets a row to add one.
 | d | remove the selected stored key or sign-in; y confirms, any other key keeps it |
 | b | the models for the selected key: type a pattern (`fake/claude-opus-*`), Enter saves it as a rule, or removes it when the key has it ([rules](named-keys.md#a-key-for-a-family-of-models)) |
 | e | when the selected key expires: a date (`2027-01-31`), a number of days (`30d`) or `never` |
+| u | local spend cap for the selected key: a dollar amount (`50`, `50/mo`, `100 total`) or `none` |
 | c | run every key's free check now; the rows change as providers answer |
 | m | the model picker |
 | Esc, Ctrl+C | close |

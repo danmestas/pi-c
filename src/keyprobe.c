@@ -12,9 +12,11 @@
 
 #include "cred.h"
 #include "http.h"
+#include "keyhealth.h"
 #include "keyprobe.h"
 #include "models.h"
 #include "net.h"
+#include "oauth.h"
 #include "platform.h"
 #include "provider_http.h"
 #include "userdb.h"
@@ -32,13 +34,14 @@ typedef struct {
     const char *headers[KP_MAX_HEADERS];
     size_t nheaders;
     int deadline;
+    int is_oauth_usage; /* explicit ChatGPT OAuth usage probe: never taints health on refusal */
     /* the answer, filled by the worker */
     int answered; /* the reply arrived whole */
     int status;
     char *body;
     size_t len;
     char *body_more; /* a second GET's 200 reply, when the adapter asked for one */
-    char ratelimit[1024], retry_after[32];
+    char ratelimit[2048], retry_after[32];
     int done;
     pthread_t thread;
 } kp_job;
@@ -77,7 +80,7 @@ static void kp_more(kp_job *j, pic_net *net) {
     size_t first_len = j->len;
     pic_http_resp resp;
     memset(&req, 0, sizeof req);
-    if (j->status != 200 || !j->ops->next || !j->ops->next(&j->model, j->body ? j->body : "", &req)) {
+    if (j->is_oauth_usage || j->status != 200 || !j->ops->next || !j->ops->next(&j->model, j->body ? j->body : "", &req)) {
         return;
     }
     (void)snprintf(url, sizeof url, "%s%s", j->model.base_url, req.path);
@@ -151,6 +154,105 @@ static void kp_message(const char *body, char *msg, size_t cap) {
     }
 }
 
+/* Parses ChatGPT /wham/usage JSON into normalized windows_json (primary + secondary windows). */
+static int kp_codex_window(const char *body, const char *const *roots, size_t nroots, const char *fallback_label,
+                           long long now, pic_quota_window *w) {
+    char path[128], val[64];
+    double used = -1.0;
+    long long mins = 0, reset_ms = 0;
+    for (size_t i = 0; i < nroots; i++) {
+        (void)snprintf(path, sizeof path, "%s.used_percent", roots[i]);
+        if (pic_json_get(body, path, val, sizeof val) != 0) {
+            (void)snprintf(path, sizeof path, "%s.usedPercent", roots[i]);
+            if (pic_json_get(body, path, val, sizeof val) != 0) {
+                continue;
+            }
+        }
+        used = strtod(val, NULL);
+        if (used != used || used < 0.0 || used > 100.0) {
+            continue;
+        }
+        (void)snprintf(path, sizeof path, "%s.limit_window_seconds", roots[i]);
+        if (pic_json_get(body, path, val, sizeof val) == 0) {
+            long long s = strtoll(val, NULL, 10);
+            if (s > 0) {
+                mins = (s + 30) / 60;
+            }
+        }
+        if (mins <= 0) {
+            (void)snprintf(path, sizeof path, "%s.window_minutes", roots[i]);
+            if (pic_json_get(body, path, val, sizeof val) == 0 ||
+                ((void)snprintf(path, sizeof path, "%s.windowMinutes", roots[i]),
+                 pic_json_get(body, path, val, sizeof val) == 0)) {
+                mins = strtoll(val, NULL, 10);
+            }
+        }
+        (void)snprintf(path, sizeof path, "%s.reset_at", roots[i]);
+        if (pic_json_get(body, path, val, sizeof val) == 0 ||
+            ((void)snprintf(path, sizeof path, "%s.resetAt", roots[i]), pic_json_get(body, path, val, sizeof val) == 0)) {
+            long long r = strtoll(val, NULL, 10);
+            if (r > 1000000000000LL) {
+                reset_ms = r;
+            } else if (r > 1000000000LL) {
+                reset_ms = r * 1000LL;
+            }
+        }
+        if (!reset_ms) {
+            (void)snprintf(path, sizeof path, "%s.reset_after_seconds", roots[i]);
+            if (pic_json_get(body, path, val, sizeof val) == 0 ||
+                ((void)snprintf(path, sizeof path, "%s.resetAfterSeconds", roots[i]),
+                 pic_json_get(body, path, val, sizeof val) == 0)) {
+                long long s = strtoll(val, NULL, 10);
+                if (s >= 0) {
+                    reset_ms = now + s * 1000LL;
+                }
+            }
+        }
+        memset(w, 0, sizeof *w);
+        if (mins == 300) {
+            (void)snprintf(w->label, sizeof w->label, "5h");
+        } else if (mins == 10080) {
+            (void)snprintf(w->label, sizeof w->label, "7d");
+        } else if (mins > 0 && mins % 1440 == 0) {
+            (void)snprintf(w->label, sizeof w->label, "%lldd", mins / 1440);
+        } else if (mins > 0 && mins % 60 == 0) {
+            (void)snprintf(w->label, sizeof w->label, "%lldh", mins / 60);
+        } else if (mins > 0) {
+            (void)snprintf(w->label, sizeof w->label, "%lldm", mins);
+        } else {
+            (void)snprintf(w->label, sizeof w->label, "%s", fallback_label);
+        }
+        w->used_pct = used;
+        w->remaining = -1;
+        w->limit = -1;
+        (void)snprintf(w->unit, sizeof w->unit, "pct");
+        w->reset_ms = reset_ms;
+        w->observed_ms = now;
+        (void)snprintf(w->source, sizeof w->source, "probe");
+        return 1;
+    }
+    return 0;
+}
+
+static int kp_parse_codex_usage(const char *body, long long now, char *out_json, size_t cap) {
+    static const char *const pri[] = {"$.rate_limit.primary_window", "$.rate_limits.primary", "$.rateLimit.primary",
+                                      "$.rate_limit.primary"};
+    static const char *const sec[] = {"$.rate_limit.secondary_window", "$.rate_limits.secondary", "$.rateLimit.secondary",
+                                      "$.rate_limit.secondary"};
+    pic_quota_window w[2];
+    int n = 0;
+    if (!body || !*body) {
+        return 0;
+    }
+    if (kp_codex_window(body, pri, sizeof pri / sizeof pri[0], "5h", now, &w[n])) {
+        n++;
+    }
+    if (kp_codex_window(body, sec, sizeof sec / sizeof sec[0], "7d", now, &w[n])) {
+        n++;
+    }
+    return n > 0 ? pic_keyhealth_encode_windows(w, n, out_json, cap) : 0;
+}
+
 /* Records what kp_job J learnt, as a request's reply would, on this thread. */
 static void kp_apply(kp_job *j) {
     long long now = kp_now_ms();
@@ -159,6 +261,23 @@ static void kp_apply(kp_job *j) {
     (void)pic_cred_health_of(j->name, &before);
     memset(&h, 0, sizeof h);
     h.checked_ms = h.probed_ms = now;
+    if (j->is_oauth_usage) {
+        /* Unofficial OAuth usage probe: degrade silently if refused or unreachable so a working
+         * direct-scope sign-in is never tainted as invalid. */
+        if (!j->answered || j->status != 200) {
+            return;
+        }
+        if (kp_parse_codex_usage(j->body ? j->body : "", now, h.windows_json, sizeof h.windows_json) > 0 ||
+            (j->ratelimit[0] &&
+             pic_cred_parse_windows(j->provider, j->ratelimit, "probe", now, h.windows_json, sizeof h.windows_json) > 0)) {
+            h.has_windows = 1;
+            h.state = PIC_KEY_OK;
+            h.status = 200;
+            h.valid_ms = now;
+            (void)pic_cred_health_note(j->name, &h);
+        }
+        return;
+    }
     if (!j->answered) {
         (void)pic_cred_health_probed(j->name, now, 0, "no answer in time");
         return;
@@ -167,6 +286,10 @@ static void kp_apply(kp_job *j) {
     if (j->status == 200) {
         h.state = PIC_KEY_OK;
         kp_ratelimit(j->ratelimit, h.reason, sizeof h.reason);
+        if (j->ratelimit[0] &&
+            pic_cred_parse_windows(j->provider, j->ratelimit, "probe", now, h.windows_json, sizeof h.windows_json) > 0) {
+            h.has_windows = 1;
+        }
         if (j->ops->read) {
             j->ops->read(&j->model, j->body ? j->body : "", &h);
         }
@@ -177,6 +300,10 @@ static void kp_apply(kp_job *j) {
          * failure taught stays until a reply, or a check that reports a balance, says otherwise. */
         if (!h.has_remaining && (before.state == PIC_KEY_CREDIT || (before.state == PIC_KEY_LIMITED && before.until_ms > now))) {
             before.probed_ms = before.valid_ms = now; /* both facts kept: valid, and the failure */
+            if (h.has_windows) {
+                (void)snprintf(before.windows_json, sizeof before.windows_json, "%s", h.windows_json);
+                before.has_windows = 1;
+            }
             (void)pic_cred_health_note(j->name, &before);
             return;
         }
@@ -223,17 +350,31 @@ static int kp_entry(void *ctx, const pic_cred_entry *e) {
     size_t nh = 0;
     kp_job *j;
     int got;
+    int is_oauth = strcmp(e->kind, "oauth") == 0;
+    const char *oauth_usage_url = NULL;
     if (g->o->label && strcmp(e->label, g->o->label) != 0) {
         return 0;
     }
-    if (g->n >= KP_MAX_JOBS || strcmp(e->kind, "oauth") == 0 || (g->o->active_only && !e->active)) {
-        return 0; /* a subscription's token goes only where its sign-in was granted */
+    if (g->n >= KP_MAX_JOBS || (g->o->active_only && !e->active)) {
+        return 0;
+    }
+    if (is_oauth) {
+        /* Explicit --check only (never background --refresh) for OpenAI ChatGPT sign-ins;
+         * skip live chatgpt.com when PIC_TEST_OPENAI_API is active without PIC_TEST_OPENAI_USAGE. */
+        if (!g->o->force || strcmp(e->provider, "openai") != 0) {
+            return 0;
+        }
+        oauth_usage_url = pic_oauth_seam("PIC_TEST_OPENAI_USAGE", "https://chatgpt.com/backend-api/wham/usage");
+        if (strcmp(oauth_usage_url, "https://chatgpt.com/backend-api/wham/usage") == 0 &&
+            strcmp(pic_oauth_seam("PIC_TEST_OPENAI_API", "https://api.openai.com/"), "https://api.openai.com/") != 0) {
+            return 0;
+        }
     }
     (void)pic_cred_health_of(e->name, &h);
     if (!g->o->force && kp_fresh(&h, g->now)) {
         return 0;
     }
-    if (g->o->no_prompt && (strcmp(e->kind, "api_key") == 0) && pic_cred_state() != PIC_CRED_OPEN) {
+    if (g->o->no_prompt && (strcmp(e->kind, "api_key") == 0 || is_oauth) && pic_cred_state() != PIC_CRED_OPEN) {
         return 0;
     }
     pic_cred_override(e->provider, e->label);
@@ -247,8 +388,19 @@ static int kp_entry(void *ctx, const pic_cred_entry *e) {
     j->model = *g->model;
     j->ops = g->ops;
     j->deadline = g->deadline;
+    j->is_oauth_usage = is_oauth;
     (void)snprintf(j->provider, sizeof j->provider, "%s", e->provider);
     (void)snprintf(j->name, sizeof j->name, "%s", e->name);
+    if (is_oauth) {
+        (void)snprintf(j->url, sizeof j->url, "%s", oauth_usage_url);
+        pic_auth_line(PIC_AUTH_BEARER, key, j->auth_line, sizeof j->auth_line);
+        pic_cred_wipe(key, sizeof key);
+        j->headers[nh++] = j->auth_line;
+        j->headers[nh++] = "Accept: application/json";
+        j->nheaders = nh;
+        g->n++;
+        return 0;
+    }
     memset(&req, 0, sizeof req);
     g->ops->request(g->model, &req);
     (void)snprintf(j->url, sizeof j->url, "%s%s", g->model->base_url, req.path);

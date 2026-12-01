@@ -321,10 +321,13 @@ typedef struct {
         tui_settings l;
         long at;
         char head[400], confirm[200];
-        char bind[200], text[PIC_CRED_RULE_CAP]; /* b or e: the row being typed for, and what is typed */
-        char mode;                                /* 'b' a pattern, 'e' an expiry */
+        char bind[200], text[PIC_CRED_RULE_CAP]; /* b, e, or u: the row being typed for, and what is typed */
+        char mode;                                /* 'b' a pattern, 'e' an expiry, 'u' a budget cap */
         pic_cred_rule *rules;                     /* keyFor:PATTERN, read with the rows */
         int nrules;
+        pic_cred_spend *spend; /* cached per-credential local spend from picu_workspace */
+        int nspend;
+        long spend_at;
     } au;
     /* /mcp: the MCP servers in the same frame, rows from get_mcp_servers; while busy, a `pic mcp list`
      * child connects each one and the rows are read again as it goes. confirm: the row d asked to
@@ -9587,62 +9590,139 @@ static int au_entry(void *ctx, const pic_cred_entry *e) {
     (void)snprintf(buf, sizeof buf, "%s%s%s", e->label, e->active ? "*" : "", own ? "  \xe2\x86\x90 this model" : "");
     row->name = strdup(buf);
     {
-        char when[96], age[48] = "";
+        char when[96], age[48] = "", win_in[220] = "", win_det[300] = "", cap_in[120] = "", sp_in[80] = "";
         int near = key_expiry_words(e->name, r->now, when, sizeof when);
         long long as_of = h.probed_ms > h.checked_ms ? h.probed_ms : h.checked_ms;
+        pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+        int nw = h.has_windows ? pic_cred_windows_decode(h.windows_json, wins, PIC_QUOTA_MAX_WINDOWS) : 0;
+        int win_exh = 0, cap_over = 0;
+        double bamt = 0.0, bspent = 0.0;
+        char bper[16] = "";
+        int has_budget = pic_cred_budget_of(e->name, &bamt, bper, sizeof bper);
+        const pic_cred_spend *sp = pic_cred_spend_find(r->a->au.spend, r->a->au.nspend, e->name);
         if (strcmp(e->kind, "command") == 0) {
             (void)snprintf(how, sizeof how, "command");
         }
-        if (h.has_remaining && as_of) { /* a number is never shown without its age */
-            long long mins = (r->now - as_of) / 60000;
-            if (mins >= 1440) {
-                (void)snprintf(age, sizeof age, " \xc2\xb7 last known");
-            } else if (mins >= 1) {
-                (void)snprintf(age, sizeof age, " \xc2\xb7 checked %lld min ago", mins);
+        if (nw > 0) {
+            pic_cred_windows_inline(wins, nw, r->now, &win_exh, win_in, sizeof win_in);
+            pic_cred_windows_detail(wins, nw, r->now, win_det, sizeof win_det);
+            if (wins[0].observed_ms > as_of) {
+                as_of = wins[0].observed_ms;
             }
         }
-        /* the expiry first: a date to act on outranks a reading */
-        (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 %s%s%s%s%s%s", how, near ? "! " : "", when, when[0] ? " \xc2\xb7 " : "",
-                       bad ? "! " : "", state, age);
-        bad |= near == 2;
-    }
-    row->value = strdup(buf);
-    row->valid = !bad;
-    if (r->a->au.nrules > 0) { /* the families a rule gives this key */
-        size_t pn = strlen(e->provider), used = 0;
-        char fams[400] = "";
-        for (int i = 0; i < r->a->au.nrules; i++) {
-            const pic_cred_rule *k = &r->a->au.rules[i];
-            if (strncmp(k->pattern, e->provider, pn) == 0 && k->pattern[pn] == '/' && strcmp(k->label, e->label) == 0 &&
-                used < sizeof fams) {
-                used += (size_t)snprintf(fams + used, sizeof fams - used, "%s%s", used ? ", " : "", k->pattern);
+        if (has_budget) {
+            double rem, rem_pct;
+            char bar[64];
+            bspent = sp ? (strcmp(bper, "total") == 0 ? sp->cost_total : sp->cost_month) : 0.0;
+            rem = bamt - bspent;
+            if (rem <= 0.0) {
+                cap_over = 1;
+                (void)snprintf(cap_in, sizeof cap_in, "! over $%.2f %s", bamt, strcmp(bper, "total") == 0 ? "cap" : "mo cap");
+            } else {
+                rem_pct = 100.0 * rem / bamt;
+                pic_cred_meter(rem_pct, 6, bar, sizeof bar);
+                (void)snprintf(cap_in, sizeof cap_in, "cap %s $%.2f/$%.0f", bar, rem, bamt);
             }
         }
-        if (fams[0]) {
-            (void)snprintf(buf, sizeof buf, "%s%sFor %s by rule%s", h.reason[0] && bad ? h.reason : "",
-                           h.reason[0] && bad ? " " : "", fams, e->active ? ", and the rest of its provider's models." : ".");
+        if (sp) {
+            if (sp->cost_30d >= 0.005) {
+                (void)snprintf(sp_in, sizeof sp_in, "$%.2f in pic (30d)", sp->cost_30d);
+            } else if (sp->turns_7d > 0) {
+                (void)snprintf(sp_in, sizeof sp_in, "%lld turn%s (7d)", sp->turns_7d, sp->turns_7d == 1 ? "" : "s");
+            }
+        }
+        if ((h.has_remaining || win_in[0]) && as_of) { /* a number is never shown without its age */
+            char a_s[32];
+            pic_cred_age_str(as_of, r->now, a_s, sizeof a_s);
+            if (a_s[0]) {
+                (void)snprintf(age, sizeof age, " \xc2\xb7 %s", a_s);
+            }
+        }
+        /* Direction B inline row: expiry first, then meters/balance/cap, then local spend + age. */
+        if (!bad && (win_in[0] || cap_in[0])) {
+            size_t pos = (size_t)snprintf(buf, sizeof buf, "%s", how);
+            if (when[0]) {
+                pos += (size_t)snprintf(buf + pos, pos < sizeof buf ? sizeof buf - pos : 0, " \xc2\xb7 %s%s", near ? "! " : "", when);
+            }
+            if (h.has_remaining) {
+                pos += (size_t)snprintf(buf + pos, pos < sizeof buf ? sizeof buf - pos : 0, " \xc2\xb7 %s", state);
+            }
+            if (cap_in[0]) {
+                pos += (size_t)snprintf(buf + pos, pos < sizeof buf ? sizeof buf - pos : 0, " \xc2\xb7 %s", cap_in);
+            }
+            if (win_in[0]) {
+                pos += (size_t)snprintf(buf + pos, pos < sizeof buf ? sizeof buf - pos : 0, " \xc2\xb7 %s%s", win_exh ? "! " : "", win_in);
+            }
+            if (!cap_in[0] && !h.has_remaining && sp_in[0]) {
+                pos += (size_t)snprintf(buf + pos, pos < sizeof buf ? sizeof buf - pos : 0, " \xc2\xb7 %s", sp_in);
+            }
+            if (age[0]) {
+                (void)snprintf(buf + pos, pos < sizeof buf ? sizeof buf - pos : 0, "%s", age);
+            }
+        } else {
+            (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 %s%s%s%s%s%s%s%s", how, near ? "! " : "", when,
+                           when[0] ? " \xc2\xb7 " : "", bad ? "! " : "", state, sp_in[0] ? " \xc2\xb7 " : "", sp_in, age);
+        }
+        bad |= near == 2 || cap_over || win_exh;
+        row->value = strdup(buf);
+        row->valid = !bad;
+        if (r->a->au.nrules > 0) { /* the families a rule gives this key */
+            size_t pn = strlen(e->provider), used = 0;
+            char fams[400] = "";
+            for (int i = 0; i < r->a->au.nrules; i++) {
+                const pic_cred_rule *k = &r->a->au.rules[i];
+                if (strncmp(k->pattern, e->provider, pn) == 0 && k->pattern[pn] == '/' && strcmp(k->label, e->label) == 0 &&
+                    used < sizeof fams) {
+                    used += (size_t)snprintf(fams + used, sizeof fams - used, "%s%s", used ? ", " : "", k->pattern);
+                }
+            }
+            if (fams[0]) {
+                (void)snprintf(buf, sizeof buf, "%s%sFor %s by rule%s", h.reason[0] && bad ? h.reason : "",
+                               h.reason[0] && bad ? " " : "", fams, e->active ? ", and the rest of its provider's models." : ".");
+                row->description = strdup(buf);
+            }
+        }
+        if (!row->description) {
+            if (e->active) {
+                (void)snprintf(buf, sizeof buf, "%s%sFor %s's models.", h.reason[0] && bad ? h.reason : "",
+                               h.reason[0] && bad ? " " : "", e->provider);
+            } else {
+                (void)snprintf(buf, sizeof buf, "%s%sNot used: %s's requests use \"%s\".", h.reason[0] && bad ? h.reason : "",
+                               h.reason[0] && bad ? " " : "", e->provider, active_label[0] ? active_label : "another");
+            }
             row->description = strdup(buf);
         }
-    }
-    if (row->description) {
-        /* said: its rules */
-    } else if (e->active) {
-        (void)snprintf(buf, sizeof buf, "%s%sFor %s's models.", h.reason[0] && bad ? h.reason : "", h.reason[0] && bad ? " " : "",
-                       e->provider);
-    } else {
-        (void)snprintf(buf, sizeof buf, "%s%sNot used: %s's requests use \"%s\".", h.reason[0] && bad ? h.reason : "",
-                       h.reason[0] && bad ? " " : "", e->provider, active_label[0] ? active_label : "another");
-    }
-    if (!row->description) {
-        row->description = strdup(buf);
+        /* Selected-row detail drawer: append window reset times, budget progress, and local pic spend. */
+        if (row->description && (win_det[0] || has_budget || sp)) {
+            char det[900];
+            size_t pos = (size_t)snprintf(det, sizeof det, "%s", row->description);
+            if (win_det[0]) {
+                pos += (size_t)snprintf(det + pos, pos < sizeof det ? sizeof det - pos : 0, "  %s", win_det);
+            }
+            if (has_budget) {
+                pos += (size_t)snprintf(det + pos, pos < sizeof det ? sizeof det - pos : 0, "  $%.2f/$%.2f %s cap.", bspent, bamt, bper);
+            }
+            if (sp && (sp->cost_30d >= 0.005 || sp->turns_7d > 0)) {
+                if (sp->cost_30d >= 0.005 && sp->turns_7d > 0) {
+                    (void)snprintf(det + pos, pos < sizeof det ? sizeof det - pos : 0, "  $%.2f in pic (30d), %lld turns (7d).",
+                                   sp->cost_30d, sp->turns_7d);
+                } else if (sp->cost_30d >= 0.005) {
+                    (void)snprintf(det + pos, pos < sizeof det ? sizeof det - pos : 0, "  $%.2f in pic (30d).", sp->cost_30d);
+                } else {
+                    (void)snprintf(det + pos, pos < sizeof det ? sizeof det - pos : 0, "  %lld turns in pic (7d).", sp->turns_7d);
+                }
+            }
+            free(row->description);
+            row->description = strdup(det);
+        }
     }
     if (bad) {
         (void)snprintf(buf, sizeof buf, "%s%s",
                        strcmp(e->kind, "oauth") == 0 ? "enter: sign in again" : stored ? "enter: replace this key"
                                                                                      : "enter: store a key instead",
-                       stored ? " \xc2\xb7 e: expiry \xc2\xb7 d: remove" : " \xc2\xb7 e: expiry");
+                       stored ? " \xc2\xb7 e: expiry \xc2\xb7 u: budget \xc2\xb7 d: remove" : " \xc2\xb7 e: expiry \xc2\xb7 u: budget");
     } else {
-        (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 b: models for this key \xc2\xb7 e: expiry%s \xc2\xb7 c: check",
+        (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 b: models for this key \xc2\xb7 e: expiry \xc2\xb7 u: budget%s \xc2\xb7 c: check",
                        e->active ? "in use" : "enter: use this key", stored ? " \xc2\xb7 d: remove" : "");
     }
     row->applies = strdup(buf);
@@ -9670,6 +9750,15 @@ static void au_build(app *a) {
     tui_settings_free(&a->au.l);
     free(a->au.rules);
     a->au.nrules = pic_cred_rules(&a->au.rules);
+    if (!a->au.spend_at || now_ms() - a->au.spend_at >= 5000) {
+        free(a->au.spend);
+        a->au.spend = NULL;
+        a->au.nspend = pic_cred_spend_all(r.now, &a->au.spend);
+        if (a->au.nspend < 0) {
+            a->au.nspend = 0;
+        }
+        a->au.spend_at = now_ms();
+    }
     pic_cred_model(a->model); /* the model's key follows its rule */
     if (key_model_provider(a->model, mprov, sizeof mprov, &m) == 0) {
         r.mprov = mprov;
@@ -9714,6 +9803,10 @@ static void au_close(app *a) {
     free(a->au.rules);
     a->au.rules = NULL;
     a->au.nrules = 0;
+    free(a->au.spend);
+    a->au.spend = NULL;
+    a->au.nspend = 0;
+    a->au.spend_at = 0;
 }
 
 /* /auth (and /key, and /logout with no provider): NOTE, when given, under the description. /login
@@ -9726,8 +9819,9 @@ static void au_open(app *a, const char *note) {
     a->au.p.title = "Auth";
     a->au.p.head = a->au.head;
     a->au.p.hint = "\xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: fix \xc2\xb7 a: add \xc2\xb7 b: models for a key \xc2\xb7 e: expiry \xc2\xb7 "
-                   "d: remove \xc2\xb7 c: check \xc2\xb7 m: models \xc2\xb7 esc: close";
+                   "u: budget \xc2\xb7 d: remove \xc2\xb7 c: check \xc2\xb7 m: models \xc2\xb7 esc: close";
     a->au.confirm[0] = '\0';
+    a->au.spend_at = 0;
     a->au.on = 1;
     au_build(a);
     (void)key_model_provider(a->model, mprov, sizeof mprov, &m);
@@ -9841,12 +9935,15 @@ static int entry_name_of(void *ctx, const pic_cred_entry *e) {
     return 0;
 }
 
-/* b's line: the pattern typed so far. */
+/* b, e, or u's line: what is typed so far. */
 static void au_bind_note(app *a) {
     const char *label = strchr(a->au.bind, ' ');
     char note[sizeof a->au.p.note];
     if (a->au.mode == 'e') {
         (void)snprintf(note, sizeof note, "\"%s\" expires: %s_   a date (2027-01-31), 30d or never \xc2\xb7 enter: save \xc2\xb7 esc: cancel",
+                       label ? label + 1 : "", a->au.text);
+    } else if (a->au.mode == 'u') {
+        (void)snprintf(note, sizeof note, "\"%s\" budget: %s_   amount (50, 50/mo, 100 total) or none \xc2\xb7 enter: save \xc2\xb7 esc: cancel",
                        label ? label + 1 : "", a->au.text);
     } else {
         (void)snprintf(note, sizeof note, "Models for \"%s\": %s_   enter: save (a rule it has: remove) \xc2\xb7 esc: cancel",
@@ -9912,6 +10009,37 @@ static void au_expiry_save(app *a) {
     au_note(a, 0, ms ? "The expiry of \"%s\" is recorded%s." : "No expiry is recorded for \"%s\"%s.", label, "");
 }
 
+/* Enter on u's line: the local spend cap recorded for the row's key. */
+static void au_budget_save(app *a) {
+    char provider[PIC_CRED_PROVIDER_CAP], label[PIC_CRED_LABEL_CAP], period[16] = "monthly", amt_s[32];
+    const char *sp = strchr(a->au.bind, ' ');
+    pic_model m;
+    entry_name_find f;
+    double amount = 0.0;
+    (void)snprintf(provider, sizeof provider, "%.*s", sp ? (int)(sp - a->au.bind) : 0, a->au.bind);
+    (void)snprintf(label, sizeof label, "%s", sp ? sp + 1 : "");
+    a->au.bind[0] = '\0';
+    memset(&f, 0, sizeof f);
+    f.label = label;
+    if (key_provider_model(provider, &m) != 0 || pic_cred_budget_parse(a->au.text, &amount, period, sizeof period) != 0) {
+        au_note(a, 1, "%s%snot saved: enter a dollar amount (50, 50/mo, 100 total) or none", "", "");
+        return;
+    }
+    (void)pic_cred_entries(provider, m.key_env, m.key_literal, entry_name_of, &f);
+    if (!f.name[0] || pic_cred_budget_set(f.name, amount, period) != 0) {
+        au_note(a, 1, "%s%snot saved: pic could not write ~/.pic/pic.sqlite", "", "");
+        return;
+    }
+    a->au.spend_at = 0;
+    au_build(a);
+    if (amount > 0.0) {
+        (void)snprintf(amt_s, sizeof amt_s, "$%.2f %s", amount, period);
+        au_note(a, 0, "Budget cap for \"%s\" set to %s.", label, amt_s);
+    } else {
+        au_note(a, 0, "Budget cap cleared for \"%s\"%s.", label, "");
+    }
+}
+
 static void au_bind_key(app *a, const tui_key *k) {
     size_t n = strlen(a->au.text);
     if (k->kind == TUI_KEY_ESC || k->kind == TUI_KEY_CTRL_C) {
@@ -9922,6 +10050,8 @@ static void au_bind_key(app *a, const tui_key *k) {
     if (k->kind == TUI_KEY_ENTER) {
         if (a->au.mode == 'e') {
             au_expiry_save(a);
+        } else if (a->au.mode == 'u') {
+            au_budget_save(a);
         } else {
             au_bind_save(a);
         }
@@ -9929,7 +10059,8 @@ static void au_bind_key(app *a, const tui_key *k) {
     }
     if (k->kind == TUI_KEY_BACKSPACE && n > 0) {
         a->au.text[n - 1] = '\0';
-    } else if (k->kind == TUI_KEY_CHAR && n + strlen(k->text) < sizeof a->au.text && (unsigned char)k->text[0] > ' ') {
+    } else if (k->kind == TUI_KEY_CHAR && n + strlen(k->text) < sizeof a->au.text &&
+               ((unsigned char)k->text[0] > ' ' || (a->au.mode == 'u' && k->text[0] == ' '))) {
         (void)snprintf(a->au.text + n, sizeof a->au.text - n, "%s", k->text);
     }
     au_bind_note(a);
@@ -9992,6 +10123,7 @@ static void au_key(app *a, const tui_key *k) {
         if (keychk_setting_offline(a)) {
             au_note(a, 0, "%s%sOffline is on, so checks are off; rows show what was last known.", "", "");
         } else {
+            a->au.spend_at = 0;
             (void)keychk_start(a, check, 12000);
             au_note(a, 0, "%s%sChecking every key; rows change as providers answer.", "", "");
         }
@@ -10017,6 +10149,16 @@ static void au_key(app *a, const tui_key *k) {
             (void)snprintf(a->au.bind, sizeof a->au.bind, "%s", row->id);
             a->au.text[0] = '\0';
             a->au.mode = 'e';
+            au_bind_note(a);
+        }
+    } else if (c == 'u') {
+        const tui_setting *row = tui_settings_get(&a->au.l, a->au.p.sel);
+        if (!row || !strchr(row->id, ' ')) {
+            au_note(a, 0, "%s%sChoose a key first: u sets a local spend cap.", "", "");
+        } else {
+            (void)snprintf(a->au.bind, sizeof a->au.bind, "%s", row->id);
+            a->au.text[0] = '\0';
+            a->au.mode = 'u';
             au_bind_note(a);
         }
     }

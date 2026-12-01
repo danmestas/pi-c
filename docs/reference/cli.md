@@ -111,6 +111,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--expires` | DATE, Nd, never | `auth login --api-key`, `auth import` | record when the key expires ([expiry](../manual/named-keys.md#expiry)) |
 | `--command` | COMMAND | `auth login` | the key is what COMMAND prints, run when a request needs it ([keys from a command](../manual/named-keys.md#keys-from-a-command)) |
 | `--expiring` | DAYS | `auth status` | exit 1 when a key in use expires within DAYS |
+| `--period` | monthly, total | `auth budget` | whether the local spend cap counts the current UTC month (`monthly`, default) or all recorded spend (`total`) |
 | `--wait` | | `send` | wait until the message is delivered, refused or expired, and print its response line |
 | `--from` | ENTRY | `attach` | show what came after this entry (0: the whole conversation; default: from the latest request) |
 | `--format` | json, text | `attach` | Pi's JSON events (the default), or short lines for a person |
@@ -316,6 +317,9 @@ See [remote control](../manual/remote-control.md) for the relay.
   ([rules](../manual/named-keys.md#a-key-for-a-family-of-models)).
 - `pic auth expires PROVIDER[:LABEL] DATE|Nd|never [--json]`: record when that key expires (a date is
   the end of that day, UTC); `--json`: `provider`, `label`, `expires_at`, `expiry_source`.
+- `pic auth budget PROVIDER[:LABEL] AMOUNT|none [--period monthly|total] [--json]`: record or clear
+  a local dollar spend cap for that key (also accepts `PROVIDER LABEL AMOUNT`); `--json`:
+  `provider`, `label`, `amount`, `period` ([quotas and spend](../manual/named-keys.md#quotas-and-local-spend)).
 - `pic auth login PROVIDER [--as LABEL] --command COMMAND`: store COMMAND, sealed, as the key: what it
   prints is the key, run when a request needs it ([keys from a command](../manual/named-keys.md#keys-from-a-command)).
 - `pic auth import VAR [PROVIDER] [--as LABEL] [--force]`: seal the variable's value once, as the

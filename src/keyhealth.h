@@ -38,4 +38,24 @@ int pic_keyhealth_bad(const pic_key_health *h, long long now_ms);
 /* "15:45 (38 min)". */
 void pic_keyhealth_until(long long until_ms, long long now_ms, char *out, size_t cap);
 
+/* Parses vendor rate-limit/quota header lines (lowercased "name: value\n" from
+ * pic_http_resp.ratelimit) into a normalized JSON array in out_json.
+ * Returns the number of windows parsed (0 when none). */
+int pic_keyhealth_parse_windows(const char *provider, const char *ratelimit, const char *source, long long now_ms,
+                                char *out_json, size_t cap);
+/* Encodes W[0..N) into out_json as a compact JSON array. Returns count encoded. */
+int pic_keyhealth_encode_windows(const pic_quota_window *w, int n, char *out_json, size_t cap);
+
+/* Formatting helpers for Direction B inline meters, CLI summaries, and detail drawers. */
+void pic_keyhealth_meter(double rem_pct, int width, char *out, size_t cap);
+void pic_keyhealth_reset_str(long long reset_ms, long long now_ms, char *out, size_t cap);
+void pic_keyhealth_age_str(long long at_ms, long long now_ms, char *out, size_t cap);
+void pic_keyhealth_count_str(long long n, char *out, size_t cap);
+/* Inline meters for TUI /auth row value; sets *exhausted = 1 if an active window is at 0% left. */
+void pic_keyhealth_windows_inline(const pic_quota_window *w, int n, long long now_ms, int *exhausted, char *out, size_t cap);
+/* Compact summary for CLI pic auth status. */
+void pic_keyhealth_windows_cli(const pic_quota_window *w, int n, long long now_ms, char *out, size_t cap);
+/* Detailed breakdown with reset times for TUI /auth selected-row drawer. */
+void pic_keyhealth_windows_detail(const pic_quota_window *w, int n, long long now_ms, char *out, size_t cap);
+
 #endif
