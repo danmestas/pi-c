@@ -34,6 +34,7 @@ touch_when() { # FILE PATTERN TARGET: create TARGET once PATTERN is in FILE (wai
         : > "$3"
     ) &
     rpid=$!
+    bg "$rpid"
 }
 plain() { perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$1"; }
 last_at() { perl -0777 -ne 'BEGIN { $s = shift; $s =~ s/\\e/\e/g } print rindex($_, $s), "\n"' "$2" "$1"; }

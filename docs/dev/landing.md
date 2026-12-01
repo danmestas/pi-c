@@ -23,12 +23,12 @@ Commit messages, landing messages and documents carry no attribution to an AI to
 
 ## CI
 
-`ci/test.yml` runs on every landing: `make test-pic-ci-changed` (universal core plus the `-dev`
-subsystems matched by `QUARRY_CHANGED` via `tools/ci-select.sh`, falling back to `make test-pic-ci`
-on core or unmapped paths), then a 20-second parallel fuzz pass when parser, network, provider, TUI
-or core paths changed and the runner has an LLVM clang. Fil-C runs separately on hetzner-hel
-(`tools/remote/run.sh … pic`). Results show on each check-in's page at zeitforge; trunk's required
-check, `test`, makes landings wait for a pass.
+`ci/test.yml` runs on every landing and push to trunk: `make test-pic-ci-changed` (universal core
+plus the `-dev` subsystems matched by `QUARRY_CHANGED` via `tools/ci-select.sh`, falling back to
+`make test-pic-ci` on core or unmapped paths), then a 20-second parallel fuzz pass when parser,
+network, provider, TUI or core paths changed and the runner has an LLVM clang. Fil-C runs separately
+on hetzner-hel (`tools/remote/run.sh … pic`). Results show on each check-in's page at zeitforge;
+trunk's required check, `test`, makes landings wait for a pass.
 
 `ci/mac-nightly.yml` runs the complete `make test-pic` matrix (`-dev` and `-rel`) plus fuzz smoke
 checks on the Mac mini each night at 03:47 UTC and on demand (`workflow_dispatch`).

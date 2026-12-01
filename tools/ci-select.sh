@@ -166,9 +166,23 @@ analyze() {
                 ;;
         esac
         case "$p" in
+            src/http.*|src/net.*)
+                matched=1
+                need_fuzz=1
+                # shellcheck disable=SC2086
+                add_targets $REMOTE_DEV_TARGETS run-webfetch-dev run-websearch-dev run-websearchnative-dev run-mcpoauth-dev
+                ;;
+        esac
+        case "$p" in
             src/cred.*|src/oauth*|src/key*|src/userdb.*)
                 matched=1
                 add_targets run-creds-dev run-keysource-dev run-keys-dev run-keyexpiry-dev run-authcmd-dev run-oauth-dev run-probes-dev run-keyprobe-dev run-keyprompt-dev run-auth-dev
+                ;;
+        esac
+        case "$p" in
+            src/cred.*|src/userdb.*)
+                matched=1
+                add_targets run-remote_pair-dev run-remote_folders-dev run-remote_ops-dev run-mcpoauth-dev run-tui_recovery-dev run-tui_session-dev
                 ;;
         esac
         case "$p" in
@@ -184,9 +198,21 @@ analyze() {
                 ;;
         esac
         case "$p" in
+            src/settings*|src/skills*|src/prompts*|src/hooks*|src/perm*)
+                matched=1
+                add_targets run-tui_session-dev run-tui_screen-dev run-tui_recovery-dev run-remote_folders-dev run-remote_notify-dev
+                ;;
+        esac
+        case "$p" in
             src/peer*|src/wake*|src/monitor*|src/goal*|src/inbox*|src/ask*|src/attach*)
                 matched=1
                 add_targets run-grapevine-dev run-grapevine-rel run-shared-dev run-wake-dev run-monitor-dev run-goal-dev run-ask-dev run-loop-dev
+                ;;
+        esac
+        case "$p" in
+            src/ask.*|src/inbox.*|src/wake.*|src/attach.*)
+                matched=1
+                add_targets run-remote_notify-dev run-remote_session-dev run-tui_recovery-dev
                 ;;
         esac
         case "$p" in
@@ -262,7 +288,11 @@ selftest() {
     check_case mcp-only "src/mcp.c test/pic/mcp_reach.sh" scoped 1 "run-mcp-dev run-mcpreach-dev run-mcpreach-rel run-mcptui-dev run-toolsearch-dev" "run-remote_pair-dev run-tui_session-dev"
     check_case remote-only "src/remote.c" scoped 1 "run-remote_pair-dev run-remote_stream-dev run-remote-soak-dev run-remote-interop-dev run-agent-dev run-rc-dev run-remote_pair-rel" "run-tui_session-dev run-mcp-dev"
     check_case tui-remote "src/tui/remote.c" scoped 0 "run-tui_session-dev run-remote_pair-dev run-rc-dev run-replies-rel" "run-mcp-dev"
-    check_case provider-fuzz "src/http.c" scoped 0 "run-provider-dev run-endpoints-dev" "run-remote_pair-dev"
+    check_case provider-fuzz "src/anthropic.c" scoped 0 "run-provider-dev run-endpoints-dev" "run-remote_pair-dev"
+    check_case http-net "src/http.c" scoped 0 "run-provider-dev run-remote_pair-dev run-remote_stream-dev run-webfetch-dev run-websearch-dev run-websearchnative-dev run-mcpoauth-dev" "run-tui_editor-dev"
+    check_case cred-userdb "src/userdb.c" scoped 1 "run-creds-dev run-remote_pair-dev run-remote_folders-dev run-remote_ops-dev run-mcpoauth-dev run-tui_recovery-dev run-tui_session-dev" "run-webfetch-dev"
+    check_case ask-inbox-wake "src/ask.c" scoped 1 "run-grapevine-dev run-ask-dev run-remote_notify-dev run-remote_session-dev run-tui_recovery-dev" "run-webfetch-dev"
+    check_case settings-skills "src/settings.c" scoped 1 "run-settings-dev run-tui_session-dev run-tui_screen-dev run-tui_recovery-dev run-remote_folders-dev run-remote_notify-dev" "run-webfetch-dev"
     check_case additive "src/webfetch.c src/rpc.c" scoped 0 "run-webfetch-dev run-websearch-dev run-rpc-dev run-events-dev run-steer-dev" "run-remote_pair-dev"
     check_case core-fallback "src/store.c docs/dev/landing.md" full 0 "test-pic-ci-run" ""
     check_case pty-drive-fallback "test/tui/pty_drive.c" full 0 "test-pic-ci-run" ""

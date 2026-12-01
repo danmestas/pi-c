@@ -161,6 +161,7 @@ if [ "$FAULTS" = yes ]; then
         mkdir "$QLOG"
         "$SERVER" "$T/portq-$qn" "$QLOG" 60 "hang:$S/text.sse:200" &
         qpid=$!
+        bg "$qpid"
         i=0
         while [ ! -s "$T/portq-$qn" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server q"; sleep 0.05; done
         printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m","contextWindow":200000}]}}}' \

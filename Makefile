@@ -93,9 +93,21 @@ PIC_HDR := $(wildcard src/*.h src/tui/*.h src/*.inc src/tui/*.inc) src/changelog
 
 # /changelog's text is compiled in; CHANGELOG.md and changelog.d/ fragments are the source. The .inc is
 # built, never committed, so landings do not conflict on it. pic.c lists it as a
-# prerequisite, so a clean tree builds it first.
-src/changelog.inc: CHANGELOG.md $(wildcard changelog.d/*.md) tools/changelog-inc.sh
-	sh tools/changelog-inc.sh CHANGELOG.md > $@.tmp && mv -f $@.tmp $@
+# prerequisite, so a clean tree builds it first. Deleting a fragment triggers regeneration via the
+# recorded fragment list while keeping src/changelog.inc's timestamp intact when unchanged.
+PIC_CHANGELOG_FRAGS := $(sort $(wildcard changelog.d/*.md))
+PIC_CHANGELOG_LIST := build/pic/.changelog.d.list
+.PHONY: pic-changelog-force
+pic-changelog-force:
+ifneq ($(wildcard src/changelog.inc),)
+ifneq ($(strip $(shell printf '%s\n' $(PIC_CHANGELOG_FRAGS) | cmp -s - $(PIC_CHANGELOG_LIST) 2>/dev/null && echo ok)),ok)
+PIC_CHANGELOG_FORCE := pic-changelog-force
+endif
+endif
+src/changelog.inc: CHANGELOG.md $(PIC_CHANGELOG_FRAGS) tools/changelog-inc.sh $(PIC_CHANGELOG_FORCE)
+	@mkdir -p $(@D) build/pic
+	@printf '%s\n' $(PIC_CHANGELOG_FRAGS) > $(PIC_CHANGELOG_LIST).tmp && mv -f $(PIC_CHANGELOG_LIST).tmp $(PIC_CHANGELOG_LIST)
+	sh tools/changelog-inc.sh CHANGELOG.md > $@.tmp && if cmp -s $@.tmp $@ 2>/dev/null; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
 
 # PIC_SRC, one per line, for the Fil-C run (tools/remote/payload.sh), which builds pic from it as
 # make does. Generated, never committed.

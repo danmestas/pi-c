@@ -100,6 +100,7 @@ printf 'PASS: /changelog shows the entries as Pi does, newest last, as markdown\
     : > "$T/skill-made"
 ) &
 rpid=$!
+bg "$rpid"
 drive7 reload <<'EOF2'
 expect pic fake/m
 send /reload\r
@@ -653,6 +654,7 @@ px submit x1 'start' > /dev/null && px run --script "$T/x1" > /dev/null || fail 
 mkfifo "$T/x.in"
 "$DRIVE" "$T/x.tx" 80 24 "$PIC" --tui-mode regular --db "$T/jx" --workspace "$T/wsx" --model fake/m tui -c < "$T/x.in" > "$T/x.drv" 2>&1 &
 xp=$!
+bg "$xp"
 exec 4> "$T/x.in"
 printf '%s\n' 'expect first reply' 'wait 1500' >&4
 sleep 2
@@ -662,6 +664,7 @@ sleep 2
 px submit x3 'hold on' --session latest > /dev/null
 px run --script "$T/x3" > /dev/null 2>&1 &
 x3p=$!
+bg "$x3p"
 printf '%s\n' 'expect sleep 30' 'wait 500' 'send \e' 'expect Operation aborted' 'wait 300' 'send \x04\x04' >&4
 exec 4>&-
 wait "$xp" || fail "elsewhere: $(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/x.tx" | grep -v '^\s*$' | tail -12)"
@@ -690,6 +693,7 @@ wsid=$(pw sessions | awk 'NR == 1 { print $1 }')
 mkfifo "$T/w.in"
 "$DRIVE" "$T/w.tx" 80 24 "$PIC" --tui-mode regular --db "$T/jw" --workspace "$T/wsw" --model fake/m tui -c < "$T/w.in" > "$T/w.drv" 2>&1 &
 wdp=$!
+bg "$wdp"
 exec 4> "$T/w.in"
 printf '%s\n' 'expect Hello' 'wait 1500' >&4
 i=0
@@ -717,6 +721,7 @@ done
 mkfifo "$T/w2.in"
 "$DRIVE" "$T/w2.tx" 80 24 "$PIC" --tui-mode regular --db "$T/jw" --workspace "$T/wsw" --model fake/m tui -c < "$T/w2.in" > "$T/w2.drv" 2>&1 &
 wdp=$!
+bg "$wdp"
 exec 4> "$T/w2.in"
 printf '%s\n' 'expect Hello' 'wait 60000' >&4
 i=0

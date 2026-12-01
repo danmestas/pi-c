@@ -1,9 +1,12 @@
-# pic CI on the Mac mini runner (macOS arm64): path-scoped landing checks on every landing.
+# pic CI on the Mac mini runner (macOS arm64): path-scoped checks on every landing and push to trunk.
+# Quarry inherits verdicts across merged landings (heirs.verdict) so merged landings do not re-run.
 # Full -dev + -rel matrix runs nightly in ci/mac-nightly.yml and ci/linux-nightly.yml.
 # Fuzzing runs in parallel when QUARRY_CHANGED touches parser/network/provider/tui/core and an
 # LLVM clang with libFuzzer is installed; Fil-C runs separately on hetzner-hel (tools/remote/run.sh).
 on:
   landing: {}
+  push:
+    branches: [trunk]
 jobs:
   test:
     timeout-minutes: 45
