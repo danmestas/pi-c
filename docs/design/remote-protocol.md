@@ -320,7 +320,8 @@ consecutive. A gap inside a message discards the part received. A message is at 
    dropped without an answer. pic answers with message 2, payload `{"v":1}`, and holds the session
    as **unconfirmed**.
 3. The phone sends its first transport message (a `sessions` or `sync`, section 4). When it
-   verifies, the session is **confirmed**.
+   verifies, the session is **confirmed**, and pic sends `hello` first down (section 4,
+   Amendments).
 
 pic sends nothing but message 2 on an unconfirmed session and acts on nothing from it. Message 1
 of `IK` can be replayed by anyone who recorded it (7.7), and a replay gets exactly that: a message
@@ -394,7 +395,8 @@ An envelope message is one JSON object with up to five members:
 Pi's commands and events are carried as they are ([RPC commands](../reference/rpc-commands.md),
 [events](../reference/events.md)); the envelope adds addressing and nothing else. Members a
 receiver does not know are ignored; a `type` it does not know is answered with
-`{"type":"error","payload":{"code":"unknown_type"}}`.
+`{"type":"error","payload":{"code":"unknown_type"}}`. An `error` is never answered with another
+`error`.
 
 ### Up: phone to pic
 
@@ -417,6 +419,7 @@ receiver does not know are ignored; a `type` it does not know is answered with
 
 | `type` | Members | Meaning |
 |---|---|---|
+| `hello` | `payload` | `{"protocol":N,"build":B}`: pic's first message on each confirmed session (Amendments) |
 | `sessions` | `payload` | `{"sessions":[{"session","name","workspace","lastMs","startedMs","running","seq","title","preview","state","archived","deleted","deletedMs"}],"workspaces":[{"id","workspace"}],"unavailable":[{"workspace","reason"}],"features":["images"]}`; to a `sessions` with a workspace, `{"workspace":W,"sessions":[...]}`. `title`, `preview`, `state`, `archived`, `deleted` and `deletedMs` are optional (below) |
 | `event` | `session`, `seq`, `key`, `origin`, `payload` | a Pi event rebuilt from committed rows |
 | `sync` | `session`, `seq`, `key`, `payload` | a mark: the phone has everything through `seq`; `{"running":BOOL,"earlier":SEQ}`, `earlier` absent when the follow shows the first request |
@@ -913,8 +916,8 @@ The file is made by a third implementation, `tools/remote-vectors.js` (Node's bu
 only, about 150 lines, kept in both repositories beside the file), so that neither product
 implementation is its own reference. It exists, and its handshake, transport keys and VAPID
 signature have been reproduced with the vendored BearSSL; it also reproduces RFC 8291's own
-example. The first file's SHA-256 is
-`fa895483624944e6f7e36b690bc3344a19e6755c270d49d10c4a876869e0e4ab`.
+example. The current file's SHA-256 is
+`d1c28f315ddc8e9148d877eee9c88cf759ddfaa7fbc2c9da7b9309ac2f1c19fd`.
 
 All private keys in it are counting bytes, 32 from the given first byte:
 
@@ -940,8 +943,8 @@ What each side must produce from them:
    transport keys, and the first transport record each way (`pair_ready`, `paired`).
 3. **The session handshake**, session id `1112131415161718`: both records, the hash
    `cb4a1cc231d2e46aab6a622d17cf5c24ab87244af781aa699508e1926c3f42a6`, both keys, the transport
-   records with `n` 0 each way and `n` 7 down, a 20000-byte message as two records (`n` 1 and 2
-   up, given by their SHA-256), and a reset record.
+   records with `n` 0 each way (`sync` up, `hello` down) and `n` 7 down, a 20000-byte message as
+   two records (`n` 1 and 2 up, given by their SHA-256), and a reset record.
 4. **VAPID.** The token for the exact header and claims bytes in the file. pic must produce the
    signature itself, since RFC 6979 makes it unique; the page never signs, and `pic-relay`'s test
    verifies it.
@@ -1518,6 +1521,15 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
     changes yet.
   - Tier: client. Clock: none. Record: none (the file history, as `pic rewind` reads it).
     Default: on.
+- Version hello (2026-12-01): on each confirmed session, before any other message down (`n` 0),
+  pic sends `{"type":"hello","payload":{"protocol":N,"build":B}}`: `protocol` is the integer wire
+  protocol version pic speaks (`1` for this note), and `build` is pic's version string (the date
+  of its newest changelog section, as `pic --version` prints it). A page compares `protocol` with
+  its own; on a mismatch it shows one plain line ("pic is older or newer than this page", with
+  Reload) and changes nothing else. An older pic sends no `hello` (the page treats its absence as
+  protocol 1); an older page answers `hello` with `{"type":"error","payload":{"code":
+  "unknown_type"}}`, which pic ignores (an `error` is never answered with another `error`).
+  Tier: bundled (in `pic remote`). Clock: none. Record: none. Default: on.
 
 ### Pairing from a paired phone
 

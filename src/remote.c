@@ -28,6 +28,7 @@
 #include "attach.h"
 #include "cred.h"
 #include "folder.h"
+#include "help.h"
 #include "http.h"
 #include "inbox.h"
 #include "models.h"
@@ -2280,6 +2281,30 @@ static void rmt_error(rmt_state *st, rmt_dev *d, const char *key, const char *co
                   rmt_q("SELECT json_patch('{}', json_object('type', 'error', 'key', ?1, 'payload',"
                         " json_patch('{}', json_object('code', ?2, 'message', ?3))))",
                         3, key && *key ? key : NULL, code, message));
+}
+
+/* First transport message down on each confirmed session: pic's wire protocol version and build
+ * identifier (docs/design/remote-protocol.md, Amendments: Version hello). */
+static void rmt_hello(rmt_state *st, rmt_dev *d) {
+    char ver[32], pv[24];
+    int proto = PIC_REMOTE_PROTOCOL_VERSION;
+    pic_version(ver, sizeof ver);
+#ifdef PIC_FAULTS
+    {
+        const char *ep = getenv("PIC_TEST_RC_PROTOCOL");
+        const char *eb = getenv("PIC_TEST_RC_BUILD");
+        if (ep && *ep) {
+            proto = atoi(ep);
+        }
+        if (eb && *eb) {
+            (void)snprintf(ver, sizeof ver, "%s", eb);
+        }
+    }
+#endif
+    (void)snprintf(pv, sizeof pv, "%d", proto);
+    rmt_send_free(st, d,
+                  rmt_q("SELECT json_object('type', 'hello', 'payload', json_object('protocol', CAST(?1 AS INTEGER), 'build', ?2))",
+                        2, pv, ver));
 }
 
 /* The paired devices' names by their b64u ids, as a JSON object (malloc'd): who answered. */
@@ -8018,6 +8043,7 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         d->list_sent = NULL;
         rmt_seen(st, d);
         d->want_devices = 0;
+        rmt_hello(st, d); /* first message down: protocol version and build */
         if (st->offer && st->offer_dev == s->dev && st->offer->stage == OFFER_ASKING) {
             rmt_offer_tell(st); /* still waiting for this phone's answer */
         }
@@ -8208,7 +8234,7 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         return;
     } else if (strcmp(e.type, "fetch") == 0) {
         rmt_fetch(st, d, &e);
-    } else if (strcmp(e.type, "pair_ready") == 0) {
+    } else if (strcmp(e.type, "pair_ready") == 0 || strcmp(e.type, "error") == 0) {
     } else {
         rmt_error(st, d, NULL, "unknown_type", e.type);
     }

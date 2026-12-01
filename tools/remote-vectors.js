@@ -92,8 +92,8 @@ out.offer = { expires: 1800000000, bytes: hex(cat(Buffer.from([1]), mailbox, pub
     payload1: p1.toString(), payload2: p2.toString(), record1: hex(record(1, sid, r.m1)), record2: hex(record(2, sid, r.m2)), handshake_hash: hex(r.h),
     key_up: hex(r.k_up), key_down: hex(r.k_down),
     up0_plain: up0, up0: hex(transport(r.k_up, sid, 0, 1, Buffer.from(up0))),
-    down0_plain: '{"type":"sync","session":"w1/c1","seq":42,"payload":{"running":false}}',
-    down0: hex(transport(r.k_down, sid, 0, 1, Buffer.from('{"type":"sync","session":"w1/c1","seq":42,"payload":{"running":false}}'))),
+    down0_plain: '{"type":"hello","payload":{"protocol":1,"build":"2026-12-01"}}',
+    down0: hex(transport(r.k_down, sid, 0, 1, Buffer.from('{"type":"hello","payload":{"protocol":1,"build":"2026-12-01"}}'))),
     down7_plain: '{"type":"pong"}', down7: hex(transport(r.k_down, sid, 7, 1, Buffer.from('{"type":"pong"}'))),
     fragmented: { message: '20000 bytes of 0x61', n: [1, 2], sha256_of_records: [hex(sha(transport(r.k_up, sid, 1, 0, big.subarray(0, 16383)))), hex(sha(transport(r.k_up, sid, 2, 1, big.subarray(16383))))] },
     reset: hex(record(4, sid, Buffer.alloc(0))) };
