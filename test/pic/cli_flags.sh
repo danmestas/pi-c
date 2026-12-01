@@ -235,9 +235,17 @@ has "$LOG/2.req" '"model":"three"' "--provider va --model va/three did not send 
 rc=0
 "$PIC" --db "$DB" --workspace "$WS" --provider va -p 'no model' < /dev/null > /dev/null 2> "$T/err" || rc=$?
 [ "$rc" = 2 ] || fail "--provider without --model exited $rc, want 2"
-printf 'PASS: top-level --provider resolves alongside --model\n'
+for badprov in "" "a/b" "open ai"; do
+    rc=0
+    "$PIC" --db "$DB" --workspace "$WS" --provider "$badprov" --model two -p 'x' < /dev/null > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" = 2 ] || fail "--provider '$badprov' --model exited $rc, want 2"
+    rc=0
+    "$PIC" --db "$DB" --workspace "$WS" --provider "$badprov" --list-models > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" = 2 ] || fail "--provider '$badprov' --list-models exited $rc, want 2"
+done
+printf 'PASS: top-level --provider resolves alongside --model and rejects invalid names\n'
 
-# 5c. --list-models [FILTER]
+# 5c. --list-models [FILTER] (and --provider filtering)
 mkdir -p "$T/fresh-ws"
 "$PIC" --workspace "$T/fresh-ws" --list-models > "$T/lm-all.out" 2> "$T/err" || fail "--list-models: $(cat "$T/err")"
 grep -qF 'va/one' "$T/lm-all.out" && grep -qF 'va/two' "$T/lm-all.out" && grep -qF 'va/three' "$T/lm-all.out" ||
@@ -251,7 +259,14 @@ grep -qF 'va/two' "$T/lm-glob.out" && grep -qF 'va/three' "$T/lm-glob.out" || fa
 ! grep -qF 'va/one' "$T/lm-glob.out" || fail "--list-models glob included va/one"
 "$PIC" --json --list-models two > "$T/lm-json.out" || fail "--json --list-models"
 grep -qF '"model":"va/two"' "$T/lm-json.out" || fail "--json --list-models missing va/two: $(cat "$T/lm-json.out")"
-printf 'PASS: --list-models [FILTER] lists and filters models cleanly and exits 0\n'
+"$PIC" --provider va --list-models > "$T/lm-prov.out" || fail "--provider va --list-models"
+grep -qF 'va/one' "$T/lm-prov.out" && grep -qF 'va/two' "$T/lm-prov.out" || fail "--provider va --list-models missing va"
+! grep -qF 'anthropic/' "$T/lm-prov.out" || fail "--provider va --list-models leaked anthropic models"
+"$PIC" --provider va --list-models two > "$T/lm-prov-f.out" || fail "--provider va --list-models two"
+grep -qF 'va/two' "$T/lm-prov-f.out" && ! grep -qF 'va/one' "$T/lm-prov-f.out" || fail "--provider va --list-models two wrong output"
+"$PIC" --provider nonexistent --list-models > "$T/lm-prov-none.out" || fail "--provider nonexistent --list-models"
+[ ! -s "$T/lm-prov-none.out" ] || fail "--provider nonexistent --list-models should be empty: $(cat "$T/lm-prov-none.out")"
+printf 'PASS: --list-models [FILTER] lists and filters models (including --provider) and exits 0\n'
 
 # 5d. --fork ID (in -p, ask, --mode json, --mode rpc, and conflict checks)
 serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
@@ -259,13 +274,28 @@ pic -p 'origin prompt' < /dev/null > /dev/null 2> "$T/err" || fail "fork origin"
 S1=$(pic sessions | awk '{print $1; exit}')
 [ -n "$S1" ] || fail "fork origin: no session id"
 
-# Conflict checks
+# Empty --fork and conflict checks must exit 2 WITHOUT creating orphaned forks
+BEFORE_FORK=$(pic sessions | wc -l | tr -d ' ')
+rc=0
+pic --fork "" -p 'nope' < /dev/null > /dev/null 2> "$T/err" || rc=$?
+[ "$rc" = 2 ] || fail "--fork empty with -p exited $rc, want 2"
+rc=0
+pic --fork "" < /dev/null > /dev/null 2> "$T/err" || rc=$?
+[ "$rc" = 2 ] || fail "--fork empty exited $rc, want 2"
 for conflict in "-c" "--session $S1" "--no-session" "--session-id abc"; do
     rc=0
     # shellcheck disable=SC2086
     pic --fork "$S1" $conflict -p 'nope' < /dev/null > /dev/null 2> "$T/err" || rc=$?
     [ "$rc" = 2 ] || fail "--fork with $conflict exited $rc, want 2"
 done
+for badcmd in "ask -c hi" "ask --session $S1 hi" "ask --session-id custom1 hi" "ask" "tui -c" "tui --session $S1" "tui bogus extra"; do
+    rc=0
+    # shellcheck disable=SC2086
+    pic --fork "$S1" $badcmd < /dev/null > /dev/null 2> "$T/err" || rc=$?
+    [ "$rc" = 2 ] || fail "--fork with '$badcmd' exited $rc, want 2"
+done
+AFTER_FORK=$(pic sessions | wc -l | tr -d ' ')
+[ "$BEFORE_FORK" = "$AFTER_FORK" ] || fail "rejected --fork invocations left orphaned sessions ($BEFORE_FORK -> $AFTER_FORK)"
 
 # --fork with -p and --name
 pic --fork "$S1" --name 'Fork Print' -p 'forked print turn' < /dev/null > /dev/null 2> "$T/err" || fail "--fork -p: $(cat "$T/err")"
@@ -426,3 +456,63 @@ EOF
     fail "tui --models Ctrl+P: $(plain "$T/tui-models.tx" | grep -v '^\s*$' | tail -10)"
 [ "$("$PIC" scoped-models)" = "va/one" ] || fail "TUI --models mutated DB scopedModels"
 printf 'PASS: TUI --models overrides Ctrl+P cycling without mutating DB\n'
+
+# 7g. pic_trust_set clears per-run trust override (RPC and TUI /trust)
+WS_REAL=$(cd "$WS" && pwd -P)
+pic trust no > /dev/null
+printf '{"id":"t1","type":"get_trust","path":"%s"}\n{"id":"t2","type":"set_trust","path":"%s","trusted":true}\n{"id":"t3","type":"get_trust","path":"%s"}\n' \
+    "$WS_REAL" "$WS_REAL" "$WS_REAL" | \
+    pic --no-approve --mode rpc > "$T/trust-rpc.out" 2> "$T/err" || fail "trust override rpc: $(cat "$T/err")"
+grep -F '"id":"t1"' "$T/trust-rpc.out" | grep -qF '"trusted":0' || fail "t1 should reflect --no-approve: $(cat "$T/trust-rpc.out")"
+grep -F '"id":"t3"' "$T/trust-rpc.out" | grep -qF '"trusted":1' || fail "t3 should reflect set_trust immediately: $(cat "$T/trust-rpc.out")"
+
+serve "sse:$S/text.sse"
+mkdir -p "$WS/.pic"
+printf 'TUI Project System.' > "$WS/.pic/SYSTEM.md"
+pic trust no > /dev/null
+"$DRIVE" "$T/tui-trust-clear.tx" 100 30 "$PIC" --tui-mode regular --db "$DB" --workspace "$WS" --model va/see \
+    --no-approve <<'EOF' ||
+expect pic va/see
+send /trust yes\r
+expect saved trust decision: trusted
+send after trust msg\r
+wait 500
+send \x04\x04
+EOF
+    fail "tui /trust clears override: $(plain "$T/tui-trust-clear.tx" | grep -v '^\s*$' | tail -10)"
+has "$LOG/1.req" 'TUI Project System.' "child after /trust yes still got --no-approve"
+[ "$(pic trust)" = "trusted" ] || fail "/trust yes did not save trusted"
+printf 'PASS: saving trust clears per-run --approve/--no-approve override in RPC and TUI\n'
+
+# 7h. TUI spawn_in dynamically allocates argv without silently truncating many flags
+mkdir -p "$T/many-sk" "$T/many-pr"
+k=1
+while [ "$k" -le 64 ]; do
+    printf -- '---\nname: msk%02d\ndescription: Many skill %02d\n---\nbody\n' "$k" "$k" > "$T/many-sk/s$k.md"
+    printf 'Many prompt %02d: $ARGUMENTS\n' "$k" > "$T/many-pr/mpr$k.md"
+    k=$((k + 1))
+done
+serve "sse:$S/text.sse"
+# Build argument list with 64 --skill, 64 --prompt-template, and 30 --append-system-prompt (>340 argv slots)
+set -- --tui-mode regular --db "$DB" --workspace "$WS" --model va/see --no-skills --no-prompt-templates
+k=1
+while [ "$k" -le 64 ]; do
+    set -- "$@" --skill "$T/many-sk/s$k.md" --prompt-template "$T/many-pr/mpr$k.md"
+    k=$((k + 1))
+done
+k=1
+while [ "$k" -le 30 ]; do
+    set -- "$@" --append-system-prompt "Extra note $k."
+    k=$((k + 1))
+done
+"$DRIVE" "$T/tui-many.tx" 100 30 "$PIC" "$@" <<'EOF' ||
+expect pic va/see
+send /mpr64 not-dropped\r
+wait 600
+send \x04\x04
+EOF
+    fail "tui many argv: $(plain "$T/tui-many.tx" | grep -v '^\s*$' | tail -10)"
+has "$LOG/1.req" '<name>msk64</name>' "64th --skill was silently truncated in TUI child argv"
+has "$LOG/1.req" 'Many prompt 64: not-dropped' "64th --prompt-template or message was silently truncated in TUI child argv"
+has "$LOG/1.req" 'Extra note 30.' "30th --append-system-prompt was silently truncated in TUI child argv"
+printf 'PASS: TUI dynamically sizes child argv without truncating flags or prompt\n'

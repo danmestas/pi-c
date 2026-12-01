@@ -83,7 +83,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--undo` | | `rewind` | put back the files the latest rewind changed |
 | `--script` | FILE | `run`, `fork --summarize` | a scripted provider, for tests |
 | `--api-url` | URL | `run`, `fork --summarize` | the provider's endpoint |
-| `--provider` | NAME | any command (with `--model`), `run` | provider name for `--model ID` (`NAME/ID`), or the provider `run` uses |
+| `--provider` | NAME | any command (with `--model` or `--list-models`), `run` | provider name for `--model ID` (`NAME/ID`), provider filter for `--list-models`, or the provider `run` uses |
 | `--html` | ID | `export` | a conversation as one self-contained HTML page |
 | `--pi` | [DIR or -] | `export` | conversations as Pi session lines |
 | `--since` | ENTRY | `export` | finished entries after ENTRY |

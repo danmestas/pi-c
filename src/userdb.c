@@ -882,6 +882,10 @@ int pic_trust_set(const char *path, int trusted) {
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     sqlite3_finalize(q);
+    if (rc == 0) {
+        udb_trust_override = -1;
+        udb_trust_override_path[0] = '\0';
+    }
     return rc;
 }
 

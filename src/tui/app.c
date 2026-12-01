@@ -143,6 +143,7 @@ static void run_ended(app_child *c, int status) {
 
 typedef struct {
     const pic_tui_options *o;
+    int trust_override; /* -1: none, 0: --no-approve, 1: --approve; cleared by /trust */
     char model[160], conversation[64], name[128], pending_name[128];
     char conv_title[192]; /* the conversation's title, as pic sessions shows it, when it has no name */
     int title_guess;      /* conv_title is the first prompt's line until the request ends and pic says */
@@ -1645,10 +1646,18 @@ static void close_fds(const int *fds, size_t n) {
 /* argv for this pic with the journal, workspace and model, then ARGS. commands:
  * its stdin is a pipe (c->in) for Pi's RPC lines, else /dev/null. */
 static int spawn_in(app *a, app_child *c, const char *const *args, int commands) {
-    const char *argv[384];
     char exec_s[16], window_s[24], cfg_path[SPAWN_CONFIGS][32];
-    int n = 0, out[2], err[2], in[2] = {-1, -1}, keyfd, cfg_fd[SPAWN_CONFIGS];
-    size_t ncfg = 0;
+    int out[2], err[2], in[2] = {-1, -1}, keyfd, cfg_fd[SPAWN_CONFIGS];
+    size_t n = 0, ncfg = 0, nargs = 0, cap, max_cfg;
+    const char **argv;
+    while (args[nargs]) {
+        nargs++;
+    }
+    max_cfg = a->o->mcp_nconfigs < SPAWN_CONFIGS ? a->o->mcp_nconfigs : SPAWN_CONFIGS;
+    cap = 40 + 2 * a->o->system_nappend + 2 * a->o->nskills + 2 * a->o->nprompt_templates + 2 * max_cfg + nargs;
+    if (!(argv = malloc(cap * sizeof *argv))) {
+        return -1;
+    }
     argv[n++] = a->o->self;
     argv[n++] = "--db";
     argv[n++] = a->o->db;
@@ -1668,7 +1677,7 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
         argv[n++] = "--system-prompt";
         argv[n++] = a->o->system_replace;
     }
-    for (size_t k = 0; k < a->o->system_nappend && n < 150; k++) {
+    for (size_t k = 0; k < a->o->system_nappend; k++) {
         argv[n++] = "--append-system-prompt";
         argv[n++] = a->o->system_append[k];
     }
@@ -1692,9 +1701,9 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
     if (a->o->offline) {
         argv[n++] = "--offline";
     }
-    if (a->o->trust_override == 1) {
+    if (a->trust_override == 1) {
         argv[n++] = "--approve";
-    } else if (a->o->trust_override == 0) {
+    } else if (a->trust_override == 0) {
         argv[n++] = "--no-approve";
     }
     if (a->o->no_skills) {
@@ -1706,19 +1715,20 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
     if (a->o->no_context_files) {
         argv[n++] = "--no-context-files";
     }
-    for (size_t k = 0; k < a->o->nskills && n < 260; k++) {
+    for (size_t k = 0; k < a->o->nskills; k++) {
         argv[n++] = "--skill";
         argv[n++] = a->o->skills[k];
     }
-    for (size_t k = 0; k < a->o->nprompt_templates && n < 340; k++) {
+    for (size_t k = 0; k < a->o->nprompt_templates; k++) {
         argv[n++] = "--prompt-template";
         argv[n++] = a->o->prompt_templates[k];
     }
     /* --mcp-config's servers, secrets and all, go as files only this child can
      * read (text_fd), not as text on its argv; it closes each once read (mcp.c). */
-    for (size_t k = 0; k < a->o->mcp_nconfigs && k < SPAWN_CONFIGS && n < 365; k++) {
+    for (size_t k = 0; k < max_cfg; k++) {
         if ((cfg_fd[ncfg] = text_fd(a->o->mcp_configs[k])) < 0) {
             close_fds(cfg_fd, ncfg);
+            free(argv);
             return -1;
         }
         (void)snprintf(cfg_path[ncfg], sizeof cfg_path[ncfg], "/dev/fd/%d", cfg_fd[ncfg]);
@@ -1743,20 +1753,22 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
         argv[n++] = "--thinking";
         argv[n++] = a->level;
     }
-    for (; *args && n < 383; args++) {
-        argv[n++] = *args;
+    for (size_t k = 0; k < nargs; k++) {
+        argv[n++] = args[k];
     }
     argv[n] = NULL;
     memset(c, 0, sizeof *c);
     c->in = c->out = c->err = -1;
     if (pipe(out) != 0) {
         close_fds(cfg_fd, ncfg);
+        free(argv);
         return -1;
     }
     if (pipe(err) != 0) {
         close(out[0]);
         close(out[1]);
         close_fds(cfg_fd, ncfg);
+        free(argv);
         return -1;
     }
     if (commands && pipe(in) != 0) {
@@ -1765,6 +1777,7 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
         close(err[0]);
         close(err[1]);
         close_fds(cfg_fd, ncfg);
+        free(argv);
         return -1;
     }
     /* Our ends must not leak into later children. */
@@ -1817,6 +1830,7 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
         execv(a->o->self, (char *const *)(void *)argv);
         _exit(127);
     }
+    free(argv);
     if (keyfd >= 0) {
         close(keyfd);
     }
@@ -6209,9 +6223,47 @@ static void trust_open(app *a) {
     a->ov_sel = saved == 0;
 }
 
+static void prepare_hook_execs(const app *a) {
+    const pic_tui_options *o = a->o;
+    const char *argv[12];
+    int hn = 0, reason_at;
+    char owner[96];
+    char **old_stop = stop_exec.envp, **old_quit = quit_exec.envp;
+    stop_exec.envp = NULL;
+    quit_exec.envp = NULL;
+    free(old_stop);
+    free(old_quit);
+    if (!cl_hooks_configured()) {
+        return;
+    }
+    argv[hn++] = o->self;
+    argv[hn++] = "--db";
+    argv[hn++] = o->db;
+    argv[hn++] = "--workspace";
+    argv[hn++] = o->workspace;
+    if (a->trust_override == 1) {
+        argv[hn++] = "--approve";
+    } else if (a->trust_override == 0) {
+        argv[hn++] = "--no-approve";
+    }
+    argv[hn++] = "hooks";
+    argv[hn++] = "end";
+    reason_at = hn;
+    argv[hn++] = "other";
+    argv[hn] = NULL;
+    (void)snprintf(owner, sizeof owner, "PIC_HOOK_OWNER=%s", hook_owner);
+    (void)pic_host_exec_prepare(&stop_exec, argv, owner);
+    argv[reason_at] = "prompt_input_exit";
+    (void)pic_host_exec_prepare(&quit_exec, argv, owner);
+}
+
 static void trust_save(app *a, int trusted) {
     char real[PATH_MAX];
     if (cl_trust_set(trust_path(a, real), trusted) == 0) {
+        if (a->trust_override >= 0) {
+            a->trust_override = -1;
+            prepare_hook_execs(a);
+        }
         notice(a, DIM, "saved trust decision: %s (%s)", trusted ? "trusted" : "untrusted", real);
     } else {
         notice(a, RED, "could not save the trust decision");
@@ -13222,8 +13274,13 @@ static void up_pump(app *a) {
  * in a pipe (cred.h's pic_cred_handoff, as pic remote does). Returns only when it could not. */
 static void up_exec(const app *a) {
     const pic_tui_options *o = a->o;
-    const char *argv[320];
-    int n = 0, keyfd;
+    size_t n = 0, cap = 32 + 2 * o->nskills + 2 * o->nprompt_templates + 2 * o->nscoped_models;
+    const char **argv = malloc(cap * sizeof *argv);
+    int keyfd;
+    if (!argv) {
+        fprintf(stderr, "pic: cannot start %s: out of memory\n", a->up_exe);
+        return;
+    }
     argv[n++] = a->up_exe;
     if (o->tui_mode) {
         argv[n++] = "--tui-mode";
@@ -13236,9 +13293,9 @@ static void up_exec(const app *a) {
     if (o->offline) {
         argv[n++] = "--offline";
     }
-    if (o->trust_override == 1) {
+    if (a->trust_override == 1) {
         argv[n++] = "--approve";
-    } else if (o->trust_override == 0) {
+    } else if (a->trust_override == 0) {
         argv[n++] = "--no-approve";
     }
     if (o->no_skills) {
@@ -13256,15 +13313,19 @@ static void up_exec(const app *a) {
     if (o->verbose) {
         argv[n++] = "--verbose";
     }
-    for (size_t k = 0; k < o->nskills && n < 150; k++) {
+    if (!a->conversation[0] && a->pending_name[0]) {
+        argv[n++] = "--name";
+        argv[n++] = a->pending_name;
+    }
+    for (size_t k = 0; k < o->nskills; k++) {
         argv[n++] = "--skill";
         argv[n++] = o->skills[k];
     }
-    for (size_t k = 0; k < o->nprompt_templates && n < 240; k++) {
+    for (size_t k = 0; k < o->nprompt_templates; k++) {
         argv[n++] = "--prompt-template";
         argv[n++] = o->prompt_templates[k];
     }
-    for (size_t k = 0; k < o->nscoped_models && n < 300; k++) {
+    for (size_t k = 0; k < o->nscoped_models; k++) {
         argv[n++] = "--models";
         argv[n++] = o->scoped_models[k];
     }
@@ -13284,8 +13345,9 @@ static void up_exec(const app *a) {
         (void)snprintf(num, sizeof num, "%d", keyfd);
         (void)setenv("PIC_KEY_FD", num, 1);
     }
-    execv(a->up_exe, (char *const *)(void *)(uintptr_t)argv);
+    execv(a->up_exe, (char *const *)(void *)argv);
     fprintf(stderr, "pic: cannot start %s: %s\n", a->up_exe, strerror(errno));
+    free(argv);
     (void)unsetenv("PIC_KEY_FD");
     (void)unsetenv("PIC_RESTART_DRAFT");
     if (keyfd >= 0) {
@@ -13301,6 +13363,7 @@ int pic_tui_main(const pic_tui_options *o) {
     pid_t left_pid = 0; /* the request quit left running */
     memset(&a, 0, sizeof a);
     a.o = o;
+    a.trust_override = o->trust_override;
     if (o->permission_mode) {
         (void)snprintf(a.perm_next, sizeof a.perm_next, "%s", o->permission_mode);
     }
@@ -13308,32 +13371,7 @@ int pic_tui_main(const pic_tui_options *o) {
     a.press_x = a.press_y = -1;
     pic_cred_offer_register(NULL); /* the interface makes the offer in its own panel */
     (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
-    { /* what stop_check runs, when there are hooks to end conversations for */
-        if (cl_hooks_configured()) {
-            const char *argv[12];
-            int hn = 0, reason_at;
-            char owner[96];
-            argv[hn++] = o->self;
-            argv[hn++] = "--db";
-            argv[hn++] = o->db;
-            argv[hn++] = "--workspace";
-            argv[hn++] = o->workspace;
-            if (o->trust_override == 1) {
-                argv[hn++] = "--approve";
-            } else if (o->trust_override == 0) {
-                argv[hn++] = "--no-approve";
-            }
-            argv[hn++] = "hooks";
-            argv[hn++] = "end";
-            reason_at = hn;
-            argv[hn++] = "other";
-            argv[hn] = NULL;
-            (void)snprintf(owner, sizeof owner, "PIC_HOOK_OWNER=%s", hook_owner);
-            (void)pic_host_exec_prepare(&stop_exec, argv, owner);
-            argv[reason_at] = "prompt_input_exit";
-            (void)pic_host_exec_prepare(&quit_exec, argv, owner);
-        }
-    }
+    prepare_hook_execs(&a);
     a.run.out = a.run.err = -1;
     (void)snprintf(a.model, sizeof a.model, "%s", o->model);
     if (o->key) { /* --key: main checked that the model's provider has it */

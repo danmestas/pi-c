@@ -293,6 +293,7 @@ typedef struct {
     sqlite3_stmt *q;
     int json, all, available;
     const char *filter;             /* --list-models FILTER: substring or glob; NULL: all */
+    const char *provider_filter;    /* --provider NAME with --list-models; NULL: all */
     char provider[64], key[16];
     char label[PIC_CRED_LABEL_CAP]; /* the provider's key, with no rule */
     pic_cred_rule *rules;           /* keyFor:PATTERN */
@@ -435,6 +436,9 @@ static int key_standing(const char *provider, char *how, size_t howcap, char *wh
 static int list_model(void *ctx, const char *provider, const char *json) {
     main_listing *l = ctx;
     char levels[96];
+    if (l->provider_filter && strcmp(provider, l->provider_filter) != 0) {
+        return 0;
+    }
     if (strcmp(provider, l->provider) != 0) {
         char what[64];
         int signed_in, standing;
@@ -623,13 +627,14 @@ static int profiles_command(int argc, char **argv) {
  * key unless --all; --refresh fetches fresher lists first. */
 static int models_use(int argc, char **argv);
 
-static int list_models_run(int json, int all, int refresh, const char *filter) {
+static int list_models_run(int json, int all, int refresh, const char *filter, const char *provider_filter) {
     main_listing l;
     sqlite3 *db = NULL;
     memset(&l, 0, sizeof l);
     l.json = json;
     l.all = all;
     l.filter = filter;
+    l.provider_filter = provider_filter;
     if (refresh) {
         char err[PIC_ERR_CAP];
         if (pic_catalog_refresh(1, err, sizeof err) != 0) {
@@ -712,7 +717,7 @@ static int models_command(int argc, char **argv) {
             return usage();
         }
     }
-    return list_models_run(json, all, refresh, NULL);
+    return list_models_run(json, all, refresh, NULL, NULL);
 }
 
 /* ---- pic endpoints: saved model endpoints (endpoints.h) --------------------- */
@@ -3521,16 +3526,17 @@ static int rewind_command(pic_store *s, const char *workspace, int argc, char **
 }
 
 static int ask_command(pic_store *s, const char *workspace, const char *model, int exec_seconds,
-                       const char *default_session, int argc, char **argv) {
+                       const char *fork_from, int argc, char **argv) {
     const char *session = NULL;
+    char forked_id[64];
     pic_image *images = NULL;
     char **bytes = NULL;
     size_t n = 0;
     int rc = -1, i;
-    if (argc < 1 || !(images = calloc((size_t)argc, sizeof *images)) || !(bytes = calloc((size_t)argc, sizeof *bytes))) {
-        free(images);
-        return argc < 1 ? 2 : -1;
+    if (argc < 1) {
+        return 2;
     }
+    /* Validate arguments and --fork conflicts before reading images or mutating the journal. */
     for (i = 0; i < argc - 1; i++) {
         if (strcmp(argv[i], "-c") == 0 && !session) {
             session = "latest";
@@ -3539,6 +3545,23 @@ static int ask_command(pic_store *s, const char *workspace, const char *model, i
         } else if (strcmp(argv[i], "--session-id") == 0 && !session && i + 2 < argc && valid_session_id(argv[i + 1])) {
             ask_new_id = argv[++i]; /* the terminal's first request under --session-id */
         } else if (strcmp(argv[i], "--image") == 0 && i + 2 < argc) {
+            i++;
+        } else {
+            return 2;
+        }
+    }
+    if (fork_from && (session || ask_new_id)) {
+        fputs("pic: --fork cannot be combined with -c, --session or --session-id\n", stderr);
+        return 126;
+    }
+    if (!(images = calloc((size_t)argc, sizeof *images)) || !(bytes = calloc((size_t)argc, sizeof *bytes))) {
+        free(images);
+        return -1;
+    }
+    for (i = 0; i < argc - 1; i++) {
+        if (strcmp(argv[i], "--session") == 0 || strcmp(argv[i], "--session-id") == 0) {
+            i++;
+        } else if (strcmp(argv[i], "--image") == 0) {
             const char *path = argv[++i];
             size_t len = 0;
             if (!(bytes[n] = pic_input_read(path, 256u << 20, 0, &len, NULL))) {
@@ -3557,18 +3580,19 @@ static int ask_command(pic_store *s, const char *workspace, const char *model, i
                     goto done;
                 }
             }
-        } else {
-            rc = 2;
-            goto done;
         }
     }
-    if (default_session) {
-        if (session || ask_new_id) {
-            fputs("pic: --fork cannot be combined with -c, --session or --session-id\n", stderr);
-            rc = 125;
+    if (fork_from) {
+        if (pic_fork(s, fork_from, 0, forked_id, sizeof forked_id) != 0) {
             goto done;
         }
-        session = default_session;
+        if (name_opt) {
+            if (pic_session_name(s, forked_id, name_opt) != 0) {
+                goto done;
+            }
+            name_opt = NULL;
+        }
+        session = forked_id;
     }
     if (resume_choice(s, session, &model) != 0) {
         rc = 125; /* said */
@@ -3737,9 +3761,11 @@ static int submit_args(int argc, char **argv) {
 /* pic -p: stdin, the @files and the first message make one prompt, joined as
  * Pi's buildInitialMessage joins them (no separator); each further message
  * continues the conversation. Nothing to send is not an error, as in Pi. */
-static int print_command(pic_store *s, const char *workspace, const char *model, int exec_seconds, const char *session) {
+static int print_command(pic_store *s, const char *workspace, const char *model, int exec_seconds,
+                         const char *fork_from, const char *session) {
     pic_image images[256];
     char *bytes[256], *text = NULL, *stdin_text = main_commands ? NULL : read_piped_stdin();
+    char forked_id[64];
     size_t len = 0, cap = 0, nimages = 0, first = 0;
     int rc = 0;
     memset(images, 0, sizeof images);
@@ -3754,6 +3780,17 @@ static int print_command(pic_store *s, const char *workspace, const char *model,
     if (rc == 0 && print_nmessages > 0) {
         first = 1;
         rc = grow_text(&text, &len, &cap, print_messages[0], strlen(print_messages[0]));
+    }
+    if (rc == 0 && fork_from) {
+        if (pic_fork(s, fork_from, 0, forked_id, sizeof forked_id) != 0) {
+            rc = -1;
+        } else {
+            if (name_opt) {
+                rc = pic_session_name(s, forked_id, name_opt);
+                name_opt = NULL;
+            }
+            session = forked_id;
+        }
     }
     if (rc == 0 && resume_choice(s, session, &model) != 0) {
         rc = 125; /* said */
@@ -5162,6 +5199,31 @@ static void main_test_tool_register(void) {
 }
 #endif
 
+/* A provider name for --provider must be non-empty and contain no '/' or whitespace. */
+static int valid_provider_name(const char *s) {
+    if (!s || !*s) {
+        return 0;
+    }
+    for (; *s; s++) {
+        if (*s == '/' || isspace((unsigned char)*s)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int do_fork_opt(const char *db, const char *from, const char *name, char *out, size_t cap) {
+    pic_store fs;
+    if (open_store(&fs, db) != 0 || pic_fork(&fs, from, 0, out, cap) != 0 ||
+        (name && pic_session_name(&fs, out, name) != 0)) {
+        fprintf(stderr, "pic: %s\n", fs.err);
+        pic_close(&fs);
+        return -1;
+    }
+    pic_close(&fs);
+    return 0;
+}
+
 /* pic usage --lapse --all [--json]: the lapse savings pooled over every journal pic.sqlite lists. A workspace
  * whose journal is gone, locked or not a pic journal is counted as skipped, never an error. */
 static int usage_lapse_all(int json) {
@@ -5465,11 +5527,19 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--workspace") == 0) {
             workspace = argv[i + 1];
         } else if (strcmp(argv[i], "--provider") == 0) {
+            if (!valid_provider_name(argv[i + 1])) {
+                fprintf(stderr, "pic: --provider: invalid provider name \"%s\"\n", argv[i + 1]);
+                return 2;
+            }
             provider_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--model") == 0) {
             model = argv[i + 1];
             model_flag = model;
         } else if (strcmp(argv[i], "--fork") == 0) {
+            if (!argv[i + 1][0]) {
+                fputs("pic: --fork requires a conversation id\n", stderr);
+                return 2;
+            }
             fork_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--thinking") == 0) {
             if (pic_thinking_index(argv[i + 1]) < 0) {
@@ -5572,7 +5642,7 @@ int main(int argc, char **argv) {
         if (i < argc) {
             return usage();
         }
-        return list_models_run(json_events, 0, 0, list_models_filter);
+        return list_models_run(json_events, 0, 0, list_models_filter, provider_opt);
     }
     if (provider_opt) {
         static char provider_model[320];
@@ -5970,27 +6040,16 @@ int main(int argc, char **argv) {
         return pic_mcp_serve(workspace, exec_seconds); /* pic's own tools to an MCP client (mcp_serve.c) */
     }
     static char forked_id[64];
-    if (fork_opt) {
-        pic_store fs;
-        if (open_store(&fs, db) != 0 || pic_fork(&fs, fork_opt, 0, forked_id, sizeof forked_id) != 0) {
-            fprintf(stderr, "pic: %s\n", fs.err);
-            pic_close(&fs);
-            pic_hooks_free(hooks);
-            free(verify_command);
-            return 1;
-        }
-        if (name_opt && pic_session_name(&fs, forked_id, name_opt) != 0) {
-            fprintf(stderr, "pic: %s\n", fs.err);
-            pic_close(&fs);
-            pic_hooks_free(hooks);
-            free(verify_command);
-            return 1;
-        }
-        pic_close(&fs);
-        rpc_session = forked_id;
-    }
     if (rpc_mode) {
         pic_rpc_host h;
+        if (fork_opt) {
+            if (do_fork_opt(db, fork_opt, name_opt, forked_id, sizeof forked_id) != 0) {
+                pic_hooks_free(hooks);
+                free(verify_command);
+                return 1;
+            }
+            rpc_session = forked_id;
+        }
         memset(&h, 0, sizeof h);
         quiet = 1; /* conversations end when the process does */
         rpc_workspace = workspace;
@@ -6015,7 +6074,7 @@ int main(int argc, char **argv) {
         free(verify_command);
         return rc;
     }
-    if (i >= argc || (strcmp(argv[i], "tui") == 0 && argc - i <= 3)) {
+    if (i >= argc || strcmp(argv[i], "tui") == 0) {
         char self[PATH_MAX];
         pic_tui_options t;
         const char *resume = NULL, *new_id = NULL;
@@ -6023,18 +6082,31 @@ int main(int argc, char **argv) {
         if (i < argc && argc - i == 2 && strcmp(argv[i + 1], "-c") == 0) {
             if (fork_opt) {
                 fputs("pic: --fork cannot be combined with -c\n", stderr);
+                pic_hooks_free(hooks);
+                free(verify_command);
                 return 2;
             }
             resume = "latest";
         } else if (i < argc && argc - i == 3 && strcmp(argv[i + 1], "--session") == 0) {
             if (fork_opt) {
                 fputs("pic: --fork cannot be combined with --session\n", stderr);
+                pic_hooks_free(hooks);
+                free(verify_command);
                 return 2;
             }
             resume = argv[i + 2];
         } else if (i < argc && argc - i != 1) {
+            pic_hooks_free(hooks);
+            free(verify_command);
             return usage();
-        } else if (rpc_session) { /* pic -c, pic --session ID, pic --fork ID [tui] */
+        } else if (fork_opt) {
+            if (do_fork_opt(db, fork_opt, name_opt, forked_id, sizeof forked_id) != 0) {
+                pic_hooks_free(hooks);
+                free(verify_command);
+                return 1;
+            }
+            resume = forked_id;
+        } else if (rpc_session) { /* pic -c, pic --session ID */
             resume = rpc_session;
         }
         if (session_id) { /* Pi: that conversation, else a new one that takes the id */
@@ -6146,16 +6218,20 @@ int main(int argc, char **argv) {
                 ask_new_id = session_id;
             }
         }
-        rc = print_command(&s, workspace, model, exec_seconds, rpc_session);
+        rc = print_command(&s, workspace, model, exec_seconds, fork_opt, rpc_session);
         if (rc == 125) { /* the message is out already */
             pic_close(&s);
             return 1;
         }
     } else if (strcmp(argv[i], "ask") == 0) {
-        rc = ask_command(&s, workspace, model, exec_seconds, fork_opt ? forked_id : NULL, argc - i - 1, argv + i + 1);
+        rc = ask_command(&s, workspace, model, exec_seconds, fork_opt, argc - i - 1, argv + i + 1);
         if (rc == 2) {
             pic_close(&s);
             return usage();
+        }
+        if (rc == 126) { /* said already, usage error */
+            pic_close(&s);
+            return 2;
         }
         if (rc == 125) { /* said already */
             pic_close(&s);
