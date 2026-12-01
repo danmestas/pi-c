@@ -44,6 +44,7 @@ static const struct {
     {"hyperlinks", PIC_APPLY_NOW},
     {"fullscreenScrollbar", PIC_APPLY_NOW},
     {"fullscreenExitOutput", PIC_APPLY_EXIT},
+    {"quietStartup", PIC_APPLY_NEXT_USE},
     {"mouse", PIC_APPLY_NOW},
     {"fullscreenCopyOnSelect", PIC_APPLY_NOW},
     {"fullscreenWheelScrollLines", PIC_APPLY_NOW},

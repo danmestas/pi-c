@@ -202,6 +202,22 @@ static void trim_copy(char *out, size_t cap, const char *s, size_t n)
     out[n] = '\0';
 }
 
+int tui_theme_setting_is_system(const char *setting)
+{
+    const char *slash;
+    if (!setting || !*setting || strcmp(setting, "system") == 0)
+        return 1;
+    slash = strchr(setting, '/');
+    if (slash) {
+        char l[64], d[64];
+        trim_copy(l, sizeof l, setting, (size_t)(slash - setting));
+        trim_copy(d, sizeof d, slash + 1, strlen(slash + 1));
+        if (strchr(slash + 1, '/') || !*l || !*d)
+            return 1;
+    }
+    return 0;
+}
+
 const char *tui_theme_setting_name(const char *setting, int light, char *out, size_t cap)
 {
     const char *slash;

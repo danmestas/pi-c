@@ -45,6 +45,8 @@ typedef struct pic_rpc_host {
     int exec_seconds;
     /* --model was given: it stands, and a conversation taken up does not bring its own. */
     int model_named;
+    /* --name / -n: initial display name for the new or continued conversation; NULL: none. */
+    const char *session_name;
     /* Opens the journal with the hooks attached (0, or -1 with s->err). */
     int (*open)(pic_store *s, const char *db);
     /* Runs TEXT as a request of MODEL at THINKING, in SESSION, or (SESSION

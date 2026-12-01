@@ -31,6 +31,20 @@ typedef struct {
     int strict_mcp;                    /* --strict-mcp-config */
     const char *key;                   /* --key: the label the model's provider uses this run; NULL: none */
     const char *permission_mode;       /* --permission-mode: the conversation's from its next request; NULL: none */
+    int offline;                       /* --offline or PI_OFFLINE: offline for this run */
+    int trust_override;                /* -1: saved trust; 1: --approve; 0: --no-approve */
+    int no_skills;                     /* --no-skills / -ns */
+    int no_prompt_templates;           /* --no-prompt-templates / -np */
+    int no_context_files;              /* --no-context-files / -nc */
+    int no_themes;                     /* --no-themes */
+    const char *const *skills;         /* --skill PATH arguments */
+    size_t nskills;
+    const char *const *prompt_templates; /* --prompt-template PATH arguments */
+    size_t nprompt_templates;
+    const char *const *scoped_models;  /* --models PATTERNS override */
+    size_t nscoped_models;
+    const char *name;                  /* --name / -n: initial session display name; NULL: none */
+    int verbose;                       /* --verbose: force startup details */
     int model_named;                   /* --model was given: a conversation taken up keeps this model */
     const char *model_note;            /* under the banner: why this model, or that there is no key; NULL: none */
     /* Answers a command (Pi's RPC JSON, with pic's own commands) in this process, for the

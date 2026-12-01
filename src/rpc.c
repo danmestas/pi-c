@@ -2416,6 +2416,14 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session) 
         } else {
             fresh_sid(&s);
         }
+        if (h->session_name && *h->session_name) {
+            if (ensure_sid(&s) != 0 || pic_session_name(&s, R.sid, h->session_name) != 0) {
+                fprintf(stderr, "pic: %s\n", s.err);
+                pic_close(&s);
+                sqlite3_close(R.mem);
+                return 1;
+            }
+        }
         pic_close(&s);
     }
     catch_signals();

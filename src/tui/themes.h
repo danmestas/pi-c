@@ -24,5 +24,7 @@ const tui_theme *tui_themeset_find(const tui_themeset *s, const char *name);
  * (the first for light terminals); "system" or nothing, which here is Pi's dark or light by the terminal.
  * An invalid setting ("a/b/c") is "system". Written to out; returns out. */
 const char *tui_theme_setting_name(const char *setting, int light, char *out, size_t cap);
+/* 1 when SETTING selects the automatic "system" theme (NULL, "", "system", or an invalid light/dark pair). */
+int tui_theme_setting_is_system(const char *setting);
 
 #endif

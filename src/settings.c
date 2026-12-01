@@ -84,6 +84,11 @@ static const pic_setting_def pst_rows[] = {
      PIC_SET_CHOICE, {"transcript", "resume-hint"}, {NULL}, 0, 0, NULL, NULL,
      "What fullscreen leaves in the terminal when pic exits: the transcript, or only how to resume.",
      PIC_APPLY_EXIT},
+    /* app.c startup_header: true hides the header and resource lists, header hides only the lists; --verbose overrides */
+    {"quietStartup", "false", "quietStartup", NULL, G_DISPLAY, "Quiet startup",
+     PIC_SET_CHOICE, {"false", "header", "true"}, {NULL}, 0, 0, NULL, NULL,
+     "Hide the startup header or loaded resource lists; --verbose shows them.",
+     PIC_APPLY_NEXT_USE},
 
     /* app.c mouse_apply: auto is on except in Apple's Terminal (mouse_auto) */
     {"mouse", "auto", "mouse", NULL, G_MOUSE, "Mouse", PIC_SET_CHOICE, {"auto", "on", "off"}, {NULL}, 0, 0, NULL, NULL,

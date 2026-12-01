@@ -3,6 +3,7 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdatomic.h>
@@ -503,9 +504,38 @@ char *pic_setting(const char *key) {
     return out;
 }
 
+static int udb_offline_override;
+
+static int udb_eq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int udb_env_truthy(const char *v) {
+    if (!v || !*v) {
+        return 0;
+    }
+    return !(udb_eq_ci(v, "0") || udb_eq_ci(v, "false") || udb_eq_ci(v, "no") || udb_eq_ci(v, "off"));
+}
+
+void pic_offline_override(int on) { udb_offline_override = on ? 1 : 0; }
+
+int pic_offline_forced(void) { return udb_offline_override || udb_env_truthy(getenv("PI_OFFLINE")); }
+
 int pic_offline(void) {
-    char *v = pic_setting("offline");
-    int on = v && strcmp(v, "true") == 0;
+    char *v;
+    int on;
+    if (pic_offline_forced()) {
+        return 1;
+    }
+    v = pic_setting("offline");
+    on = v && strcmp(v, "true") == 0;
     free(v);
     return on;
 }
@@ -743,6 +773,16 @@ int pic_workspace_touch(const char *workspace, const char *journal) {
     return rc;
 }
 
+static const char *const *udb_scoped_override;
+static size_t udb_scoped_override_n;
+static int udb_scoped_override_on;
+
+void pic_scoped_override(const char *const *patterns, size_t n) {
+    udb_scoped_override = patterns;
+    udb_scoped_override_n = n;
+    udb_scoped_override_on = 1;
+}
+
 int pic_scoped_set(const char *const *patterns, size_t n) {
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
@@ -765,12 +805,22 @@ int pic_scoped_set(const char *const *patterns, size_t n) {
         (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         return -1;
     }
+    udb_scoped_override_on = 0;
     return 0;
 }
 
 int pic_scoped_each(int (*fn)(void *ctx, const char *pattern), void *ctx) {
-    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3 *db;
     sqlite3_stmt *q = NULL;
+    if (udb_scoped_override_on) {
+        for (size_t i = 0; i < udb_scoped_override_n; i++) {
+            if (fn(ctx, udb_scoped_override[i])) {
+                break;
+            }
+        }
+        return 0;
+    }
+    db = pic_userdb(NULL, 0);
     if (!db || sqlite3_prepare_v2(db, "SELECT pattern FROM picu_scoped_model ORDER BY position", -1, &q, NULL) != SQLITE_OK) {
         return -1;
     }
@@ -780,10 +830,34 @@ int pic_scoped_each(int (*fn)(void *ctx, const char *pattern), void *ctx) {
     return 0;
 }
 
+static int udb_trust_override = -1;
+static char udb_trust_override_path[PATH_MAX];
+
+void pic_trust_override(const char *workspace, int trusted) {
+    if (trusted < 0) {
+        udb_trust_override = -1;
+        udb_trust_override_path[0] = '\0';
+        return;
+    }
+    udb_trust_override = trusted ? 1 : 0;
+    if (workspace && *workspace) {
+        char real[PATH_MAX];
+        (void)snprintf(udb_trust_override_path, sizeof udb_trust_override_path, "%s",
+                       realpath(workspace, real) ? real : workspace);
+    } else {
+        udb_trust_override_path[0] = '\0';
+    }
+}
+
 int pic_trust_get(const char *path) {
-    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3 *db;
     sqlite3_stmt *q = NULL;
     int out = -1;
+    if (udb_trust_override >= 0 &&
+        (!udb_trust_override_path[0] || (path && strcmp(path, udb_trust_override_path) == 0))) {
+        return udb_trust_override;
+    }
+    db = pic_userdb(NULL, 0);
     if (db && sqlite3_prepare_v2(db, "SELECT trusted FROM picu_trust WHERE path = ?1", -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
@@ -808,6 +882,10 @@ int pic_trust_set(const char *path, int trusted) {
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     sqlite3_finalize(q);
+    if (rc == 0) {
+        udb_trust_override = -1;
+        udb_trust_override_path[0] = '\0';
+    }
     return rc;
 }
 

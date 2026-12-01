@@ -43,9 +43,14 @@ int pic_projects_each(int (*fn)(void *ctx, const pic_project *p), void *ctx);
 char *pic_setting(const char *key);
 /* Sets KEY (VALUE NULL removes it). 0 or -1. */
 int pic_setting_set(const char *key, const char *value);
-/* Whether the setting offline is true: no request goes out but a provider's
- * replies (no model catalog fetch, no free check of a key). */
+/* Whether offline mode is on (for this process via --offline or PI_OFFLINE, or
+ * the setting offline = true): no request goes out but a provider's replies (no
+ * model catalog fetch, no free check of a key, no web_fetch/web_search/update). */
 int pic_offline(void);
+/* Per-process offline override (--offline), never written to ~/.pic/pic.sqlite. */
+void pic_offline_override(int on);
+/* Whether offline mode is forced for this process (--offline or PI_OFFLINE). */
+int pic_offline_forced(void);
 /* A profile (the setting profile:NAME, a JSON object): a name for a model ("provider/id"), and
  * optionally one of its provider's keys and a thinking level, accepted wherever a model is. Its
  * parts into the buffers ("" for one it does not set): 1, or 0 when there is no such profile. */
@@ -90,10 +95,16 @@ int pic_remote_phones(void);
  * with * and ?), in cycling order. Replaces the whole list; N 0 clears it. */
 int pic_scoped_set(const char *const *patterns, size_t n);
 int pic_scoped_each(int (*fn)(void *ctx, const char *pattern), void *ctx);
+/* Per-process scope override (--models), never written to ~/.pic/pic.sqlite;
+ * PATTERNS must outlive calls to pic_scoped_each. */
+void pic_scoped_override(const char *const *patterns, size_t n);
 
 /* Whether PATH (a real path) is trusted (picu_trust): 1, 0, or -1 undecided. */
 int pic_trust_get(const char *path);
 int pic_trust_set(const char *path, int trusted);
+/* Per-process trust override for WORKSPACE (--approve / --no-approve), never
+ * written to ~/.pic/pic.sqlite. TRUSTED: 1 trusted, 0 untrusted, -1 clear. */
+void pic_trust_override(const char *workspace, int trusted);
 
 /* A bug report kept in picu_bug; nothing is sent anywhere. Returns its id, or -1. */
 long long pic_bug_add(const char *workspace, const char *conversation, const char *model, const char *description);

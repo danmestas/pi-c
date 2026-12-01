@@ -383,16 +383,21 @@ static char *first_line_description(const char *body) {
     return pic_dup_n("", 0);
 }
 
-static int add_prompt(pic_prompts *p, const char *dir, const char *file, int project) {
-    char path[4096], *raw, *yaml, *body, *name, *desc, *hint;
-    size_t len, nlen = strlen(file) - 3;
+static int prm_add_path(pic_prompts *p, const char *path, int project) {
+    const char *slash = strrchr(path, '/'), *base = slash ? slash + 1 : path;
+    char *raw, *yaml, *body, *name, *desc, *hint;
+    size_t len, blen = strlen(base), nlen;
     pic_prompt *grown;
-    if (snprintf(path, sizeof path, "%s/%s", dir, file) >= (int)sizeof path ||
-        !(raw = pic_input_read(path, TEMPLATE_MAX, 0, &len, NULL))) {
+    if (!(raw = pic_input_read(path, TEMPLATE_MAX, 0, &len, NULL))) {
+        return 0;
+    }
+    nlen = blen > 3 && strcmp(base + blen - 3, ".md") == 0 ? blen - 3 : blen;
+    if (nlen == 0) {
+        free(raw);
         return 0;
     }
     pic_front_split(raw, &yaml, &body);
-    name = pic_dup_n(file, nlen);
+    name = pic_dup_n(base, nlen);
     desc = yaml ? pic_front_value(yaml, "description") : NULL;
     if (!desc || !*desc) {
         free(desc);
@@ -431,6 +436,14 @@ static int add_prompt(pic_prompts *p, const char *dir, const char *file, int pro
     }
     p->n++;
     return 0;
+}
+
+static int add_prompt(pic_prompts *p, const char *dir, const char *file, int project) {
+    char path[4096];
+    if (snprintf(path, sizeof path, "%s/%s", dir, file) >= (int)sizeof path) {
+        return 0;
+    }
+    return prm_add_path(p, path, project);
 }
 
 typedef struct {
@@ -484,16 +497,45 @@ static int prm_load_dir(pic_prompts *p, const char *dir, int project) {
     return rc;
 }
 
+static int prm_no_discover;
+static const char *prm_extra[PIC_PROMPTS_EXTRA_MAX];
+static size_t prm_nextra;
+
+void pic_prompts_configure(int no_discover, const char *const *extra, size_t nextra) {
+    prm_no_discover = no_discover ? 1 : 0;
+    prm_nextra = nextra < PIC_PROMPTS_EXTRA_MAX ? nextra : PIC_PROMPTS_EXTRA_MAX;
+    for (size_t i = 0; i < prm_nextra; i++) {
+        prm_extra[i] = extra[i];
+    }
+}
+
+static int prm_load_extra(pic_prompts *p, const char *path) {
+    size_t len = 0;
+    char *probe = pic_input_read(path, TEMPLATE_MAX, 0, &len, NULL);
+    if (probe) {
+        free(probe);
+        return prm_add_path(p, path, 0);
+    }
+    return prm_load_dir(p, path, 0);
+}
+
 int pic_prompts_load(pic_prompts *p, const char *workspace, int project) {
     const char *home = getenv("HOME");
     char dir[4096];
     p->v = NULL;
     p->n = 0;
-    if (home && *home && snprintf(dir, sizeof dir, "%s/.pic/prompts", home) < (int)sizeof dir && prm_load_dir(p, dir, 0) != 0) {
-        goto fail;
+    if (!prm_no_discover) {
+        if (home && *home && snprintf(dir, sizeof dir, "%s/.pic/prompts", home) < (int)sizeof dir && prm_load_dir(p, dir, 0) != 0) {
+            goto fail;
+        }
+        if (project && snprintf(dir, sizeof dir, "%s/.pic/prompts", workspace) < (int)sizeof dir && prm_load_dir(p, dir, 1) != 0) {
+            goto fail;
+        }
     }
-    if (project && snprintf(dir, sizeof dir, "%s/.pic/prompts", workspace) < (int)sizeof dir && prm_load_dir(p, dir, 1) != 0) {
-        goto fail;
+    for (size_t i = 0; i < prm_nextra; i++) {
+        if (prm_load_extra(p, prm_extra[i]) != 0) {
+            goto fail;
+        }
     }
     return 0;
 fail:
