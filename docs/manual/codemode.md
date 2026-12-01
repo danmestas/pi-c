@@ -81,8 +81,9 @@ works, and so does `Promise.all` over calls, but those calls run one after anoth
 
 A tool is named by its identifier: characters not valid in a JavaScript name become `_`, so
 `mcp__dev-radius__search` is `tools.mcp__dev_radius__search`. A read of an image returns an image
-block `{ type: "image", data, mimeType, note }` that `image()` shows. The first image a script shows
-is attached to its result; the others are named in the output.
+block `{ type: "image", data, mimeType, note }` that `image()` shows. Every valid image a script
+shows is attached to its result, up to pic's image count and size limits (20 images and 20 MB of
+base64 total).
 
 ## What the calls are
 

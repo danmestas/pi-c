@@ -337,6 +337,7 @@ static void child_main(const char *workspace, const pic_par_call *c, int fd, pid
     struct sigaction sa;
     pic_tool_output output = {NULL, 0};
     struct pic_tool_image image = {NULL, NULL, 0, 0, 0};
+    struct pic_tool_images images = {NULL, 0};
     const pic_tool_hooks *h = c->hooks;
     pic_tool_hooks mine = {.exec_seconds = h->exec_seconds,
                            .started = child_started,
@@ -346,6 +347,7 @@ static void child_main(const char *workspace, const pic_par_call *c, int fd, pid
                            .output = h->output ? &output : NULL,
                            .fetch = h->fetch ? child_fetch : NULL,
                            .image = h->image ? &image : NULL,
+                           .images = h->images ? &images : NULL,
                            .partial = h->partial ? child_partial : NULL,
                            .proc_kind = h->proc_kind,
                            .journal = h->journal,
@@ -389,6 +391,13 @@ static void child_main(const char *workspace, const pic_par_call *c, int fd, pid
         put_u64(&b, (uint64_t)image.width);
         put_u64(&b, (uint64_t)image.height);
         put_bytes(&b, image.data, image.len);
+    }
+    put_u64(&b, (uint64_t)images.count);
+    for (size_t i = 0; i < images.count; i++) {
+        put_bytes(&b, images.items[i].mime, images.items[i].mime ? strlen(images.items[i].mime) : 0);
+        put_u64(&b, (uint64_t)images.items[i].width);
+        put_u64(&b, (uint64_t)images.items[i].height);
+        put_bytes(&b, images.items[i].data, images.items[i].len);
     }
     if (!b.bad) {
         (void)send_frame(fd, 'R', b.p, b.n);
@@ -591,14 +600,16 @@ static int serve(par_slot *sl, pic_par_call *c) {
         break;
     }
     case 'R': {
+        static const char *const mimes[] = {"image/png", "image/jpeg", "image/gif", "image/webp"};
         int is_error = len > 0 && payload[0] != 0;
         if (len == 0) {
             free(payload);
             return -1;
         }
         char *result, *out, *mime = NULL, *data = NULL;
-        size_t out_len = 0, data_len = 0;
-        uint64_t width = 0, height = 0;
+        size_t out_len = 0, data_len = 0, nextra = 0;
+        uint64_t width = 0, height = 0, count = 0;
+        struct pic_tool_image *extra = NULL;
         r.at = 1;
         result = get_bytes(&r, NULL);
         out = get_bytes(&r, &out_len);
@@ -608,7 +619,35 @@ static int serve(par_slot *sl, pic_par_call *c) {
             height = get_u64(&r);
             data = get_bytes(&r, &data_len);
         }
+        count = get_u64(&r);
+        if (!r.bad && count > 0) {
+            if (count > PIC_REQUEST_IMAGES || !(extra = calloc((size_t)count, sizeof *extra))) {
+                r.bad = 1;
+            }
+            for (uint64_t i = 0; !r.bad && i < count; i++) {
+                char *em = get_bytes(&r, NULL);
+                uint64_t ew = get_u64(&r), eh = get_u64(&r);
+                size_t elen = 0;
+                char *ed = get_bytes(&r, &elen);
+                const char *km = NULL;
+                for (size_t k = 0; em && k < sizeof mimes / sizeof mimes[0]; k++) {
+                    if (strcmp(em, mimes[k]) == 0) {
+                        km = mimes[k];
+                    }
+                }
+                free(em);
+                if (!r.bad && ed && km) {
+                    extra[nextra++] = (struct pic_tool_image){km, (unsigned char *)ed, elen, (long)ew, (long)eh};
+                } else {
+                    free(ed);
+                }
+            }
+        }
         if (r.bad || !result) {
+            for (size_t i = 0; i < nextra; i++) {
+                free(extra[i].data);
+            }
+            free(extra);
             free(result);
             free(out);
             free(mime);
@@ -624,7 +663,6 @@ static int serve(par_slot *sl, pic_par_call *c) {
         }
         /* The image's type is one of the tool's own constant names. */
         if (data && h->image) {
-            static const char *const mimes[] = {"image/png", "image/jpeg", "image/gif", "image/webp"};
             for (size_t k = 0; k < sizeof mimes / sizeof mimes[0]; k++) {
                 if (mime && strcmp(mime, mimes[k]) == 0) {
                     h->image->mime = mimes[k];
@@ -638,6 +676,15 @@ static int serve(par_slot *sl, pic_par_call *c) {
                 data = NULL;
             }
         }
+        if (nextra > 0 && h->images) {
+            h->images->items = extra;
+            h->images->count = nextra;
+            extra = NULL;
+        }
+        for (size_t i = 0; extra && i < nextra; i++) {
+            free(extra[i].data);
+        }
+        free(extra);
         free(mime);
         free(data);
         free(payload);

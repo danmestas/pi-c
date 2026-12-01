@@ -1,8 +1,9 @@
 /* tool_search: see toolsearch.h. The ranker is Pi's (packages/coding-agent/src/extensions/
- * tool-search/tool.ts): Okapi BM25 over a tool's description and its schema's descriptions and
- * property names, with the tool's name weighed three times a term's IDF, and a query that is a
- * tool's own name ranking it first. Differences: words are split at ASCII boundaries (text
- * outside ASCII stays whole), and schema `$ref`s and server descriptions are not read. */
+ * tool-search/tool.ts): Okapi BM25 over a tool's description, its server's description and
+ * instructions, and its schema's descriptions and property names (resolving local `#/$defs/...`
+ * and `#/definitions/...` `$ref`s), with the tool's name weighed three times a term's IDF, and a
+ * query that is a tool's own name ranking it first. Difference: words are split at ASCII
+ * boundaries (text outside ASCII stays whole). */
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
@@ -20,6 +21,9 @@
 #define TS_NAME_WEIGHT 3.0
 #define TS_K1 1.2
 #define TS_B 0.75
+#define TS_REF_MAX_DEPTH 8
+#define TS_SCHEMA_MAX_DEPTH 16
+#define TS_MAX_NODES 256
 
 const char pic_toolsearch_schema[] =
     "{\"name\":\"tool_search\",\"description\":\"# Tool discovery\\n\\nSearches over deferred tool metadata with BM25 "
@@ -171,25 +175,207 @@ typedef struct {
     int covered, exact;
 } ts_match;
 
-/* The tool's description, its schema's descriptions and its property names, as one text (malloc'd). */
-static char *ts_text(sqlite3 *db, const char *json) {
-    sqlite3_stmt *q = NULL;
-    char *out = NULL;
-    if (sqlite3_prepare_v2(db,
-                           "SELECT group_concat(v, ' ') FROM ("
-                           " SELECT json_extract(?1, '$.description') AS v"
-                           " UNION ALL SELECT value FROM json_tree(?1, '$.input_schema') WHERE key = 'description' AND type = 'text'"
-                           " UNION ALL SELECT t.key FROM json_tree(?1, '$.input_schema') t WHERE t.parent IN"
-                           "  (SELECT id FROM json_tree(?1, '$.input_schema') WHERE key = 'properties'))",
-                           -1, &q, NULL) != SQLITE_OK) {
+static void ts_append(sqlite3_str *out, const char *s) {
+    if (!s || !*s) {
+        return;
+    }
+    if (sqlite3_str_length(out) > 0) {
+        sqlite3_str_appendchar(out, 1, ' ');
+    }
+    sqlite3_str_appendall(out, s);
+}
+
+/* Resolves a local JSON Pointer `#/$defs/...` or `#/definitions/...` against ROOT_SCHEMA (JSON
+ * object), unescaping RFC 6901 `~1` -> `/` and `~0` -> `~`. Returns malloc'd JSON text, or NULL. */
+static char *ts_resolve_ref(sqlite3 *db, const char *root_schema, const char *ref) {
+    char *cur;
+    const char *p;
+    if (!ref || (strncmp(ref, "#/$defs/", 8) != 0 && strncmp(ref, "#/definitions/", 14) != 0)) {
         return NULL;
     }
-    sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
-    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-        out = strdup((const char *)sqlite3_column_text(q, 0));
+    if (!(cur = strdup(root_schema))) {
+        return NULL;
+    }
+    for (p = ref + 2; *p;) {
+        const char *slash = strchr(p, '/');
+        size_t slen = slash ? (size_t)(slash - p) : strlen(p), o = 0;
+        char *key = malloc(slen + 1), *next = NULL;
+        sqlite3_stmt *q = NULL;
+        if (!key) {
+            free(cur);
+            return NULL;
+        }
+        for (size_t i = 0; i < slen; i++) {
+            if (p[i] == '~' && i + 1 < slen && (p[i + 1] == '1' || p[i + 1] == '0')) {
+                key[o++] = p[i + 1] == '1' ? '/' : '~';
+                i++;
+            } else {
+                key[o++] = p[i];
+            }
+        }
+        key[o] = '\0';
+        if (sqlite3_prepare_v2(db,
+                               "SELECT CASE WHEN type IN ('object', 'array') THEN value END"
+                               " FROM json_each(?1) WHERE CAST(key AS TEXT) = ?2 LIMIT 1",
+                               -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, cur, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 2, key, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) == SQLITE_TEXT) {
+                next = strdup((const char *)sqlite3_column_text(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+        free(key);
+        free(cur);
+        if (!next) {
+            return NULL;
+        }
+        cur = next;
+        p = slash ? slash + 1 : p + slen;
+    }
+    return cur;
+}
+
+static void ts_walk_schema(sqlite3 *db, const char *root, const char *node, int schema_depth, int ref_depth,
+                           const char **visiting, int *budget, sqlite3_str *out);
+
+/* Walks an object map of child schemas (properties, patternProperties, dependentSchemas); when
+ * EMIT_KEYS is set, each key is indexed as a parameter name. */
+static void ts_walk_map(sqlite3 *db, const char *root, const char *map_json, int emit_keys, int schema_depth, int ref_depth,
+                        const char **visiting, int *budget, sqlite3_str *out) {
+    sqlite3_stmt *q = NULL;
+    if (*budget <= 0 || schema_depth > TS_SCHEMA_MAX_DEPTH) {
+        return;
+    }
+    if (sqlite3_prepare_v2(db, "SELECT key, type, value FROM json_each(?1)", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, map_json, -1, SQLITE_STATIC);
+        while (*budget > 0 && sqlite3_step(q) == SQLITE_ROW) {
+            const char *k = (const char *)sqlite3_column_text(q, 0);
+            const char *t = (const char *)sqlite3_column_text(q, 1);
+            const char *v = (const char *)sqlite3_column_text(q, 2);
+            if (emit_keys && k) {
+                ts_append(out, k);
+            }
+            if (t && strcmp(t, "object") == 0 && v) {
+                ts_walk_schema(db, root, v, schema_depth + 1, ref_depth, visiting, budget, out);
+            }
+        }
     }
     sqlite3_finalize(q);
-    return out ? out : strdup("");
+}
+
+/* Walks a JSON array of child schemas (allOf, anyOf, oneOf, prefixItems, tuple items). */
+static void ts_walk_array(sqlite3 *db, const char *root, const char *arr_json, int schema_depth, int ref_depth,
+                          const char **visiting, int *budget, sqlite3_str *out) {
+    sqlite3_stmt *q = NULL;
+    if (*budget <= 0 || schema_depth > TS_SCHEMA_MAX_DEPTH) {
+        return;
+    }
+    if (sqlite3_prepare_v2(db, "SELECT type, value FROM json_each(?1)", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, arr_json, -1, SQLITE_STATIC);
+        while (*budget > 0 && sqlite3_step(q) == SQLITE_ROW) {
+            const char *t = (const char *)sqlite3_column_text(q, 0);
+            const char *v = (const char *)sqlite3_column_text(q, 1);
+            if (t && strcmp(t, "object") == 0 && v) {
+                ts_walk_schema(db, root, v, schema_depth + 1, ref_depth, visiting, budget, out);
+            }
+        }
+    }
+    sqlite3_finalize(q);
+}
+
+/* Walks a JSON Schema object, indexing its description and parameter names and following local
+ * `#/$defs/...` and `#/definitions/...` `$ref`s with depth, cycle, and node-visit guards. */
+static void ts_walk_schema(sqlite3 *db, const char *root, const char *node, int schema_depth, int ref_depth,
+                           const char **visiting, int *budget, sqlite3_str *out) {
+    sqlite3_stmt *q = NULL;
+    if (!node || !*node || schema_depth > TS_SCHEMA_MAX_DEPTH || *budget <= 0) {
+        return;
+    }
+    (*budget)--;
+    if (sqlite3_prepare_v2(db, "SELECT key, type, value FROM json_each(?1) WHERE json_type(?1) = 'object'", -1, &q, NULL) !=
+        SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_text(q, 1, node, -1, SQLITE_STATIC);
+    while (*budget > 0 && sqlite3_step(q) == SQLITE_ROW) {
+        const char *k = (const char *)sqlite3_column_text(q, 0);
+        const char *t = (const char *)sqlite3_column_text(q, 1);
+        const char *v = (const char *)sqlite3_column_text(q, 2);
+        if (!k || !t || !v) {
+            continue;
+        }
+        if (strcmp(k, "description") == 0 && strcmp(t, "text") == 0) {
+            ts_append(out, v);
+        } else if (strcmp(k, "$ref") == 0 && strcmp(t, "text") == 0) {
+            int seen = 0;
+            for (int i = 0; i < ref_depth; i++) {
+                if (strcmp(visiting[i], v) == 0) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (!seen && ref_depth < TS_REF_MAX_DEPTH) {
+                char *target = ts_resolve_ref(db, root, v);
+                if (target) {
+                    visiting[ref_depth] = v;
+                    ts_walk_schema(db, root, target, schema_depth + 1, ref_depth + 1, visiting, budget, out);
+                    free(target);
+                }
+            }
+        } else if (strcmp(k, "properties") == 0 && strcmp(t, "object") == 0) {
+            ts_walk_map(db, root, v, 1, schema_depth, ref_depth, visiting, budget, out);
+        } else if ((strcmp(k, "patternProperties") == 0 || strcmp(k, "dependentSchemas") == 0) && strcmp(t, "object") == 0) {
+            ts_walk_map(db, root, v, 0, schema_depth, ref_depth, visiting, budget, out);
+        } else if (strcmp(k, "items") == 0 || strcmp(k, "additionalItems") == 0 || strcmp(k, "additionalProperties") == 0 ||
+                   strcmp(k, "contains") == 0 || strcmp(k, "not") == 0 || strcmp(k, "if") == 0 || strcmp(k, "then") == 0 ||
+                   strcmp(k, "else") == 0) {
+            if (strcmp(t, "object") == 0) {
+                ts_walk_schema(db, root, v, schema_depth + 1, ref_depth, visiting, budget, out);
+            } else if (strcmp(t, "array") == 0) {
+                ts_walk_array(db, root, v, schema_depth, ref_depth, visiting, budget, out);
+            }
+        } else if ((strcmp(k, "prefixItems") == 0 || strcmp(k, "allOf") == 0 || strcmp(k, "anyOf") == 0 ||
+                    strcmp(k, "oneOf") == 0) &&
+                   strcmp(t, "array") == 0) {
+            ts_walk_array(db, root, v, schema_depth, ref_depth, visiting, budget, out);
+        }
+    }
+    sqlite3_finalize(q);
+}
+
+/* The tool's description, its schema's descriptions and its property names (following local
+ * `$ref`s), as one text (malloc'd). */
+static char *ts_text(sqlite3 *db, const char *json) {
+    sqlite3_stmt *q = NULL;
+    sqlite3_str *buf = sqlite3_str_new(NULL);
+    char *raw, *out = NULL;
+    if (!buf) {
+        return NULL;
+    }
+    if (sqlite3_prepare_v2(db,
+                           "SELECT CASE WHEN json_type(?1, '$.description') = 'text' THEN json_extract(?1, '$.description') END,"
+                           " CASE WHEN json_type(?1, '$.input_schema') = 'object' THEN json(json_extract(?1, '$.input_schema')) END",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            const char *desc = (const char *)sqlite3_column_text(q, 0);
+            const char *in_schema = (const char *)sqlite3_column_text(q, 1);
+            if (desc) {
+                ts_append(buf, desc);
+            }
+            if (in_schema) {
+                const char *visiting[TS_REF_MAX_DEPTH];
+                int budget = TS_MAX_NODES;
+                ts_walk_schema(db, in_schema, in_schema, 0, 0, visiting, &budget, buf);
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    raw = sqlite3_str_finish(buf);
+    out = raw ? strdup(raw) : strdup("");
+    sqlite3_free(raw);
+    return out;
 }
 
 /* Pi's normalizeName: trimmed, lowercase, anything but [a-z0-9_$] as '_'. */
@@ -397,13 +583,16 @@ static char *ts_run(void *state, const char *workspace, const char *tool, const 
             continue;
         }
         docs[n].def = deferred[i];
-        if (ts_tokenize(name, &docs[n].name) != 0 || ts_tokenize(last, &docs[n].local) != 0 ||
-            ts_tokenize(text, &docs[n].text) != 0) {
-            free(text);
-            ts_words_free(&docs[n].name);
-            ts_words_free(&docs[n].local);
-            ts_words_free(&docs[n].text);
-            continue;
+        {
+            const char *extra = pic_tool_get_search_text(deferred[i]);
+            if (ts_tokenize(name, &docs[n].name) != 0 || ts_tokenize(last, &docs[n].local) != 0 ||
+                ts_tokenize(text, &docs[n].text) != 0 || (extra && ts_tokenize(extra, &docs[n].text) != 0)) {
+                free(text);
+                ts_words_free(&docs[n].name);
+                ts_words_free(&docs[n].local);
+                ts_words_free(&docs[n].text);
+                continue;
+            }
         }
         free(text);
         n++;

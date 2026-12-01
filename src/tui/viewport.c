@@ -843,19 +843,26 @@ static void rule(sbuf *b, size_t n)
         sb_str(b, "\xe2\x94\x80");
 }
 
-int tui_search_box(const char *query, long idx, size_t count, const char *prev_key, const char *next_key, size_t width,
-                   tui_lines *out)
+int tui_search_box(const char *query, size_t cursor, long idx, size_t count, const char *prev_key, const char *next_key,
+                   size_t width, tui_lines *out, tui_search_hit_cols *hits)
 {
     static const char placeholder[] = "Find in transcript";
     sbuf top = {NULL, 0, 0, 0}, mid = {NULL, 0, 0, 0}, bot = {NULL, 0, 0, 0};
     char result[48], prev[64], next[64];
-    size_t inner, rw = 0, vr, in_w, avail, ctl, room, left, right, pw, nw, sw;
+    size_t inner, rw = 0, vr, in_w, avail, ctl, room, left, right, pw, nw, sw, qlen;
     const char *sep = " \xc2\xb7 ";
     int buttons, rc;
+    if (hits)
+        memset(hits, 0, sizeof *hits);
     if (width <= 1) {
         rc = tui_lines_add(out, "\xe2\x94\x8c", 3) | tui_lines_add(out, "\xe2\x94\x82", 3) | tui_lines_add(out, "\xe2\x94\x94", 3);
         return rc ? -1 : 0;
     }
+    qlen = strlen(query);
+    if (cursor > qlen)
+        cursor = qlen;
+    while (cursor > 0 && ((unsigned char)query[cursor] & 0xC0) == 0x80)
+        cursor--;
     inner = width - 2;
     if (!*query)
         result[0] = '\0';
@@ -890,21 +897,46 @@ int tui_search_box(const char *query, long idx, size_t count, const char *prev_k
             for (; used < avail; used++)
                 sb_add(&mid, " ", 1);
         } else if (avail > 0) {
-            size_t total = tui_width(query, strlen(query)), start = 0, shown;
-            char *vis;
-            if (total >= avail)
-                start = total - (avail - 1);
-            vis = tui_line_plain(query, start, total);
-            if (!vis) {
-                free(top.buf);
-                free(mid.buf);
-                return -1;
+            size_t before_w = tui_width(query, cursor), cur_bytes = 0, cur_w = 1, need, start, limit, col = 0, used = 0, i = 0;
+            if (cursor < qlen) {
+                int cw = 0;
+                cur_bytes = tui_cluster_at(query + cursor, qlen - cursor, &cw);
+                cur_w = cw > 0 ? (size_t)cw : 1;
             }
-            sb_str(&mid, vis);
-            shown = tui_width(vis, strlen(vis)) + 1;
-            free(vis);
-            sb_str(&mid, "\x1b[7m \x1b[27m");
-            for (; shown < avail; shown++)
+            need = cur_w <= avail ? cur_w : avail;
+            start = before_w + need > avail ? before_w + need - avail : 0;
+            limit = avail - need;
+            while (i < cursor) {
+                int w = 0;
+                size_t step = tui_cluster_at(query + i, cursor - i, &w);
+                size_t cw = w > 0 ? (size_t)w : 0;
+                if (col >= start && used + cw <= limit) {
+                    sb_add(&mid, query + i, step);
+                    used += cw;
+                }
+                col += cw;
+                i += step;
+            }
+            if (cur_w <= avail - used) {
+                sb_str(&mid, "\x1b[7m");
+                if (cursor < qlen)
+                    sb_add(&mid, query + cursor, cur_bytes);
+                else
+                    sb_add(&mid, " ", 1);
+                sb_str(&mid, "\x1b[27m");
+                used += cur_w;
+            } else if (used < avail) {
+                sb_str(&mid, "\x1b[7m \x1b[27m");
+                used++;
+            }
+            if (cursor + cur_bytes < qlen && used < avail) {
+                const char *tail = query + cursor + cur_bytes;
+                size_t tlen = qlen - (cursor + cur_bytes);
+                size_t fit = tui_fit(tail, tlen, avail - used);
+                sb_add(&mid, tail, fit);
+                used += tui_width(tail, fit);
+            }
+            for (; used < avail; used++)
                 sb_add(&mid, " ", 1);
         }
     }
@@ -924,6 +956,9 @@ int tui_search_box(const char *query, long idx, size_t count, const char *prev_k
         (void)snprintf(prev, sizeof prev, "\xe2\x86\x91");
         (void)snprintf(next, sizeof next, "\xe2\x86\x93");
         sep = " ";
+        pw = 1;
+        nw = 1;
+        sw = 1;
         ctl = 1 + 1 + 1;
     }
     buttons = ctl <= room;
@@ -932,11 +967,18 @@ int tui_search_box(const char *query, long idx, size_t count, const char *prev_k
     sb_str(&bot, "\xe2\x94\x94");
     rule(&bot, left);
     if (buttons) {
+        size_t px0 = 1 + left + 1;
         sb_str(&bot, " ");
         sb_str(&bot, prev);
         sb_str(&bot, sep);
         sb_str(&bot, next);
         sb_str(&bot, " ");
+        if (hits) {
+            hits->prev_x0 = px0;
+            hits->prev_x1 = px0 + pw;
+            hits->next_x0 = px0 + pw + sw;
+            hits->next_x1 = px0 + pw + sw + nw;
+        }
     }
     rule(&bot, right);
     sb_str(&bot, "\xe2\x94\x98");
@@ -951,4 +993,144 @@ int tui_search_box(const char *query, long idx, size_t count, const char *prev_k
     free(mid.buf);
     free(bot.buf);
     return rc ? -1 : 0;
+}
+
+static size_t srch_prev_cluster(const char *s, size_t cur)
+{
+    size_t i = 0, last = 0;
+    while (i < cur) {
+        int w = 0;
+        size_t step = tui_cluster_at(s + i, cur - i, &w);
+        last = i;
+        i += step ? step : 1;
+    }
+    return last;
+}
+
+static size_t srch_next_cluster(const char *s, size_t len, size_t cur)
+{
+    int w = 0;
+    size_t step;
+    if (cur >= len)
+        return len;
+    step = tui_cluster_at(s + cur, len - cur, &w);
+    return cur + (step ? step : 1);
+}
+
+static int srch_is_ws(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static size_t srch_word_left(const char *s, size_t cur)
+{
+    size_t p = cur;
+    while (p > 0 && srch_is_ws(s[p - 1]))
+        p = srch_prev_cluster(s, p);
+    while (p > 0 && !srch_is_ws(s[p - 1]))
+        p = srch_prev_cluster(s, p);
+    return p;
+}
+
+static size_t srch_word_right(const char *s, size_t len, size_t cur)
+{
+    size_t p = cur;
+    while (p < len && srch_is_ws(s[p]))
+        p = srch_next_cluster(s, len, p);
+    while (p < len && !srch_is_ws(s[p]))
+        p = srch_next_cluster(s, len, p);
+    return p;
+}
+
+static void srch_insert(char *buf, size_t cap, size_t *cur, const char *t, size_t tlen)
+{
+    size_t len = strlen(buf), room, ins = 0;
+    if (cap <= 1 || len >= cap - 1 || !t || tlen == 0)
+        return;
+    room = cap - 1 - len;
+    while (ins < tlen) {
+        uint32_t cp;
+        size_t step = tui_utf8_decode(t + ins, tlen - ins, &cp);
+        if (ins + step > room)
+            break;
+        ins += step;
+    }
+    if (ins == 0)
+        return;
+    memmove(buf + *cur + ins, buf + *cur, len - *cur + 1);
+    for (size_t i = 0; i < ins; i++)
+        buf[*cur + i] = t[i] == '\n' || t[i] == '\t' || t[i] == '\r' ? ' ' : t[i];
+    *cur += ins;
+}
+
+int tui_search_edit(char *buf, size_t cap, size_t *cur, const tui_key *k)
+{
+    size_t len = strlen(buf);
+    if (*cur > len)
+        *cur = len;
+    while (*cur > 0 && ((unsigned char)buf[*cur] & 0xC0) == 0x80)
+        (*cur)--;
+    switch (k->kind) {
+    case TUI_KEY_CHAR:
+        srch_insert(buf, cap, cur, k->text, strlen(k->text));
+        return 1;
+    case TUI_KEY_PASTE:
+        srch_insert(buf, cap, cur, k->paste, k->paste_len);
+        return 1;
+    case TUI_KEY_LEFT:
+        *cur = srch_prev_cluster(buf, *cur);
+        return 1;
+    case TUI_KEY_RIGHT:
+        *cur = srch_next_cluster(buf, len, *cur);
+        return 1;
+    case TUI_KEY_HOME:
+        *cur = 0;
+        return 1;
+    case TUI_KEY_END:
+        *cur = len;
+        return 1;
+    case TUI_KEY_WORD_LEFT:
+        *cur = srch_word_left(buf, *cur);
+        return 1;
+    case TUI_KEY_WORD_RIGHT:
+        *cur = srch_word_right(buf, len, *cur);
+        return 1;
+    case TUI_KEY_BACKSPACE:
+        if (*cur > 0) {
+            size_t prev = srch_prev_cluster(buf, *cur);
+            memmove(buf + prev, buf + *cur, len - *cur + 1);
+            *cur = prev;
+        }
+        return 1;
+    case TUI_KEY_DELETE:
+        if (*cur < len) {
+            size_t next = srch_next_cluster(buf, len, *cur);
+            memmove(buf + *cur, buf + next, len - next + 1);
+        }
+        return 1;
+    case TUI_KEY_DELETE_WORD:
+        if (*cur > 0) {
+            size_t prev = srch_word_left(buf, *cur);
+            memmove(buf + prev, buf + *cur, len - *cur + 1);
+            *cur = prev;
+        }
+        return 1;
+    case TUI_KEY_DELETE_WORD_FWD:
+        if (*cur < len) {
+            size_t next = srch_word_right(buf, len, *cur);
+            memmove(buf + *cur, buf + next, len - next + 1);
+        }
+        return 1;
+    case TUI_KEY_KILL_START:
+        if (*cur > 0) {
+            memmove(buf, buf + *cur, len - *cur + 1);
+            *cur = 0;
+        }
+        return 1;
+    case TUI_KEY_KILL_LINE:
+        buf[*cur] = '\0';
+        return 1;
+    default:
+        return 0;
+    }
 }

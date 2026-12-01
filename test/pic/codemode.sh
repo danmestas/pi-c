@@ -256,3 +256,33 @@ i=0
 while workers && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 [ "$i" -lt 50 ] || fail "killed: the worker outlived its pic"
 printf 'PASS: a killed pic leaves the script unknown, its inner calls listed, nothing run twice\n'
+
+# Multi-image forwarding: nested tool calls returning multiple images all attach in order
+# (subject to pic's standard image attachment count/byte limits).
+fresh multiimg
+# Three distinct valid 1x1 images (two PNGs with different pixels, one GIF).
+printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' | base64 -d > "$WS/a.png"
+printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' | base64 -d > "$WS/b.png"
+printf 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' | base64 -d > "$WS/c.gif"
+script multiimg '{"script":"const [a, b, c] = parallel([() => tools.read({path: \"a.png\"}), () => tools.read({path: \"b.png\"}), () => tools.read({path: \"c.gif\"})]); image(a); image(b); image(c); return \"three\";"}'
+pic submit job-1 'go' > /dev/null
+pic --json run --script "$T/multiimg.script" > "$T/multiimg.out" 2> "$T/multiimg.err" || fail "multiimg: run: $(cat "$T/multiimg.err")"
+pic check > /dev/null || fail "multiimg: integrity"
+[ "$(sqlite3 "$DB" "SELECT group_concat(ord || ':' || mime, ',') FROM (SELECT a.ordinal AS ord, i.mime AS mime FROM pic_attachment a JOIN pic_image i ON i.hash = a.image JOIN pic_entry e ON e.seq = a.entry_seq WHERE e.kind = 'tool_result' ORDER BY a.ordinal)")" = \
+    '0:image/png,1:image/png,2:image/gif' ] ||
+    fail "multiimg: attachments: $(sqlite3 "$DB" "SELECT a.ordinal, i.mime FROM pic_attachment a JOIN pic_image i ON i.hash = a.image ORDER BY a.ordinal")"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_image")" = 3 ] || fail "multiimg: expected 3 distinct stored images"
+# The JSON tool_execution_end event for codemode carries all 3 image blocks.
+[ "$(grep '"toolName":"codemode"' "$T/multiimg.out" | grep '"type":"tool_execution_end"' | grep -o '"type":"image"' | wc -l | tr -d ' ')" = 3 ] ||
+    fail "multiimg: JSON event image block count: $(grep '"toolName":"codemode"' "$T/multiimg.out" | grep '"type":"tool_execution_end"')"
+
+# Image count limit (PIC_REQUEST_IMAGES = 20): emitting 25 images attaches at most 20 cleanly.
+fresh imgcap
+printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' | base64 -d > "$WS/a.png"
+script imgcap '{"script":"const a = tools.read({path: \"a.png\"}); for (let i = 0; i < 25; i++) image(a); return \"capped\";"}'
+pic submit job-1 'go' > /dev/null
+pic run --script "$T/imgcap.script" 2> "$T/imgcap.err" || fail "imgcap: run: $(cat "$T/imgcap.err")"
+pic check > /dev/null || fail "imgcap: integrity"
+[ "$(sqlite3 "$DB" "SELECT count(*) FROM pic_attachment")" = 20 ] ||
+    fail "imgcap: expected 20 attachments, got $(sqlite3 "$DB" 'SELECT count(*) FROM pic_attachment')"
+printf 'PASS: codemode forwards multiple images in order and enforces the 20-image limit\n'

@@ -53,7 +53,7 @@
 #include <unistd.h>
 
 static time_t deadline;
-static int modern, use_sse, stdio_mode, resources, endless, prompts, change_tool, utcp;
+static int modern, use_sse, stdio_mode, resources, endless, prompts, change_tool, utcp, refs_tools;
 static int change_bare; /* FAKE_MCP_CHANGE=bare: resources/list_changed, but still no resources */
 /* the instructions it gives; FAKE_MCP_INSTRUCTIONS_KB=N makes them N KB long */
 static const char *instructions = "A fake server for tests.";
@@ -187,6 +187,39 @@ static const char page2_change[] =
     "\"annotations\":{\"readOnlyHint\":true}}";
 static const char page2_added[] =
     ",{\"name\":\"added\",\"description\":\"Added later.\",\"inputSchema\":{\"type\":\"object\"}}";
+static const char page2_refs[] =
+    ",{\"name\":\"factored_defs\",\"description\":\"Queries records.\","
+    "\"inputSchema\":{\"type\":\"object\","
+    "\"$defs\":{"
+    "\"InvoiceFilter\":{\"type\":\"object\",\"description\":\"Quarterly ledger selector\","
+    "\"properties\":{\"billing_quarter\":{\"type\":\"string\",\"description\":\"Fiscal quarter code\"}}},"
+    "\"Meta/Tag\":{\"type\":\"object\",\"properties\":{\"cost_center\":{\"type\":\"string\"}}},"
+    "\"UnusedSecret\":{\"type\":\"object\",\"description\":\"Unreferenced secret\","
+    "\"properties\":{\"ghost_token\":{\"type\":\"string\"}}}"
+    "},"
+    "\"properties\":{\"filter\":{\"$ref\":\"#/$defs/InvoiceFilter\"},\"tag\":{\"$ref\":\"#/$defs/Meta~1Tag\"}}},"
+    "\"annotations\":{\"readOnlyHint\":true}}"
+    ",{\"name\":\"factored_definitions\",\"description\":\"Ships parcels.\","
+    "\"inputSchema\":{\"type\":\"object\","
+    "\"definitions\":{\"ShippingAddress\":{\"type\":\"object\",\"description\":\"Destination address details\","
+    "\"properties\":{\"postal_code\":{\"type\":\"string\"}}}},"
+    "\"properties\":{\"address\":{\"$ref\":\"#/definitions/ShippingAddress\"}}},"
+    "\"annotations\":{\"readOnlyHint\":true}}"
+    ",{\"name\":\"cyclic_ref\",\"description\":\"Walks a graph.\","
+    "\"inputSchema\":{\"type\":\"object\","
+    "\"$defs\":{"
+    "\"Node\":{\"type\":\"object\",\"properties\":{\"tree_label\":{\"type\":\"string\"},"
+    "\"child\":{\"$ref\":\"#/$defs/Node\"},\"peer\":{\"$ref\":\"#/$defs/Peer\"}}},"
+    "\"Peer\":{\"type\":\"object\",\"properties\":{\"peer_tag\":{\"type\":\"string\"},"
+    "\"back\":{\"$ref\":\"#/$defs/Node\"}}},"
+    "\"D0\":{\"$ref\":\"#/$defs/D1\"},\"D1\":{\"$ref\":\"#/$defs/D2\"},\"D2\":{\"$ref\":\"#/$defs/D3\"},"
+    "\"D3\":{\"$ref\":\"#/$defs/D4\"},\"D4\":{\"$ref\":\"#/$defs/D5\"},"
+    "\"D5\":{\"type\":\"object\",\"properties\":{\"shallow_marker\":{\"type\":\"string\"},\"next\":{\"$ref\":\"#/$defs/D6\"}}},"
+    "\"D6\":{\"$ref\":\"#/$defs/D7\"},\"D7\":{\"$ref\":\"#/$defs/D8\"},\"D8\":{\"$ref\":\"#/$defs/D9\"},"
+    "\"D9\":{\"type\":\"object\",\"properties\":{\"abyss_cutoff\":{\"type\":\"string\"}}}"
+    "},"
+    "\"properties\":{\"root\":{\"$ref\":\"#/$defs/Node\"},\"chain\":{\"$ref\":\"#/$defs/D0\"}}},"
+    "\"annotations\":{\"readOnlyHint\":true}}";
 
 /* TOOLS (a tools/list page) with tool_prefix before each name, malloc'd. */
 static char *prefixed(const char *tools) {
@@ -305,9 +338,9 @@ static char *answer(const char *body, const char *version_header, const char *se
         char cursor[64] = "";
         int second = field(body, "cursor", cursor, sizeof cursor) == 0 && strcmp(cursor, "p2") == 0;
         char *page = prefixed(second ? page2 : page1);
-        (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s%s%s]%s}}", id, rt, page,
+        (void)snprintf(out, 65536, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{%s\"tools\":[%s%s%s%s]%s}}", id, rt, page,
                        second && change_tool ? page2_change : "", second && change_tool && changed() ? page2_added : "",
-                       second ? "" : ",\"nextCursor\":\"p2\"");
+                       second && refs_tools ? page2_refs : "", second ? "" : ",\"nextCursor\":\"p2\"");
         free(page);
     } else if (endless && strcmp(method, "resources/list") == 0) {
         char cursor[64] = "";
@@ -597,8 +630,12 @@ int main(int argc, char **argv) {
     change_tool = getenv("FAKE_MCP_CHANGE") != NULL;
     change_bare = change_tool && strcmp(getenv("FAKE_MCP_CHANGE"), "bare") == 0;
     utcp = getenv("FAKE_MCP_UTCP") != NULL;
+    refs_tools = getenv("FAKE_MCP_REFS") != NULL;
     tool_prefix = getenv("FAKE_MCP_PREFIX") ? getenv("FAKE_MCP_PREFIX") : "";
     endless = resources && strcmp(getenv("FAKE_MCP_RESOURCES"), "many") == 0;
+    if (getenv("FAKE_MCP_INSTRUCTIONS")) {
+        instructions = getenv("FAKE_MCP_INSTRUCTIONS");
+    }
     if (getenv("FAKE_MCP_INSTRUCTIONS_KB")) {
         size_t kb = (size_t)atoi(getenv("FAKE_MCP_INSTRUCTIONS_KB"));
         char *long_text = malloc(kb * 1024 + 1);

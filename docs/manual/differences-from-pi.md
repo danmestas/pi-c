@@ -107,8 +107,9 @@ here.
   A resource's binary content other than an image is named, not saved to a file for the model.
   OAuth sign-in (`pic mcp login`, `/mcp login`) seals tokens and client secrets in pic's credential
   store rather than a JSON file ([MCP servers](mcp.md)). Exposure `deferred` works with Pi's
-  `tool_search`, which ranks as Pi does but splits words at ASCII boundaries only and does not
-  search a server's description ([deferred tools](mcp.md#deferred-tools)).
+  `tool_search`, which ranks as Pi does (including server descriptions/instructions and local
+  schema `$ref`s) but splits words at ASCII boundaries only
+  ([deferred tools](mcp.md#deferred-tools)).
 - Codemode's input is `{"script": ...}` JSON, where Pi takes the raw source. It is off until the
   setting `codemode` or `/codemode` turns it on, where Pi adds it to `defaultTools`. Each call a
   script makes is journaled and hooked as a call nested in the script's, and a script interrupted
@@ -118,10 +119,10 @@ here.
   `Promise.all` over calls still works but runs them one after another (so `Promise.allSettled`
   over failing calls throws; use `parallel(..., { settled: true })`). Every tool returns its text
   (bash its text, not Pi's object), an image read an image block; `store()` keeps values for the
-  script only, not across calls; `models` (classifiers, image models) is not there; only the first
-  image is attached to the result, and nothing is written to temporary files: the whole of a long
-  output is `pic:output/N`. A pic runs one script at a time, where Pi runs two workers. A build for
-  a platform with no processes runs QuickJS in pic's own process ([codemode](codemode.md)).
+  script only, not across calls; `models` (classifiers, image models) is not there; and nothing is
+  written to temporary files: the whole of a long output is `pic:output/N`. A pic runs one script
+  at a time, where Pi runs two workers. A build for a platform with no processes runs QuickJS in
+  pic's own process ([codemode](codemode.md)).
 - Pi's RPC mode is reachable only by the process that started it. pic also takes steers, follow-ups
   and aborts from any process (`pic send`) and shows a running conversation to any number of
   watchers (`pic attach`), through the journal; `/remote-control` (`/rc`, Claude Code's name)
@@ -156,8 +157,7 @@ refused key stops the terminal interface's request with a prompt to switch key, 
 - Some default keys are Claude Code's rather than Pi's; [the key reference](../reference/keys.md)
   lists them with the reasons.
 - pic warns about a key two actions claim; Pi detects the conflict but shows no message.
-- Transcript search edits the query at its end only, its arrows are not clickable, and case folding
-  covers ASCII, Latin, Greek and Cyrillic ([the terminal
+- Transcript search case folding covers ASCII, Latin, Greek and Cyrillic ([the terminal
   interface](tui.md#transcript-search-fullscreen)).
 - In fullscreen a right click hands the mouse to the terminal until the next key, and the `mouse`
   setting (or `/mouse`, Alt+M) turns capture off; by default it is off in Apple's Terminal, which

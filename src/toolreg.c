@@ -35,6 +35,48 @@ static size_t tr_ndeferred;
 static const pic_tool_def *tr_standers[TR_MAX]; /* tools that stand for MCP servers, and how */
 static char *(*tr_stand_fn[TR_MAX])(const pic_tool_def *def, const char *input);
 static size_t tr_nstanders;
+static const pic_tool_def *tr_search_defs[TR_MAX]; /* extra search text per tool (server desc/instructions) */
+static const char *tr_search_texts[TR_MAX];
+static size_t tr_nsearch;
+
+static void tr_unsearch(const pic_tool_def *d) {
+    for (size_t i = 0; i < tr_nsearch; i++) {
+        if (tr_search_defs[i] == d) {
+            memmove(tr_search_defs + i, tr_search_defs + i + 1, (tr_nsearch - i - 1) * sizeof tr_search_defs[0]);
+            memmove(tr_search_texts + i, tr_search_texts + i + 1, (tr_nsearch - i - 1) * sizeof tr_search_texts[0]);
+            tr_nsearch--;
+            return;
+        }
+    }
+}
+
+int pic_tool_search_text(const pic_tool_def *def, const char *text) {
+    size_t i;
+    for (i = 0; i < tr_n && tr_tools[i] != def; i++) {
+    }
+    if (i == tr_n) {
+        return -1;
+    }
+    tr_unsearch(def);
+    if (!text || !*text) {
+        return 0;
+    }
+    if (tr_nsearch == TR_MAX) {
+        return -1;
+    }
+    tr_search_defs[tr_nsearch] = def;
+    tr_search_texts[tr_nsearch++] = text;
+    return 0;
+}
+
+const char *pic_tool_get_search_text(const pic_tool_def *def) {
+    for (size_t i = 0; def && i < tr_nsearch; i++) {
+        if (tr_search_defs[i] == def) {
+            return tr_search_texts[i];
+        }
+    }
+    return NULL;
+}
 
 static void tr_unstand(const pic_tool_def *d) {
     for (size_t i = 0; i < tr_nstanders; i++) {
@@ -97,6 +139,7 @@ int pic_tool_register(const pic_tool_def *def) {
         if (strcmp(tr_tools[i]->name, def->name) == 0) {
             tr_undefer(tr_tools[i]);
             tr_unstand(tr_tools[i]);
+            tr_unsearch(tr_tools[i]);
             tr_tools[i] = def;
             tr_gen++;
             return 0;
@@ -124,6 +167,7 @@ int pic_tool_unregister(const char *name) {
         if (strcmp(tr_tools[i]->name, name) == 0) {
             tr_undefer(tr_tools[i]);
             tr_unstand(tr_tools[i]);
+            tr_unsearch(tr_tools[i]);
             memmove(tr_tools + i, tr_tools + i + 1, (tr_n - i - 1) * sizeof tr_tools[0]);
             tr_n--;
             tr_gen++;

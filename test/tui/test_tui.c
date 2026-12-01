@@ -3398,7 +3398,8 @@ static void test_search(void)
     scroll_is("scrolling ends the hold", &s, 25, 1);
 
     /* the box */
-    check_int("box", tui_search_box("", -1, 0, "Shift+Enter", "Enter", 40, &box), 0);
+    tui_search_hit_cols hits = {0, 0, 0, 0};
+    check_int("box", tui_search_box("", 0, -1, 0, "Shift+Enter", "Enter", 40, &box, &hits), 0);
     check_int("three rows", (long)box.n, 3);
     fs_has("box top left", box.lines[0], "\xe2\x94\x8c\xe2\x94\x80");
     fs_has("box top right", box.lines[0], "\xe2\x94\x80\xe2\x94\x90");
@@ -3407,23 +3408,51 @@ static void test_search(void)
     fs_has("placeholder", box.lines[1], "\x1b[7m\x1b[2mF\x1b[22m\x1b[27m\x1b[2mind in transcript\x1b[22m");
     fs_has("key hints", box.lines[2], " \xe2\x86\x91 Shift+Enter \xc2\xb7 \xe2\x86\x93 Enter ");
     fs_lacks("no count without a query", box.lines[1], "/");
+    {
+        char *pstr = tui_line_plain(box.lines[2], hits.prev_x0, hits.prev_x1);
+        char *nstr = tui_line_plain(box.lines[2], hits.next_x0, hits.next_x1);
+        check_str("prev button span", pstr, "\xe2\x86\x91 Shift+Enter");
+        check_str("next button span", nstr, "\xe2\x86\x93 Enter");
+        free(pstr);
+        free(nstr);
+    }
     tui_lines_clear(&box);
-    (void)tui_search_box("wor", 0, 5, "Shift+Enter", "Enter", 40, &box);
+    (void)tui_search_box("wor", 3, 0, 5, "Shift+Enter", "Enter", 40, &box, NULL);
     fs_has("query and cursor", box.lines[1], "\xe2\x94\x82 wor\x1b[7m \x1b[27m");
     fs_has("count", box.lines[1], "\x1b[2m 1/5 \x1b[22m\xe2\x94\x82");
     check_int("query row width", (long)tui_width(box.lines[1], strlen(box.lines[1])), 40);
     tui_lines_clear(&box);
-    (void)tui_search_box("zzz", -1, 0, "Shift+Enter", "Enter", 40, &box);
+    (void)tui_search_box("wor", 1, 0, 5, "Shift+Enter", "Enter", 40, &box, NULL);
+    fs_has("mid-query cursor", box.lines[1], "\xe2\x94\x82 w\x1b[7mo\x1b[27mr");
+    check_int("mid-query row width", (long)tui_width(box.lines[1], strlen(box.lines[1])), 40);
+    tui_lines_clear(&box);
+    (void)tui_search_box("wor", 0, 0, 5, "Shift+Enter", "Enter", 40, &box, NULL);
+    fs_has("start-of-query cursor", box.lines[1], "\xe2\x94\x82 \x1b[7mw\x1b[27mor");
+    check_int("start-of-query row width", (long)tui_width(box.lines[1], strlen(box.lines[1])), 40);
+    tui_lines_clear(&box);
+    (void)tui_search_box("zzz", 3, -1, 0, "Shift+Enter", "Enter", 40, &box, NULL);
     fs_has("no matches", box.lines[1], "No matches");
     tui_lines_clear(&box);
-    (void)tui_search_box("wor", 0, 5, "Shift+Enter", "Enter", 20, &box);
+    (void)tui_search_box("wor", 3, 0, 5, "Shift+Enter", "Enter", 20, &box, &hits);
     fs_has("short hints", box.lines[2], " \xe2\x86\x91 \xe2\x86\x93 ");
+    {
+        char *pstr = tui_line_plain(box.lines[2], hits.prev_x0, hits.prev_x1);
+        char *nstr = tui_line_plain(box.lines[2], hits.next_x0, hits.next_x1);
+        check_str("narrow prev button span", pstr, "\xe2\x86\x91");
+        check_str("narrow next button span", nstr, "\xe2\x86\x93");
+        free(pstr);
+        free(nstr);
+    }
     for (size_t i = 0; i < 3; i++)
         check_int("narrow row width", (long)tui_width(box.lines[i], strlen(box.lines[i])), 20);
     tui_lines_clear(&box);
-    (void)tui_search_box("a very long query that cannot fit in the box", 0, 5, "Shift+Enter", "Enter", 32, &box);
+    (void)tui_search_box("a very long query that cannot fit in the box", 44, 0, 5, "Shift+Enter", "Enter", 32, &box, NULL);
     check_int("long query row width", (long)tui_width(box.lines[1], strlen(box.lines[1])), 32);
     fs_has("the tail of the query shows", box.lines[1], "fit in the box\x1b[7m ");
+    tui_lines_clear(&box);
+    (void)tui_search_box("a very long query that cannot fit in the box", 0, 0, 5, "Shift+Enter", "Enter", 32, &box, NULL);
+    check_int("long query head width", (long)tui_width(box.lines[1], strlen(box.lines[1])), 32);
+    fs_has("the head of the query shows when cursor at 0", box.lines[1], "\xe2\x94\x82 \x1b[7ma\x1b[27m very long query");
     tui_lines_clear(&box);
     pass("search: reveal");
 }
@@ -3501,6 +3530,121 @@ static void test_render_search(void)
     (void)fs_read();
     check_int("a match in the live end", (long)tui_render_search_hits(r, &idx), 4);
     check_int("the current one is kept", idx, 1);
+
+    /* mouse clicks on the prev/next arrows in the search box (60 cols -> w=32, box_x=27) */
+    {
+        int prev_x = -1, next_x = -1;
+        for (int x = 0; x < 60; x++) {
+            int h = tui_render_search_hit(r, x, 3);
+            if (h == -1 && prev_x < 0)
+                prev_x = x;
+            if (h == 1 && next_x < 0)
+                next_x = x;
+        }
+        if (prev_x < 0 || next_x < 0 || !(prev_x < next_x))
+            fail("search mouse hit", "prev_x=%d next_x=%d", prev_x, next_x);
+        check_int("outside box is 0", tui_render_search_hit(r, 0, 0), 0);
+        check_int("query row inside box is 2", tui_render_search_hit(r, prev_x, 2), 2);
+        /* click prev arrow -> step from idx 1 to idx 0 */
+        tui_render_search_step(r, tui_render_search_hit(r, prev_x, 3));
+        tui_render_draw_split(r, live, 3, 1, -1, 0, 8);
+        (void)fs_read();
+        check_int("click prev steps to 0", (tui_render_search_hits(r, &idx), idx), 0);
+        /* click next arrow twice -> 1 then 2 */
+        tui_render_search_step(r, tui_render_search_hit(r, next_x, 3));
+        tui_render_draw_split(r, live, 3, 1, -1, 0, 8);
+        (void)fs_read();
+        check_int("click next steps to 1", (tui_render_search_hits(r, &idx), idx), 1);
+        tui_render_search_step(r, tui_render_search_hit(r, next_x, 3));
+        tui_render_draw_split(r, live, 3, 1, -1, 0, 8);
+        (void)fs_read();
+        check_int("click next steps to 2", (tui_render_search_hits(r, &idx), idx), 2);
+    }
+
+    /* full cursor movement & mid-query editing via tui_render_search_key */
+    {
+        tui_key k;
+        tui_render_search_set(r, "nedle");
+        check_int("cursor at end after set", (long)tui_render_search_cursor(r), 5);
+        /* Left x 3 -> cursor at 2 ("ne|dle"), insert 'e' -> "needle" */
+        k = (tui_key){.kind = TUI_KEY_LEFT};
+        check_int("left 1", tui_render_search_key(r, &k), 1);
+        check_int("left 2", tui_render_search_key(r, &k), 1);
+        check_int("left 3", tui_render_search_key(r, &k), 1);
+        check_int("cursor at 2", (long)tui_render_search_cursor(r), 2);
+        k = (tui_key){.kind = TUI_KEY_CHAR, .text = "e"};
+        check_int("insert e", tui_render_search_key(r, &k), 1);
+        check_str("mid-query insert", tui_render_search_query(r), "needle");
+        check_int("cursor at 3", (long)tui_render_search_cursor(r), 3);
+        tui_render_draw_split(r, live, 3, 1, -1, 0, 8);
+        got = fs_read();
+        check_int("mid-query insert matches 4", (long)tui_render_search_hits(r, &idx), 4);
+        fs_has("cursor highlights d", got, "nee\x1b[7md\x1b[27mle");
+
+        /* Home (and Ctrl+A), insert 'X', Delete 'X', End (and Ctrl+E), Backspace */
+        k = (tui_key){.kind = TUI_KEY_HOME};
+        check_int("home", tui_render_search_key(r, &k), 1);
+        check_int("cursor 0", (long)tui_render_search_cursor(r), 0);
+        k = (tui_key){.kind = TUI_KEY_CHAR, .text = "X"};
+        (void)tui_render_search_key(r, &k);
+        check_str("insert at start", tui_render_search_query(r), "Xneedle");
+        k = (tui_key){.kind = TUI_KEY_HOME};
+        (void)tui_render_search_key(r, &k);
+        k = (tui_key){.kind = TUI_KEY_DELETE};
+        (void)tui_render_search_key(r, &k);
+        check_str("delete at start", tui_render_search_query(r), "needle");
+        check_int("cursor stays 0", (long)tui_render_search_cursor(r), 0);
+        k = (tui_key){.kind = TUI_KEY_END};
+        (void)tui_render_search_key(r, &k);
+        check_int("end moves to 6", (long)tui_render_search_cursor(r), 6);
+        k = (tui_key){.kind = TUI_KEY_LEFT};
+        (void)tui_render_search_key(r, &k);
+        k = (tui_key){.kind = TUI_KEY_BACKSPACE};
+        (void)tui_render_search_key(r, &k);
+        check_str("backspace mid-query", tui_render_search_query(r), "neede");
+        check_int("cursor after mid backspace", (long)tui_render_search_cursor(r), 4);
+        k = (tui_key){.kind = TUI_KEY_RIGHT};
+        (void)tui_render_search_key(r, &k);
+        check_int("right to end", (long)tui_render_search_cursor(r), 5);
+
+        /* Ctrl+A / Ctrl+E decoded through tui_keys + Ctrl+U / Ctrl+K + UTF-8 */
+        {
+            tui_keys *dec = tui_keys_new();
+            tui_key dk;
+            tui_render_search_set(r, "ab \xc3\xa9 cd");
+            tui_keys_feed(dec, "\x01", 1); /* Ctrl+A */
+            check_int("ctrl+a decoded", tui_keys_next(dec, &dk), 1);
+            check_int("ctrl+a handled", tui_render_search_key(r, &dk), 1);
+            check_int("ctrl+a cursor 0", (long)tui_render_search_cursor(r), 0);
+            tui_keys_feed(dec, "\x05", 1); /* Ctrl+E */
+            check_int("ctrl+e decoded", tui_keys_next(dec, &dk), 1);
+            check_int("ctrl+e handled", tui_render_search_key(r, &dk), 1);
+            check_int("ctrl+e cursor end", (long)tui_render_search_cursor(r), 8);
+            /* Move left past " cd" (3 chars) then past multi-byte "é" (2 bytes) */
+            k = (tui_key){.kind = TUI_KEY_LEFT};
+            for (int i = 0; i < 4; i++)
+                (void)tui_render_search_key(r, &k);
+            check_int("utf8 left lands before e-acute", (long)tui_render_search_cursor(r), 3);
+            k = (tui_key){.kind = TUI_KEY_DELETE};
+            (void)tui_render_search_key(r, &k);
+            check_str("utf8 delete removes whole char", tui_render_search_query(r), "ab  cd");
+            /* Ctrl+U kills only before cursor (3 bytes: "ab ") */
+            k = (tui_key){.kind = TUI_KEY_KILL_START};
+            (void)tui_render_search_key(r, &k);
+            check_str("ctrl+u kills before cursor", tui_render_search_query(r), " cd");
+            check_int("ctrl+u cursor 0", (long)tui_render_search_cursor(r), 0);
+            /* Paste at cursor (tabs/newlines -> spaces) */
+            k = (tui_key){.kind = TUI_KEY_PASTE, .paste = "hi\nthere", .paste_len = 8};
+            (void)tui_render_search_key(r, &k);
+            check_str("paste at cursor", tui_render_search_query(r), "hi there cd");
+            /* Ctrl+K kills from cursor to end */
+            k = (tui_key){.kind = TUI_KEY_KILL_LINE};
+            (void)tui_render_search_key(r, &k);
+            check_str("ctrl+k kills after cursor", tui_render_search_query(r), "hi there");
+            tui_keys_free(dec);
+        }
+    }
+
     tui_render_search_set(r, "zzz");
     tui_render_draw_split(r, live, 3, 1, -1, 0, 8);
     got = fs_read();
@@ -3509,6 +3653,7 @@ static void test_render_search(void)
 
     check_int("closes", tui_render_search_toggle(r), 1);
     check_int("it is closed", tui_render_search_active(r), 0);
+    check_int("closed search hit is 0", tui_render_search_hit(r, 35, 3), 0);
     tui_render_draw_split(r, live, 3, 1, -1, 0, 8);
     got = fs_read();
     fs_lacks("the box is gone", got, "ind in transcript");

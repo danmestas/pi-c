@@ -12143,6 +12143,16 @@ static int footer_click(app *a, int x, int y) {
  * the right button hands the mouse to the terminal (its menu, its selection,
  * its own link clicks) until the next key. */
 static void app_on_mouse(app *a, const tui_key *k) {
+    if (k->mouse == TUI_MOUSE_PRESS && k->button == 0) {
+        int sh = tui_render_search_hit(a->r, k->mx, k->my);
+        if (sh != 0) {
+            a->press_x = -1;
+            if (sh == -1 || sh == 1) {
+                tui_render_search_step(a->r, sh);
+            }
+            return;
+        }
+    }
     if (k->mouse == TUI_MOUSE_PRESS && k->button == 0 && tui_render_jump_hit(a->r, k->mx, k->my)) {
         (void)tui_render_edge(a->r, 1); /* a click on the jump-to-latest button */
     } else if (k->mouse == TUI_MOUSE_WHEEL) {
@@ -12523,22 +12533,11 @@ static int hs_key(app *a, const tui_key *k) {
 
 /* ---- the transcript search (Pi's tui.altScreen.search*) ----------------------- */
 
-/* Appends text to the search query, newlines and tabs as spaces. */
-static void search_type(app *a, const char *t, size_t len) {
-    char q[512];
-    size_t n = (size_t)snprintf(q, sizeof q, "%s", tui_render_search_query(a->r));
-    for (size_t i = 0; i < len && n + 1 < sizeof q; i++) {
-        q[n++] = t[i] == '\n' || t[i] == '\t' || t[i] == '\r' ? ' ' : t[i];
-    }
-    q[n] = '\0';
-    tui_render_search_set(a->r, q);
-}
-
 /* While the search box is open it has the keyboard, as Pi's focused overlay does: the search keys, text
- * for the query, and the viewport's scroll keys; everything else is dropped. Wheel and mouse go on. Runs on
- * the key as decoded, before the keybindings turn it into what the editor wants (Enter, Escape). 1 when used. */
+ * and cursor editing for the query, and the viewport's scroll keys; everything else is dropped. Wheel and
+ * mouse go on. Runs on the key as decoded, before the keybindings turn it into what the editor wants
+ * (Enter, Escape). 1 when used. */
 static int search_key(app *a, tui_key *k) {
-    char q[512];
     if (k->kind == TUI_KEY_MOUSE) {
         return 0;
     }
@@ -12558,22 +12557,8 @@ static int search_key(app *a, tui_key *k) {
         tui_render_search_close(a->r);
         return 1;
     }
-    (void)snprintf(q, sizeof q, "%s", tui_render_search_query(a->r));
-    switch (k->kind) {
-    case TUI_KEY_CHAR:
-        search_type(a, k->text, strlen(k->text));
+    if (tui_render_search_key(a->r, k)) {
         return 1;
-    case TUI_KEY_PASTE:
-        search_type(a, k->paste, k->paste_len);
-        return 1;
-    case TUI_KEY_BACKSPACE:
-    case TUI_KEY_KILL_START:
-    case TUI_KEY_DELETE_WORD:
-        (void)tui_filter_edit(q, sizeof q, k); /* the keys every filter shares */
-        tui_render_search_set(a->r, q);
-        return 1;
-    default:
-        break;
     }
     if (!a->km || tui_keymap_apply(a->km, k)) {
         (void)scroll_key(a, k);

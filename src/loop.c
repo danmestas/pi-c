@@ -926,20 +926,69 @@ static int store_output(pic_store *s, sqlite3_int64 effect, const pic_tool_outpu
     return step == SQLITE_DONE ? 0 : sql_fail(s);
 }
 
-/* One image as a JSON array of a Pi image block, for events (malloc'd). */
-static char *image_blocks(pic_store *s, const char *mime, const unsigned char *data, size_t len) {
+/* Attached images as a JSON array of Pi image blocks, for events (malloc'd). */
+static char *image_blocks(pic_store *s, const pic_image *images, size_t n) {
+    sqlite3_str *buf;
     sqlite3_stmt *q = NULL;
-    char *out = NULL;
-    if (sqlite3_prepare_v2(s->db, "SELECT json_array(json_object('type','image','data',pic_base64(?1),'mimeType',?2))", -1,
-                           &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_blob64(q, 1, data, (sqlite3_uint64)len, SQLITE_STATIC);
-        sqlite3_bind_text(q, 2, mime, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-            out = strdup((const char *)sqlite3_column_text(q, 0));
+    char *raw, *out;
+    if (n == 0 || !(buf = sqlite3_str_new(NULL))) {
+        return NULL;
+    }
+    sqlite3_str_appendchar(buf, 1, '[');
+    if (sqlite3_prepare_v2(s->db, "SELECT json_object('type','image','data',pic_base64(?1),'mimeType',?2)", -1, &q, NULL) ==
+        SQLITE_OK) {
+        size_t added = 0;
+        for (size_t i = 0; i < n; i++) {
+            sqlite3_reset(q);
+            sqlite3_clear_bindings(q);
+            sqlite3_bind_blob64(q, 1, images[i].data, (sqlite3_uint64)images[i].len, SQLITE_STATIC);
+            sqlite3_bind_text(q, 2, images[i].mime, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+                if (added++) {
+                    sqlite3_str_appendchar(buf, 1, ',');
+                }
+                sqlite3_str_appendall(buf, (const char *)sqlite3_column_text(q, 0));
+            }
         }
     }
     sqlite3_finalize(q);
+    sqlite3_str_appendchar(buf, 1, ']');
+    raw = sqlite3_str_finish(buf);
+    out = raw ? strdup(raw) : NULL;
+    sqlite3_free(raw);
     return out;
+}
+
+static size_t collect_tool_images(const struct pic_tool_image *single, const struct pic_tool_images *multi, pic_image *out,
+                                  size_t cap) {
+    size_t n = 0;
+    if (single && single->data && single->mime && n < cap) {
+        out[n++] = (pic_image){single->mime, single->data, single->len, single->width, single->height};
+    }
+    if (multi) {
+        for (size_t i = 0; i < multi->count && n < cap; i++) {
+            const struct pic_tool_image *im = &multi->items[i];
+            if (im->data && im->mime) {
+                out[n++] = (pic_image){im->mime, im->data, im->len, im->width, im->height};
+            }
+        }
+    }
+    return n;
+}
+
+static void free_tool_images(struct pic_tool_image *single, struct pic_tool_images *multi) {
+    if (single) {
+        free(single->data);
+        single->data = NULL;
+    }
+    if (multi) {
+        for (size_t i = 0; i < multi->count; i++) {
+            free(multi->items[i].data);
+        }
+        free(multi->items);
+        multi->items = NULL;
+        multi->count = 0;
+    }
 }
 
 typedef struct {
@@ -1034,6 +1083,7 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     pic_file_state post;
     pic_tool_output output = {NULL, 0};
     struct pic_tool_image image = {NULL, NULL, 0, 0, 0};
+    struct pic_tool_images extra_images = {NULL, 0};
     char name[48], *images = NULL;
     partial_ctx pctx = {s, call_id, tool, input};
     declared_ctx dctx = {s, submission};
@@ -1048,6 +1098,7 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
                             .output = &output,
                             .fetch = fetch_output,
                             .image = &image,
+                            .images = &extra_images,
                             .partial = emit_partial,
                             .partial_ctx = &pctx,
                             .journal = sqlite3_db_filename(s->db, "main"),
@@ -1058,7 +1109,8 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
                             .reveal = &revealed,
                             .call = nested_call,
                             .call_ctx = &nctx};
-    pic_image attached;
+    pic_image attached[PIC_REQUEST_IMAGES + 1];
+    size_t nattached;
     int is_error = 0, failed;
     char *result;
     (void)snprintf(name, sizeof name, "pic:output/%lld", (long long)effect);
@@ -1072,7 +1124,7 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     if (!result) {
         free(changed);
         free(output.data);
-        free(image.data);
+        free_tool_images(&image, &extra_images);
         free(revealed.data);
         if (ctx.started) {
             (void)snprintf(s->err, sizeof s->err, "lost the result of %s; recovery will settle it", tool);
@@ -1083,22 +1135,22 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     }
     pic_fault("after-exec");
     stale_edit_note(s, submission, workspace, tool, args->path, &result, is_error);
-    attached = (pic_image){image.mime, image.data, image.len, image.width, image.height};
+    nattached = collect_tool_images(&image, &extra_images, attached, sizeof attached / sizeof attached[0]);
     failed = pic_begin(s) != 0 ||
              run_stmt(s, "UPDATE pic_effect SET state='done', result=?, is_error=? WHERE id=? AND state='started'",
                       "tii", result, (sqlite3_int64)is_error, effect) != 0 ||
              sqlite3_changes(s->db) != 1 || append_result(s, submission, result, effect) != 0 ||
-             pic_attach_images(s, sqlite3_last_insert_rowid(s->db), 0, &attached, image.data ? 1 : 0) != 0 ||
+             pic_attach_images(s, sqlite3_last_insert_rowid(s->db), 0, attached, nattached) != 0 ||
              (output.data && store_output(s, effect, &output) != 0) ||
              (revealed.data && !is_error && store_reveals(s, effect, revealed.data) != 0) || flush_results(s, effect) != 0 ||
              (changed && pic_filelog_after(s, effect, &post) != 0) || pic_commit(s) != 0;
     free(changed);
     free(revealed.data);
     free(output.data);
-    if (!failed && image.data && s->events && s->events->json) {
-        images = image_blocks(s, image.mime, image.data, image.len);
+    if (!failed && nattached > 0 && s->events && s->events->json) {
+        images = image_blocks(s, attached, nattached);
     }
-    free(image.data);
+    free_tool_images(&image, &extra_images);
     if (!failed) {
         pic_ev_tool_end(s, call_id, tool, result, images, is_error);
     }
@@ -2186,6 +2238,7 @@ typedef struct {
     char name[48];
     pic_tool_output output;
     struct pic_tool_image image;
+    struct pic_tool_images images;
     pic_tool_hooks hooks;
     /* Finished and not yet reported. An image result is journaled only in its
      * turn; report: journaled in the transaction under way, its end event due. */
@@ -2207,11 +2260,12 @@ struct par_batch {
 /* Inside a transaction: journals a finished call (result, image, output)
  * with its tool_result entry. */
 static int par_commit(pic_store *s, sqlite3_int64 submission, par_item *it) {
-    pic_image attached = {it->image.mime, it->image.data, it->image.len, it->image.width, it->image.height};
+    pic_image attached[PIC_REQUEST_IMAGES + 1];
+    size_t nattached = collect_tool_images(&it->image, &it->images, attached, sizeof attached / sizeof attached[0]);
     int rc = run_stmt(s, "UPDATE pic_effect SET state='done', result=?, is_error=? WHERE id=? AND state='started'", "tii",
                       it->result, (sqlite3_int64)it->is_error, it->p.effect) != 0 ||
                      sqlite3_changes(s->db) != 1 || append_result(s, submission, it->result, it->p.effect) != 0 ||
-                     pic_attach_images(s, sqlite3_last_insert_rowid(s->db), 0, &attached, it->image.data ? 1 : 0) != 0 ||
+                     pic_attach_images(s, sqlite3_last_insert_rowid(s->db), 0, attached, nattached) != 0 ||
                      (it->output.data && store_output(s, it->p.effect, &it->output) != 0)
                  ? -1
                  : 0;
@@ -2249,10 +2303,9 @@ static int par_settle(par_batch *b) {
 static void par_free_result(par_item *it) {
     free(it->result);
     free(it->output.data);
-    free(it->image.data);
+    free_tool_images(&it->image, &it->images);
     it->result = NULL;
     it->output = (pic_tool_output){NULL, 0};
-    it->image.data = NULL;
 }
 
 /* A call has ended (pic_par_run's done): its result commits now, its
@@ -2284,7 +2337,7 @@ static void par_done(void *ctx, char *result, int is_error) {
     it->is_error = is_error;
     it->result = result;
     failed = pic_begin(s) != 0;
-    if (!failed && !it->image.data) {
+    if (!failed && !it->image.data && it->images.count == 0) {
         failed = run_stmt(s, "UPDATE pic_effect SET state='done', result=?, is_error=? WHERE id=? AND state='started'",
                           "tii", result, (sqlite3_int64)is_error, it->p.effect) != 0 ||
                  sqlite3_changes(s->db) != 1 || (it->output.data && store_output(s, it->p.effect, &it->output) != 0) ||
@@ -2303,13 +2356,16 @@ static void par_done(void *ctx, char *result, int is_error) {
      * it is journaled. */
     for (size_t i = 0; i < b->n; i++) {
         par_item *r = &b->items[i];
+        pic_image attached[PIC_REQUEST_IMAGES + 1];
+        size_t nattached;
         char *images = NULL;
         if (!r->report) {
             continue;
         }
         r->report = 0;
-        if (r->image.data && s->events && s->events->json) {
-            images = image_blocks(s, r->image.mime, r->image.data, r->image.len);
+        nattached = collect_tool_images(&r->image, &r->images, attached, sizeof attached / sizeof attached[0]);
+        if (nattached > 0 && s->events && s->events->json) {
+            images = image_blocks(s, attached, nattached);
         }
         pic_ev_tool_end(s, r->p.call_id ? r->p.call_id : "", r->p.tool, r->result, images, r->is_error);
         free(images);
@@ -2384,6 +2440,7 @@ static int run_parallel(pic_store *s, const char *workspace, int exec_seconds, s
                                      .output = &it->output,
                                      .fetch = fetch_output,
                                      .image = &it->image,
+                                     .images = &it->images,
                                      .partial = emit_partial,
                                      .partial_ctx = &it->partial,
                                      .journal = sqlite3_db_filename(s->db, "main"),

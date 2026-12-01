@@ -208,3 +208,79 @@ if [ "$FAULTS" = yes ]; then
     has "$k" mcp__srv__write_note || fail "after-result: not declared: $(names "$k")"
     printf 'PASS: a crash before the result is settled by running the search again; one after it is not rerun\n'
 fi
+
+# ---- server description, server instructions, local $ref ($defs & definitions), cyclic $ref -------
+mkdir "$T/mcp2"
+env FAKE_MCP_REFS=1 FAKE_MCP_INSTRUCTIONS="Telemetry metrics collector for clusters" \
+    "$MCP" "$T/mcp2.port" "$T/mcp2" 300 modern &
+pids="$pids $!"
+wait_port "$T/mcp2.port"
+MCPURL2="http://127.0.0.1:$(cat "$T/mcp2.port")/mcp"
+
+"$PIC" mcp remove srv > /dev/null 2>&1 || :
+"$PIC" mcp add srv --url "$MCPURL" --exposure deferred --description "Quantum astronomy ephemeris service" > /dev/null 2> "$T/e" ||
+    fail "add srv with description: $(cat "$T/e")"
+"$PIC" mcp add refs --url "$MCPURL2" --exposure deferred > /dev/null 2> "$T/e" ||
+    fail "add refs: $(cat "$T/e")"
+
+search_stream "$T/s-desc.sse" "quantum astronomy ephemeris"
+search_stream "$T/s-inst.sse" "telemetry cluster collector"
+search_stream "$T/s-defs.sse" "billing_quarter quarterly"
+search_stream "$T/s-esc.sse" "cost_center"
+search_stream "$T/s-unused.sse" "ghost_token unreferenced"
+search_stream "$T/s-definitions.sse" "postal_code destination"
+search_stream "$T/s-cycle.sse" "tree_label peer_tag"
+search_stream "$T/s-depth-ok.sse" "shallow_marker"
+search_stream "$T/s-depth-far.sse" "abyss_cutoff"
+
+case_ "sse:$T/s-desc.sse" "sse:$STREAMS/text.sse"
+pic submit job 'desc' > /dev/null
+run > /dev/null || fail "run desc: $(cat "$T/stderr")"
+has 2 mcp__srv__echo || fail "server description did not match srv tools: $(names 2)"
+has 2 mcp__refs__factored_defs && fail "server description matched wrong server: $(names 2)"
+printf 'PASS: tool_search indexes MCP server description\n'
+
+case_ "sse:$T/s-inst.sse" "sse:$STREAMS/text.sse"
+pic submit job 'inst' > /dev/null
+run > /dev/null || fail "run inst: $(cat "$T/stderr")"
+has 2 mcp__refs__echo || fail "server instructions did not match refs tools: $(names 2)"
+has 2 mcp__srv__echo && fail "server instructions matched wrong server: $(names 2)"
+printf 'PASS: tool_search indexes MCP server instructions\n'
+
+case_ "sse:$T/s-defs.sse" "sse:$STREAMS/text.sse"
+pic submit job 'defs' > /dev/null
+run > /dev/null || fail "run defs: $(cat "$T/stderr")"
+has 2 mcp__refs__factored_defs || fail "#/\$defs \$ref did not match factored_defs: $(names 2)"
+has 2 mcp__refs__factored_definitions && fail "#/\$defs \$ref matched wrong tool: $(names 2)"
+
+case_ "sse:$T/s-esc.sse" "sse:$STREAMS/text.sse"
+pic submit job 'esc' > /dev/null
+run > /dev/null || fail "run esc: $(cat "$T/stderr")"
+has 2 mcp__refs__factored_defs || fail "escaped ~1 \$ref did not match factored_defs: $(names 2)"
+
+case_ "sse:$T/s-unused.sse" "sse:$STREAMS/text.sse"
+pic submit job 'unused' > /dev/null
+run > /dev/null || fail "run unused: $(cat "$T/stderr")"
+pic dump | grep -q 'No matching tools found' || fail "unreferenced \$defs entry matched: $(pic dump | grep '^effect')"
+
+case_ "sse:$T/s-definitions.sse" "sse:$STREAMS/text.sse"
+pic submit job 'definitions' > /dev/null
+run > /dev/null || fail "run definitions: $(cat "$T/stderr")"
+has 2 mcp__refs__factored_definitions || fail "#/definitions \$ref did not match factored_definitions: $(names 2)"
+printf 'PASS: tool_search resolves local #/$defs and #/definitions $refs (and skips unreferenced defs)\n'
+
+case_ "sse:$T/s-cycle.sse" "sse:$STREAMS/text.sse"
+pic submit job 'cycle' > /dev/null
+run > /dev/null || fail "run cycle: $(cat "$T/stderr")"
+has 2 mcp__refs__cyclic_ref || fail "cyclic \$ref tool did not match: $(names 2)"
+
+case_ "sse:$T/s-depth-ok.sse" "sse:$STREAMS/text.sse"
+pic submit job 'depth-ok' > /dev/null
+run > /dev/null || fail "run depth-ok: $(cat "$T/stderr")"
+has 2 mcp__refs__cyclic_ref || fail "\$ref chain within depth limit did not match: $(names 2)"
+
+case_ "sse:$T/s-depth-far.sse" "sse:$STREAMS/text.sse"
+pic submit job 'depth-far' > /dev/null
+run > /dev/null || fail "run depth-far: $(cat "$T/stderr")"
+pic dump | grep -q 'No matching tools found' || fail "\$ref chain past depth limit should not match: $(pic dump | grep '^effect')"
+printf 'PASS: cyclic $ref and deep $ref chains terminate safely under the depth guard\n'
