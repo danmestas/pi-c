@@ -21,4 +21,22 @@ enum {
  * when over MAX, EPERM when PIC_INPUT_TRUSTED refuses it. */
 char *pic_input_read(const char *path, size_t max, int flags, size_t *len, int *truncated);
 
+/* One UTF-8 step at S[0..N) (N > 0): returns the bytes consumed (1..4) and
+ * sets *valid to 1 for a well-formed non-NUL UTF-8 sequence or 0 for a
+ * maximal ill-formed subpart (WHATWG/Unicode substitution rule, rejecting raw
+ * NUL, overlong encodings, UTF-16 surrogates U+D800..U+DFFF and > U+10FFFF). */
+size_t pic_utf8_step(const char *s, size_t n, int *valid);
+
+/* 1 when all N bytes of S are well-formed non-NUL UTF-8, 0 otherwise. */
+int pic_utf8_valid(const char *s, size_t n);
+
+/* Largest length <= N that does not split a valid multi-byte UTF-8 sequence
+ * at the end of S[0..N). */
+size_t pic_utf8_clip(const char *s, size_t n);
+
+/* S[0..N) as valid NUL-terminated UTF-8 (malloc'd, *out_len set when non-NULL),
+ * replacing every maximal ill-formed subpart and raw NUL with U+FFFD. NULL on
+ * out of memory. */
+char *pic_utf8_sanitize(const char *s, size_t n, size_t *out_len);
+
 #endif

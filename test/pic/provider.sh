@@ -717,6 +717,95 @@ lacks_req resp-none '"prompt_cache'
 "$PIC" settings --unset cacheRetention
 printf 'PASS: cache: Responses prompt_cache_key and prompt_cache_retention\n'
 
+# UTF-8 sanitization end to end:
+# 1. Reading a file with raw invalid UTF-8 + multi-byte chars across a 50KB boundary sends valid UTF-8 JSON.
+# 2. Replaying an existing journal row containing raw invalid UTF-8 bytes sends valid UTF-8 JSON.
+# 3. Attaching an @file with raw invalid UTF-8 via pic -p sends valid UTF-8 JSON.
+cat > "$T/read_bad.sse" <<'EOS'
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_u1","type":"message","role":"assistant","model":"test-model","content":[],"stop_reason":null,"usage":{"input_tokens":5,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_u1","name":"read","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"bad.txt\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":8}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+EOS
+case_ utf8read "sse:$T/read_bad.sse" "sse:$STREAMS/text.sse"
+python3 - "$WS/bad.txt" <<'PY'
+import sys
+with open(sys.argv[1], 'wb') as f:
+    # Line 1: raw invalid UTF-8 + valid multi-byte chars
+    f.write(b'head\xff\xfe\xed\xa0\x80\xe2\x82' + '€😀'.encode('utf-8') + b'\n')
+    # Fill past 50KB with multi-byte lines so read truncates at the 50KB boundary
+    line = ('€' * 300).encode('utf-8') + b'\n'
+    for _ in range(70):
+        f.write(line)
+PY
+run || fail "utf8read: run failed"
+[ "$(status)" = answered ] || fail "utf8read: $(status)"
+python3 - "$LOG/2.req" <<'PY' || fail "utf8read: request body was not valid UTF-8 JSON"
+import json, sys
+raw = open(sys.argv[1], 'rb').read()
+sep = raw.index(b'\r\n\r\n')
+body = raw[sep + 4:]
+text = body.decode('utf-8')
+obj = json.loads(text)
+res = [b['content'] for m in obj['messages'] if m['role'] == 'user' for b in (m['content'] if isinstance(m['content'], list) else []) if b.get('type') == 'tool_result']
+assert len(res) == 1, res
+assert 'head' + '\ufffd' * 6 + '€😀\n' in res[0], repr(res[0][:100])
+assert '(50KB limit)' in res[0], repr(res[0][-120:])
+PY
+printf 'PASS: utf8: read of invalid UTF-8 across 50KB truncation sends valid UTF-8 JSON\n'
+
+# Replay of an old journal entry containing raw invalid UTF-8 bytes
+fresh utf8replay
+serve utf8replay "sse:$STREAMS/text.sse"
+pic submit job-1 'initial' > /dev/null
+sqlite3 "$DB" "UPDATE pic_entry SET body = CAST(X'7265706c6179fffeeda080e282206f6b' AS TEXT) WHERE kind = 'user'"
+run || fail "utf8replay: run failed"
+[ "$(sqlite3 "$DB" "SELECT status FROM pic_submission WHERE id = 1")" = answered ] || fail "utf8replay: status"
+python3 - "$LOG/1.req" <<'PY' || fail "utf8replay: replayed request body was not valid UTF-8 JSON"
+import json, sys
+raw = open(sys.argv[1], 'rb').read()
+sep = raw.index(b'\r\n\r\n')
+body = raw[sep + 4:]
+text = body.decode('utf-8')
+obj = json.loads(text)
+msg = obj['messages'][0]['content'][0]['text']
+assert msg == 'replay' + '\ufffd' * 6 + ' ok', repr(msg)
+PY
+printf 'PASS: utf8: replaying a journal row with raw invalid UTF-8 sends valid UTF-8 JSON\n'
+
+# @file text attachment with raw invalid UTF-8 and NUL via pic -p
+fresh utf8atfile
+serve utf8atfile "sse:$STREAMS/text.sse"
+printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m"}]}}}' \
+    "$(cat "$T/port")" > "$T/utf8-models.json"
+printf 'pre\377\000post\342\202\n' > "$WS/attach.txt"
+PIC_MODELS_FILE="$T/utf8-models.json" "$PIC" --db "$DB" --workspace "$WS" --model fake/m \
+    -p @attach.txt 'check it' < /dev/null > /dev/null 2>> "$T/stderr" || fail "utf8atfile: pic -p failed"
+python3 - "$LOG/1.req" <<'PY' || fail "utf8atfile: request body was not valid UTF-8 JSON"
+import json, sys
+raw = open(sys.argv[1], 'rb').read()
+sep = raw.index(b'\r\n\r\n')
+text = raw[sep + 4:].decode('utf-8')
+obj = json.loads(text)
+msg = obj['messages'][0]['content'][0]['text']
+assert 'pre\ufffd\ufffdpost\ufffd\n' in msg, repr(msg)
+PY
+printf 'PASS: utf8: @file attachment with invalid UTF-8 and NUL sends valid UTF-8 JSON\n'
+
 # The key went to the server and nowhere else: not the database, its WAL, or
 # anything pic printed.
 kill "$spid" 2>/dev/null || true

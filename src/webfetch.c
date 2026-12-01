@@ -19,6 +19,7 @@
 
 #include "htmltext.h"
 #include "http.h"
+#include "input.h"
 #include "net.h"
 #include "toolreg.h"
 #include "userdb.h"
@@ -442,8 +443,8 @@ char *pic_web_utf8(const char *in, size_t n, int latin1, size_t *len) {
     }
     for (size_t i = 0; i < n;) {
         unsigned char c = (unsigned char)in[i];
-        size_t need = c < 0x80 ? 1 : (c >= 0xc2 && c <= 0xdf) ? 2 : (c >= 0xe0 && c <= 0xef) ? 3 : (c >= 0xf0 && c <= 0xf4) ? 4 : 0;
-        int ok = need > 0 && i + need <= n;
+        int ok = 0;
+        size_t step;
         if (latin1 && c >= 0x80) {
             unsigned cp = c >= 0xa0 ? c : wf_cp1252[c - 0x80];
             if (cp >= 0x800) {
@@ -457,28 +458,8 @@ char *pic_web_utf8(const char *in, size_t n, int latin1, size_t *len) {
             i++;
             continue;
         }
-        for (size_t k = 1; ok && k < need; k++) {
-            ok = ((unsigned char)in[i + k] & 0xc0) == 0x80;
-        }
-        if (ok && need == 3) {
-            unsigned char c1 = (unsigned char)in[i + 1];
-            ok = !(c == 0xe0 && c1 < 0xa0) && !(c == 0xed && c1 >= 0xa0);
-        } else if (ok && need == 4) {
-            unsigned char c1 = (unsigned char)in[i + 1];
-            ok = !(c == 0xf0 && c1 < 0x90) && !(c == 0xf4 && c1 >= 0x90);
-        }
-        if (!ok) {
-            memcpy(out + o, "\xef\xbf\xbd", 3);
-            o += 3;
-            i++;
-            continue;
-        }
         if (c == 0 || (c < 0x20 && c != '\n' && c != '\t' && c != '\r') || c == 0x7f) {
             i++;
-            continue;
-        }
-        if (c == 0xc2 && (unsigned char)in[i + 1] >= 0x80 && (unsigned char)in[i + 1] <= 0x9f) {
-            i += 2; /* a C1 control: U+0080 to U+009F */
             continue;
         }
         if (c == '\r') {
@@ -486,9 +467,20 @@ char *pic_web_utf8(const char *in, size_t n, int latin1, size_t *len) {
             i += i + 1 < n && in[i + 1] == '\n' ? 2 : 1;
             continue;
         }
-        memcpy(out + o, in + i, need);
-        o += need;
-        i += need;
+        step = pic_utf8_step(in + i, n - i, &ok);
+        if (!ok) {
+            memcpy(out + o, "\xef\xbf\xbd", 3);
+            o += 3;
+            i += step;
+            continue;
+        }
+        if (step == 2 && c == 0xc2 && (unsigned char)in[i + 1] >= 0x80 && (unsigned char)in[i + 1] <= 0x9f) {
+            i += 2; /* a C1 control: U+0080 to U+009F */
+            continue;
+        }
+        memcpy(out + o, in + i, step);
+        o += step;
+        i += step;
     }
     out[o] = '\0';
     *len = o;

@@ -1,0 +1,1 @@
+- Sanitized invalid UTF-8 sequences and unpaired UTF-16 surrogates across tool outputs, file attachments, instruction files, and outbound provider JSON request bodies, keeping byte-cap truncations on valid UTF-8 boundaries and validating request JSON locally before sending.
