@@ -570,3 +570,55 @@ r=$(send '{"id":"m","type":"get_messages"}'; resp m)
 printf '%s' "$r" | grep -q '"text":"crash me"' || fail "crash: -c lost the conversation: $r"
 finish
 printf 'PASS: a crash mid-prompt recovers; --mode rpc -c continues the conversation\n'
+
+# RPC lifecycle events: auto_retry_end (success and exhaustion), entry_appended, and
+# summarization_retry_* during a retried manual compaction (two summary requests: split turn).
+serve "retry:503:1" "sse:$S/text.sse" "sse:$S/text.sse" "retry:503:1" "sse:$S/text.sse" "sse:$S/text.sse" \
+    "cut:$S/text.sse:420" "cut:$S/text.sse:420" "cut:$S/text.sse:420"
+"$PIC" settings --unset retry
+pic settings compaction '{"keepRecentTokens":1}' > /dev/null
+start
+send '{"id":"er1","type":"prompt","message":"retry once"}'
+resp er1 > /dev/null
+await "$EV" '{"type":"agent_settled","aborted":false}'
+grep -q '"type":"auto_retry_start","attempt":2,"maxAttempts":4,"delayMs":1000' "$EV" ||
+    fail "rpc retry: no auto_retry_start: $(grep retry "$EV")"
+grep -qxF '{"type":"auto_retry_end","success":true,"attempt":2}' "$EV" ||
+    fail "rpc retry: no auto_retry_end: $(grep retry "$EV")"
+r=$(send '{"id":"ge1","type":"get_entries"}'; resp ge1)
+appended_ids=$(grep '"type":"entry_appended"' "$EV" | sed 's/.*"entry":{"type":"[^"]*","id":"\([0-9]*\)".*/\1/' | tr '\n' ' ')
+[ "$appended_ids" = "1 2 " ] || fail "rpc entry_appended: got '$appended_ids'"
+[ "$(get "$r" '$.data.entries[0].id')" = 1 ] && [ "$(get "$r" '$.data.entries[1].id')" = 2 ] ||
+    fail "rpc entry_appended: get_entries mismatch: $r"
+send '{"id":"er2","type":"prompt","message":"second turn"}'
+resp er2 > /dev/null
+i=0
+until [ "$(grep -c '"type":"agent_settled"' "$EV")" = 2 ]; do
+    i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc retry: second turn did not settle"; sleep 0.05
+done
+cstart=$(wc -l < "$EV" | tr -d ' ')
+r=$(send '{"id":"rcmp","type":"compact"}'; resp rcmp)
+[ "$(get "$r" '$.success')" = 1 ] || fail "rpc compact retry: $r"
+tail -n +"$((cstart + 1))" "$EV" > "$T/cmp.ev"
+grep -q '"type":"auto_retry_' "$T/cmp.ev" && fail "rpc compact retry: leaked auto_retry: $(cat "$T/cmp.ev")"
+cs=$(grep -n '"type":"compaction_start","reason":"manual"' "$T/cmp.ev" | head -1 | cut -d: -f1)
+sr=$(grep -n '"type":"summarization_retry_scheduled","attempt":2,"maxAttempts":4,"delayMs":1000' "$T/cmp.ev" | head -1 | cut -d: -f1)
+sa=$(grep -n '{"type":"summarization_retry_attempt_start","source":"compaction","reason":"manual"}' "$T/cmp.ev" | head -1 | cut -d: -f1)
+sf=$(grep -n '{"type":"summarization_retry_finished"}' "$T/cmp.ev" | head -1 | cut -d: -f1)
+ce=$(grep -n '"type":"compaction_end","reason":"manual","result":' "$T/cmp.ev" | head -1 | cut -d: -f1)
+ea=$(grep -n '"type":"entry_appended","entry":{"type":"compaction"' "$T/cmp.ev" | head -1 | cut -d: -f1)
+[ -n "$cs" ] && [ -n "$sr" ] && [ -n "$sa" ] && [ -n "$sf" ] && [ -n "$ce" ] && [ -n "$ea" ] &&
+    [ "$cs" -lt "$sr" ] && [ "$sr" -lt "$sa" ] && [ "$sa" -lt "$sf" ] && [ "$sf" -lt "$ce" ] && [ "$ce" -lt "$ea" ] ||
+    fail "rpc compact retry: order cs=$cs sr=$sr sa=$sa sf=$sf ce=$ce ea=$ea"
+send '{"id":"er3","type":"prompt","message":"exhaust retries"}'
+resp er3 > /dev/null
+i=0
+until [ "$(grep -c '"type":"agent_settled"' "$EV")" = 3 ]; do
+    i=$((i + 1)); [ "$i" -lt 600 ] || fail "rpc exhaust: did not settle"; sleep 0.05
+done
+grep -q '"type":"auto_retry_end","success":false,"attempt":3,"finalError":"stream failed:' "$EV" ||
+    fail "rpc exhaust: no auto_retry_end(success:false): $(grep auto_retry "$EV")"
+finish
+"$PIC" settings --unset compaction
+[ "$rc" = 0 ] || fail "rpc events: exit $rc: $(cat "$T/err$n")"
+printf 'PASS: RPC emits auto_retry_end, entry_appended, and summarization_retry_* events in order\n'

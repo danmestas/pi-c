@@ -3,6 +3,13 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-12-01
+
+- `--json` and `--mode rpc` now emit the remaining Pi lifecycle events: `auto_retry_end` after a
+  retried reply succeeds, exhausts retries or is interrupted, `entry_appended` as journal entries
+  commit, and `summarization_retry_scheduled`, `summarization_retry_attempt_start` and
+  `summarization_retry_finished` when compaction or branch-summary requests retry.
+
 ## 2026-11-30
 
 - MCP follow-up fixes: `list_changed` notifications now reset once per request (including across requests in `pic --mode rpc` and past 64 servers), leftover `--mcp-config` rows in `~/.pic/pic.sqlite` are cleaned on every start, `pic mcp add` prints each `!` command a value will run, and `--mcp-config` closes remaining `/dev/fd` handles on error.

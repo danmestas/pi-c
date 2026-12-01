@@ -1,11 +1,13 @@
 /* Live events while pic runs (events.c). JSON mode writes one event per line
  * on out with Pi's names and shapes (agent_start, turn_start, message_start,
  * message_update, message_end, tool_execution_start/end, compaction_start/end,
- * auto_retry_start, turn_end, agent_end), so a client of Pi's JSON mode can
- * read it. Text mode streams the reply text to out as it arrives and puts
- * tool calls and notices on notes. Events are not journaled: the journal is
- * the record, and a reply cut off mid-stream ends in message_end with
- * stopReason "error" before it is requested again. */
+ * auto_retry_start/end, entry_appended, summarization_retry_scheduled,
+ * summarization_retry_attempt_start, summarization_retry_finished, turn_end,
+ * agent_end), so a client of Pi's JSON mode can read it. Text mode streams
+ * the reply text to out as it arrives and puts tool calls and notices on notes.
+ * Events are not journaled: the journal is the record, and a reply cut off
+ * mid-stream ends in message_end with stopReason "error" before it is
+ * requested again. */
 #ifndef PIC_EVENTS_H
 #define PIC_EVENTS_H
 
@@ -24,6 +26,11 @@ typedef struct pic_events {
     int msg_open;  /* an assistant message_start not yet ended */
     int block;     /* contentIndex of the current delta block, -1 none */
     int thinking;  /* the current block is thinking */
+    int retrying;        /* attempt number of an open auto_retry_start, 0 none */
+    int sum_active;      /* 1 while a compaction or branch summary request runs */
+    int sum_retrying;    /* 1 after summarization_retry_scheduled until finished */
+    char sum_source[24]; /* "compaction" or "branchSummary" */
+    char sum_reason[24]; /* compaction reason, "" for branchSummary */
 } pic_events;
 
 void pic_events_init(pic_events *e, FILE *out, FILE *notes, int json, int stream);
@@ -61,6 +68,19 @@ void pic_ev_tool_start(struct pic_store *s, const char *call_id, const char *too
 void pic_ev_tool_update(struct pic_store *s, const char *call_id, const char *tool, const char *args_json,
                         const char *text);
 void pic_ev_retry_wait(struct pic_store *s, int attempt, int max_attempts, long delay_ms, const char *error);
+/* A retry backoff finished and the next attempt is about to start (summarization only). */
+void pic_ev_retry_attempt_start(struct pic_store *s);
+/* Marks a compaction or branch-summary request so transport and loop retries emit Pi's
+ * summarization_retry_* events instead of auto_retry_*. */
+void pic_ev_summarization_begin(struct pic_store *s, const char *source, const char *reason);
+void pic_ev_summarization_retry_scheduled(struct pic_store *s, int attempt, int max_attempts, long delay_ms,
+                                          const char *error);
+void pic_ev_summarization_end(struct pic_store *s);
+/* Pi's entry_appended: one committed journal entry in Pi's SessionEntry JSON shape, or every
+ * entry committed after AFTER for SUBMISSION (or SESSION). */
+void pic_ev_entry_appended(struct pic_store *s, const char *entry_json);
+void pic_ev_entries_after(struct pic_store *s, int64_t submission, int64_t after);
+void pic_ev_session_entries_after(struct pic_store *s, const char *session, int64_t after);
 /* images: a JSON array of Pi image blocks after the text, or NULL. */
 void pic_ev_tool_end(struct pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
                      int is_error);

@@ -1,5 +1,6 @@
 /* Live events while pic runs: Pi's JSON mode shapes, or streamed text. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "events.h"
@@ -63,6 +64,33 @@ static void turn_end(pic_events *e) {
     e->turn_open = 0;
 }
 
+static void auto_retry_end(pic_events *e, int success, const char *error) {
+    if (!e->retrying) {
+        return;
+    }
+    if (e->json) {
+        fprintf(e->out, "{\"type\":\"auto_retry_end\",\"success\":%s,\"attempt\":%d", success ? "true" : "false", e->retrying);
+        if (!success && error) {
+            fputs(",\"finalError\":", e->out);
+            js(e->out, error);
+        }
+        fputc('}', e->out);
+        line_end(e);
+    }
+    e->retrying = 0;
+}
+
+static void sum_retry_finished(pic_events *e) {
+    if (!e->sum_retrying) {
+        return;
+    }
+    if (e->json) {
+        fputs("{\"type\":\"summarization_retry_finished\"}", e->out);
+        line_end(e);
+    }
+    e->sum_retrying = 0;
+}
+
 void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text, const char *images,
                         const char *conversation, const char *model, long context_window, const char *thinking) {
     pic_events *e = s->events;
@@ -70,6 +98,11 @@ void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text,
         return;
     }
     e->streamed = 0;
+    e->retrying = 0;
+    e->sum_active = 0;
+    e->sum_retrying = 0;
+    e->sum_source[0] = '\0';
+    e->sum_reason[0] = '\0';
     if (!e->json) {
         return;
     }
@@ -145,6 +178,9 @@ void pic_ev_agent_end(pic_store *s, const char *request_key, const char *status,
         return;
     }
     settle(e);
+    sum_retry_finished(e);
+    e->sum_active = 0;
+    auto_retry_end(e, 0, error ? error : "Retry cancelled");
     turn_end(e);
     if (!e->json) {
         return;
@@ -249,6 +285,7 @@ void pic_ev_message_end(pic_store *s, const char *neutral, const char *stop_reas
         fputs("}}", e->out);
         line_end(e);
     }
+    auto_retry_end(e, 1, NULL);
     e->msg_open = 0;
 }
 
@@ -273,11 +310,17 @@ static void message_failed(pic_store *s, const char *stop, const char *error, in
             js(e->out, error);
             fputc('}', e->out);
             line_end(e);
+            e->retrying = attempt + 1;
+        } else {
+            auto_retry_end(e, 0, strcmp(stop, "aborted") == 0 ? "Retry cancelled" : error);
         }
     } else if (e->notes) {
         fprintf(e->notes, "pic: %s%s\n", error,
                 will_retry ? (e->streamed ? "; trying again (the reply above is discarded)" : "; trying again") : "");
         fflush(e->notes);
+        if (!will_retry) {
+            e->retrying = 0;
+        }
     }
     e->msg_open = 0;
 }
@@ -389,7 +432,14 @@ void pic_ev_nested_update(pic_store *s, const char *call_id, const char *tool, c
 /* A transport retry about to wait delay_ms. */
 void pic_ev_retry_wait(pic_store *s, int attempt, int max_attempts, long delay_ms, const char *error) {
     pic_events *e = s->events;
-    if (!e || !e->json) {
+    if (!e) {
+        return;
+    }
+    if (e->sum_active) {
+        pic_ev_summarization_retry_scheduled(s, attempt, max_attempts, delay_ms, error);
+        return;
+    }
+    if (!e->json) {
         return;
     }
     fprintf(e->out, "{\"type\":\"auto_retry_start\",\"attempt\":%d,\"maxAttempts\":%d,\"delayMs\":%ld,\"errorMessage\":",
@@ -397,7 +447,143 @@ void pic_ev_retry_wait(pic_store *s, int attempt, int max_attempts, long delay_m
     js(e->out, error);
     fputc('}', e->out);
     line_end(e);
+    e->retrying = attempt;
 }
+
+void pic_ev_summarization_begin(pic_store *s, const char *source, const char *reason) {
+    pic_events *e = s->events;
+    if (!e) {
+        return;
+    }
+    e->sum_active = 1;
+    (void)snprintf(e->sum_source, sizeof e->sum_source, "%s", source ? source : "");
+    (void)snprintf(e->sum_reason, sizeof e->sum_reason, "%s", reason ? reason : "");
+}
+
+void pic_ev_summarization_retry_scheduled(pic_store *s, int attempt, int max_attempts, long delay_ms, const char *error) {
+    pic_events *e = s->events;
+    if (!e) {
+        return;
+    }
+    e->sum_retrying = 1;
+    if (!e->json) {
+        return;
+    }
+    fprintf(e->out,
+            "{\"type\":\"summarization_retry_scheduled\",\"attempt\":%d,\"maxAttempts\":%d,\"delayMs\":%ld,\"errorMessage\":",
+            attempt, max_attempts, delay_ms);
+    js(e->out, error);
+    fputc('}', e->out);
+    line_end(e);
+}
+
+void pic_ev_retry_attempt_start(pic_store *s) {
+    pic_events *e = s->events;
+    if (!e || !e->json || !e->sum_active || !e->sum_retrying) {
+        return;
+    }
+    fputs("{\"type\":\"summarization_retry_attempt_start\",\"source\":", e->out);
+    js(e->out, e->sum_source[0] ? e->sum_source : "compaction");
+    if (strcmp(e->sum_source, "compaction") == 0 && e->sum_reason[0]) {
+        fputs(",\"reason\":", e->out);
+        js(e->out, e->sum_reason);
+    }
+    fputc('}', e->out);
+    line_end(e);
+}
+
+void pic_ev_summarization_end(pic_store *s) {
+    pic_events *e = s->events;
+    if (!e) {
+        return;
+    }
+    sum_retry_finished(e);
+    e->sum_active = 0;
+}
+
+void pic_ev_entry_appended(pic_store *s, const char *entry_json) {
+    pic_events *e = s->events;
+    if (!e || !e->json || !entry_json || !*entry_json) {
+        return;
+    }
+    fputs("{\"type\":\"entry_appended\",\"entry\":", e->out);
+    fputs(entry_json, e->out);
+    fputc('}', e->out);
+    line_end(e);
+}
+
+static void emit_entries(pic_store *s, const char *session, int64_t submission, int64_t after) {
+    pic_events *e = s->events;
+    sqlite3_stmt *q = NULL;
+    sqlite3_int64 cnt = 0;
+    char saved[PIC_ERR_CAP], *arr;
+    if (!e || !e->json || !session || !*session) {
+        return;
+    }
+    if (after > 0) {
+        if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_entry WHERE seq > ?", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(q, 1, after);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                cnt = sqlite3_column_int64(q, 0);
+            }
+        }
+        sqlite3_finalize(q);
+        q = NULL;
+    } else if (submission > 0) {
+        if (sqlite3_prepare_v2(s->db, "SELECT count(*) FROM pic_entry WHERE submission_id = ?", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(q, 1, submission);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                cnt = sqlite3_column_int64(q, 0);
+            }
+        }
+        sqlite3_finalize(q);
+        q = NULL;
+    }
+    if (cnt <= 0) {
+        return;
+    }
+    (void)snprintf(saved, sizeof saved, "%s", s->err);
+    arr = pic_pi_entries(s, session, cnt < 1000000 ? (int)cnt + 1 : 0);
+    (void)snprintf(s->err, sizeof s->err, "%s", saved);
+    if (!arr) {
+        return;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT j.value FROM json_each(?1) j"
+                           " JOIN pic_entry x ON x.seq = CAST(json_extract(j.value, '$.id') AS INTEGER)"
+                           " WHERE x.seq > ?2 AND (?3 = 0 OR x.submission_id = ?3) ORDER BY x.seq",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, arr, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 2, after);
+        sqlite3_bind_int64(q, 3, submission);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            pic_ev_entry_appended(s, (const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    free(arr);
+}
+
+void pic_ev_entries_after(pic_store *s, int64_t submission, int64_t after) {
+    pic_events *e = s->events;
+    sqlite3_stmt *q = NULL;
+    char sid[64] = "";
+    if (!e || !e->json || submission <= 0) {
+        return;
+    }
+    if (sqlite3_prepare_v2(s->db, "SELECT session_id FROM pic_submission WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(q, 1, submission);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            (void)snprintf(sid, sizeof sid, "%s", (const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    if (sid[0]) {
+        emit_entries(s, sid, submission, after);
+    }
+}
+
+void pic_ev_session_entries_after(pic_store *s, const char *session, int64_t after) { emit_entries(s, session, 0, after); }
 
 static void ev_tool_end(pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
                      int is_error, const char *parent) {
