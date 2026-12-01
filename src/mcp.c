@@ -2070,6 +2070,9 @@ static char *mcp_result_text(const char *result, int *is_error) {
     if (text && !pic_utf8_valid(text, strlen(text))) {
         char *clean = pic_utf8_sanitize(text, strlen(text), NULL);
         free(text);
+        if (!clean) {
+            return NULL;
+        }
         text = clean;
     }
     return text ? text : strdup("(no output)");
@@ -3287,6 +3290,11 @@ int pic_mcp_mentions(const char *workspace, const char *text, char **out, char *
         if (body && !pic_utf8_valid(body, strlen(body))) {
             char *clean = pic_utf8_sanitize(body, strlen(body), NULL);
             free(body);
+            if (!clean) {
+                (void)snprintf(err, errcap, "@%s:%s: MCP server %s: out of memory", server, uri, server);
+                rc = -1;
+                break;
+            }
             body = clean;
         }
         cut = body ? mcp_cut_middle(body, NULL) : NULL;

@@ -897,6 +897,9 @@ static char *cm_finish(sqlite3 *db, const char *done, long long started_ms, long
     if (body && !pic_utf8_valid(body, strlen(body))) {
         char *clean = pic_utf8_sanitize(body, strlen(body), NULL);
         free(body);
+        if (!clean) {
+            return NULL;
+        }
         body = clean;
     }
     kept = cm_truncate(body ? body : "", max_tokens, h);
