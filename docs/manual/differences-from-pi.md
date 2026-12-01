@@ -57,6 +57,8 @@ here.
   text, when another conversation running in the same project changed the file after this one last
   saw it; writing again replaces it ([tools](tools.md#a-file-another-conversation-changed)). It
   cannot happen with one conversation at a time.
+- `edit`'s fuzzy fallback strips trailing horizontal whitespace and normalizes curly quotes,
+  Unicode dashes and Unicode spaces to ASCII, without full Unicode NFKC folding.
 - `grep` and `find` return files that ignore files list. Pi's run rg and fd, which honour
   `.gitignore`, `.ignore` and `.fdignore`; pic's also read what `.zitignore`, `.fslignore` and the
   ignore-glob settings list, because those files keep files out of commits, not out of a search.
@@ -103,7 +105,8 @@ here.
   are read in place of Pi's `.pi/mcp.json`; a project server's tools are offered once it has been
   listed. A server's exposure is `direct` unless you set one, where Pi's default is `codemode`.
   A resource's binary content other than an image is named, not saved to a file for the model.
-  Not yet: sign-in (OAuth) ([MCP servers](mcp.md)). Exposure `deferred` works with Pi's
+  OAuth sign-in (`pic mcp login`, `/mcp login`) seals tokens and client secrets in pic's credential
+  store rather than a JSON file ([MCP servers](mcp.md)). Exposure `deferred` works with Pi's
   `tool_search`, which ranks as Pi does but splits words at ASCII boundaries only and does not
   search a server's description ([deferred tools](mcp.md#deferred-tools)).
 - Codemode's input is `{"script": ...}` JSON, where Pi takes the raw source. It is off until the

@@ -578,34 +578,196 @@ static char *tool_write(const char *workspace, const pic_tool_args *a, const pic
 
 /* ---- edit ------------------------------------------------------------------- */
 
-/* Copies s with every CRLF turned into LF. */
-static char *to_lf(const char *s, size_t n, size_t *out_len) {
+/* Copies s with every CRLF turned into LF. When out_map is non-NULL, writes a
+ * table of length *out_len + 1 mapping each byte index in the LF copy to its
+ * start offset in s (an LF produced from CRLF maps to the '\r', and the final
+ * entry is n). */
+static char *edit_to_lf(const char *s, size_t n, size_t *out_len, size_t **out_map) {
     char *out = malloc(n + 1);
+    size_t *map = NULL;
     size_t j = 0;
     if (!out) {
         return NULL;
     }
-    for (size_t i = 0; i < n; i++) {
-        if (s[i] == '\r' && i + 1 < n && s[i + 1] == '\n') {
-            continue;
+    if (out_map) {
+        if (n > SIZE_MAX / sizeof *map - 1 || !(map = malloc((n + 1) * sizeof *map))) {
+            free(out);
+            return NULL;
         }
-        out[j++] = s[i];
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (map) {
+            map[j] = i;
+        }
+        if (s[i] == '\r' && i + 1 < n && s[i + 1] == '\n') {
+            out[j++] = '\n';
+            i++;
+        } else {
+            out[j++] = s[i];
+        }
     }
     out[j] = '\0';
+    if (map) {
+        map[j] = n;
+        *out_map = map;
+    }
     *out_len = j;
     return out;
 }
 
+/* Decodes one character at s[i..limit) for fuzzy matching: curly quotes,
+ * Unicode dashes and Unicode spaces collapse to ASCII; all other bytes pass
+ * through verbatim. Returns how many bytes of s were consumed (1..3). */
+static size_t edit_fuzzy_char(const char *s, size_t i, size_t limit, char *ch) {
+    unsigned char c0 = (unsigned char)s[i];
+    if (c0 == 0xC2 && i + 1 < limit && (unsigned char)s[i + 1] == 0xA0) {
+        *ch = ' ';
+        return 2;
+    }
+    if (c0 == 0xE2 && i + 2 < limit) {
+        unsigned char c1 = (unsigned char)s[i + 1];
+        unsigned char c2 = (unsigned char)s[i + 2];
+        if (c1 == 0x80) {
+            if ((c2 >= 0x82 && c2 <= 0x8A) || c2 == 0xAF) {
+                *ch = ' ';
+                return 3;
+            }
+            if (c2 >= 0x90 && c2 <= 0x95) {
+                *ch = '-';
+                return 3;
+            }
+            if (c2 >= 0x98 && c2 <= 0x9B) {
+                *ch = '\'';
+                return 3;
+            }
+            if (c2 >= 0x9C && c2 <= 0x9F) {
+                *ch = '"';
+                return 3;
+            }
+        } else if (c1 == 0x81 && c2 == 0x9F) {
+            *ch = ' ';
+            return 3;
+        } else if (c1 == 0x88 && c2 == 0x92) {
+            *ch = '-';
+            return 3;
+        }
+    }
+    if (c0 == 0xE3 && i + 2 < limit && (unsigned char)s[i + 1] == 0x80 && (unsigned char)s[i + 2] == 0x80) {
+        *ch = ' ';
+        return 3;
+    }
+    *ch = s[i];
+    return 1;
+}
+
+/* Normalizes LF text for Pi's fuzzy fallback: Unicode quotes, dashes and
+ * spaces become ASCII and trailing horizontal whitespace on each line is
+ * stripped. When out_start/out_end are non-NULL, records the byte range
+ * [starts[k], ends[k]) in s that produced each output byte k. */
+static char *edit_normalize_fuzzy(const char *s, size_t n, size_t *out_len, size_t **out_start, size_t **out_end) {
+    char *out = malloc(n + 1);
+    size_t *starts = NULL, *ends = NULL;
+    size_t i = 0, j = 0;
+    if (!out) {
+        return NULL;
+    }
+    if (out_start) {
+        size_t cap = n ? n : 1;
+        if (cap > SIZE_MAX / sizeof *starts || !(starts = malloc(cap * sizeof *starts)) ||
+            !(ends = malloc(cap * sizeof *ends))) {
+            free(out);
+            free(starts);
+            free(ends);
+            return NULL;
+        }
+    }
+    while (i < n) {
+        size_t line_end = i;
+        size_t out_line = j;
+        while (line_end < n && s[line_end] != '\n') {
+            line_end++;
+        }
+        while (i < line_end) {
+            char ch;
+            size_t step = edit_fuzzy_char(s, i, line_end, &ch);
+            out[j] = ch;
+            if (starts) {
+                starts[j] = i;
+                ends[j] = i + step;
+            }
+            j++;
+            i += step;
+        }
+        while (j > out_line && (out[j - 1] == ' ' || out[j - 1] == '\t')) {
+            j--;
+        }
+        if (line_end < n) {
+            out[j] = '\n';
+            if (starts) {
+                starts[j] = line_end;
+                ends[j] = line_end + 1;
+            }
+            j++;
+            i = line_end + 1;
+        }
+    }
+    out[j] = '\0';
+    *out_len = j;
+    if (out_start) {
+        *out_start = starts;
+        *out_end = ends;
+    }
+    return out;
+}
+
+/* Line ending of the line containing offset in body: 1 for CRLF, 0 for LF.
+ * Falls back to the previous line's ending on an unterminated final line. */
+static int edit_line_uses_crlf(const char *body, size_t body_len, size_t offset) {
+    const char *nl = offset < body_len ? memchr(body + offset, '\n', body_len - offset) : NULL;
+    if (nl) {
+        return nl > body && nl[-1] == '\r';
+    }
+    for (size_t i = offset; i > 0; i--) {
+        if (body[i - 1] == '\n') {
+            return i >= 2 && body[i - 2] == '\r';
+        }
+    }
+    return 0;
+}
+
+/* Dominant line ending for a matched range [start, end) in body: CRLF if
+ * CRLFs outnumber bare LFs inside the range, breaking ties (including ranges
+ * with no line breaks) by the starting line's ending. */
+static int edit_region_uses_crlf(const char *body, size_t body_len, size_t start, size_t end) {
+    size_t crlfs = 0, lfs = 0;
+    for (size_t i = start; i < end; i++) {
+        if (body[i] == '\n') {
+            if (i > 0 && body[i - 1] == '\r') {
+                crlfs++;
+            } else {
+                lfs++;
+            }
+        }
+    }
+    if (crlfs != lfs) {
+        return crlfs > lfs;
+    }
+    return edit_line_uses_crlf(body, body_len, start);
+}
+
 typedef struct {
-    size_t pos, old_len, index;
-    const char *new_text;
-    size_t new_len;
+    size_t orig_start, orig_end, index;
+    size_t old_len, new_len;
     char *old_lf, *new_lf;
+    int use_crlf;
 } tool_match;
 
 static int by_pos(const void *a, const void *b) {
     const tool_match *x = a, *y = b;
-    return x->pos < y->pos ? -1 : x->pos > y->pos;
+    if (x->orig_start != y->orig_start) {
+        return x->orig_start < y->orig_start ? -1 : 1;
+    }
+    return x->index < y->index ? -1 : x->index > y->index;
 }
 
 static size_t count_occurrences(const char *hay, size_t n, const char *needle, size_t m, size_t *first) {
@@ -629,28 +791,53 @@ static char *plan_edit(const char *path_shown, const char *orig, size_t orig_len
                        size_t *plan_len, char **error) {
     int bom = orig_len >= 3 && memcmp(orig, "\xEF\xBB\xBF", 3) == 0;
     const char *body = orig + (bom ? 3 : 0);
-    size_t body_len = orig_len - (bom ? 3 : 0), lf_len = 0, out_len = 0, at = 0;
-    int crlf = memmem(body, body_len, "\r\n", 2) != NULL;
-    char *lf = to_lf(body, body_len, &lf_len), *out = NULL, *plan = NULL;
+    size_t body_len = orig_len - (bom ? 3 : 0), lf_len = 0, fuzzy_len = 0;
+    size_t *lf_map = NULL, *fmap_start = NULL, *fmap_end = NULL;
+    char *lf = edit_to_lf(body, body_len, &lf_len, &lf_map), *fuzzy = NULL, *plan = NULL;
     tool_match *m = calloc(a->nedits ? a->nedits : 1, sizeof *m);
     *error = NULL;
     if (!lf || !m) {
         goto done;
     }
     for (size_t i = 0; i < a->nedits; i++) {
-        size_t n, first;
+        size_t n, first, lf_start = 0, lf_end = 0;
         m[i].index = i;
-        if (!(m[i].old_lf = to_lf(a->old_text[i], strlen(a->old_text[i]), &m[i].old_len)) ||
-            !(m[i].new_lf = to_lf(a->new_text[i], strlen(a->new_text[i]), &m[i].new_len))) {
+        if (!(m[i].old_lf = edit_to_lf(a->old_text[i], strlen(a->old_text[i]), &m[i].old_len, NULL)) ||
+            !(m[i].new_lf = edit_to_lf(a->new_text[i], strlen(a->new_text[i]), &m[i].new_len, NULL))) {
             goto done;
         }
-        m[i].new_text = m[i].new_lf;
         if (m[i].old_len == 0) {
             *error = a->nedits == 1 ? format("oldText must not be empty in %s.", path_shown)
                                     : format("edits[%zu].oldText must not be empty in %s.", i, path_shown);
             goto done;
         }
         n = count_occurrences(lf, lf_len, m[i].old_lf, m[i].old_len, &first);
+        if (n == 1) {
+            lf_start = first;
+            lf_end = first + m[i].old_len;
+        } else if (n == 0) {
+            size_t fold_len = 0, ffirst = 0;
+            char *fold;
+            if (!fuzzy && !(fuzzy = edit_normalize_fuzzy(lf, lf_len, &fuzzy_len, &fmap_start, &fmap_end))) {
+                goto done;
+            }
+            if (!(fold = edit_normalize_fuzzy(m[i].old_lf, m[i].old_len, &fold_len, NULL, NULL))) {
+                goto done;
+            }
+            n = fold_len > 0 ? count_occurrences(fuzzy, fuzzy_len, fold, fold_len, &ffirst) : 0;
+            free(fold);
+            if (n == 1) {
+                size_t fend = ffirst + fold_len;
+                lf_start = fmap_start[ffirst];
+                if (fuzzy[ffirst] == '\n' && (ffirst == 0 || fuzzy[ffirst - 1] == '\n')) {
+                    lf_start = ffirst == 0 ? 0 : fmap_end[ffirst - 1];
+                }
+                lf_end = fmap_end[fend - 1];
+                if (fuzzy[fend - 1] != '\n' && (fend == fuzzy_len || fuzzy[fend] == '\n')) {
+                    lf_end = fend == fuzzy_len ? lf_len : fmap_start[fend];
+                }
+            }
+        }
         if (n == 0) {
             *error = a->nedits == 1 ? format("Could not find the exact text in %s. The old text must match exactly "
                                              "including all whitespace and newlines.",
@@ -669,13 +856,15 @@ static char *plan_edit(const char *path_shown, const char *orig, size_t orig_len
                                              n, i, path_shown);
             goto done;
         }
-        m[i].pos = first;
+        m[i].orig_start = lf_map[lf_start];
+        m[i].orig_end = lf_map[lf_end];
+        m[i].use_crlf = edit_region_uses_crlf(body, body_len, m[i].orig_start, m[i].orig_end);
     }
     if (a->nedits > 1) { /* glibc: qsort's array may not be NULL, even empty */
         qsort(m, a->nedits, sizeof *m, by_pos);
     }
     for (size_t i = 1; i < a->nedits; i++) {
-        if (m[i].pos < m[i - 1].pos + m[i - 1].old_len) {
+        if (m[i].orig_start < m[i - 1].orig_end) {
             size_t x = m[i - 1].index < m[i].index ? m[i - 1].index : m[i].index;
             size_t y = m[i - 1].index < m[i].index ? m[i].index : m[i - 1].index;
             *error = format("edits[%zu] and edits[%zu] overlap in %s. Merge them into one edit or target disjoint "
@@ -685,47 +874,68 @@ static char *plan_edit(const char *path_shown, const char *orig, size_t orig_len
         }
     }
     {
-        size_t cap = lf_len + 1;
+        size_t total = bom ? 3 : 0, at = 0, j = 0;
         for (size_t i = 0; i < a->nedits; i++) {
-            cap += m[i].new_len;
+            size_t keep = m[i].orig_start - at;
+            size_t rep = m[i].new_len;
+            if (m[i].use_crlf) {
+                if (rep > SIZE_MAX / 2) {
+                    goto done;
+                }
+                for (size_t k = 0; k < m[i].new_len; k++) {
+                    rep += m[i].new_lf[k] == '\n';
+                }
+            }
+            if (keep > SIZE_MAX - 1 - total || rep > SIZE_MAX - 1 - total - keep) {
+                goto done;
+            }
+            total += keep + rep;
+            at = m[i].orig_end;
         }
-        if (!(out = malloc(cap))) {
+        if (body_len - at > SIZE_MAX - 1 - total) {
             goto done;
         }
-        for (size_t i = 0; i < a->nedits; i++) {
-            memcpy(out + out_len, lf + at, m[i].pos - at);
-            out_len += m[i].pos - at;
-            memcpy(out + out_len, m[i].new_text, m[i].new_len);
-            out_len += m[i].new_len;
-            at = m[i].pos + m[i].old_len;
-        }
-        memcpy(out + out_len, lf + at, lf_len - at);
-        out_len += lf_len - at;
-    }
-    if (out_len == lf_len && memcmp(out, lf, lf_len) == 0) {
-        *error = format("No changes made to %s. The replacement produced identical content.", path_shown);
-        goto done;
-    }
-    /* Restore the file's BOM and line endings. */
-    {
-        size_t extra = 0, j = 0;
-        for (size_t i = 0; crlf && i < out_len; i++) {
-            extra += out[i] == '\n';
-        }
-        if (!(plan = malloc(out_len + extra + 4))) {
+        total += body_len - at;
+        if (!(plan = malloc(total + 1))) {
             goto done;
         }
         if (bom) {
             memcpy(plan, "\xEF\xBB\xBF", 3);
             j = 3;
         }
-        for (size_t i = 0; i < out_len; i++) {
-            if (crlf && out[i] == '\n') {
-                plan[j++] = '\r';
+        at = 0;
+        for (size_t i = 0; i < a->nedits; i++) {
+            size_t keep = m[i].orig_start - at;
+            if (keep > 0) {
+                memcpy(plan + j, body + at, keep);
+                j += keep;
             }
-            plan[j++] = out[i];
+            if (!m[i].use_crlf) {
+                if (m[i].new_len > 0) {
+                    memcpy(plan + j, m[i].new_lf, m[i].new_len);
+                    j += m[i].new_len;
+                }
+            } else {
+                for (size_t k = 0; k < m[i].new_len; k++) {
+                    if (m[i].new_lf[k] == '\n') {
+                        plan[j++] = '\r';
+                    }
+                    plan[j++] = m[i].new_lf[k];
+                }
+            }
+            at = m[i].orig_end;
+        }
+        if (body_len - at > 0) {
+            memcpy(plan + j, body + at, body_len - at);
+            j += body_len - at;
         }
         plan[j] = '\0';
+        if (j == orig_len && memcmp(plan, orig, orig_len) == 0) {
+            free(plan);
+            plan = NULL;
+            *error = format("No changes made to %s. The replacement produced identical content.", path_shown);
+            goto done;
+        }
         *plan_len = j;
     }
 done:
@@ -734,8 +944,11 @@ done:
         free(m[i].new_lf);
     }
     free(m);
+    free(lf_map);
     free(lf);
-    free(out);
+    free(fmap_start);
+    free(fmap_end);
+    free(fuzzy);
     if (!plan && !*error) {
         *error = format("out of memory");
     }
