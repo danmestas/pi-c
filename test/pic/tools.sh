@@ -77,7 +77,7 @@ if [ "$(uname -s)" = Linux ] && command -v strace > /dev/null 2>&1 && strace -o 
     R=$(cd "$WS" && pwd -P) J=$(cd "$(dirname "$DB")" && pwd -P)/$(basename "$DB") # strace names real paths
     grep -q "fsync([0-9]*<$R/a/d.txt.pic-tmp>)" "$T/strace" || fail "write: the new file was not fsynced: $(cat "$T/strace")"
     grep -q "fsync([0-9]*<$R/a>)" "$T/strace" || fail "write: its directory was not fsynced: $(cat "$T/strace")"
-    grep -qE "f(data)?sync\([0-9]*<$DB(-wal|-journal)?>\)" "$T/strace" || fail "write: the journal was not synced: $(cat "$T/strace")"
+    grep -qE "f(data)?sync\([0-9]*<$J(-wal|-journal)?>\)" "$T/strace" || fail "write: the journal was not synced: $(cat "$T/strace")"
     printf 'PASS: write: on Linux the file, its directory and the journal reach fsync\n'
 else
     printf 'SKIP: write: the fsync check needs Linux and a working strace (this is %s)\n' "$(uname -s)"

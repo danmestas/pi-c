@@ -18,6 +18,16 @@
 
 static char dir[PATH_MAX];
 
+/* Prepends BIN to ORIG (or "/usr/bin:/bin" when ORIG is NULL or empty), malloc'd. */
+static char *prepend_path(const char *bin, const char *orig) {
+    const char *tail = orig && *orig ? orig : "/usr/bin:/bin";
+    size_t cap = strlen(bin) + 1 + strlen(tail) + 1;
+    char *out = malloc(cap);
+    assert(out);
+    (void)snprintf(out, cap, "%s:%s", bin, tail);
+    return out;
+}
+
 #ifndef __APPLE__
 static void tool(const char *name, const char *body) {
     char p[PATH_MAX + 64];
@@ -84,13 +94,26 @@ int main(void) {
     unsetenv("PIC_NO_NATIVE_CLIPBOARD");
     puts("ok clipboard: PIC_NO_NATIVE_CLIPBOARD runs no command");
 
+    {
+        char *p_unset = prepend_path(path, NULL);
+        char *p_empty = prepend_path(path, "");
+        char *p_set = prepend_path(path, "/usr/local/bin");
+        char want[PATH_MAX + 32];
+        (void)snprintf(want, sizeof want, "%s:/usr/bin:/bin", path);
+        assert(strcmp(p_unset, want) == 0);
+        assert(strcmp(p_empty, want) == 0);
+        (void)snprintf(want, sizeof want, "%s:/usr/local/bin", path);
+        assert(strcmp(p_set, want) == 0);
+        free(p_unset);
+        free(p_empty);
+        free(p_set);
+    }
+
 #ifdef __APPLE__
     puts("skip clipboard: pbcopy and osascript are the real pasteboard on macOS; wl-copy, xclip and xsel are checked on Linux");
 #else
     {
-        char line[PATH_MAX + 64], *search = malloc(strlen(path) + strlen(getenv("PATH") ? getenv("PATH") : "") + 2);
-        assert(search);
-        (void)sprintf(search, "%s:%s", path, getenv("PATH") ? getenv("PATH") : "/usr/bin:/bin"); /* the stand-ins first */
+        char line[PATH_MAX + 64], *search = prepend_path(path, getenv("PATH"));
         setenv("PATH", search, 1);
         free(search);
         /* each copy stand-in keeps its stdin; xclip's own argv is checked too */
