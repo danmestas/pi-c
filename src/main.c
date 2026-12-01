@@ -4534,14 +4534,20 @@ static void key_extra_json(sqlite3_str *o, const char *name, const pic_key_healt
         sqlite3_str_appendf(o, ",\"source\":\"%s\",\"as_of\":\"%s\",\"stale\":%s}", h->probed_ms >= h->checked_ms ? "check" : "reply",
                             iso, now - as_of > 600000LL ? "true" : "false");
     }
-    if (h->has_windows && h->windows_json[0] == '[') {
-        sqlite3_str_appendf(o, ",\"windows\":%s", h->windows_json);
+    if (h->has_windows) {
+        pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+        char clean[PIC_CRED_WINDOWS_CAP];
+        int nw = pic_cred_windows_decode(h->windows_json, wins, PIC_QUOTA_MAX_WINDOWS);
+        if (nw > 0 && pic_keyhealth_encode_windows(wins, nw, clean, sizeof clean) > 0) {
+            sqlite3_str_appendf(o, ",\"windows\":%s", clean);
+        }
     }
     if (pic_cred_budget_of(name, &bamt, bper, sizeof bper)) {
-        double spent = sp ? (strcmp(bper, "total") == 0 ? sp->cost_total : sp->cost_month) : 0.0;
+        const char *norm_per = strcmp(bper, "total") == 0 ? "total" : "monthly";
+        double spent = sp ? (strcmp(norm_per, "total") == 0 ? sp->cost_total : sp->cost_month) : 0.0;
         double rem = bamt > spent ? bamt - spent : 0.0;
         sqlite3_str_appendf(o, ",\"budget\":{\"amount\":%.2f,\"period\":\"%s\",\"spent\":%.2f,\"remaining\":%.2f,\"exceeded\":%s}",
-                            bamt, bper, spent, rem, spent >= bamt ? "true" : "false");
+                            bamt, norm_per, spent, rem, spent >= bamt ? "true" : "false");
     }
     if (sp) {
         sqlite3_str_appendf(o,

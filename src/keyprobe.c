@@ -157,7 +157,7 @@ static void kp_message(const char *body, char *msg, size_t cap) {
 /* Parses ChatGPT /wham/usage JSON into normalized windows_json (primary + secondary windows). */
 static int kp_codex_window(const char *body, const char *const *roots, size_t nroots, const char *fallback_label,
                            long long now, pic_quota_window *w) {
-    char path[128], val[64];
+    char path[128], val[64], *end = NULL;
     double used = -1.0;
     long long mins = 0, reset_ms = 0;
     for (size_t i = 0; i < nroots; i++) {
@@ -168,14 +168,14 @@ static int kp_codex_window(const char *body, const char *const *roots, size_t nr
                 continue;
             }
         }
-        used = strtod(val, NULL);
-        if (used != used || used < 0.0 || used > 100.0) {
+        used = strtod(val, &end);
+        if (!end || end == val || *end != '\0' || used != used || used < 0.0 || used > 100.0) {
             continue;
         }
         (void)snprintf(path, sizeof path, "%s.limit_window_seconds", roots[i]);
         if (pic_json_get(body, path, val, sizeof val) == 0) {
-            long long s = strtoll(val, NULL, 10);
-            if (s > 0) {
+            long long s = strtoll(val, &end, 10);
+            if (end && end != val && *end == '\0' && s > 0 && s <= 3153600000LL) {
                 mins = (s + 30) / 60;
             }
         }
@@ -184,17 +184,22 @@ static int kp_codex_window(const char *body, const char *const *roots, size_t nr
             if (pic_json_get(body, path, val, sizeof val) == 0 ||
                 ((void)snprintf(path, sizeof path, "%s.windowMinutes", roots[i]),
                  pic_json_get(body, path, val, sizeof val) == 0)) {
-                mins = strtoll(val, NULL, 10);
+                long long m = strtoll(val, &end, 10);
+                if (end && end != val && *end == '\0' && m > 0 && m <= 52560000LL) {
+                    mins = m;
+                }
             }
         }
         (void)snprintf(path, sizeof path, "%s.reset_at", roots[i]);
         if (pic_json_get(body, path, val, sizeof val) == 0 ||
             ((void)snprintf(path, sizeof path, "%s.resetAt", roots[i]), pic_json_get(body, path, val, sizeof val) == 0)) {
-            long long r = strtoll(val, NULL, 10);
-            if (r > 1000000000000LL) {
-                reset_ms = r;
-            } else if (r > 1000000000LL) {
-                reset_ms = r * 1000LL;
+            long long r = strtoll(val, &end, 10);
+            if (end && end != val && *end == '\0') {
+                if (r > 1000000000000LL && r <= 4102444800000LL) {
+                    reset_ms = r;
+                } else if (r > 1000000000LL && r <= 4102444800LL) {
+                    reset_ms = r * 1000LL;
+                }
             }
         }
         if (!reset_ms) {
@@ -202,8 +207,8 @@ static int kp_codex_window(const char *body, const char *const *roots, size_t nr
             if (pic_json_get(body, path, val, sizeof val) == 0 ||
                 ((void)snprintf(path, sizeof path, "%s.resetAfterSeconds", roots[i]),
                  pic_json_get(body, path, val, sizeof val) == 0)) {
-                long long s = strtoll(val, NULL, 10);
-                if (s >= 0) {
+                long long s = strtoll(val, &end, 10);
+                if (end && end != val && *end == '\0' && s >= 0 && s <= 3153600000LL) {
                     reset_ms = now + s * 1000LL;
                 }
             }
@@ -270,6 +275,13 @@ static void kp_apply(kp_job *j) {
         if (kp_parse_codex_usage(j->body ? j->body : "", now, h.windows_json, sizeof h.windows_json) > 0 ||
             (j->ratelimit[0] &&
              pic_cred_parse_windows(j->provider, j->ratelimit, "probe", now, h.windows_json, sizeof h.windows_json) > 0)) {
+            if (before.state == PIC_KEY_CREDIT || (before.state == PIC_KEY_LIMITED && before.until_ms > now)) {
+                before.probed_ms = before.valid_ms = now;
+                (void)snprintf(before.windows_json, sizeof before.windows_json, "%s", h.windows_json);
+                before.has_windows = 1;
+                (void)pic_cred_health_note(j->name, &before);
+                return;
+            }
             h.has_windows = 1;
             h.state = PIC_KEY_OK;
             h.status = 200;

@@ -4,6 +4,7 @@
 #define _DEFAULT_SOURCE 1
 #endif
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -119,6 +120,9 @@ static long long kh_duration(const char *v) {
     return any ? (long long)(total + 0.5) : -1;
 }
 
+#define KH_MAX_SECS 3153600000LL /* 100 years: avoids signed overflow on * 1000LL */
+#define KH_MAX_UNIX_SEC 4102444800LL /* 2100-01-01 UTC */
+
 /* Parse a reset timestamp/duration: RFC3339, unix ms (>1e12), unix sec (>1e9), or duration ("6m0s"). 0 when invalid. */
 static long long kh_reset_value(const char *v, long long now_ms) {
     char *end = NULL;
@@ -132,13 +136,16 @@ static long long kh_reset_value(const char *v, long long now_ms) {
     if (isdigit((unsigned char)*v)) {
         n = strtoll(v, &end, 10);
         if (end && *end == '\0' && n > 0) {
-            if (n > 1000000000000LL) {
+            if (n > 1000000000000LL && n <= KH_MAX_UNIX_SEC * 1000LL) {
                 return n; /* unix ms */
             }
-            if (n > 1000000000LL) {
+            if (n > 1000000000LL && n <= KH_MAX_UNIX_SEC) {
                 return n * 1000LL; /* unix seconds */
             }
-            return now_ms + n * 1000LL; /* relative seconds */
+            if (n <= KH_MAX_SECS) {
+                return now_ms + n * 1000LL; /* relative seconds */
+            }
+            return 0;
         }
     }
     n = kh_duration(v);
@@ -181,7 +188,7 @@ static long long kh_until(const char *ratelimit, const char *retry_after, long l
             } else if (strncmp(one, "x-codex-", 8) == 0 && kn > 20 && strcmp(one + kn - 20, "-reset-after-seconds") == 0) {
                 char *end = NULL;
                 long long secs = strtoll(value, &end, 10);
-                if (end && *end == '\0' && secs >= 0) {
+                if (end && *end == '\0' && secs >= 0 && secs <= KH_MAX_SECS) {
                     at = now_ms + secs * 1000LL;
                 }
             }
@@ -509,7 +516,7 @@ int pic_keyhealth_encode_windows(const pic_quota_window *w, int n, char *out_jso
                        "\"unit\":\"%s\",\"reset_ms\":%lld,\"observed_ms\":%lld,\"source\":\"%s\"}",
                        encoded ? "," : "", lab, pct_s, rem_s, lim_s, unit, w[i].reset_ms > 0 ? w[i].reset_ms : 0LL,
                        w[i].observed_ms > 0 ? w[i].observed_ms : 0LL, src);
-        if (len <= 0 || used + (size_t)len + 2 > cap) {
+        if (len <= 0 || (size_t)len >= sizeof item || used + (size_t)len + 2 > cap) {
             break;
         }
         memcpy(out_json + used, item, (size_t)len);
@@ -618,7 +625,8 @@ int pic_keyhealth_parse_windows(const char *provider, const char *ratelimit, con
                 cx_pri.mins = v;
             } else if (strcmp(one, "x-codex-primary-reset-at") == 0) {
                 cx_pri.reset_ms = kh_reset_value(val, now_ms);
-            } else if (strcmp(one, "x-codex-primary-reset-after-seconds") == 0 && kh_num_ll(val, &v) && v >= 0 && !cx_pri.reset_ms) {
+            } else if (strcmp(one, "x-codex-primary-reset-after-seconds") == 0 && kh_num_ll(val, &v) && v >= 0 &&
+                       v <= KH_MAX_SECS && !cx_pri.reset_ms) {
                 cx_pri.reset_ms = now_ms + v * 1000LL;
             } else if (strcmp(one, "x-codex-secondary-used-percent") == 0 && kh_num_double(val, &d) && d >= 0.0 && d <= 100.0) {
                 cx_sec.used_pct = d;
@@ -627,7 +635,8 @@ int pic_keyhealth_parse_windows(const char *provider, const char *ratelimit, con
                 cx_sec.mins = v;
             } else if (strcmp(one, "x-codex-secondary-reset-at") == 0) {
                 cx_sec.reset_ms = kh_reset_value(val, now_ms);
-            } else if (strcmp(one, "x-codex-secondary-reset-after-seconds") == 0 && kh_num_ll(val, &v) && v >= 0 && !cx_sec.reset_ms) {
+            } else if (strcmp(one, "x-codex-secondary-reset-after-seconds") == 0 && kh_num_ll(val, &v) && v >= 0 &&
+                       v <= KH_MAX_SECS && !cx_sec.reset_ms) {
                 cx_sec.reset_ms = now_ms + v * 1000LL;
             /* Anthropic unified 5h / 7d headers */
             } else if (strcmp(one, "anthropic-ratelimit-unified-5h-utilization") == 0 && kh_num_double(val, &d) && d >= 0.0) {
@@ -760,6 +769,21 @@ void pic_keyhealth_meter(double rem_pct, int width, char *out, size_t cap) {
     out[used] = '\0';
 }
 
+static void kh_appendf(char *out, size_t cap, size_t *used, const char *fmt, ...) {
+    va_list ap;
+    int n;
+    if (!out || !cap || *used + 1 >= cap) {
+        return;
+    }
+    va_start(ap, fmt);
+    n = vsnprintf(out + *used, cap - *used, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t avail = cap - 1 - *used;
+        *used += (size_t)n < avail ? (size_t)n : avail;
+    }
+}
+
 void pic_keyhealth_reset_str(long long reset_ms, long long now_ms, char *out, size_t cap) {
     static const char *const days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
     static const char *const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -781,14 +805,18 @@ void pic_keyhealth_reset_str(long long reset_ms, long long now_ms, char *out, si
     }
     t = (time_t)(reset_ms / 1000);
     now = (time_t)(now_ms / 1000);
-    (void)localtime_r(&t, &tm);
-    (void)localtime_r(&now, &today);
+    if (!localtime_r(&t, &tm) || !localtime_r(&now, &today)) {
+        out[0] = '\0';
+        return;
+    }
     if (tm.tm_year == today.tm_year && tm.tm_yday == today.tm_yday) {
         (void)snprintf(out, cap, "%02d:%02d", tm.tm_hour, tm.tm_min);
     } else if (diff < 7LL * 86400000LL) {
-        (void)snprintf(out, cap, "%s %02d:%02d", days[tm.tm_wday % 7], tm.tm_hour, tm.tm_min);
+        int wd = tm.tm_wday >= 0 && tm.tm_wday < 7 ? tm.tm_wday : 0;
+        (void)snprintf(out, cap, "%s %02d:%02d", days[wd], tm.tm_hour, tm.tm_min);
     } else {
-        (void)snprintf(out, cap, "%d %s", tm.tm_mday, months[tm.tm_mon % 12]);
+        int mo = tm.tm_mon >= 0 && tm.tm_mon < 12 ? tm.tm_mon : 0;
+        (void)snprintf(out, cap, "%d %s", tm.tm_mday, months[mo]);
     }
 }
 
@@ -861,15 +889,14 @@ void pic_keyhealth_windows_inline(const pic_quota_window *w, int n, long long no
                 *exhausted = 1;
             }
             pic_keyhealth_meter(rem, 6, bar, sizeof bar);
-            used += (size_t)snprintf(out + used, used < cap ? cap - used : 0, "%s%s %s %.0f%%%s",
-                                     shown ? " \xc2\xb7 " : "", w[i].label, bar, rem, expired ? " (reset)" : "");
+            kh_appendf(out, cap, &used, "%s%s %s %.0f%%%s", shown ? " \xc2\xb7 " : "", w[i].label, bar, rem,
+                       expired ? " (reset)" : "");
             shown++;
         } else if (!expired) {
             char rs[24], ls[24];
             pic_keyhealth_count_str(w[i].remaining, rs, sizeof rs);
             pic_keyhealth_count_str(w[i].limit, ls, sizeof ls);
-            used += (size_t)snprintf(out + used, used < cap ? cap - used : 0, "%s%s/%s %s", shown ? " \xc2\xb7 " : "", rs,
-                                     ls, w[i].label);
+            kh_appendf(out, cap, &used, "%s%s/%s %s", shown ? " \xc2\xb7 " : "", rs, ls, w[i].label);
             shown++;
         }
     }
@@ -890,16 +917,14 @@ void pic_keyhealth_windows_cli(const pic_quota_window *w, int n, long long now_m
             if (!expired && w[i].reset_ms > 0) {
                 pic_keyhealth_reset_str(w[i].reset_ms, now_ms, rst, sizeof rst);
             }
-            used += (size_t)snprintf(out + used, used < cap ? cap - used : 0, "%s%s %.0f%%%s%s%s",
-                                     shown ? " \xc2\xb7 " : "", w[i].label, rem, rst[0] ? " (" : "",
-                                     expired ? " (reset)" : rst, rst[0] ? ")" : "");
+            kh_appendf(out, cap, &used, "%s%s %.0f%%%s%s%s", shown ? " \xc2\xb7 " : "", w[i].label, rem, rst[0] ? " (" : "",
+                       expired ? " (reset)" : rst, rst[0] ? ")" : "");
             shown++;
         } else if (!expired) {
             char rs[24], ls[24];
             pic_keyhealth_count_str(w[i].remaining, rs, sizeof rs);
             pic_keyhealth_count_str(w[i].limit, ls, sizeof ls);
-            used += (size_t)snprintf(out + used, used < cap ? cap - used : 0, "%s%s/%s %s", shown ? " \xc2\xb7 " : "", rs,
-                                     ls, w[i].label);
+            kh_appendf(out, cap, &used, "%s%s/%s %s", shown ? " \xc2\xb7 " : "", rs, ls, w[i].label);
             shown++;
         }
     }
@@ -921,8 +946,7 @@ void pic_keyhealth_windows_detail(const pic_quota_window *w, int n, long long no
         if (kh_is_pct_window(&w[i])) {
             double rem = expired ? 100.0 : kh_clamp_pct(100.0 - w[i].used_pct);
             if (expired) {
-                used += (size_t)snprintf(out + used, used < cap ? cap - used : 0, "%s%s: reset", shown ? " \xc2\xb7 " : "",
-                                         w[i].label);
+                kh_appendf(out, cap, &used, "%s%s: reset", shown ? " \xc2\xb7 " : "", w[i].label);
             } else if (rst[0]) {
                 long long mins = (w[i].reset_ms - now_ms + 59999) / 60000;
                 char rel[32] = "";
@@ -931,11 +955,10 @@ void pic_keyhealth_windows_detail(const pic_quota_window *w, int n, long long no
                 } else if (mins > 0 && mins < 60) {
                     (void)snprintf(rel, sizeof rel, ", %lldm", mins);
                 }
-                used += (size_t)snprintf(out + used, used < cap ? cap - used : 0, "%s%s: %.0f%% left (resets %s%s)",
-                                         shown ? " \xc2\xb7 " : "", w[i].label, rem, rst, rel);
+                kh_appendf(out, cap, &used, "%s%s: %.0f%% left (resets %s%s)", shown ? " \xc2\xb7 " : "", w[i].label, rem,
+                           rst, rel);
             } else {
-                used += (size_t)snprintf(out + used, used < cap ? cap - used : 0, "%s%s: %.0f%% left",
-                                         shown ? " \xc2\xb7 " : "", w[i].label, rem);
+                kh_appendf(out, cap, &used, "%s%s: %.0f%% left", shown ? " \xc2\xb7 " : "", w[i].label, rem);
             }
             shown++;
         } else {
@@ -943,14 +966,11 @@ void pic_keyhealth_windows_detail(const pic_quota_window *w, int n, long long no
             pic_keyhealth_count_str(w[i].remaining, rs, sizeof rs);
             pic_keyhealth_count_str(w[i].limit, ls, sizeof ls);
             if (expired) {
-                used += (size_t)snprintf(out + used, used < cap ? cap - used : 0, "%s%s: reset", shown ? " \xc2\xb7 " : "",
-                                         w[i].label);
+                kh_appendf(out, cap, &used, "%s%s: reset", shown ? " \xc2\xb7 " : "", w[i].label);
             } else if (rst[0]) {
-                used += (size_t)snprintf(out + used, used < cap ? cap - used : 0, "%s%s: %s/%s (resets %s)",
-                                         shown ? " \xc2\xb7 " : "", w[i].label, rs, ls, rst);
+                kh_appendf(out, cap, &used, "%s%s: %s/%s (resets %s)", shown ? " \xc2\xb7 " : "", w[i].label, rs, ls, rst);
             } else {
-                used += (size_t)snprintf(out + used, used < cap ? cap - used : 0, "%s%s: %s/%s", shown ? " \xc2\xb7 " : "",
-                                         w[i].label, rs, ls);
+                kh_appendf(out, cap, &used, "%s%s: %s/%s", shown ? " \xc2\xb7 " : "", w[i].label, rs, ls);
             }
             shown++;
         }

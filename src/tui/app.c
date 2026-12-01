@@ -9559,6 +9559,21 @@ static tui_setting *au_row(au_rows *r) {
     return row;
 }
 
+static void au_appendf(char *buf, size_t cap, size_t *pos, const char *fmt, ...) {
+    va_list ap;
+    int n;
+    if (!buf || !cap || *pos + 1 >= cap) {
+        return;
+    }
+    va_start(ap, fmt);
+    n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t avail = cap - 1 - *pos;
+        *pos += (size_t)n < avail ? (size_t)n : avail;
+    }
+}
+
 static int au_entry(void *ctx, const pic_cred_entry *e) {
     au_rows *r = ctx;
     pic_key_health h;
@@ -9640,24 +9655,26 @@ static int au_entry(void *ctx, const pic_cred_entry *e) {
         }
         /* Direction B inline row: expiry first, then meters/balance/cap, then local spend + age. */
         if (!bad && (win_in[0] || cap_in[0])) {
-            size_t pos = (size_t)snprintf(buf, sizeof buf, "%s", how);
+            size_t pos = 0;
+            buf[0] = '\0';
+            au_appendf(buf, sizeof buf, &pos, "%s", how);
             if (when[0]) {
-                pos += (size_t)snprintf(buf + pos, pos < sizeof buf ? sizeof buf - pos : 0, " \xc2\xb7 %s%s", near ? "! " : "", when);
+                au_appendf(buf, sizeof buf, &pos, " \xc2\xb7 %s%s", near ? "! " : "", when);
             }
             if (h.has_remaining) {
-                pos += (size_t)snprintf(buf + pos, pos < sizeof buf ? sizeof buf - pos : 0, " \xc2\xb7 %s", state);
+                au_appendf(buf, sizeof buf, &pos, " \xc2\xb7 %s", state);
             }
             if (cap_in[0]) {
-                pos += (size_t)snprintf(buf + pos, pos < sizeof buf ? sizeof buf - pos : 0, " \xc2\xb7 %s", cap_in);
+                au_appendf(buf, sizeof buf, &pos, " \xc2\xb7 %s", cap_in);
             }
             if (win_in[0]) {
-                pos += (size_t)snprintf(buf + pos, pos < sizeof buf ? sizeof buf - pos : 0, " \xc2\xb7 %s%s", win_exh ? "! " : "", win_in);
+                au_appendf(buf, sizeof buf, &pos, " \xc2\xb7 %s%s", win_exh ? "! " : "", win_in);
             }
             if (!cap_in[0] && !h.has_remaining && sp_in[0]) {
-                pos += (size_t)snprintf(buf + pos, pos < sizeof buf ? sizeof buf - pos : 0, " \xc2\xb7 %s", sp_in);
+                au_appendf(buf, sizeof buf, &pos, " \xc2\xb7 %s", sp_in);
             }
             if (age[0]) {
-                (void)snprintf(buf + pos, pos < sizeof buf ? sizeof buf - pos : 0, "%s", age);
+                au_appendf(buf, sizeof buf, &pos, "%s", age);
             }
         } else {
             (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 %s%s%s%s%s%s%s%s", how, near ? "! " : "", when,
@@ -9695,21 +9712,22 @@ static int au_entry(void *ctx, const pic_cred_entry *e) {
         /* Selected-row detail drawer: append window reset times, budget progress, and local pic spend. */
         if (row->description && (win_det[0] || has_budget || sp)) {
             char det[900];
-            size_t pos = (size_t)snprintf(det, sizeof det, "%s", row->description);
+            size_t pos = 0;
+            det[0] = '\0';
+            au_appendf(det, sizeof det, &pos, "%s", row->description);
             if (win_det[0]) {
-                pos += (size_t)snprintf(det + pos, pos < sizeof det ? sizeof det - pos : 0, "  %s", win_det);
+                au_appendf(det, sizeof det, &pos, "  %s", win_det);
             }
             if (has_budget) {
-                pos += (size_t)snprintf(det + pos, pos < sizeof det ? sizeof det - pos : 0, "  $%.2f/$%.2f %s cap.", bspent, bamt, bper);
+                au_appendf(det, sizeof det, &pos, "  $%.2f/$%.2f %s cap.", bspent, bamt, bper);
             }
             if (sp && (sp->cost_30d >= 0.005 || sp->turns_7d > 0)) {
                 if (sp->cost_30d >= 0.005 && sp->turns_7d > 0) {
-                    (void)snprintf(det + pos, pos < sizeof det ? sizeof det - pos : 0, "  $%.2f in pic (30d), %lld turns (7d).",
-                                   sp->cost_30d, sp->turns_7d);
+                    au_appendf(det, sizeof det, &pos, "  $%.2f in pic (30d), %lld turns (7d).", sp->cost_30d, sp->turns_7d);
                 } else if (sp->cost_30d >= 0.005) {
-                    (void)snprintf(det + pos, pos < sizeof det ? sizeof det - pos : 0, "  $%.2f in pic (30d).", sp->cost_30d);
+                    au_appendf(det, sizeof det, &pos, "  $%.2f in pic (30d).", sp->cost_30d);
                 } else {
-                    (void)snprintf(det + pos, pos < sizeof det ? sizeof det - pos : 0, "  %lld turns in pic (7d).", sp->turns_7d);
+                    au_appendf(det, sizeof det, &pos, "  %lld turns in pic (7d).", sp->turns_7d);
                 }
             }
             free(row->description);

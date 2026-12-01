@@ -1190,7 +1190,8 @@ int pic_cred_budget_of(const char *name, double *amount, char *period, size_t ca
                     *amount = v;
                 }
                 if (period && cap) {
-                    (void)snprintf(period, cap, "%s", (const char *)sqlite3_column_text(q, 1));
+                    const char *raw = (const char *)sqlite3_column_text(q, 1);
+                    (void)snprintf(period, cap, "%s", raw && strcmp(raw, "total") == 0 ? "total" : "monthly");
                 }
                 found = 1;
             }
