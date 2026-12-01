@@ -11,7 +11,7 @@
 #include "noise.h"
 #include "sqlite3.h"
 
-#define VECTORS_SHA256 "fa895483624944e6f7e36b690bc3344a19e6755c270d49d10c4a876869e0e4ab"
+#define VECTORS_SHA256 "d1c28f315ddc8e9148d877eee9c88cf759ddfaa7fbc2c9da7b9309ac2f1c19fd"
 
 static sqlite3 *mem;
 static char *doc;
