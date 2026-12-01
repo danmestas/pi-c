@@ -10,6 +10,7 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
+#include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -93,11 +94,14 @@ static int ipi_run(pic_store *s, const char *sql, const char *fmt, char **row, .
     }
     va_end(ap);
     rc = sqlite3_step(q);
-    if (rc == SQLITE_ROW && row && sqlite3_column_text(q, 0)) {
-        *row = strdup((const char *)sqlite3_column_text(q, 0));
-        if (!*row) {
-            sqlite3_finalize(q);
-            return ipi_oom(s);
+    if (rc == SQLITE_ROW && row) {
+        const char *t = (const char *)sqlite3_column_text(q, 0);
+        if (t) {
+            *row = strdup(t);
+            if (!*row) {
+                sqlite3_finalize(q);
+                return ipi_oom(s);
+            }
         }
     }
     sqlite3_finalize(q);
@@ -255,14 +259,17 @@ static int ipi_load(ipi_ctx *c, const ipi_buf *input) {
             file_idx++;
             continue;
         }
-        if (strcmp(type, "session_info") == 0 && sqlite3_column_text(inspect, 5)) {
-            char *nm = strdup((const char *)sqlite3_column_text(inspect, 5));
-            if (!nm) {
-                ipi_oom(c->s);
-                goto out;
+        if (strcmp(type, "session_info") == 0) {
+            const char *raw_name = (const char *)sqlite3_column_text(inspect, 5);
+            if (raw_name) {
+                char *nm = strdup(raw_name);
+                if (!nm) {
+                    ipi_oom(c->s);
+                    goto out;
+                }
+                free(c->name);
+                c->name = nm;
             }
-            free(c->name);
-            c->name = nm;
         }
         {
             char synth[48];
@@ -614,8 +621,10 @@ static int ipi_handle_bash(ipi_ctx *c, const ipi_row *r, const char *line, sqlit
     }
     sqlite3_bind_text(q, 1, line, -1, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW) {
-        cmd = strdup((const char *)sqlite3_column_text(q, 0));
-        out = strdup((const char *)sqlite3_column_text(q, 1));
+        const char *t0 = (const char *)sqlite3_column_text(q, 0);
+        const char *t1 = (const char *)sqlite3_column_text(q, 1);
+        cmd = t0 ? strdup(t0) : NULL;
+        out = t1 ? strdup(t1) : NULL;
         bm.has_exit = sqlite3_column_int(q, 2);
         bm.exit_code = sqlite3_column_int(q, 3);
         bm.cancelled = sqlite3_column_int(q, 4) != 0;
@@ -957,12 +966,16 @@ static char *ipi_build_native(pic_store *s, const char *api, const char *model, 
                 "     AND json_type(json_extract(value,'$.signature'))='array' LIMIT 1) AS rd,"
                 "  (SELECT group_concat(json_extract(value,'$.thinking'),'') FROM json_each(?1)"
                 "   WHERE json_extract(value,'$.type')='thinking'"
-                "     AND coalesce(json_extract(value,'$.thinking'),'') != '') AS rt)"
+                "     AND coalesce(json_extract(value,'$.thinking'),'') != '') AS rt,"
+                "  coalesce((SELECT json_extract(value,'$.signature') FROM json_each(?1)"
+                "   WHERE json_extract(value,'$.type')='thinking'"
+                "     AND json_extract(value,'$.signature') IN ('reasoning_content','reasoning','reasoning_text')"
+                "   LIMIT 1), 'reasoning_content') AS rf)"
                 " SELECT json_patch("
                 "  json_object('role','assistant','content',CASE WHEN coalesce(t,'')='' AND n > 0 THEN NULL ELSE coalesce(t,'') END),"
                 "  json_object('tool_calls',CASE WHEN n > 0 THEN json(calls) END,"
                 "    'reasoning_details',CASE WHEN rd IS NOT NULL THEN json(rd) END,"
-                "    'reasoning_content',CASE WHEN rd IS NULL AND coalesce(rt,'') != '' THEN rt END)) FROM parts",
+                "    rf,CASE WHEN rd IS NULL AND coalesce(rt,'') != '' THEN rt END)) FROM parts",
                 "t", &native, body) != 0) {
             return NULL;
         }
@@ -1011,7 +1024,7 @@ static int ipi_has_followup_assistant(pic_store *s, const ipi_row *r, int *out) 
                 "WITH RECURSIVE d(n, id, skip) AS ("
                 " SELECT n, id, type NOT IN ('message','compaction','branch_summary','custom_message')"
                 " FROM ipi_raw WHERE parent_id = ?1 AND n > ?2"
-                " UNION ALL"
+                " UNION"
                 " SELECT x.n, x.id, x.type NOT IN ('message','compaction','branch_summary','custom_message')"
                 " FROM ipi_raw x JOIN d ON x.parent_id = d.id WHERE d.skip AND x.n > d.n)"
                 " SELECT EXISTS (SELECT 1 FROM ipi_raw x JOIN d ON x.n = d.n"
@@ -1037,7 +1050,10 @@ static int ipi_clone_user_sub(ipi_ctx *c, sqlite3_int64 src_seq, sqlite3_int64 *
     }
     sqlite3_bind_int64(q, 1, src_seq);
     if (sqlite3_step(q) == SQLITE_ROW) {
-        body = strdup(sqlite3_column_text(q, 0) ? (const char *)sqlite3_column_text(q, 0) : "");
+        const char *t0 = (const char *)sqlite3_column_text(q, 0);
+        if (t0) {
+            body = strdup(t0);
+        }
         src_parent = sqlite3_column_int64(q, 1);
     }
     sqlite3_finalize(q);
@@ -1105,7 +1121,13 @@ static int ipi_handle_assistant(ipi_ctx *c, const ipi_row *r, const char *line, 
         sub = parent_sub;
     } else {
         char *pkind = NULL;
-        if (parent_seq > 0 && ipi_run(c->s, "SELECT kind FROM pic_entry WHERE seq = ?1", "i", &pkind, parent_seq) != 0) {
+        /* Never clone a bashExecution entry as a plain user prompt (would leak
+         * excludeFromContext:true !! commands into model context). */
+        if (parent_seq > 0 &&
+            ipi_run(c->s,
+                    "SELECT kind FROM pic_entry WHERE seq = ?1"
+                    " AND NOT EXISTS (SELECT 1 FROM pic_bash WHERE entry_seq = ?1)",
+                    "i", &pkind, parent_seq) != 0) {
             goto out;
         }
         if (pkind && strcmp(pkind, "user") == 0) {
@@ -1159,7 +1181,7 @@ static int ipi_handle_assistant(ipi_ctx *c, const ipi_row *r, const char *line, 
                 " SELECT n, id, role, type FROM ipi_raw WHERE parent_id = ?1 AND n > ?2"
                 "  AND ((type = 'message' AND role = 'toolResult')"
                 "   OR type NOT IN ('message','compaction','branch_summary','custom_message'))"
-                " UNION ALL"
+                " UNION"
                 " SELECT x.n, x.id, x.role, x.type FROM ipi_raw x JOIN tr ON x.parent_id = tr.id"
                 " WHERE x.n > tr.n AND ((x.type = 'message' AND x.role = 'toolResult')"
                 "   OR x.type NOT IN ('message','compaction','branch_summary','custom_message')))"
@@ -1326,8 +1348,6 @@ out:
  * first imported pic_entry.seq on R's path at or after that target; 0 if none. */
 static int ipi_resolve_first_kept(ipi_ctx *c, const ipi_row *r, const char *line, sqlite3_int64 *out_seq) {
     char *fk_id = NULL, *best = NULL;
-    sqlite3_int64 mapped = 0;
-    int direct = 0;
     *out_seq = 0;
     if (ipi_run(c->s,
                 "SELECT CASE WHEN json_type(?1,'$.firstKeptEntryId')='text'"
@@ -1344,29 +1364,22 @@ static int ipi_resolve_first_kept(ipi_ctx *c, const ipi_row *r, const char *line
             return -1;
         }
     }
-    if (!fk_id) {
-        return 0;
-    }
-    if (ipi_map_get(c->s, fk_id, &mapped, NULL, NULL, &direct) < 0) {
-        free(fk_id);
-        return -1;
-    }
-    if (direct && mapped > 0) {
-        *out_seq = mapped;
+    if (!fk_id || !r->parent_id) {
         free(fk_id);
         return 0;
     }
-    /* Target was a skipped entry (e.g. model_change): find the earliest directly
-     * imported entry on R's ancestor path between target and R. */
+    /* Verify fk_id lies on R's ancestor path and pick the earliest directly
+     * imported entry on that path at or after fk_id (handles both direct
+     * targets and skipped metadata targets such as model_change). */
     if (ipi_run(c->s,
                 "WITH RECURSIVE anc(n, id, parent_id, hit) AS ("
                 " SELECT n, id, parent_id, id = ?2 FROM ipi_raw WHERE id = ?1 AND n < ?3"
-                " UNION ALL"
+                " UNION"
                 " SELECT p.n, p.id, p.parent_id, p.id = ?2 FROM ipi_raw p JOIN anc ON p.id = anc.parent_id"
                 " WHERE NOT anc.hit AND p.n < anc.n)"
                 " SELECT min(m.seq) FROM anc JOIN ipi_map m ON m.id = anc.id"
                 " WHERE m.direct = 1 AND m.seq > 0 AND EXISTS (SELECT 1 FROM anc WHERE hit)",
-                "tti", &best, r->parent_id ? r->parent_id : "", fk_id, r->n) != 0) {
+                "tti", &best, r->parent_id, fk_id, r->n) != 0) {
         free(fk_id);
         return -1;
     }
@@ -1549,7 +1562,8 @@ static int ipi_handle_custom_message(ipi_ctx *c, const ipi_row *r, const char *l
         }
         sqlite3_bind_text(q, 1, line, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
-            ctype = strdup((const char *)sqlite3_column_text(q, 0));
+            const char *t0 = (const char *)sqlite3_column_text(q, 0);
+            ctype = t0 ? strdup(t0) : NULL;
             display = sqlite3_column_int(q, 1);
             has_img = sqlite3_column_int(q, 2);
         }
@@ -1695,6 +1709,10 @@ int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *t
             break;
         }
     }
+    if (ferror(in)) {
+        (void)snprintf(s->err, sizeof s->err, "cannot read session: %s", strerror(errno));
+        goto out;
+    }
     ipi_drop_tables(s);
     if (pic_exec(s, ipi_tables_sql) != 0 || ipi_load(&c, &input) != 0) {
         goto out;
@@ -1723,18 +1741,25 @@ int pic_import_pi(pic_store *s, FILE *in, char *session_out, size_t cap, long *t
                 rows = grown;
                 rcap = ncap;
             }
-            rows[nrows].n = sqlite3_column_int64(q, 0);
-            rows[nrows].id = strdup((const char *)sqlite3_column_text(q, 1));
-            rows[nrows].parent_id = sqlite3_column_text(q, 2) ? strdup((const char *)sqlite3_column_text(q, 2)) : NULL;
-            rows[nrows].type = strdup((const char *)sqlite3_column_text(q, 3));
-            rows[nrows].role = sqlite3_column_text(q, 4) ? strdup((const char *)sqlite3_column_text(q, 4)) : NULL;
-            if (!rows[nrows].id || !rows[nrows].type ||
-                (sqlite3_column_text(q, 2) && !rows[nrows].parent_id) ||
-                (sqlite3_column_text(q, 4) && !rows[nrows].role)) {
-                nrows++;
-                sqlite3_finalize(q);
-                ipi_oom(s);
-                goto out;
+            {
+                const char *t1 = (const char *)sqlite3_column_text(q, 1);
+                const char *t2 = (const char *)sqlite3_column_text(q, 2);
+                const char *t3 = (const char *)sqlite3_column_text(q, 3);
+                const char *t4 = (const char *)sqlite3_column_text(q, 4);
+                int has_t2 = sqlite3_column_type(q, 2) != SQLITE_NULL;
+                int has_t4 = sqlite3_column_type(q, 4) != SQLITE_NULL;
+                rows[nrows].n = sqlite3_column_int64(q, 0);
+                rows[nrows].id = t1 ? strdup(t1) : NULL;
+                rows[nrows].parent_id = t2 ? strdup(t2) : NULL;
+                rows[nrows].type = t3 ? strdup(t3) : NULL;
+                rows[nrows].role = t4 ? strdup(t4) : NULL;
+                if (!rows[nrows].id || !rows[nrows].type || (has_t2 && !rows[nrows].parent_id) ||
+                    (has_t4 && !rows[nrows].role)) {
+                    nrows++;
+                    sqlite3_finalize(q);
+                    ipi_oom(s);
+                    goto out;
+                }
             }
             nrows++;
         }

@@ -197,7 +197,7 @@ pairs=$(sqlite3 :memory: "WITH m AS (SELECT key k, value v FROM json_each(readfi
 pic submit n2 'go on' --session "$id_anth_cross" > /dev/null
 pic run --model anthropic/other-model --api-url "$base/v1/messages" 2> "$T/err" || fail "anth cross: $(cat "$T/err")"
 b=$(body 2)
-grep -q 'secret-thought\|sig-anth-xyz\|red-xyz' "$b" && fail "anth cross: leaked thinking to other model"
+grep -Eq 'secret-thought|sig-anth-xyz|red-xyz' "$b" && fail "anth cross: leaked thinking to other model"
 pairs=$(sqlite3 :memory: "WITH m AS (SELECT key k, value v FROM json_each(readfile('$b'), '\$.messages')),
   c AS (SELECT m.k, CASE WHEN x.type = 'object' THEN json_extract(x.value, '\$.type') END t,
           CASE WHEN x.type = 'object' THEN coalesce(json_extract(x.value, '\$.id'), json_extract(x.value, '\$.tool_use_id')) END id
@@ -211,7 +211,7 @@ pairs=$(sqlite3 :memory: "WITH m AS (SELECT key k, value v FROM json_each(readfi
 pic submit n3 'go on' --session "$id_chat" > /dev/null
 pic run --model openrouter/test/model --api-url "$base/v1/chat/completions" 2> "$T/err" || fail "chat: $(cat "$T/err")"
 b=$(body 3)
-grep -q 'secret-thought\|sig-anth-xyz' "$b" && fail "chat: leaked thinking"
+grep -Eq 'secret-thought|sig-anth-xyz' "$b" && fail "chat: leaked thinking"
 pairs=$(sqlite3 :memory: "WITH m AS (SELECT key k, value v FROM json_each(readfile('$b'), '\$.messages')),
   u AS (SELECT m.k, json_extract(x.value, '\$.id') id FROM m, json_each(m.v, '\$.tool_calls') x),
   r AS (SELECT k, json_extract(v, '\$.tool_call_id') id FROM m WHERE json_extract(v, '\$.role') = 'tool')
@@ -224,7 +224,7 @@ pairs=$(sqlite3 :memory: "WITH m AS (SELECT key k, value v FROM json_each(readfi
 pic submit n4 'go on' --session "$id_resp" > /dev/null
 pic run --model openai/test-model --api-url "$base/v1/responses" 2> "$T/err" || fail "responses: $(cat "$T/err")"
 b=$(body 4)
-grep -q 'secret-thought\|sig-anth-xyz' "$b" && fail "responses: leaked thinking"
+grep -Eq 'secret-thought|sig-anth-xyz' "$b" && fail "responses: leaked thinking"
 pairs=$(sqlite3 :memory: "WITH i AS (SELECT json_extract(value, '\$.type') t, json_extract(value, '\$.call_id') id FROM json_each(readfile('$b'), '\$.input'))
   SELECT (SELECT count(*) FROM i WHERE t = 'function_call') || ' ' ||
     (SELECT count(*) FROM i a WHERE t = 'function_call' AND NOT EXISTS (SELECT 1 FROM i o WHERE o.t = 'function_call_output' AND o.id = a.id)) || ' ' ||
@@ -235,7 +235,7 @@ pairs=$(sqlite3 :memory: "WITH i AS (SELECT json_extract(value, '\$.type') t, js
 pic submit n5 'go on' --session "$id_gem" > /dev/null
 pic run --model google/gemini-3-flash-preview --api-url "$base/v1beta" 2> "$T/err" || fail "gemini: $(cat "$T/err")"
 b=$(body 5)
-grep -q 'secret-thought\|sig-anth-xyz' "$b" && fail "gemini: leaked thinking"
+grep -Eq 'secret-thought|sig-anth-xyz' "$b" && fail "gemini: leaked thinking"
 pairs=$(sqlite3 :memory: "WITH c AS (SELECT key k, value v FROM json_each(readfile('$b'), '\$.contents')),
   fc AS (SELECT c.k, json_extract(p.value, '\$.functionCall.id') id FROM c, json_each(c.v, '\$.parts') p WHERE json_type(p.value, '\$.functionCall') = 'object'),
   fr AS (SELECT c.k, json_extract(p.value, '\$.functionResponse.id') id FROM c, json_each(c.v, '\$.parts') p WHERE json_type(p.value, '\$.functionResponse') = 'object')
@@ -363,3 +363,67 @@ pic import "$T/empty.jsonl" > /dev/null 2> "$T/err" && fail "empty: should have 
 grep -q 'no user messages' "$T/err" || fail "empty: error: $(cat "$T/err")"
 pic check > /dev/null || fail "messy: check after failed import"
 printf 'PASS: malformed JSON, unknown entry types, out-of-order/missing tool results and empty files are handled safely\n'
+
+# ---- 6. Regression checks (duplicate-id DoS, !! bash leak, reasoning key, off-path firstKeptEntryId)
+# 6a. 30 duplicate-id cycle lines must finish linearly (no 2^N CTE explosion).
+{
+    printf '{"type":"session","version":3,"id":"dup-sess","cwd":"%s"}\n' "$WS"
+    printf '{"type":"message","id":"dup","parentId":null,"message":{"role":"user","content":"seed"}}\n'
+    printf '{"type":"message","id":"dup","parentId":"dup","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"x"}}],"stopReason":"toolUse"}}\n'
+    i=0
+    while [ "$i" -lt 30 ]; do
+        i=$((i + 1))
+        printf '{"type":"model_change","id":"dup","parentId":"dup","provider":"anthropic","modelId":"m"}\n'
+    done
+    printf '{"type":"message","id":"dup","parentId":"dup","message":{"role":"toolResult","toolCallId":"c1","toolName":"read","content":"ok","isError":false}}\n'
+    printf '{"type":"compaction","id":"dup","parentId":"dup","summary":"s","firstKeptEntryId":"missing","tokensBefore":10}\n'
+    printf '{"type":"message","id":"dup","parentId":"dup","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}}\n'
+} > "$T/dup.jsonl"
+dup_id=$(import_pi "$T/dup.jsonl")
+[ -n "$dup_id" ] || fail "dup: no session id"
+printf 'PASS: duplicate-id cycles complete fast without exponential CTE expansion\n'
+
+# 6b. bashExecution (excludeFromContext:true) followed directly by assistant must NOT leak !! output.
+DB="$T/reg.sqlite"
+cat > "$T/bang.jsonl" <<EOF
+{"type":"session","version":3,"id":"bang-sess","cwd":"$WS"}
+{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"hello"}}
+{"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":[{"type":"text","text":"hi"}],"api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-5-5","stopReason":"stop"}}
+{"type":"message","id":"b1","parentId":"a1","message":{"role":"bashExecution","command":"echo secret","output":"BANG-SECRET-OUTPUT","exitCode":0,"cancelled":false,"truncated":false,"excludeFromContext":true}}
+{"type":"message","id":"a2","parentId":"b1","message":{"role":"assistant","content":[{"type":"text","text":"after bang"}],"api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-5-5","stopReason":"stop"}}
+EOF
+bang_id=$(import_pi "$T/bang.jsonl")
+[ "$(q "SELECT count(*) FROM pic_entry WHERE body LIKE '%BANG-SECRET-OUTPUT%'")" = 1 ] ||
+    fail "bang: bashExecution body was cloned into another entry"
+rm -rf "$T/log" "$T/port"
+mkdir "$T/log"
+"$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" &
+spid=$!
+i=0
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "bang: server"; sleep 0.05; done
+pic submit bang-next 'go on' --session "$bang_id" > /dev/null
+pic run --model anthropic/m --api-url "http://127.0.0.1:$(cat "$T/port")/v1/messages" 2> "$T/err" || fail "bang run: $(cat "$T/err")"
+grep -q 'BANG-SECRET-OUTPUT' "$T/log/1.req" && fail "bang: excluded !! command leaked to model"
+pic check > /dev/null || fail "bang: check"
+kill "$spid" 2>/dev/null || :
+spid=
+printf 'PASS: bashExecution with excludeFromContext:true followed by assistant never leaks !! output\n'
+
+# 6c. openai-completions thinking signature honors 'reasoning' and 'reasoning_text' field names,
+# and cross-branch firstKeptEntryId is rejected (falls back to compaction seq).
+cat > "$T/minor.jsonl" <<EOF
+{"type":"session","version":3,"id":"minor-sess","cwd":"$WS"}
+{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"root"}}
+{"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"r1","thinkingSignature":"reasoning"},{"type":"text","text":"ok1"}],"api":"openai-completions","provider":"openrouter","model":"test/m","stopReason":"stop"}}
+{"type":"message","id":"u2","parentId":"a1","message":{"role":"user","content":"branch-other"}}
+{"type":"message","id":"a2","parentId":"u2","message":{"role":"assistant","content":[{"type":"thinking","thinking":"r2","thinkingSignature":"reasoning_text"},{"type":"text","text":"ok2"}],"api":"openai-completions","provider":"openrouter","model":"test/m","stopReason":"stop"}}
+{"type":"compaction","id":"cp_off","parentId":"a1","summary":"cross","firstKeptEntryId":"u2","tokensBefore":100}
+EOF
+minor_id=$(import_pi "$T/minor.jsonl")
+r1=$(q "SELECT json_extract(native, '\$.reasoning') || '|' || coalesce(json_extract(native, '\$.reasoning_content'), '-') FROM pic_entry WHERE body LIKE '%\"ok1\"%'")
+[ "$r1" = 'r1|-' ] || fail "minor: reasoning field: $r1"
+r2=$(q "SELECT json_extract(native, '\$.reasoning_text') || '|' || coalesce(json_extract(native, '\$.reasoning_content'), '-') FROM pic_entry WHERE body LIKE '%\"ok2\"%'")
+[ "$r2" = 'r2|-' ] || fail "minor: reasoning_text field: $r2"
+cp_chk=$(q "SELECT seq = first_kept_seq FROM pic_entry WHERE kind = 'compaction'")
+[ "$cp_chk" = 1 ] || fail "minor: off-path firstKeptEntryId was accepted instead of falling back to compaction seq"
+printf 'PASS: openai-completions honors reasoning/reasoning_text signatures and off-path firstKeptEntryId is rejected\n'
