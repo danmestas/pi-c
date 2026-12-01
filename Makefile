@@ -403,14 +403,16 @@ build/pic/dev/test_mcp: test/pic/test_mcp.c build/pic/dev/pic-lib.o $(PIC_DEV_V)
 test-mcp: build/pic/dev/test_mcp
 	ASAN_OPTIONS=detect_leaks=0 build/pic/dev/test_mcp
 
-build/pic/dev/test_models: test/pic/test_models.c src/model.c src/model.h src/models.c src/models.h src/endpoints.c src/endpoints.h src/userdb.c src/sqlar.c src/catalog.c src/catalog.h src/model_catalog.inc src/cred.c src/cred.h $(PIC_DEV_V) \
+build/pic/dev/test_models: test/pic/test_models.c src/model.c src/model.h src/models.c src/models.h src/endpoints.c src/endpoints.h src/userdb.c src/userdb.h src/sqlar.c src/catalog.c src/catalog.h src/model_catalog.inc src/cred.c src/cred.h $(PIC_DEV_V) \
 		build/pic/dev/vendor/libbearssl.a
 	@mkdir -p $(@D)
 	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_models.c src/model.c src/models.c src/endpoints.c src/input.c src/platform.c src/catalog.c src/userdb.c src/sqlar.c \
 		src/cred.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
 test-models: build/pic/dev/test_models
-	build/pic/dev/test_models
+	rm -rf build/pic/models-home && mkdir -p build/pic/models-home
+	HOME="$(CURDIR)/build/pic/models-home" build/pic/dev/test_models
+	rm -rf build/pic/models-home
 
 build/pic/dev/test_userdb: test/pic/test_userdb.c src/userdb.c src/userdb.h src/procs.c src/procs.h src/sqlar.c src/platform.c src/input.c $(PIC_DEV_V)
 	@mkdir -p $(@D)

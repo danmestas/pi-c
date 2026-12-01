@@ -9,6 +9,29 @@
 
 #include "endpoints.h"
 #include "models.h"
+#include "userdb.h"
+
+static char test_home[512];
+
+static void cleanup_home(void) {
+    char p[600];
+    if (!test_home[0]) {
+        return;
+    }
+    pic_userdb_close();
+    (void)snprintf(p, sizeof p, "%s/models.json", test_home);
+    (void)unlink(p);
+    (void)snprintf(p, sizeof p, "%s/.pic/pic.sqlite-wal", test_home);
+    (void)unlink(p);
+    (void)snprintf(p, sizeof p, "%s/.pic/pic.sqlite-shm", test_home);
+    (void)unlink(p);
+    (void)snprintf(p, sizeof p, "%s/.pic/pic.sqlite", test_home);
+    (void)unlink(p);
+    (void)snprintf(p, sizeof p, "%s/.pic", test_home);
+    (void)rmdir(p);
+    (void)rmdir(test_home);
+    test_home[0] = '\0';
+}
 
 static pic_model resolve(const char *name) {
     pic_model m;
@@ -36,10 +59,14 @@ static void write_file(const char *path, const char *text) {
 }
 
 int main(void) {
-    char path[512], url[512];
+    char path[600], url[512];
     pic_model m;
     const char *tmp = getenv("TMPDIR");
-    (void)snprintf(path, sizeof path, "%s/pic-models-test-%ld.json", tmp && *tmp ? tmp : "/tmp", (long)getpid());
+    (void)snprintf(test_home, sizeof test_home, "%s/pic-models-home-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    assert(mkdtemp(test_home) != NULL);
+    assert(atexit(cleanup_home) == 0);
+    assert(setenv("HOME", test_home, 1) == 0);
+    (void)snprintf(path, sizeof path, "%s/models.json", test_home);
     pic_model_source_register(&pic_models_source);
     setenv("PIC_MODELS_FILE", "/nonexistent/models.json", 1); /* no user file */
 
@@ -61,6 +88,9 @@ int main(void) {
         snprintf(v1.base_url, sizeof v1.base_url, "https://valet.example/proxy/v1");
         pic_model_url(&v1, url, sizeof url);
         assert(strcmp(url, "https://valet.example/proxy/v1/messages") == 0);
+        snprintf(v1.base_url, sizeof v1.base_url, "https://valet.example/v10");
+        pic_model_url(&v1, url, sizeof url);
+        assert(strcmp(url, "https://valet.example/v10/v1/messages") == 0);
     }
     m = resolve("claude-haiku-4-5"); /* a bare Claude id means Anthropic */
     assert(strcmp(m.provider, "anthropic") == 0 && m.context_window == 200000);
