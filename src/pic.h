@@ -811,6 +811,10 @@ long long pic_filelog_cap(void);
  * (-1: never; at most PIC_FILE_KEEP_MAX). Bytes not kept are hashed as a
  * stream on the host. */
 void pic_file_state_read(const char *path, long long keep, pic_file_state *st);
+/* Like pic_file_state_read, bounding streamed hashes to MAX_HASH bytes (when >= 0) and
+ * STOP_MS (CLOCK_MONOTONIC ms; 0: no limit). 0: ok, 1: regular file exceeds MAX_HASH,
+ * -1: STOP_MS expired while hashing. */
+int pic_file_state_read_bounded(const char *path, long long keep, long long max_hash, long long stop_ms, pic_file_state *st);
 void pic_file_state_free(pic_file_state *st);
 /* Whether ST is the state EXISTS with HASH (HASH ignored when absent). */
 int pic_file_state_same(const pic_file_state *st, int exists, const char *hash);

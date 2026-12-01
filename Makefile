@@ -355,10 +355,10 @@ build/pic/dev/test_webpush: test/pic/test_webpush.c src/webpush.c src/webpush.h 
 test-webpush: build/pic/dev/test_webpush build/pic/fake_server
 	build/pic/dev/test_webpush build/pic/fake_server "$(CURDIR)/build/pic/webpush-work"
 
-build/pic/dev/test_files: test/pic/test_files.c src/tools.c src/image.c src/image.h src/pic.h $(PIC_NET) build/pic/dev/vendor/libbearssl.a
+build/pic/dev/test_files: test/pic/test_files.c build/pic/dev/pic-lib.o $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
 	@mkdir -p $(@D)
-	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_files.c src/tools.c src/image.c $(PIC_NET) \
-		build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_files.c build/pic/dev/pic-lib.o \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
 
 test-files: build/pic/dev/test_files
 	build/pic/dev/test_files

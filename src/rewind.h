@@ -35,6 +35,15 @@ int pic_rewind_points(pic_store *s, const char *session, FILE *out);
 int pic_rewind(pic_store *s, const char *session, sqlite3_int64 entry, int mode, int force_partial, pic_rewind_report *r);
 /* Undoes the latest file restore of SESSION (an undo's too: a redo). */
 int pic_rewind_undo(pic_store *s, const char *session, int force_partial, pic_rewind_report *r);
+/* What SESSION's write and edit calls changed, along its path (a fork's origin's too, and the
+ * helpers it started in this journal), each file from before the first of them to what it holds
+ * now, as JSON (sqlite3_malloc'd): {"files":[{"path" (relative to WORKSPACE when inside it),
+ * "status" (added, modified, deleted), "added" and "removed" (lines) and "diff" (the unified
+ * diff's hunks), or "why" (binary, not kept, too large, not a file)}]}, with "cut":true past 200
+ * files, past STOP_MS (CLOCK_MONOTONIC ms; 0: no limit), or where more would not fit 3 MiB. A
+ * file as it was before is left out; changes made by bash or outside pic are not tracked. NULL
+ * with s->err when SESSION is not found. */
+char *pic_rewind_changes(pic_store *s, const char *session, const char *workspace, long long stop_ms);
 /* The report for a person, paths shown relative to WORKSPACE, or as JSON. */
 void pic_rewind_print(const pic_rewind_report *r, const char *workspace, int json, FILE *out);
 void pic_rewind_report_free(pic_rewind_report *r);

@@ -58,6 +58,8 @@ PIC_TEST_RC_STALL_MS test seam: how long a pic remote loop tick runs before the 
 PIC_TEST_RC_SLOW_PHASE test seam: TEXT:MS, pic remote sleeps MS once in the first loop phase, and once in the first job, whose name has TEXT, to test the stall and slow-job logs (dev builds only)
 PIC_TEST_RC_JOBS_LOG test seam: pic remote logs each job's queueing, start and end, to see where work waits (dev builds only)
 PIC_TEST_RC_JOB_MS test seam: TEXT:MS, pic remote sleeps MS in every job whose name has TEXT, a slow disk for the tests (dev builds only)
+PIC_TEST_CHANGES_FILE_MS test seam: get_changes sleeps this long on each file, a slow disk for the tests (dev builds only)
+PIC_TEST_DIFF_OOM test seam: rw_diff returns out-of-memory for the tests (dev builds only)
 PIC_TEST_RC_JOB_AFTER_MS test seam: TEXT:MS, pic remote sleeps MS after the work of every job whose name has TEXT, a worker held up after its commit (dev builds only)
 PIC_TEST_RC_STALL_FILE test seam: pic remote's loop is held while this file exists, so a test can make it stall (dev builds only)
 PIC_TEST_RC_PAGE test seam: the most journal entries one pic remote follow pass sends (dev builds only)

@@ -595,6 +595,7 @@ abort, a day for a follow-up.
 | `compact` | `pic compact --now` in a process of its own; refused while a request runs | 2 |
 | `delete_session`, `restore_session` | pic's own, not Pi's: the conversation deleted (hidden from every list) or brought back, as `pic sessions delete` and `restore` do; deleting a running one is refused | amendment, 2026-11-24 |
 | `fork_session` | pic's own, not Pi's: a new conversation from this one's end or an entry, as `pic fork --at` makes it | amendment, 2026-11-28 |
+| `get_changes` | pic's own, not Pi's: the files the conversation's write and edit calls changed, with their diffs; no row | amendment, 2026-11-29 |
 | `archive_session`, `unarchive_session` | pic's own, not Pi's: the conversation out of the lists until it is unarchived or sent a message, or back, as `pic archive` and `unarchive` do | amendment, 2026-11-26 |
 | `purge_session` | pic's own, not Pi's: a deleted conversation emptied for good now, as `pic sessions empty-trash` does for each | amendment, 2026-11-26 |
 | `clear_queue`, `cycle_model`, `cycle_thinking_level`, `set_steering_mode`, `set_follow_up_mode`, `set_auto_compaction`, `set_auto_retry`, `abort_retry`, `bash`, `abort_bash`, `fork`, `clone`, `rewind` | the inbox (`fork_session` above forks), each added there as grapevine adds commands | later |
@@ -1470,6 +1471,53 @@ listed with `asking` true: Start and No), and `pause_wakes`; each answers a Pi r
   and U+2066 to U+2069 are left out; a byte that is not UTF-8 becomes `?`) and cut on a character to
   at most 200 bytes, `…` ending one that was cut, as `pic --mode rpc` sends it. Tier: client. Clock:
   none. Record: none. Default: on.
+- Helpers (2026-11-29): `get_state`'s data carries `helpers`, pic's own member as `asks` is: the
+  conversations the conversation's tool calls or hooks started (`pic_session_origin.parent`), in
+  every workspace `pic remote` serves, running or ended, newest first, at most 50,
+  `[{"session","title","state","running","startedMs","lastMs"}]`. `session` is the helper's
+  `W/C`, `title` as the list's (absent when there is none), `state` `running`, `attention` (its
+  last request failed) or `idle`. It is read from what `pic remote` keeps for the list (each
+  workspace's running helpers and its 200 most recent), so it is as fresh as the list. `helpers`
+  is absent when there are none, and from an older pic. It rides on `get_state` rather than a
+  command of its own because a page asks for the state each time a conversation opens, and a
+  channel carries 120 requests a minute (section 6).
+  - A helper is followed like any conversation, by `sync` to its `W/C`, though `sessions` never
+    lists it. A page shows a conversation's helpers on a line over its message box ("2 helpers · 1
+    running"), asks for the state again when the list's `helpers` count changes (a request's end
+    asks already), and opens a helper read-only: no message box and no menu, Back going to the
+    conversation that started it. `pic remote` holds to that whatever the page does: only read-only
+    `get_*` commands are answered for a helper; any other command is answered `error` `bad_command`,
+    and nothing is written.
+  - Tier: client. Clock: none. Record: none (`pic_session_origin`, as the list reads it).
+    Default: on.
+- Changes (2026-11-29): pic's own command `get_changes`, to a `W/C`, answers with the files the
+  conversation's write and edit calls changed along its path (a fork's origin's included, and
+  those of the helpers it started in the same journal, theirs too), each from before the first of
+  those calls touched it to what it holds now, from the file history (`pic_file_change`,
+  `pic_blob`) and the file on disk: `data.files`,
+  `[{"path","status","added","removed","diff","why"}]` in the order of `path`, and `"cut":true`
+  when the list stops short: past 200 files, 500 ms before the command's 2 s budget ends (what is
+  listed is right; the rest is not read), or where one more file would take the answer past 3
+  MiB. Every size counts the bytes as they go out, JSON-escaped, so the answer always fits a
+  message.
+  - `path` is relative to the workspace when inside it. `status` is `added` (there was no file),
+    `deleted` (there is none now) or `modified`. A file that holds what it held before (put back
+    by a rewind, or changed and changed back) is left out.
+  - `diff` is a unified diff's hunks alone, three lines of context, no file header; `added` and
+    `removed` count its lines. In place of `diff`, `why` says why there is none: `binary` (either
+    side is not UTF-8 text), `not kept` (the earlier bytes were over `rewindMaxBytes` or were
+    pruned), `too large` (the file is over 4 MiB now or was before, its diff over 256 KiB, or all
+    the diffs together over 1 MiB), `not a file`; `added` and `removed` are absent when there is
+    no diff.
+  - Changes made by `bash` or outside pic are not in the file history and are not shown, nor are
+    those of helpers in another workspace, nor the edits of messages a conversation-only rewind
+    took off the path (they stay on disk). Nothing is written.
+  - A page offers Changes in the conversation's menu: a sheet with the totals ("3 files · +12 −4")
+    and each file folded with its diff, 400 lines at a time, and a note of what is not shown. An
+    older pic answers `error` `not_available`, and the sheet says the computer's pic can't show
+    changes yet.
+  - Tier: client. Clock: none. Record: none (the file history, as `pic rewind` reads it).
+    Default: on.
 
 ### Pairing from a paired phone
 

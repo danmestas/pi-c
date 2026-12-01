@@ -1802,6 +1802,30 @@ for id in $(q "SELECT id FROM pic_session WHERE id != '$PSID'"); do
 done
 grep -qF "$RT/tmp/3f9a1c07" "$T/last.json" && fail "temporary: listed: $(cat "$T/last.json")"
 grep -qF "\"workspace\":\"$RT/tmpx\"" "$T/last.json" || fail "temporary: its neighbour is not listed: $(cat "$T/last.json")"
+# get_state's helpers (pic's own, as its asks are): the parent's helpers, newest first, each its
+# W/C, title and state, absent for none; a helper is followed like any conversation, though the
+# list leaves it out.
+hl() { "$SQLITE3" :memory: "SELECT $1 FROM json_each(json_extract(CAST(readfile('$T/helpers.json') AS TEXT), '\$.payload.data.helpers'))"; }
+H1=$(q "SELECT session_id FROM pic_submission WHERE content = 'helper 1'")
+script "$T/ph1" <<EOS
+cmd k-helpers-0000000001 {"type":"command","session":"$DB/$PSID","key":"k-helpers-0000000001","payload":{"type":"get_state"}}
+expect "key":"k-helpers-0000000001","payload":{"type":"response","command":"get_state","success":true
+cmd k-helpers-0000000002 {"type":"command","session":"$DB/$H1","key":"k-helpers-0000000002","payload":{"type":"get_state"}}
+expect "key":"k-helpers-0000000002","payload":{"type":"response","command":"get_state","success":true
+send {"type":"sync","session":"$DB/$H1","seq":-1,"key":"k-follow-helper-0001"}
+expect "text":"helper 1"
+expect {"type":"sync","session":"$DB/$H1"
+EOS
+done_ok $PR "get_state's helpers"
+grep -F '"key":"k-helpers-0000000002"' "$T/ph1.run" | tail -1 | grep -qF '"helpers"' && fail "get_state: a helper with none has helpers"
+grep -F '"key":"k-helpers-0000000001"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/helpers.json"
+[ "$(hl "count(*)")" = 3 ] || fail "get_state's helpers: $(cat "$T/helpers.json")"
+[ "$(hl "json_extract(value, '\$.title') || ':' || json_extract(value, '\$.state')" | LC_ALL=C sort | tr '\n' '|')" = \
+    "helper 1:running|helper 2:running|helper:idle|" ] || fail "get_state's helpers: titles and states: $(cat "$T/helpers.json")"
+[ "$(hl "min(json_extract(value, '\$.session') LIKE '$DB/%')")" = 1 ] ||
+    fail "get_state's helpers: sessions: $(cat "$T/helpers.json")"
+[ "$(hl "json_extract(value, '\$.title')" | tail -1)" = helper ] ||
+    fail "get_state's helpers: not newest first: $(cat "$T/helpers.json")"
 touch "$WS/release"
 until_sql "SELECT count(*) FROM pic_submission WHERE status = 'admitted'" 0
 script "$T/ph1" <<EOS
@@ -1810,6 +1834,38 @@ expect "session":"$DB/$PSID"
 EOS
 done_ok $PR "helpers done"
 grep -F "\"session\":\"$DB/$PSID\"" "$T/ph1.run" | tail -1 | grep -qF '"helpers"' && fail "helpers: still counted after they ended"
+script "$T/ph1" <<EOS
+cmd k-helpers-0000000003 {"type":"command","session":"$DB/$PSID","key":"k-helpers-0000000003","payload":{"type":"get_state"}}
+expect "key":"k-helpers-0000000003","payload":{"type":"response","command":"get_state","success":true
+EOS
+done_ok $PR "get_state's helpers after"
+grep -F '"key":"k-helpers-0000000003"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/helpers.json"
+[ "$(hl "count(*)")" = 3 ] && [ "$(hl "max(json_extract(value, '\$.running'))")" = 0 ] || fail "get_state's helpers: after they ended: $(cat "$T/helpers.json")"
+# A helper is followed, not driven: pic remote allows only read-only get_* commands on it.
+NH1=$(q "SELECT count(*) FROM pic_submission WHERE session_id = '$H1'")
+NSES=$(q "SELECT count(*) FROM pic_session")
+script "$T/ph1" <<EOS
+cmd k-helpers-ro-000001 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000001","payload":{"type":"prompt","message":"go on"}}
+expect "key":"k-helpers-ro-000001","payload":{"code":"bad_command"
+cmd k-helpers-ro-000002 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000002","payload":{"type":"abort"}}
+expect "key":"k-helpers-ro-000002","payload":{"code":"bad_command"
+cmd k-helpers-ro-000003 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000003","payload":{"type":"archive_session"}}
+expect "key":"k-helpers-ro-000003","payload":{"code":"bad_command"
+cmd k-helpers-ro-000004 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000004","payload":{"type":"delete_session"}}
+expect "key":"k-helpers-ro-000004","payload":{"code":"bad_command"
+cmd k-helpers-ro-000005 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000005","payload":{"type":"fork_session"}}
+expect "key":"k-helpers-ro-000005","payload":{"code":"bad_command"
+cmd k-helpers-ro-000006 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000006","payload":{"type":"answer","id":"ask-1","value":"yes"}}
+expect "key":"k-helpers-ro-000006","payload":{"code":"bad_command"
+cmd k-helpers-ro-000007 {"type":"command","session":"$DB/$H1","key":"k-helpers-ro-000007","payload":{"type":"pause_wakes"}}
+expect "key":"k-helpers-ro-000007","payload":{"code":"bad_command"
+EOS
+done_ok $PR "a helper is read-only"
+[ "$(q "SELECT count(*) FROM pic_submission WHERE session_id = '$H1'")" = "$NH1" ] || fail "helpers: a prompt from the phone was taken"
+[ "$(q "SELECT count(*) FROM pic_archive WHERE session_id = '$H1'")" = 0 ] || fail "helpers: archived"
+[ "$(q "SELECT count(*) FROM pic_trash WHERE session_id = '$H1'")" = 0 ] || fail "helpers: deleted"
+[ "$(q "SELECT count(*) FROM pic_session")" = "$NSES" ] || fail "helpers: forked"
+printf 'PASS: pic remote refuses mutating commands (prompt, abort, archive, delete, fork) on a helper\n'
 # A journal only older pics have opened has no record of origins: its conversations are a person's.
 q "DROP TABLE pic_session_origin"
 script "$T/ph1" <<EOS
@@ -1819,9 +1875,196 @@ EOS
 done_ok $PR "no origins"
 pic check > /dev/null || fail "origin: integrity"
 [ "$(q "SELECT count(*) FROM pic_session_origin")" = 0 ] || fail "origin: the table is not made again on open"
+script "$T/ph1" <<EOS
+cmd k-helpers-0000000004 {"type":"command","session":"$DB/$PSID","key":"k-helpers-0000000004","payload":{"type":"get_state"}}
+expect "key":"k-helpers-0000000004","payload":{"type":"response","command":"get_state","success":true
+EOS
+done_ok $PR "get_state's helpers, no origins"
+grep -F '"key":"k-helpers-0000000004"' "$T/ph1.run" | tail -1 | grep -qF '"helpers"' && fail "get_state: helpers with no record of origins"
 printf 'PASS: the phone lists the conversations a person drives, with their running helpers counted, and no workspace under a temporary directory; with no record of origins, every conversation\n'
+printf 'PASS: get_state lists a conversation'"'"'s helpers, running or ended, newest first, and the phone follows one\n'
 kill "$spid" 2> /dev/null
 DB=$SAVE_DB WS=$SAVE_WS LOG=$SAVE_LOG spid=$SAVE_SPID PIC_MODELS_FILE=$SAVE_MODELS
+
+# get_changes (pic's own): the files a conversation's write and edit calls changed, each from before
+# the first of them to what it holds now, with its lines added and removed and its diff's hunks; a
+# file put back as it was is left out, one whose earlier bytes are not text says so; a fork shows
+# its origin's changes too.
+printf 'v0\nkeep\n' > "$WS/ch-mod.txt"
+printf 'gone\n' > "$WS/ch-del.txt"
+printf 'same\n' > "$WS/ch-back.txt"
+printf 'a\000b' > "$WS/ch-bin.dat"
+TAB=$(printf '\t')
+chedit() { printf 'raw edit {"path":"%s","edits":[{"oldText":"%s","newText":"%s"}]}' "$1" "$2" "$3"; }
+printf '%s\n' "tool write ch-new.txt n1${TAB}$(chedit ch-mod.txt v0 v1)${TAB}write ch-del.txt x${TAB}$(chedit ch-back.txt same other)${TAB}write ch-bin.dat text" \
+    "tool $(chedit ch-back.txt other same)" "text done" > "$T/changes.script"
+pic submit k-changes-1 'change some files' > /dev/null || fail "changes: submit"
+CSID=$(q "SELECT session_id FROM pic_submission WHERE request_key = 'k-changes-1'")
+pic run --script "$T/changes.script" > /dev/null 2> "$T/changes.err" || fail "changes: run: $(cat "$T/changes.err")"
+rm "$WS/ch-del.txt"
+cl() { # SELECT [WHERE]: of the files the last get_changes listed
+    "$SQLITE3" :memory: "SELECT $1 FROM json_each(json_extract(CAST(readfile('$T/changes.json') AS TEXT), '\$.payload.data.files')) ${2:-}"
+}
+script "$T/ph1" <<EOS
+cmd k-changes-00000001 {"type":"command","session":"$DB/$CSID","key":"k-changes-00000001","payload":{"type":"get_changes"}}
+expect "key":"k-changes-00000001","payload":{"type":"response","command":"get_changes","success":true
+cmd k-changes-00000002 {"type":"command","session":"$SESS","key":"k-changes-00000002","payload":{"type":"get_changes"}}
+expect "key":"k-changes-00000002","payload":{"type":"response","command":"get_changes","success":true,"data":{"files":[]}}
+EOS
+done_ok $PR "get_changes"
+grep -F '"key":"k-changes-00000001"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/changes.json"
+[ "$(cl "group_concat(json_extract(value, '\$.path') || ' ' || json_extract(value, '\$.status') || ' ' ||
+    coalesce(json_extract(value, '\$.added') || '+' || json_extract(value, '\$.removed') || '-', json_extract(value, '\$.why')), '|')")" = \
+    "ch-bin.dat modified binary|ch-del.txt deleted 0+1-|ch-mod.txt modified 1+1-|ch-new.txt added 1+0-" ] ||
+    fail "get_changes: files: $(cat "$T/changes.json")"
+[ "$(cl "json_extract(value, '\$.diff')" "WHERE json_extract(value, '\$.path') = 'ch-del.txt'" | head -1)" = "@@ -1,1 +0,0 @@" ] || fail "get_changes: the deleted file's diff: $(cat "$T/changes.json")"
+cl "json_extract(value, '\$.diff')" "WHERE json_extract(value, '\$.path') = 'ch-mod.txt'" > "$T/ch-mod.diff"
+grep -qx -- '-v0' "$T/ch-mod.diff" && grep -qx -- '+v1' "$T/ch-mod.diff" && grep -qx -- ' keep' "$T/ch-mod.diff" ||
+    fail "get_changes: the edit's diff: $(cat "$T/ch-mod.diff")"
+FORK=$(pic fork "$CSID" 2> "$T/chfork.err" | tail -1) || fail "changes: fork: $(cat "$T/chfork.err")"
+FCSID=$(q "SELECT id FROM pic_session WHERE forked_from = '$CSID'")
+[ -n "$FCSID" ] || fail "changes: no fork: $FORK"
+script "$T/ph1" <<EOS
+cmd k-changes-00000003 {"type":"command","session":"$DB/$FCSID","key":"k-changes-00000003","payload":{"type":"get_changes"}}
+expect "key":"k-changes-00000003","payload":{"type":"response","command":"get_changes","success":true,"data":{"files":[{"path":"ch-bin.dat"
+EOS
+done_ok $PR "get_changes, a fork"
+printf 'PASS: get_changes lists the files a conversation changed with their diffs, leaving out what was put back; a fork shows its origin'"'"'s\n'
+
+# The limits, each counted as the bytes go out (JSON-escaped), so the answer fits a message: a
+# file over 4 MiB now is too large; one whose earlier bytes were over rewindMaxBytes is not kept;
+# a diff of control bytes (escaped six times over) over 256 KiB is too large, as are the diffs
+# past 1 MiB together; none of these says lines added or removed. A helper the conversation
+# started in this journal has its edits shown with the conversation's.
+head -c 1572864 /dev/zero | tr '\0' 'o' > "$WS/ch-notkept.txt"
+for f in big a b c d e f g h; do printf 'x\n' > "$WS/ch-esc-$f.txt"; done
+printf '%s\n' "tool write ch-notkept.txt small${TAB}write ch-esc-big.txt y${TAB}write ch-esc-a.txt y${TAB}write ch-esc-b.txt y${TAB}write ch-esc-c.txt y${TAB}write ch-esc-d.txt y${TAB}write ch-esc-e.txt y${TAB}write ch-esc-f.txt y${TAB}write ch-esc-g.txt y${TAB}write ch-esc-h.txt y" \
+    "text done" > "$T/limits.script"
+pic submit k-limits-1 'change big files' > /dev/null || fail "limits: submit"
+LSID=$(q "SELECT session_id FROM pic_submission WHERE request_key = 'k-limits-1'")
+pic run --script "$T/limits.script" > /dev/null 2> "$T/limits.err" || fail "limits: run: $(cat "$T/limits.err")"
+head -c 5242880 /dev/zero | tr '\0' 'z' > "$WS/ch-esc-big.txt"
+esc() { awk -v n="$1" 'BEGIN { for (i = 0; i < n; i++) { for (j = 0; j < 29; j++) printf "\033"; printf "\n" } }'; }
+esc 1800 > "$WS/ch-esc-a.txt" # 52 KiB, over 300 KiB escaped
+for f in b c d e f g h; do esc 1024 > "$WS/ch-esc-$f.txt"; done # 30 KiB, about 177 KiB escaped each
+LRDB="$(cd "$(dirname "$DB")" && pwd -P)/$(basename "$DB")"
+printf '%s\n' "tool write ch-helper.txt h1" "text done" > "$T/helper.script"
+env PIC_ORIGIN=agent PIC_PARENT="$LRDB/$LSID" "$PIC" --db "$DB" --workspace "$WS" --model fake/m submit k-limits-h 'a helper' > /dev/null || fail "limits: helper submit"
+pic run --script "$T/helper.script" > /dev/null 2> "$T/helper.err" || fail "limits: helper run: $(cat "$T/helper.err")"
+[ "$(q "SELECT parent FROM pic_session_origin WHERE session_id = (SELECT session_id FROM pic_submission WHERE request_key = 'k-limits-h')")" = "$LRDB/$LSID" ] ||
+    fail "limits: the helper's origin: $(q "SELECT * FROM pic_session_origin")"
+script "$T/ph1" <<EOS
+cmd k-changes-00000004 {"type":"command","session":"$DB/$LSID","key":"k-changes-00000004","payload":{"type":"get_changes"}}
+expect "key":"k-changes-00000004","payload":{"type":"response","command":"get_changes","success":true
+EOS
+done_ok $PR "get_changes, limits"
+grep -F '"key":"k-changes-00000004"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/changes.json"
+[ "$(wc -c < "$T/changes.json")" -lt 2097152 ] || fail "get_changes: limits: the answer is $(wc -c < "$T/changes.json") bytes"
+[ "$(cl "group_concat(json_extract(value, '\$.path') || ' ' || coalesce(json_extract(value, '\$.why'), 'diff') ||
+    coalesce(' ' || json_extract(value, '\$.added'), ''), '|')")" = \
+    "ch-esc-a.txt too large|ch-esc-b.txt diff 1024|ch-esc-big.txt too large|ch-esc-c.txt diff 1024|ch-esc-d.txt diff 1024|ch-esc-e.txt diff 1024|ch-esc-f.txt diff 1024|ch-esc-g.txt too large|ch-esc-h.txt too large|ch-helper.txt diff 1|ch-notkept.txt not kept" ] ||
+    fail "get_changes: limits: $(cl "group_concat(json_extract(value, '\$.path') || ' ' || coalesce(json_extract(value, '\$.why'), length(json_extract(value, '\$.diff'))), '|')")"
+grep -qF '"cut"' "$T/changes.json" && fail "get_changes: limits: cut"
+printf 'PASS: get_changes keeps to its limits as the bytes go out: too large and not kept, with no counts; a helper'"'"'s edits shown with its conversation'"'"'s\n'
+
+# Past 200 files the list is cut, and says so.
+i=0 calls=
+: > "$T/many.script"
+while [ $i -lt 201 ]; do # ten calls a turn
+    calls="$calls${calls:+$TAB}write many/f$i.txt n$i"
+    i=$((i + 1))
+    if [ $((i % 10)) = 0 ] || [ $i = 201 ]; then
+        printf 'tool %s\n' "$calls" >> "$T/many.script"
+        calls=
+    fi
+done
+printf 'text done\n' >> "$T/many.script"
+pic submit k-many-files 'write many files' > /dev/null || fail "many: submit"
+MSID=$(q "SELECT session_id FROM pic_submission WHERE request_key = 'k-many-files'")
+pic run --script "$T/many.script" > /dev/null 2> "$T/many.err" || fail "many: run: $(cat "$T/many.err")"
+script "$T/ph1" <<EOS
+cmd k-changes-00000005 {"type":"command","session":"$DB/$MSID","key":"k-changes-00000005","payload":{"type":"get_changes"}}
+expect "key":"k-changes-00000005","payload":{"type":"response","command":"get_changes","success":true
+EOS
+done_ok $PR "get_changes, 201 files"
+grep -F '"key":"k-changes-00000005"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/changes.json"
+[ "$(cl "count(*)")" = 200 ] && [ "$("$SQLITE3" :memory: "SELECT json_extract(CAST(readfile('$T/changes.json') AS TEXT), '\$.payload.data.cut')")" = 1 ] ||
+    fail "get_changes: 201 files: $(cl "count(*)") listed, cut $(grep -o '"cut":[a-z]*' "$T/changes.json")"
+printf 'PASS: get_changes lists 200 files at most, and says the list is cut\n'
+
+# A FIFO, an oversized regular file (> 256 MiB), and invalid UTF-8 (surrogates/overlongs) at
+# touched paths: get_changes answers within its budget, never blocks, and classifies each honestly.
+printf 'ok\n' > "$WS/ch-fifo.txt"
+printf 'ok\n' > "$WS/ch-huge.bin"
+printf 'ok\n' > "$WS/ch-badutf8.txt"
+printf '%s\n' "tool write ch-fifo.txt x${TAB}write ch-huge.bin x${TAB}write ch-badutf8.txt x${TAB}write ch-good.txt hi" "text done" > "$T/edge.script"
+pic submit k-edge-files 'edge changes' > /dev/null || fail "edge: submit"
+ESID=$(q "SELECT session_id FROM pic_submission WHERE request_key = 'k-edge-files'")
+pic run --script "$T/edge.script" > /dev/null 2> "$T/edge.err" || fail "edge: run: $(cat "$T/edge.err")"
+rm -f "$WS/ch-fifo.txt"
+mkfifo "$WS/ch-fifo.txt"
+dd if=/dev/zero of="$WS/ch-huge.bin" bs=1048576 count=0 seek=257 2>/dev/null
+printf '\355\240\200\n' > "$WS/ch-badutf8.txt"
+script "$T/ph1" <<EOS
+timed 1500 k-changes-edge-0001 {"type":"command","session":"$DB/$ESID","key":"k-changes-edge-0001","payload":{"type":"get_changes"}}
+expect "key":"k-changes-edge-0001","payload":{"type":"response","command":"get_changes","success":true
+EOS
+done_ok $PR "get_changes, fifo and oversized"
+grep -F '"key":"k-changes-edge-0001"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/changes.json"
+[ "$(cl "group_concat(json_extract(value, '\$.path') || ' ' || coalesce(json_extract(value, '\$.why'), 'diff'), '|')")" = \
+    "ch-badutf8.txt binary|ch-fifo.txt not a file|ch-good.txt diff|ch-huge.bin too large" ] ||
+    fail "get_changes: edge files: $(cat "$T/changes.json")"
+rm -f "$WS/ch-fifo.txt" "$WS/ch-huge.bin"
+printf 'PASS: get_changes handles a FIFO, >256 MiB file, and UTF-8 surrogate without hanging\n'
+
+if [ "$FAULTS" = 1 ]; then
+    # Out of memory in rw_diff is reported as an error, never mislabelled "binary".
+    kill "$RP"
+    gone "$RP"
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_DIFF_OOM=1 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+cmd k-changes-oom-00001 {"type":"command","session":"$DB/$CSID","key":"k-changes-oom-00001","payload":{"type":"get_changes"}}
+expect "key":"k-changes-oom-00001","payload":{"type":"response","command":"get_changes","success":false
+EOS
+    done_ok $PR "get_changes, diff oom"
+    grep -F '"key":"k-changes-oom-00001"' "$T/ph1.run" | tail -1 | grep -qF '"error":"out of memory"' ||
+        fail "get_changes: diff oom: $(grep -F k-changes-oom-00001 "$T/ph1.run")"
+    printf 'PASS: get_changes does not misreport diff OOM as binary\n'
+    # Out of time (each file slow to read, a dev build's seam): the files read in time, honestly
+    # labelled, and cut, well before the phone would be told busy; the workspace's next command
+    # is answered at once.
+    kill "$RP"
+    gone "$RP"
+    nr=$((nr + 1))
+    RO="$T/remote$nr.out"
+    PIC_TEST_CHANGES_FILE_MS=100 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+    RP=$!
+    bg $RP
+    await "$RO" 'pic remote: connected'
+    script "$T/ph1" <<EOS
+cmd k-changes-00000006 {"type":"command","session":"$DB/$MSID","key":"k-changes-00000006","payload":{"type":"get_changes"}}
+expect "key":"k-changes-00000006","payload":{"type":"response","command":"get_changes","success":true
+timed 1000 k-changes-00000007 {"type":"command","session":"$DB/$MSID","key":"k-changes-00000007","payload":{"type":"get_state"}}
+expect "key":"k-changes-00000007","payload":{"type":"response","command":"get_state","success":true
+EOS
+    done_ok $PR "get_changes, out of time"
+    grep -F '"key":"k-changes-00000006"' "$T/ph1.run" | tail -1 | sed 's/^<- //' > "$T/changes.json"
+    n6=$(cl "count(*)")
+    [ "$n6" -gt 0 ] && [ "$n6" -lt 200 ] && [ "$(cl "count(*)" "WHERE json_extract(value, '\$.diff') IS NULL")" = 0 ] &&
+        [ "$("$SQLITE3" :memory: "SELECT json_extract(CAST(readfile('$T/changes.json') AS TEXT), '\$.payload.data.cut')")" = 1 ] ||
+        fail "get_changes: out of time: $n6 listed: $(head -c 600 "$T/changes.json")"
+    grep -q '^answered k-changes-00000007 in [0-9]* ms$' "$T/ph1.run" || fail "get_changes: out of time: the next command waited: $(grep -F k-changes-00000007 "$T/ph1.run")"
+    grep -F 'k-changes-0000000' "$T/ph1.run" | grep -qF '"busy"' && fail "get_changes: out of time: told busy: $(grep -F busy "$T/ph1.run")"
+    printf 'PASS: get_changes out of time answers the files read so far, cut, and never holds the workspace past its budget\n'
+    kill "$RP"
+    gone "$RP"
+    remote
+fi
 
 # The reply as it streams: live values while it runs, rev rising, each the reply's text from its
 # offset (the last 8 KiB of it), none after the committed reply, which carries the text once.

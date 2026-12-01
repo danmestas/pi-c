@@ -16,10 +16,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "libfossil.h"
 #include "pic.h"
+#include "platform.h"
 #include "userdb.h"
 
 /* Hashing reads this much at a time from a file it does not keep. */
@@ -47,58 +49,152 @@ static void fh_hex(fsl_sha3_cx *cx, char out[65]) {
     (void)snprintf(out, 65, "%s", (const char *)cx->hex);
 }
 
-/* The host's file, hashed a chunk at a time: no copy of it in memory. */
-static int fh_stream_hash(const char *path, pic_file_state *st) {
-    char *buf = malloc(FH_CHUNK);
-    fsl_sha3_cx cx;
-    long long total = 0;
+static long long fh_now_ms(void) { return (long long)(pic_platform_get()->mono_ns() / 1000000); }
+
+/* Continues hashing an open regular file FD into CX (already fed TOTAL bytes), enforcing
+ * max_hash and stop_ms. Closes FD. Returns 0 on EOF (or I/O failure leaving hash empty),
+ * 1 if > max_hash, -1 if stop_ms expired. */
+static int fh_stream_from_fd(int fd, fsl_sha3_cx *cx, long long total, long long max_hash, long long stop_ms,
+                             pic_file_state *st) {
+    char *chunk = malloc(FH_CHUNK);
     ssize_t n = 0;
-    int fd = buf ? open(path, O_RDONLY | O_CLOEXEC) : -1;
-    if (fd < 0) {
-        free(buf);
-        return -1;
+    unsigned chunks = 0;
+    if (!chunk) {
+        close(fd);
+        return 0;
     }
-    fsl_sha3_init2(&cx, FSL_SHA3_256);
-    while ((n = read(fd, buf, FH_CHUNK)) > 0 || (n < 0 && errno == EINTR)) {
+    while ((n = read(fd, chunk, FH_CHUNK)) > 0 || (n < 0 && errno == EINTR)) {
         if (n > 0) {
-            fsl_sha3_update(&cx, buf, (unsigned)n);
+            if (max_hash >= 0 && total + n > max_hash) {
+                close(fd);
+                free(chunk);
+                return 1;
+            }
+            fsl_sha3_update(cx, chunk, (unsigned)n);
             total += n;
+            if (stop_ms > 0 && (++chunks & 15U) == 0 && fh_now_ms() > stop_ms) {
+                close(fd);
+                free(chunk);
+                return -1;
+            }
         }
     }
     close(fd);
-    free(buf);
+    free(chunk);
     if (n < 0) {
-        return -1;
+        return 0;
     }
-    fh_hex(&cx, st->hash);
+    fh_hex(cx, st->hash);
     st->size = total;
     return 0;
 }
 
-void pic_file_state_read(const char *path, long long keep, pic_file_state *st) {
+/* Host read for file history / changes: opens with O_NONBLOCK and verifies S_ISREG via fstat
+ * so a FIFO or special file swapped at PATH never hangs, then keeps up to KEEP bytes or hashes
+ * up to MAX_HASH / STOP_MS. */
+static int fh_host_read(const char *path, long long keep, long long max_hash, long long stop_ms, pic_file_state *st) {
+    struct stat sb;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    fsl_sha3_cx cx;
+    if (fd < 0) {
+        st->exists = errno != ENOENT && errno != ENOTDIR;
+        st->kept = !st->exists;
+        return 0;
+    }
+    if (fstat(fd, &sb) != 0) {
+        close(fd);
+        st->exists = 1;
+        return 0;
+    }
+    st->exists = 1;
+    st->mode = (unsigned)(sb.st_mode & 07777);
+    st->size = (long long)sb.st_size;
+    if (!S_ISREG(sb.st_mode)) {
+        close(fd);
+        return 0;
+    }
+    keep = keep > PIC_FILE_KEEP_MAX ? PIC_FILE_KEEP_MAX : keep;
+    if (keep >= 0 && st->size >= 0 && st->size <= keep) {
+        size_t cap = (size_t)st->size, used = 0;
+        char *buf = malloc(cap + 1);
+        if (buf) {
+            ssize_t n = 0;
+            while (used < cap && ((n = read(fd, buf + used, cap - used)) > 0 || (n < 0 && errno == EINTR))) {
+                if (n > 0) {
+                    used += (size_t)n;
+                }
+            }
+            if (n >= 0) {
+                char extra;
+                ssize_t m;
+                while ((m = read(fd, &extra, 1)) < 0 && errno == EINTR) {
+                }
+                if (m == 0) {
+                    close(fd);
+                    buf[used] = '\0';
+                    fsl_sha3_init2(&cx, FSL_SHA3_256);
+                    fsl_sha3_update(&cx, buf, (unsigned)used);
+                    fh_hex(&cx, st->hash);
+                    st->size = (long long)used;
+                    st->data = buf;
+                    st->kept = 1;
+                    return 0;
+                }
+                if (m > 0) {
+                    if (max_hash >= 0 && (long long)used + 1 > max_hash) {
+                        free(buf);
+                        close(fd);
+                        return 1;
+                    }
+                    fsl_sha3_init2(&cx, FSL_SHA3_256);
+                    fsl_sha3_update(&cx, buf, (unsigned)used);
+                    fsl_sha3_update(&cx, &extra, 1);
+                    free(buf);
+                    return fh_stream_from_fd(fd, &cx, (long long)used + 1, max_hash, stop_ms, st);
+                }
+            }
+            free(buf);
+        }
+        close(fd);
+        return 0;
+    }
+    if (max_hash >= 0 && st->size > max_hash) {
+        close(fd);
+        return 1;
+    }
+    fsl_sha3_init2(&cx, FSL_SHA3_256);
+    return fh_stream_from_fd(fd, &cx, 0, max_hash, stop_ms, st);
+}
+
+int pic_file_state_read_bounded(const char *path, long long keep, long long max_hash, long long stop_ms, pic_file_state *st) {
     const pic_executor *ex = pic_executor_get();
     pic_file_stat fs;
     char *buf = NULL;
     size_t len = 0;
     int e;
     memset(st, 0, sizeof *st);
+    if (stop_ms > 0 && fh_now_ms() > stop_ms) {
+        return -1;
+    }
+    if (ex == pic_executor_host()) {
+        return fh_host_read(path, keep, max_hash, stop_ms, st);
+    }
     if ((e = ex->stat(ex->state, path, &fs)) != 0) {
         st->exists = e != ENOENT && e != ENOTDIR;
         st->kept = !st->exists;
-        return;
+        return 0;
     }
     st->exists = 1;
     st->mode = fs.mode;
     st->size = (long long)fs.size;
     if (fs.is_dir) {
-        return; /* no hash: nothing can be checked against it or put back */
+        return 0; /* no hash: nothing can be checked against it or put back */
     }
     keep = keep > PIC_FILE_KEEP_MAX ? PIC_FILE_KEEP_MAX : keep;
-    /* Only bytes to keep are read whole; the rest are hashed as a stream
-     * (an executor of another kind can only read whole files). */
-    if ((keep >= 0 && st->size <= keep) || ex != pic_executor_host()) {
+    /* An executor of another kind can only read whole files. */
+    {
         size_t max = keep >= 0 && st->size <= keep ? (size_t)keep : (size_t)PIC_FILE_KEEP_MAX;
-        if ((e = ex->read(ex->state, path, max, 0, &buf, &len)) == 0) {
+        if (ex->read(ex->state, path, max, 0, &buf, &len) == 0) {
             fsl_sha3_cx cx;
             fsl_sha3_init2(&cx, FSL_SHA3_256);
             fsl_sha3_update(&cx, buf, (unsigned)len);
@@ -110,15 +206,13 @@ void pic_file_state_read(const char *path, long long keep, pic_file_state *st) {
             } else {
                 free(buf);
             }
-            return;
-        }
-        if (e != EFBIG || ex != pic_executor_host()) {
-            return;
         }
     }
-    if (fh_stream_hash(path, st) != 0) {
-        st->hash[0] = '\0';
-    }
+    return 0;
+}
+
+void pic_file_state_read(const char *path, long long keep, pic_file_state *st) {
+    (void)pic_file_state_read_bounded(path, keep, PIC_FILE_KEEP_MAX, 0, st);
 }
 
 void pic_file_state_free(pic_file_state *st) {

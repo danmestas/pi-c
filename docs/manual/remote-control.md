@@ -332,6 +332,15 @@ same way.
   conversation's own menu. Undo on the notice brings it back; a running one is refused
   ([deleting](sessions.md#deleting)).
 - Copy a reply.
+- See a conversation's helpers: the line over the box you type in ("2 helpers · 1 running") lists
+  the conversations its tool calls or hooks started, running or ended, newest first. Tap one to
+  watch it as it runs; it takes no messages, and Back goes to the conversation that started it.
+- See what a conversation changed in files: Changes, in the conversation's menu, lists each file
+  its edits and writes changed (a fork's included those of the conversation it came from), with
+  the lines added and removed and the diff from before the conversation first touched it to what it
+  holds now. A file put back as it was is left out. Changes made by `bash` or outside pic are not
+  recorded, so they are not shown; a file that is not text, or whose earlier version pic did not
+  keep (over `rewindMaxBytes`, see [rewind](rewind.md)), is listed without a diff.
 
 While a phone has a conversation open on its screen, pic's footer for that conversation says so:
 `NAME watching`.
