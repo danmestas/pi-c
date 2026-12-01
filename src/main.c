@@ -657,12 +657,14 @@ static int print_endpoint(void *ctx, const pic_endpoint *e) {
         }
     }
     char user[PIC_CRED_KEY_CAP], how[PIC_CRED_KEY_CAP + 32] = ", key stored";
+    const char *api = e->api && strcmp(e->api, PIC_ENDPOINT_API_DEFAULT) != 0 ? e->api : NULL;
     if (!pic_cred_stored(e->name)) {
         how[0] = '\0';
     } else if (pic_endpoint_basic_user(e->name, user, sizeof user)) {
         (void)snprintf(how, sizeof how, ", user %s, password set", user);
     }
-    printf("%-16s %s  %d model%s, %s%s\n", e->name, e->url, e->count, e->count == 1 ? "" : "s", when, how);
+    printf("%-16s %s  %d model%s, %s%s%s%s\n", e->name, e->url, e->count, e->count == 1 ? "" : "s", when,
+           api ? ", " : "", api ? api : "", how);
     if (e->error) {
         printf("%-16s the last refresh failed, so this list is older: %s\n", "", e->error);
     }
@@ -677,7 +679,7 @@ static int endpoint_name(void *ctx, const pic_endpoint *e) {
     return 0;
 }
 
-/* pic endpoints [list] | add NAME URL [--key | --basic] | remove NAME | refresh [NAME]. */
+/* pic endpoints [list] | add NAME URL [--api API] [--key | --basic] | remove NAME | refresh [NAME]. */
 static int endpoints_command(int argc, char **argv) {
     char err[PIC_ERR_CAP];
     int count = 0;
@@ -692,14 +694,49 @@ static int endpoints_command(int argc, char **argv) {
         }
         return 0;
     }
-    if (strcmp(argv[0], "add") == 0 && (argc == 3 || (argc == 4 && (strcmp(argv[3], "--key") == 0 || strcmp(argv[3], "--basic") == 0)))) {
+    if (strcmp(argv[0], "add") == 0 && argc >= 3) {
         char key[2 * PIC_CRED_KEY_CAP], user[2 * PIC_CRED_KEY_CAP], prompt[160], norm[PIC_ENDPOINT_URL_CAP];
-        int rc, basic = argc == 4 && strcmp(argv[3], "--basic") == 0;
+        const char *api = NULL, *capi, *nondef;
+        int rc, want_key = 0, basic = 0;
+        for (int j = 3; j < argc; j++) {
+            if (strcmp(argv[j], "--key") == 0 || strcmp(argv[j], "--basic") == 0) {
+                int is_basic = strcmp(argv[j], "--basic") == 0;
+                if (j + 1 < argc && strcmp(argv[j + 1], "--api") != 0 && strcmp(argv[j + 1], "--key") != 0 &&
+                    strcmp(argv[j + 1], "--basic") != 0) {
+                    fprintf(stderr,
+                            "pic: %s takes no value: pic asks for it with echo off (or reads it from stdin), so it stays out of your shell history\n",
+                            argv[j]);
+                    return 2;
+                }
+                if (want_key || basic) {
+                    fprintf(stderr, "pic: %s %s\n", argv[j],
+                            (is_basic && basic) || (!is_basic && want_key) ? "given more than once"
+                                                                           : "cannot be combined with the other auth flag");
+                    return 2;
+                }
+                want_key = !is_basic;
+                basic = is_basic;
+            } else if (strcmp(argv[j], "--api") == 0) {
+                if (api) {
+                    fputs("pic: --api given more than once\n", stderr);
+                    return 2;
+                }
+                if (j + 1 >= argc) {
+                    fputs("pic: --api needs a value (openai-completions, anthropic-messages or openai-responses)\n", stderr);
+                    return 2;
+                }
+                api = argv[++j];
+            } else {
+                return usage();
+            }
+        }
         if (pic_endpoint_name_check(argv[1], err, sizeof err) != 0 ||
-            pic_endpoint_url_check(argv[2], norm, sizeof norm, err, sizeof err) != 0) {
+            pic_endpoint_url_check(argv[2], norm, sizeof norm, err, sizeof err) != 0 ||
+            !(capi = pic_endpoint_api_check(api, err, sizeof err))) {
             fprintf(stderr, "pic: %s\n", err);
             return 2;
         }
+        key[0] = user[0] = '\0';
         if (basic) {
             (void)snprintf(prompt, sizeof prompt, "User for %s: ", argv[1]);
             if (read_key(prompt, user, sizeof user, err, sizeof err) < 0) {
@@ -710,20 +747,24 @@ static int endpoints_command(int argc, char **argv) {
         } else {
             (void)snprintf(prompt, sizeof prompt, "API key for %s: ", argv[1]);
         }
-        if (argc == 4 && read_key(prompt, key, sizeof key, err, sizeof err) < 0) {
+        if ((want_key || basic) && read_key(prompt, key, sizeof key, err, sizeof err) < 0) {
             pic_cred_wipe(key, sizeof key);
+            pic_cred_wipe(user, sizeof user);
             fprintf(stderr, "pic: %s\n", err);
             return 1;
         }
-        rc = pic_endpoint_add(argv[1], norm, basic ? user : NULL, argc == 4 ? key : NULL, &count, err, sizeof err);
+        rc = pic_endpoint_add(argv[1], norm, capi, basic ? user : NULL, (want_key || basic) ? key : NULL, &count, err,
+                              sizeof err);
         pic_cred_wipe(key, sizeof key);
         pic_cred_wipe(user, sizeof user);
         if (rc < 0) {
             fprintf(stderr, "pic: %s\n", err);
             return 1;
         }
-        printf("Saved the endpoint %s (%s)%s.\n", argv[1], norm, basic ? " with its user and password, sealed in ~/.pic/pic.sqlite"
-                                                                          : argc == 4 ? " with its key, sealed in ~/.pic/pic.sqlite" : "");
+        nondef = strcmp(capi, PIC_ENDPOINT_API_DEFAULT) != 0 ? capi : NULL;
+        printf("Saved the endpoint %s (%s%s%s)%s.\n", argv[1], norm, nondef ? ", " : "", nondef ? nondef : "",
+               basic ? " with its user and password, sealed in ~/.pic/pic.sqlite"
+                     : want_key ? " with its key, sealed in ~/.pic/pic.sqlite" : "");
         if (rc == 1) {
             fprintf(stderr, "pic: its models could not be fetched: %s (pic endpoints refresh %s tries again)\n", err, argv[1]);
             return 1;
@@ -731,11 +772,6 @@ static int endpoints_command(int argc, char **argv) {
         printf("%d model%s, in /model as %s/MODEL. pic has not checked that each one answers.\n", count,
                count == 1 ? "" : "s", argv[1]);
         return 0;
-    }
-    if (strcmp(argv[0], "add") == 0 && argc > 4 && (strcmp(argv[3], "--key") == 0 || strcmp(argv[3], "--basic") == 0)) {
-        fprintf(stderr, "pic: %s takes no value: pic asks for it with echo off (or reads it from stdin), so it stays out of your shell history\n",
-                argv[3]);
-        return 2;
     }
     if (strcmp(argv[0], "remove") == 0 && argc == 2) {
         int r = pic_endpoint_remove(argv[1]);
@@ -806,7 +842,8 @@ static void print_usage(FILE *out) {
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
           "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
-          "  pic endpoints | endpoints add NAME URL [--key|--basic] | endpoints refresh | endpoints remove NAME\n"
+          "  pic endpoints | endpoints add NAME URL [--api API] [--key|--basic]\n"
+          "  pic endpoints refresh [NAME] | endpoints remove NAME\n"
           "  pic mcp add NAME URL | mcp add NAME -- COMMAND | mcp list | mcp get NAME | mcp remove NAME\n"
           "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status [--check]\n"
           "  pic auth rekey SOURCE      move the store's key: keychain, file or passphrase\n"

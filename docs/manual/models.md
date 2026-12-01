@@ -115,13 +115,16 @@ offers, or on one chosen with the arrows, switches to it.
 
 ## Saved endpoints
 
-An OpenAI-compatible server you run or reach, such as a local proxy, can be saved by its address
-instead of written into `models.json`: `pic endpoints add proxy http://127.0.0.1:8317/v1`, or "Add
-an endpoint" in `/model`. pic fetches the server's model list (`URL/models`) then, and again only
-when you ask, with `pic endpoints refresh [NAME]` or "Refresh endpoint models" in the picker. Its
-models join the picker, `pic models` and RPC as `NAME/MODEL`, marked "from NAME", and requests to
-them go to the server's chat completions. A key, if the server needs one, is typed with `--key`
-(echo off, or a line of stdin) and sealed in the credential store under the endpoint's name.
+A model server or proxy you run or reach can be saved by its address instead of written into
+`models.json`: `pic endpoints add proxy http://127.0.0.1:8317/v1`, or "Add an endpoint" in
+`/model`. `--api` selects its wire API: `openai-completions` (the default), `anthropic-messages`
+or `openai-responses`. pic fetches the server's model list (`URL/models`, or `URL/v1/models` for
+a host-only `anthropic-messages` URL) then, and again only when you ask, with `pic endpoints
+refresh [NAME]` or "Refresh endpoint models" in the picker. Its models join the picker, `pic
+models` and RPC as `NAME/MODEL`, marked "from NAME", and requests to them use the saved wire API.
+A key, if the server needs one, is typed with `--key` (echo off, or a line of stdin) and sealed in
+the credential store under the endpoint's name (sent as `x-api-key` for `anthropic-messages`,
+`Authorization: Bearer` otherwise).
 
 A server that takes only HTTP Basic, such as a front end that rejects bearer tokens, is added with
 `--basic` instead (Tab at the key line in the picker's "Add an endpoint"): pic asks for a user and

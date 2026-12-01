@@ -14,6 +14,9 @@ DRIVE=${DRIVE:?set DRIVE to the pty_drive binary}
 FAULTS=yes
 [ "${1:-}" = --no-faults ] && FAULTS=no
 C=$(cd "$(dirname "$0")/chat-streams" && pwd)
+A=$(cd "$(dirname "$0")/streams" && pwd)
+R=$(cd "$(dirname "$0")/responses-streams" && pwd)
+SQLITE3=${SQLITE3:-sqlite3}
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-endpoints.XXXXXX")
 T=$(cd "$T" && pwd -P)
 spid=
@@ -40,9 +43,10 @@ serve() {
 }
 printf '{"object":"list","data":[{"id":"gpt-x","object":"model","owned_by":"openai"},{"id":"claude-y","object":"model"}]}' > "$T/list1.json"
 printf '{"object":"list","data":[{"id":"gpt-x","owned_by":"openai"},{"id":"claude-y"},{"id":"gemini-z","owned_by":"google"}]}' > "$T/list2.json"
+printf '{"data":[{"type":"model","id":"claude-sonnet-x","display_name":"Claude Sonnet X","created_at":"2026-01-01T00:00:00Z"}],"has_more":false}' > "$T/anth-list.json"
 printf '{"error":{"message":"upstream is down","type":"server_error"}}' > "$T/down.json"
 
-# Names and URLs are checked before anything is saved or fetched.
+# Names, URLs and CLI flags are checked before anything is saved or fetched.
 pic endpoints add openai http://127.0.0.1:1/v1 2> "$T/e1" && fail "a built-in provider's name was taken"
 grep -q 'openai is a provider pic already has' "$T/e1" || fail "collision: $(cat "$T/e1")"
 pic endpoints add 'a/b' http://127.0.0.1:1/v1 2> /dev/null && fail "a name with a slash was saved"
@@ -50,8 +54,21 @@ pic endpoints add proxy ftp://127.0.0.1/v1 2> /dev/null && fail "an ftp URL was 
 pic endpoints add proxy http://example.com/v1 2> "$T/e2" && fail "plain http to another host was saved"
 grep -q 'only to this machine' "$T/e2" || fail "http check: $(cat "$T/e2")"
 pic endpoints add proxy 'https://u:p@example.com/v1' 2> /dev/null && fail "a URL with a user was saved"
+pic endpoints add proxy http://127.0.0.1:1/v1 --api bogus 2> "$T/e3" && fail "an unknown --api was accepted"
+grep -q 'openai-completions' "$T/e3" && grep -q 'anthropic-messages' "$T/e3" && grep -q 'openai-responses' "$T/e3" ||
+    fail "unknown --api error: $(cat "$T/e3")"
+pic endpoints add proxy http://127.0.0.1:1/v1 --api '' 2> /dev/null && fail "an empty --api was accepted"
+pic endpoints add proxy http://127.0.0.1:1/v1 --api 2> /dev/null && fail "a missing --api value was accepted"
+pic endpoints add proxy http://127.0.0.1:1/v1 --api openai-completions --api anthropic-messages 2> /dev/null && fail "duplicate --api was accepted"
+pic endpoints add proxy http://127.0.0.1:1/v1 --key --basic 2> /dev/null && fail "conflicting --key --basic was accepted"
+pic endpoints add proxy http://127.0.0.1:1/v1 --basic --key 2> /dev/null && fail "conflicting --basic --key was accepted"
+pic endpoints add proxy http://127.0.0.1:1/v1 --key --key 2> /dev/null && fail "duplicate --key was accepted"
+pic endpoints add proxy http://127.0.0.1:1/v1 --basic --basic 2> /dev/null && fail "duplicate --basic was accepted"
+pic endpoints add proxy http://127.0.0.1:1/v1 --api anthropic-messages --key sk-leaked-secret 2> "$T/e4" && fail "--api then --key VALUE accepted"
+grep -q -- '--key takes no value' "$T/e4" || fail "--api then --key value: $(cat "$T/e4")"
+grep -q 'sk-leaked-secret' "$T/e4" && fail "secret echoed after --api --key"
 pic endpoints list | grep -q 'No saved endpoints' || fail "a refused add saved something: $(pic endpoints list)"
-printf 'PASS: names and URLs are checked; a provider'"'"'s name is never taken\n'
+printf 'PASS: names, URLs, --api and flags are checked; a provider'"'"'s name is never taken\n'
 
 # Add: saved, its models fetched once; the default model and the providers stay as they were.
 pic settings defaultModel anthropic/claude-haiku-5-5
@@ -97,8 +114,8 @@ grep -q '"model":"gpt-x"' "$req" || fail "request model: $(tail -1 "$req" | head
 [ "$(pic settings defaultModel)" = anthropic/claude-haiku-5-5 ] || fail "default after ask: $(pic settings defaultModel)"
 printf 'PASS: proxy/gpt-x is sent to the endpoint'"'"'s chat completions as gpt-x\n'
 
-# RPC: list, add, refresh, remove; get_available_models marks the endpoint's models.
-serve rpc "status:200:$T/list1.json" "status:404:-"
+# RPC: list, add, refresh, remove; get_available_models marks the endpoint's models and exposes api.
+serve rpc "status:200:$T/list1.json" "status:404:-" "status:200:$T/anth-list.json" "status:200:$T/anth-list.json"
 cat > "$T/rpc.in" <<EOF
 {"id":"1","type":"get_endpoints"}
 {"id":"2","type":"add_endpoint","name":"second","url":"http://127.0.0.1:$port/v1"}
@@ -106,18 +123,34 @@ cat > "$T/rpc.in" <<EOF
 {"id":"4","type":"refresh_endpoints","name":"second"}
 {"id":"5","type":"remove_endpoint","name":"second"}
 {"id":"6","type":"remove_endpoint","name":"second"}
+{"id":"7","type":"add_endpoint","name":"badapi","url":"http://127.0.0.1:$port/v1","api":"bogus"}
+{"id":"8","type":"add_endpoint","name":"anthrpc","url":"http://127.0.0.1:$port/v1","api":"anthropic-messages"}
+{"id":"9","type":"get_endpoints"}
+{"id":"10","type":"refresh_endpoints","name":"anthrpc"}
+{"id":"11","type":"get_available_models"}
+{"id":"12","type":"remove_endpoint","name":"anthrpc"}
 EOF
 pic --mode rpc < "$T/rpc.in" > "$T/rpc.out" 2> "$T/rpc.err" || fail "rpc: $(cat "$T/rpc.err")"
-grep '"id":"1"' "$T/rpc.out" | grep -q '"endpoints":\[{"name":"proxy","url":"http://127.0.0.1:[0-9]*/v1","hasKey":false,"models":\[{"id":"gpt-x","owned_by":"openai"},{"id":"claude-y","owned_by":null},' ||
+grep '"id":"1"' "$T/rpc.out" | grep -q '"endpoints":\[{"name":"proxy","url":"http://127.0.0.1:[0-9]*/v1","api":"openai-completions","hasKey":false,"models":\[{"id":"gpt-x","owned_by":"openai"},{"id":"claude-y","owned_by":null},' ||
     fail "get_endpoints: $(grep '"id":"1"' "$T/rpc.out")"
-grep '"id":"2"' "$T/rpc.out" | grep -q '"success":true.*"data":{"name":"second","count":2}' || fail "add_endpoint: $(grep '"id":"2"' "$T/rpc.out")"
+grep '"id":"2"' "$T/rpc.out" | grep -q '"success":true.*"data":{"name":"second","api":"openai-completions","count":2}' || fail "add_endpoint: $(grep '"id":"2"' "$T/rpc.out")"
 grep '"id":"3"' "$T/rpc.out" | grep -q '"id":"gpt-x",[^}]*"provider":"second".*"endpoint":"second"' ||
     fail "get_available_models: $(grep '"id":"3"' "$T/rpc.out" | head -c 600)"
-grep '"id":"4"' "$T/rpc.out" | grep -q '"endpoints":\[{"name":"second","count":0,"error":".*HTTP 404"}\]' ||
+grep '"id":"4"' "$T/rpc.out" | grep -q '"endpoints":\[{"name":"second","api":"openai-completions","count":0,"error":".*HTTP 404"}\]' ||
     fail "refresh_endpoints: $(grep '"id":"4"' "$T/rpc.out")"
 grep '"id":"5"' "$T/rpc.out" | grep -q '"data":{"removed":true}' || fail "remove_endpoint: $(grep '"id":"5"' "$T/rpc.out")"
 grep '"id":"6"' "$T/rpc.out" | grep -q '"data":{"removed":false}' || fail "remove_endpoint again: $(grep '"id":"6"' "$T/rpc.out")"
-printf 'PASS: the RPC commands list, add, refresh and remove endpoints\n'
+grep '"id":"7"' "$T/rpc.out" | grep -q '"success":false' || fail "add_endpoint bad api: $(grep '"id":"7"' "$T/rpc.out")"
+grep '"id":"8"' "$T/rpc.out" | grep -q '"success":true.*"data":{"name":"anthrpc","api":"anthropic-messages","count":1}' ||
+    fail "add_endpoint anthropic: $(grep '"id":"8"' "$T/rpc.out")"
+grep '"id":"9"' "$T/rpc.out" | grep -q '"name":"anthrpc","url":"http://127.0.0.1:[0-9]*/v1","api":"anthropic-messages"' ||
+    fail "get_endpoints anthropic: $(grep '"id":"9"' "$T/rpc.out")"
+grep '"id":"10"' "$T/rpc.out" | grep -q '"endpoints":\[{"name":"anthrpc","api":"anthropic-messages","count":1,"error":null}\]' ||
+    fail "refresh_endpoints anthropic: $(grep '"id":"10"' "$T/rpc.out")"
+grep '"id":"11"' "$T/rpc.out" | grep -q '"id":"claude-sonnet-x",[^}]*"api":"anthropic-messages",[^}]*"provider":"anthrpc"' ||
+    fail "get_available_models anthropic: $(grep '"id":"11"' "$T/rpc.out" | head -c 800)"
+grep '"id":"12"' "$T/rpc.out" | grep -q '"data":{"removed":true}' || fail "remove_endpoint anthropic: $(grep '"id":"12"' "$T/rpc.out")"
+printf 'PASS: the RPC commands list, add, refresh and remove endpoints with api\n'
 
 # Remove: gone from the list and from pic models; its models no longer resolve.
 pic endpoints remove proxy | grep -q 'Removed the endpoint proxy' || fail "remove"
@@ -273,3 +306,126 @@ EOF
     pic endpoints list | grep -q 'user bob, password set' || fail "list after the form: $(pic endpoints list)"
     printf 'PASS: the picker form takes a user and password for HTTP Basic\n'
 fi
+
+# --api anthropic-messages: works with both host-only and /v1 URLs, sends anthropic-version,
+# parses Anthropic's model list shape, and sends POST /v1/messages.
+serve anth_host "status:200:$T/anth-list.json" "sse:$A/text.sse"
+pic endpoints add anth-host "http://127.0.0.1:$port" --api anthropic-messages > "$T/ah.out" 2> "$T/ah.err" ||
+    fail "add anth-host: $(cat "$T/ah.err")"
+head -1 "$T/anth_host/1.req" | grep -q '^GET /v1/models HTTP/1.1' || fail "anth-host fetch path: $(head -1 "$T/anth_host/1.req")"
+grep -qi '^anthropic-version: ' "$T/anth_host/1.req" || fail "anth-host fetch lacked anthropic-version"
+pic endpoints list | grep -q "^anth-host .*anthropic-messages" || fail "anth-host list: $(pic endpoints list)"
+pic --model anth-host/claude-sonnet-x ask 'hi' > "$T/ah.ask" 2> "$T/ah.ask.err" || fail "anth-host ask: $(cat "$T/ah.ask.err")"
+head -1 "$T/anth_host/2.req" | grep -q '^POST /v1/messages HTTP/1.1' || fail "anth-host post path: $(head -1 "$T/anth_host/2.req")"
+grep -qi '^anthropic-version: ' "$T/anth_host/2.req" || fail "anth-host post lacked anthropic-version"
+grep -q '"model":"claude-sonnet-x"' "$T/anth_host/2.req" || fail "anth-host post model"
+grep -q 'Hello, "world"' "$T/ah.ask" || fail "anth-host answer: $(cat "$T/ah.ask")"
+
+serve anth_v1 "status:200:$T/anth-list.json" "sse:$A/text.sse"
+pic endpoints add anth-v1 "http://127.0.0.1:$port/v1" --api anthropic-messages > "$T/av.out" 2> "$T/av.err" ||
+    fail "add anth-v1: $(cat "$T/av.err")"
+head -1 "$T/anth_v1/1.req" | grep -q '^GET /v1/models HTTP/1.1' || fail "anth-v1 fetch path: $(head -1 "$T/anth_v1/1.req")"
+grep -qi '^anthropic-version: ' "$T/anth_v1/1.req" || fail "anth-v1 fetch lacked anthropic-version"
+pic --model anth-v1/claude-sonnet-x ask 'hi' > "$T/av.ask" 2> "$T/av.ask.err" || fail "anth-v1 ask: $(cat "$T/av.ask.err")"
+head -1 "$T/anth_v1/2.req" | grep -q '^POST /v1/messages HTTP/1.1' || fail "anth-v1 post path: $(head -1 "$T/anth_v1/2.req")"
+grep -qi '^anthropic-version: ' "$T/anth_v1/2.req" || fail "anth-v1 post lacked anthropic-version"
+grep -q 'Hello, "world"' "$T/av.ask" || fail "anth-v1 answer: $(cat "$T/av.ask")"
+pic endpoints remove anth-host > /dev/null
+pic endpoints remove anth-v1 > /dev/null
+printf 'PASS: --api anthropic-messages works for host-only and /v1 URLs\n'
+
+# --api openai-responses: sends POST /v1/responses and lists as openai-responses.
+serve resp "status:200:$T/list1.json" "sse:$R/reasoning_text.sse"
+pic endpoints add oairesp "http://127.0.0.1:$port/v1" --api openai-responses > "$T/rp.out" 2> "$T/rp.err" ||
+    fail "add oairesp: $(cat "$T/rp.err")"
+head -1 "$T/resp/1.req" | grep -q '^GET /v1/models HTTP/1.1' || fail "resp fetch path: $(head -1 "$T/resp/1.req")"
+grep -qi '^anthropic-version:' "$T/resp/1.req" && fail "resp fetch sent anthropic-version"
+pic endpoints list | grep -q "^oairesp .*openai-responses" || fail "resp list: $(pic endpoints list)"
+pic --model oairesp/gpt-x ask 'hi' > "$T/rp.ask" 2> "$T/rp.ask.err" || fail "resp ask: $(cat "$T/rp.ask.err")"
+head -1 "$T/resp/2.req" | grep -q '^POST /v1/responses HTTP/1.1' || fail "resp post path: $(head -1 "$T/resp/2.req")"
+grep -q '"model":"gpt-x"' "$T/resp/2.req" || fail "resp post model"
+grep -q 'Hello, "world"' "$T/rp.ask" || fail "resp answer: $(cat "$T/rp.ask")"
+pic endpoints remove oairesp > /dev/null
+printf 'PASS: --api openai-responses sends POST /v1/responses\n'
+
+if [ "$FAULTS" = yes ]; then
+    # Auth + --api in both flag orders: anthropic-messages uses x-api-key with --key and Basic with --basic;
+    # 401 and 403 hints include --api; openai-responses uses Bearer with --key and Basic with --basic.
+    AKEY="pic-anth-key-$$"
+    APW="pic-anth-pw-$$"
+    AWANT=$(printf '%s' "carol:$APW" | base64 | tr -d '\n')
+    CR=$(printf '\r')
+    serve anth_key "status:200:$T/anth-list.json" "sse:$A/text.sse" "status:401:-" "status:403:-"
+    printf '%s\n' "$AKEY" | PIC_TEST_PASSPHRASE=pass pic endpoints add anthk "http://127.0.0.1:$port/v1" --key --api anthropic-messages > "$T/ak.out" 2> "$T/ak.err" ||
+        fail "add anthk: $(cat "$T/ak.err")"
+    grep -qi "^x-api-key: $AKEY" "$T/anth_key/1.req" || fail "anthk fetch lacked x-api-key: $(cat "$T/anth_key/1.req")"
+    grep -qi '^authorization:' "$T/anth_key/1.req" && fail "anthk fetch sent Authorization instead of x-api-key"
+    grep -qi '^anthropic-version: ' "$T/anth_key/1.req" || fail "anthk fetch lacked anthropic-version"
+    PIC_TEST_PASSPHRASE=pass pic --model anthk/claude-sonnet-x ask 'hi' > /dev/null 2> "$T/ak2.err" || fail "anthk ask: $(cat "$T/ak2.err")"
+    head -1 "$T/anth_key/2.req" | grep -q '^POST /v1/messages HTTP/1.1' || fail "anthk post path"
+    grep -qi "^x-api-key: $AKEY" "$T/anth_key/2.req" || fail "anthk post lacked x-api-key"
+    grep -qi '^anthropic-version: ' "$T/anth_key/2.req" || fail "anthk post lacked anthropic-version"
+    PIC_TEST_PASSPHRASE=pass pic --model anthk/claude-sonnet-x ask 'hi' > /dev/null 2> "$T/ak401.err" && fail "anthk 401 succeeded"
+    grep -q "pic endpoints add anthk http://127.0.0.1:$port/v1 --api anthropic-messages --key" "$T/ak401.err" ||
+        fail "anthk 401 hint: $(cat "$T/ak401.err")"
+    PIC_TEST_PASSPHRASE=pass pic --model anthk/claude-sonnet-x ask 'hi' > /dev/null 2> "$T/ak403.err" && fail "anthk 403 succeeded"
+    grep -q "pic endpoints add anthk http://127.0.0.1:$port/v1 --api anthropic-messages --key" "$T/ak403.err" ||
+        fail "anthk 403 hint: $(cat "$T/ak403.err")"
+    pic endpoints remove anthk > /dev/null
+
+    serve anth_basic "status:200:$T/anth-list.json" "sse:$A/text.sse" "status:401:-" "status:403:-"
+    printf 'carol\n%s\n' "$APW" | PIC_TEST_PASSPHRASE=pass pic endpoints add anthb "http://127.0.0.1:$port" --api anthropic-messages --basic > "$T/ab.out" 2> "$T/ab.err" ||
+        fail "add anthb: $(cat "$T/ab.err")"
+    head -1 "$T/anth_basic/1.req" | grep -q '^GET /v1/models HTTP/1.1' || fail "anthb fetch path"
+    grep -q "^Authorization: Basic $AWANT$CR\{0,1\}$" "$T/anth_basic/1.req" || fail "anthb fetch lacked Basic"
+    grep -qi '^x-api-key:' "$T/anth_basic/1.req" && fail "anthb fetch sent x-api-key with --basic"
+    grep -qi '^anthropic-version: ' "$T/anth_basic/1.req" || fail "anthb fetch lacked anthropic-version"
+    PIC_TEST_PASSPHRASE=pass pic --model anthb/claude-sonnet-x ask 'hi' > /dev/null 2> "$T/ab2.err" || fail "anthb ask: $(cat "$T/ab2.err")"
+    head -1 "$T/anth_basic/2.req" | grep -q '^POST /v1/messages HTTP/1.1' || fail "anthb post path"
+    grep -q "^Authorization: Basic $AWANT$CR\{0,1\}$" "$T/anth_basic/2.req" || fail "anthb post lacked Basic"
+    grep -qi '^x-api-key:' "$T/anth_basic/2.req" && fail "anthb post sent x-api-key with --basic"
+    grep -qi '^anthropic-version: ' "$T/anth_basic/2.req" || fail "anthb post lacked anthropic-version"
+    PIC_TEST_PASSPHRASE=pass pic --model anthb/claude-sonnet-x ask 'hi' > /dev/null 2> "$T/ab401.err" && fail "anthb 401 succeeded"
+    grep -q "pic endpoints add anthb http://127.0.0.1:$port --api anthropic-messages --basic" "$T/ab401.err" ||
+        fail "anthb 401 hint: $(cat "$T/ab401.err")"
+    PIC_TEST_PASSPHRASE=pass pic --model anthb/claude-sonnet-x ask 'hi' > /dev/null 2> "$T/ab403.err" && fail "anthb 403 succeeded"
+    grep -q "pic endpoints add anthb http://127.0.0.1:$port --api anthropic-messages --basic" "$T/ab403.err" ||
+        fail "anthb 403 hint: $(cat "$T/ab403.err")"
+    pic endpoints remove anthb > /dev/null
+
+    serve resp_auth "status:200:$T/list1.json" "sse:$R/reasoning_text.sse" "status:401:-"
+    printf '%s\n' "$AKEY" | PIC_TEST_PASSPHRASE=pass pic endpoints add respk "http://127.0.0.1:$port/v1" --api openai-responses --key > /dev/null 2> "$T/rk.err" ||
+        fail "add respk: $(cat "$T/rk.err")"
+    grep -qi "^authorization: Bearer $AKEY" "$T/resp_auth/1.req" || fail "respk fetch lacked Bearer"
+    PIC_TEST_PASSPHRASE=pass pic --model respk/gpt-x ask 'hi' > /dev/null 2> "$T/rk2.err" || fail "respk ask: $(cat "$T/rk2.err")"
+    head -1 "$T/resp_auth/2.req" | grep -q '^POST /v1/responses HTTP/1.1' || fail "respk post path"
+    grep -qi "^authorization: Bearer $AKEY" "$T/resp_auth/2.req" || fail "respk post lacked Bearer"
+    PIC_TEST_PASSPHRASE=pass pic --model respk/gpt-x ask 'hi' > /dev/null 2> "$T/rk401.err" && fail "respk 401 succeeded"
+    grep -q "pic endpoints add respk http://127.0.0.1:$port/v1 --api openai-responses --key" "$T/rk401.err" ||
+        fail "respk 401 hint: $(cat "$T/rk401.err")"
+    pic endpoints remove respk > /dev/null
+    printf 'PASS: --key and --basic work with --api anthropic-messages and --api openai-responses (401/403 hints too)\n'
+fi
+
+# SQLite migration: an older ~/.pic/pic.sqlite without picu_endpoint.api upgrades cleanly to openai-completions.
+serve mig "sse:$C/text.sse"
+mkdir -p "$T/mig-home/.pic"
+"$SQLITE3" "$T/mig-home/.pic/pic.sqlite" <<SQL
+CREATE TABLE picu_endpoint(name TEXT PRIMARY KEY, url TEXT NOT NULL, models TEXT NOT NULL, added_ms INTEGER NOT NULL, fetched_ms INTEGER, error TEXT);
+INSERT INTO picu_endpoint(name, url, models, added_ms, fetched_ms, error)
+VALUES('legacy', 'http://127.0.0.1:$port/v1', '[{"id":"gpt-x","owned_by":"openai"}]', 1000, 1000, NULL);
+SQL
+HOME="$T/mig-home" "$PIC" --db "$T/mig.j" --workspace "$T/ws" endpoints list > "$T/mig.list" 2> "$T/mig.err" ||
+    fail "migration list: $(cat "$T/mig.err")"
+grep -q "^legacy  *http://127.0.0.1:$port/v1  1 model, fetched " "$T/mig.list" || fail "migration list text: $(cat "$T/mig.list")"
+[ "$("$SQLITE3" "$T/mig-home/.pic/pic.sqlite" "SELECT api FROM picu_endpoint WHERE name='legacy'")" = "openai-completions" ] ||
+    fail "migrated row did not default to openai-completions"
+HOME="$T/mig-home" "$PIC" --db "$T/mig.j" --workspace "$T/ws" --mode rpc <<'EOF' > "$T/mig.rpc" 2> "$T/mig.rpc.err" || fail "mig rpc: $(cat "$T/mig.rpc.err")"
+{"id":"m1","type":"get_endpoints"}
+EOF
+grep '"id":"m1"' "$T/mig.rpc" | grep -q '"name":"legacy","url":"http://127.0.0.1:[0-9]*/v1","api":"openai-completions"' ||
+    fail "mig rpc output: $(cat "$T/mig.rpc")"
+HOME="$T/mig-home" "$PIC" --db "$T/mig.j" --workspace "$T/ws" --model legacy/gpt-x ask 'hi' > /dev/null 2> "$T/mig.ask.err" ||
+    fail "mig ask: $(cat "$T/mig.ask.err")"
+head -1 "$T/mig/1.req" | grep -q '^POST /v1/chat/completions HTTP/1.1' || fail "mig post path: $(head -1 "$T/mig/1.req")"
+printf 'PASS: older pic.sqlite without picu_endpoint.api migrates cleanly to openai-completions\n'

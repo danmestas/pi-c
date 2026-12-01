@@ -57,8 +57,9 @@ typedef struct {
     char key_env[64];   /* variable holding the key; "" means no key */
     char key_literal[256]; /* a key written into models.json, if that is how it was given */
     char headers[1024]; /* extra "Name: value" lines, '\n' separated */
-    int saved_endpoint; /* a saved endpoint's model (endpoints.h): its key is the store's row under its name */
-    int auth_basic;     /* the stored credential is user:password, sent as HTTP Basic (a saved endpoint's) */
+    int saved_endpoint;      /* a saved endpoint's model (endpoints.h): its key is the store's row under its name */
+    int endpoint_custom_api; /* that saved endpoint's wire API is not the default (for 401/403 hints) */
+    int auth_basic;          /* the stored credential is user:password, sent as HTTP Basic (a saved endpoint's) */
     int reasoning;
     int image_input; /* Pi's input includes "image" (models.json default: text only) */
     long context_window, max_tokens;

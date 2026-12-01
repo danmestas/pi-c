@@ -7,7 +7,31 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "endpoints.h"
 #include "models.h"
+#include "userdb.h"
+
+static char test_home[512];
+
+static void cleanup_home(void) {
+    char p[600];
+    if (!test_home[0]) {
+        return;
+    }
+    pic_userdb_close();
+    (void)snprintf(p, sizeof p, "%s/models.json", test_home);
+    (void)unlink(p);
+    (void)snprintf(p, sizeof p, "%s/.pic/pic.sqlite-wal", test_home);
+    (void)unlink(p);
+    (void)snprintf(p, sizeof p, "%s/.pic/pic.sqlite-shm", test_home);
+    (void)unlink(p);
+    (void)snprintf(p, sizeof p, "%s/.pic/pic.sqlite", test_home);
+    (void)unlink(p);
+    (void)snprintf(p, sizeof p, "%s/.pic", test_home);
+    (void)rmdir(p);
+    (void)rmdir(test_home);
+    test_home[0] = '\0';
+}
 
 static pic_model resolve(const char *name) {
     pic_model m;
@@ -35,10 +59,14 @@ static void write_file(const char *path, const char *text) {
 }
 
 int main(void) {
-    char path[512], url[512];
+    char path[600], url[512];
     pic_model m;
     const char *tmp = getenv("TMPDIR");
-    (void)snprintf(path, sizeof path, "%s/pic-models-test-%ld.json", tmp && *tmp ? tmp : "/tmp", (long)getpid());
+    (void)snprintf(test_home, sizeof test_home, "%s/pic-models-home-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    assert(mkdtemp(test_home) != NULL);
+    assert(atexit(cleanup_home) == 0);
+    assert(setenv("HOME", test_home, 1) == 0);
+    (void)snprintf(path, sizeof path, "%s/models.json", test_home);
     pic_model_source_register(&pic_models_source);
     setenv("PIC_MODELS_FILE", "/nonexistent/models.json", 1); /* no user file */
 
@@ -48,6 +76,22 @@ int main(void) {
     assert(strcmp(m.key_env, "ANTHROPIC_API_KEY") == 0);
     pic_model_url(&m, url, sizeof url);
     assert(strcmp(url, "https://api.anthropic.com/v1/messages") == 0);
+    /* Anthropic baseUrl with or without /v1 resolves cleanly to .../v1/messages (never /v1/v1/messages). */
+    {
+        pic_model v1 = m;
+        snprintf(v1.base_url, sizeof v1.base_url, "https://valet.example/v1");
+        pic_model_url(&v1, url, sizeof url);
+        assert(strcmp(url, "https://valet.example/v1/messages") == 0);
+        snprintf(v1.base_url, sizeof v1.base_url, "https://valet.example");
+        pic_model_url(&v1, url, sizeof url);
+        assert(strcmp(url, "https://valet.example/v1/messages") == 0);
+        snprintf(v1.base_url, sizeof v1.base_url, "https://valet.example/proxy/v1");
+        pic_model_url(&v1, url, sizeof url);
+        assert(strcmp(url, "https://valet.example/proxy/v1/messages") == 0);
+        snprintf(v1.base_url, sizeof v1.base_url, "https://valet.example/v10");
+        pic_model_url(&v1, url, sizeof url);
+        assert(strcmp(url, "https://valet.example/v10/v1/messages") == 0);
+    }
     m = resolve("claude-haiku-4-5"); /* a bare Claude id means Anthropic */
     assert(strcmp(m.provider, "anthropic") == 0 && m.context_window == 200000);
     m = resolve("openai/gpt-5.1-codex");
@@ -197,6 +241,52 @@ int main(void) {
         assert(pic_usage_cost(&m, "{\"prompt_tokens\":1000000,\"cost\":-1,\"is_byok\":false}", &c, NULL) == 0);
         assert(!c.total_from_provider && fabs(c.total - 1) < 1e-9);
         remove(path);
+    }
+    /* Saved endpoints: API validation, storage and model resolution across wire APIs. */
+    {
+        char err[256], got_api[PIC_ENDPOINT_API_CAP];
+        setenv("PIC_MODELS_FILE", "/nonexistent/models.json", 1);
+        assert(strcmp(pic_endpoint_api_check(NULL, err, sizeof err), "openai-completions") == 0);
+        assert(strcmp(pic_endpoint_api_check("openai-completions", err, sizeof err), "openai-completions") == 0);
+        assert(strcmp(pic_endpoint_api_check("anthropic-messages", err, sizeof err), "anthropic-messages") == 0);
+        assert(strcmp(pic_endpoint_api_check("openai-responses", err, sizeof err), "openai-responses") == 0);
+        assert(pic_endpoint_api_check("", err, sizeof err) == NULL && strstr(err, "unknown endpoint API"));
+        assert(pic_endpoint_api_check("google-generative-ai", err, sizeof err) == NULL && strstr(err, "unknown endpoint API"));
+
+        assert(pic_endpoint_save("ep-def", "http://127.0.0.1:8080/v1", NULL, err, sizeof err) == 0);
+        assert(pic_endpoint_save("ep-anth", "http://127.0.0.1:8080/v1", "anthropic-messages", err, sizeof err) == 0);
+        assert(pic_endpoint_save("ep-anth-host", "http://127.0.0.1:8080", "anthropic-messages", err, sizeof err) == 0);
+        assert(pic_endpoint_save("ep-resp", "http://127.0.0.1:8080/v1", "openai-responses", err, sizeof err) == 0);
+        assert(pic_endpoint_save("ep-bad", "http://127.0.0.1:8080/v1", "bogus", err, sizeof err) == -1);
+
+        assert(pic_endpoint_api("ep-def", got_api, sizeof got_api) == 1 && strcmp(got_api, "openai-completions") == 0);
+        assert(pic_endpoint_api("ep-anth", got_api, sizeof got_api) == 1 && strcmp(got_api, "anthropic-messages") == 0);
+        assert(pic_endpoint_api("ep-resp", got_api, sizeof got_api) == 1 && strcmp(got_api, "openai-responses") == 0);
+
+        m = resolve("ep-def/m1");
+        assert(strcmp(m.api, "openai-completions") == 0 && m.saved_endpoint && !m.endpoint_custom_api);
+        pic_model_url(&m, url, sizeof url);
+        assert(strcmp(url, "http://127.0.0.1:8080/v1/chat/completions") == 0);
+
+        m = resolve("ep-anth/claude-x");
+        assert(strcmp(m.api, "anthropic-messages") == 0 && m.saved_endpoint && m.endpoint_custom_api);
+        pic_model_url(&m, url, sizeof url);
+        assert(strcmp(url, "http://127.0.0.1:8080/v1/messages") == 0);
+
+        m = resolve("ep-anth-host/claude-x");
+        assert(strcmp(m.api, "anthropic-messages") == 0 && m.saved_endpoint && m.endpoint_custom_api);
+        pic_model_url(&m, url, sizeof url);
+        assert(strcmp(url, "http://127.0.0.1:8080/v1/messages") == 0);
+
+        m = resolve("ep-resp/gpt-x");
+        assert(strcmp(m.api, "openai-responses") == 0 && m.saved_endpoint && m.endpoint_custom_api);
+        pic_model_url(&m, url, sizeof url);
+        assert(strcmp(url, "http://127.0.0.1:8080/v1/responses") == 0);
+
+        assert(pic_endpoint_remove("ep-def") == 1);
+        assert(pic_endpoint_remove("ep-anth") == 1);
+        assert(pic_endpoint_remove("ep-anth-host") == 1);
+        assert(pic_endpoint_remove("ep-resp") == 1);
     }
     puts("models: all cases pass");
     return 0;
