@@ -2988,6 +2988,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
         pic_hook_answer_free(&a);
     }
     if (!mode || !reason || (strcmp(mode, "summary") == 0 && !provider->summarize)) {
+        pic_ev_compaction_abort(s, "compaction skipped");
         free(instructions);
         free(mode);
         free(reason);
@@ -2997,6 +2998,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
     {
         char *extra = NULL;
         if (pic_hooks_pre_compact(s, submission, turn, requested ? "manual" : "auto", instructions, &extra) != 0) {
+            pic_ev_compaction_abort(s, s->err[0] ? s->err : "compaction failed");
             free(instructions);
             free(mode);
             free(reason);
@@ -3017,10 +3019,13 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
     free(mode);
     free(answer);
     if (rc < 0) {
+        int err_rc = sql_fail(s);
+        pic_ev_compaction_abort(s, s->err[0] ? s->err : "compaction failed");
         free(reason);
-        return sql_fail(s);
+        return err_rc;
     }
     if (rc == 1) { /* nothing old enough to compact: the request is done */
+        pic_ev_compaction_abort(s, "nothing old enough to compact");
         free(reason);
         if (requested) {
             pic_ev_note(s, "nothing old enough to compact");
@@ -3037,15 +3042,16 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
     }
     if (query_int2(s, "SELECT count(*) FROM pic_generation WHERE submission_id=? AND turn=? AND purpose='compaction'",
                    submission, turn, &attempts) != 0) {
+        pic_ev_compaction_abort(s, s->err[0] ? s->err : "compaction failed");
         pol->plan_free(&p);
         free(reason);
         return -1;
     }
     if (attempts >= PIC_GENERATION_ATTEMPTS) {
-        pic_ev_summarization_end(s);
+        (void)snprintf(err, sizeof err, "compaction gave up after %d attempts", PIC_GENERATION_ATTEMPTS);
+        pic_ev_compaction_abort(s, err);
         pol->plan_free(&p);
         free(reason);
-        (void)snprintf(err, sizeof err, "compaction gave up after %d attempts", PIC_GENERATION_ATTEMPTS);
         if (pic_begin(s) != 0 || fail_submission(s, submission, err) != 0 || pic_commit(s) != 0) {
             pic_rollback(s);
             return -1;
@@ -3055,6 +3061,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
     }
     if (!p.prompt[0]) { /* no request: the generation, the entry and the cleared request commit together */
         sqlite3_int64 before = max_entry_seq(s);
+        pic_ev_summarization_end(s);
         pic_ev_compaction_start(s, reason, (long long)p.tokens_before);
         rc = pic_begin(s) != 0 ||
              run_stmt(s,
@@ -3065,6 +3072,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
              pic_commit(s) != 0;
         if (rc) {
             pic_rollback(s);
+            pic_ev_compaction_abort(s, s->err[0] ? s->err : "compaction failed");
         } else {
             pic_ev_compaction_end(s, reason, p.body, (long long)p.first_kept_seq, (long long)p.tokens_before, NULL);
             pic_ev_entries_after(s, submission, before);
@@ -3084,22 +3092,18 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
                  "iiitii", submission, turn, attempts + 1, reason, idle, p.tokens_before) != 0 ||
         pic_commit(s) != 0) {
         pic_rollback(s);
-        pic_ev_summarization_end(s);
+        pic_ev_compaction_abort(s, s->err[0] ? s->err : "compaction failed");
         pol->plan_free(&p);
         free(reason);
         return -1;
     }
     generation = sqlite3_last_insert_rowid(s->db);
     pic_fault("after-compaction-started");
-    {
-        int resuming_retry = s->events && s->events->sum_retrying;
-        if (!resuming_retry) {
-            pic_ev_compaction_start(s, reason, (long long)p.tokens_before);
-        }
+    if (s->events && s->events->sum_retrying) {
+        pic_ev_summarization_resume(s, "compaction", reason);
+    } else {
+        pic_ev_compaction_start(s, reason, (long long)p.tokens_before);
         pic_ev_summarization_begin(s, "compaction", reason);
-        if (resuming_retry) {
-            pic_ev_retry_attempt_start(s);
-        }
     }
     s->abort_retry = 0;
     rc = compaction_summarize(s, provider, pol, &p, &summary, &usage, &retryable, err, sizeof err);
@@ -3129,6 +3133,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
             run_stmt(s, "UPDATE pic_generation SET state='failed', error=? WHERE id=?", "ti", err, generation) != 0 ||
             (!retryable && fail_submission(s, submission, err) != 0) || pic_commit(s) != 0) {
             pic_rollback(s);
+            pic_ev_compaction_abort(s, s->err[0] ? s->err : err);
             return -1;
         }
         if (!retryable) {
@@ -3154,6 +3159,7 @@ static int compact_step(pic_store *s, pic_provider *provider, sqlite3_int64 subm
     pol->plan_free(&p);
     if (rc) {
         pic_rollback(s);
+        pic_ev_compaction_abort(s, s->err[0] ? s->err : "compaction failed");
         return -1;
     }
     pic_fault("after-compaction");
@@ -3259,7 +3265,7 @@ int pic_compact_now(pic_store *s, pic_provider *provider, const char *session, c
                      "iiii", owner, turn, attempt, c.tokens_before) != 0 ||
             pic_commit(s) != 0) {
             pic_rollback(s);
-            pic_ev_summarization_end(s);
+            pic_ev_compaction_abort(s, s->err[0] ? s->err : "compaction failed");
             pol->plan_free(&c);
             return -1;
         }
@@ -3283,7 +3289,7 @@ int pic_compact_now(pic_store *s, pic_provider *provider, const char *session, c
                 run_stmt(s, "UPDATE pic_generation SET state='failed', error=? WHERE id=?", "ti", err, generation) != 0 ||
                 pic_commit(s) != 0) {
                 pic_rollback(s);
-                pic_ev_summarization_end(s);
+                pic_ev_compaction_abort(s, s->err[0] ? s->err : err);
                 pol->plan_free(&c);
                 return -1;
             }
@@ -3312,6 +3318,7 @@ int pic_compact_now(pic_store *s, pic_provider *provider, const char *session, c
         pol->plan_free(&c);
         if (rc) {
             pic_rollback(s);
+            pic_ev_compaction_abort(s, s->err[0] ? s->err : "compaction failed");
             return -1;
         }
         pic_fault("after-compact-now");
@@ -3900,6 +3907,7 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
             }
             return 0;
         }
+        int aborted_retry = s->abort_retry;
         if (s->no_retry || s->abort_retry) { /* Pi's auto retry off, or its retry aborted */
             retryable = 0;
             s->abort_retry = 0;
@@ -3932,7 +3940,11 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
             (s->key_state == PIC_KEY_INVALID || s->key_state == PIC_KEY_CREDIT || s->key_state == PIC_KEY_LIMITED)) {
             char *key = NULL;
             sqlite3_stmt *q = NULL;
-            pic_ev_message_error(s, err, (int)attempts + 1, PIC_GENERATION_ATTEMPTS, 0);
+            if (aborted_retry) {
+                pic_ev_message_retry_aborted(s, err);
+            } else {
+                pic_ev_message_error(s, err, (int)attempts + 1, PIC_GENERATION_ATTEMPTS, 0);
+            }
             if (pic_begin(s) != 0 ||
                 run_stmt(s, "UPDATE pic_generation SET state='failed', error=?, credential=nullif(?, '') WHERE id=?", "tti",
                          err, s->credential, generation) != 0 ||
@@ -3951,8 +3963,12 @@ static int generate(pic_store *s, const char *workspace, pic_provider *provider,
             (void)snprintf(s->err, sizeof s->err, "%s", err);
             return 3;
         }
-        pic_ev_message_error(s, err, (int)attempts + 1, PIC_GENERATION_ATTEMPTS,
-                             retryable && attempts + 1 < PIC_GENERATION_ATTEMPTS);
+        if (aborted_retry) {
+            pic_ev_message_retry_aborted(s, err);
+        } else {
+            pic_ev_message_error(s, err, (int)attempts + 1, PIC_GENERATION_ATTEMPTS,
+                                 retryable && attempts + 1 < PIC_GENERATION_ATTEMPTS);
+        }
         if (pic_begin(s) != 0 ||
             run_stmt(s, "UPDATE pic_generation SET state='failed', error=?, credential=nullif(?, '') WHERE id=?", "tti", err,
                      s->credential, generation) != 0 ||

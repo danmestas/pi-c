@@ -163,6 +163,54 @@ ea=$(grep -n '"type":"entry_appended","entry":{"type":"compaction"' "$T/m2.jsonl
     fail "compact retry: order cs=$cs sr=$sr sa=$sa sf=$sf ce=$ce ea=$ea: $(types "$T/m2.jsonl")"
 printf 'PASS: compaction retry emits summarization_retry_scheduled, attempt_start, finished, then compaction_end and entry_appended\n'
 
+# Interrupt during compaction retry closes summarization_retry_finished and compaction_end before agent_end.
+serve "sse:$S/text.sse" "retry:503:3" "retry:503:3" "retry:503:3" "retry:503:3"
+pic settings compaction '{"keepRecentTokens":1}' > /dev/null
+pic submit ci1 'seed for interrupted compaction' > /dev/null
+pic --json run --model anthropic/m --api-url "$URL" > "$T/ci1.jsonl" 2> "$T/err" || fail "ci seed: $(cat "$T/err")"
+sid=$(pic sessions | awk 'NR==1{print $1}')
+pic compact "$sid" > /dev/null
+pic submit ci2 'second message triggers compaction wait' --session "$sid" > /dev/null
+perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "$PIC" --db "$DB" --workspace "$WS" --json run --model anthropic/m --api-url "$URL" > "$T/ci2.jsonl" 2> "$T/err" &
+rpid=$!
+i=0
+until grep -q '"type":"summarization_retry_scheduled"' "$T/ci2.jsonl"; do
+    i=$((i + 1))
+    [ "$i" -lt 200 ] || fail "ci: no summarization_retry_scheduled"
+    sleep 0.05
+done
+kill -INT "$rpid"
+wait "$rpid" || :
+"$PIC" settings --unset compaction
+cs=$(grep -n '"type":"compaction_start"' "$T/ci2.jsonl" | head -1 | cut -d: -f1)
+sr=$(grep -n '"type":"summarization_retry_scheduled"' "$T/ci2.jsonl" | head -1 | cut -d: -f1)
+sf=$(grep -n '{"type":"summarization_retry_finished"}' "$T/ci2.jsonl" | head -1 | cut -d: -f1)
+ce=$(grep -n '"type":"compaction_end"' "$T/ci2.jsonl" | head -1 | cut -d: -f1)
+ae=$(grep -n '"type":"agent_end"' "$T/ci2.jsonl" | head -1 | cut -d: -f1)
+[ -n "$cs" ] && [ -n "$sr" ] && [ -n "$sf" ] && [ -n "$ce" ] && [ -n "$ae" ] &&
+    [ "$cs" -lt "$sr" ] && [ "$sr" -lt "$sf" ] && [ "$sf" -lt "$ce" ] && [ "$ce" -lt "$ae" ] ||
+    fail "ci: order cs=$cs sr=$sr sf=$sf ce=$ce ae=$ae: $(types "$T/ci2.jsonl")"
+printf 'PASS: interrupting a compaction retry closes summarization_retry_finished and compaction_end before agent_end\n'
+
+# entry_appended finds a submission's entry even when newer entries (such as bash) sit at head_seq.
+serve "sse:$S/text.sse"
+pic submit b1 'before bash' > /dev/null
+sid=$(pic sessions | awk 'NR==1{print $1}')
+sqlite3 "$DB" "
+INSERT INTO pic_submission(request_key,content,status,session_id) VALUES('bash-a','echo a','answered','$sid');
+INSERT INTO pic_entry(submission_id,kind,body) VALUES(last_insert_rowid(),'user','echo a');
+INSERT INTO pic_bash(entry_seq,command,output,exit_code,cancelled,truncated,exclude) VALUES(last_insert_rowid(),'echo a','a',0,0,0,0);
+INSERT INTO pic_submission(request_key,content,status,session_id) VALUES('bash-b','echo b','answered','$sid');
+INSERT INTO pic_entry(submission_id,kind,body) VALUES(last_insert_rowid(),'user','echo b');
+INSERT INTO pic_bash(entry_seq,command,output,exit_code,cancelled,truncated,exclude) VALUES(last_insert_rowid(),'echo b','b',0,0,0,0);
+"
+pic --json run --model anthropic/m --api-url "$URL" > "$T/b1.jsonl" 2> "$T/err" || fail "bash ahead: $(cat "$T/err")"
+grep -q '"type":"entry_appended","entry":{"type":"message","id":"1",' "$T/b1.jsonl" ||
+    fail "bash ahead: missed submission entry 1: $(grep entry_appended "$T/b1.jsonl")"
+grep -q '"type":"entry_appended","entry":{"type":"message","id":"4",' "$T/b1.jsonl" ||
+    fail "bash ahead: missed reply entry 4: $(grep entry_appended "$T/b1.jsonl")"
+printf 'PASS: entry_appended emits a submission entry even when newer bash entries sit at head_seq\n'
+
 # A running command reports its output so far.
 serve "sse:$S/bash_out.sse" "sse:$S/text.sse"
 pic submit u1 'run it' > /dev/null

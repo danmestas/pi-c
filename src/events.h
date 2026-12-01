@@ -26,11 +26,13 @@ typedef struct pic_events {
     int msg_open;  /* an assistant message_start not yet ended */
     int block;     /* contentIndex of the current delta block, -1 none */
     int thinking;  /* the current block is thinking */
-    int retrying;        /* attempt number of an open auto_retry_start, 0 none */
-    int sum_active;      /* 1 while a compaction or branch summary request runs */
-    int sum_retrying;    /* 1 after summarization_retry_scheduled until finished */
-    char sum_source[24]; /* "compaction" or "branchSummary" */
-    char sum_reason[24]; /* compaction reason, "" for branchSummary */
+    int retrying;             /* attempt number of an open auto_retry_start, 0 none */
+    int compaction_open;      /* a compaction_start not yet ended */
+    char compaction_reason[24]; /* reason passed to compaction_start */
+    int sum_active;           /* 1 while a compaction or branch summary request runs */
+    int sum_retrying;         /* 1 after summarization_retry_scheduled until finished */
+    char sum_source[24];      /* "compaction" or "branchSummary" */
+    char sum_reason[24];      /* compaction reason, "" for branchSummary */
 } pic_events;
 
 void pic_events_init(pic_events *e, FILE *out, FILE *notes, int json, int stream);
@@ -55,6 +57,9 @@ void pic_ev_message_end(struct pic_store *s, const char *neutral, const char *st
                         const char *api, const char *model, const char *usage);
 /* A provider request failed; attempt is the one that failed (1-based). */
 void pic_ev_message_error(struct pic_store *s, const char *error, int attempt, int max_attempts, int will_retry);
+/* The same, when an active retry was cancelled (Pi's abort_retry): message_end keeps error,
+ * and auto_retry_end reports finalError "Retry cancelled". */
+void pic_ev_message_retry_aborted(struct pic_store *s, const char *error);
 /* A pic addition: a reply was refused for its key (STATE: invalid, credit or
  * limited, until UNTIL_MS) and the request REQUEST_KEY is left unfinished
  * for the user to choose another key, model or a wait. Never the key's text. */
@@ -71,11 +76,15 @@ void pic_ev_retry_wait(struct pic_store *s, int attempt, int max_attempts, long 
 /* A retry backoff finished and the next attempt is about to start (summarization only). */
 void pic_ev_retry_attempt_start(struct pic_store *s);
 /* Marks a compaction or branch-summary request so transport and loop retries emit Pi's
- * summarization_retry_* events instead of auto_retry_*. */
+ * summarization_retry_* events instead of auto_retry_*. begin resets any prior retry state;
+ * resume continues a scheduled retry and emits summarization_retry_attempt_start. */
 void pic_ev_summarization_begin(struct pic_store *s, const char *source, const char *reason);
+void pic_ev_summarization_resume(struct pic_store *s, const char *source, const char *reason);
 void pic_ev_summarization_retry_scheduled(struct pic_store *s, int attempt, int max_attempts, long delay_ms,
                                           const char *error);
 void pic_ev_summarization_end(struct pic_store *s);
+/* Closes any open summarization retry and unclosed compaction_start with error. */
+void pic_ev_compaction_abort(struct pic_store *s, const char *error);
 /* Pi's entry_appended: one committed journal entry in Pi's SessionEntry JSON shape, or every
  * entry committed after AFTER for SUBMISSION (or SESSION). */
 void pic_ev_entry_appended(struct pic_store *s, const char *entry_json);
