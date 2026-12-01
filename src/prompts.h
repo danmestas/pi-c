@@ -22,6 +22,12 @@ typedef struct {
     size_t n;
 } pic_prompts;
 
+/* Per-process prompt template options (--no-prompt-templates, --prompt-template PATH).
+ * EXTRA paths (file or directory) are loaded even when NO_DISCOVER is set.
+ * The paths must outlive calls to pic_prompts_load. */
+#define PIC_PROMPTS_EXTRA_MAX 64
+void pic_prompts_configure(int no_discover, const char *const *extra, size_t nextra);
+
 /* Loads the user's templates, then the workspace's when PROJECT (the caller
  * has checked trust). A name in both is listed twice; find returns the user's,
  * as Pi does. Unreadable files are skipped. Always 0 or -1 (out of memory). */

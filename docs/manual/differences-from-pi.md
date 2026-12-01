@@ -10,7 +10,10 @@ here.
 - A conversation can message another with the `send_message` tool, which Pi does not have. It is
   offered by default beside Pi's four; `pic settings grapevine.sendMessage false` or `--tools
   -send_message` leaves it out ([peers](peers.md)).
-- pic has no extensions. Subscription sign-in covers OpenAI's Sign in with ChatGPT and OpenRouter;
+- pic has no extensions and omits `--extension`/`-e`/`--no-extensions`, `--session-dir` (sessions
+  live in the workspace journal; `--db` picks another journal path), and top-level `--api-key`
+  (passing secrets on the command line exposes them in process lists; use `pic login` or provider
+  environment variables). Subscription sign-in covers OpenAI's Sign in with ChatGPT and OpenRouter;
   Pi's other sign-ins reuse first-party client ids or are refused by their providers' terms, so pic
   leaves them out ([subscription sign-in](sign-in.md)).
 - `--resume` or `-r` opens the conversation picker inside the terminal interface, where Pi shows

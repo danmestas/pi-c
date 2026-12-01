@@ -10,6 +10,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--workspace` | DIR | any command | the workspace (default: the current directory); `import --claude` takes it too |
 | `--db` | PATH | any command | the journal (default `WORKSPACE/.pic/journal.sqlite`) |
 | `--model` | MODEL | any command | the model, as `provider/id`; in the terminal interface a bare word that names no listed model is matched as `/model` does |
+| `--models` | PATTERNS | `tui`, `--mode rpc`, `scoped-models` | comma-separated (or repeatable) model patterns for Ctrl+P cycling for this run, without changing the saved scope |
+| `--list-models` | [FILTER] | | list available models (optionally filtered by substring or glob) and exit 0 |
 | `--thinking` | LEVEL | any command | off, minimal, low, medium, high, xhigh, max; the model's supported ones |
 | `--exec-timeout` | SECONDS | any command | the bash tool's default timeout (600) |
 | `--tools`, `-t` | LIST | any command | only these tools, or `+name`/`-name` entries that change the default set (Pi's four, send_message, wake, web_fetch and web_search) |
@@ -17,6 +19,16 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--no-tools`, `-nt` | | any command | no tools |
 | `--no-builtin-tools`, `-nbt` | | any command | no built-in tools |
 | `--no-mcp` | | any command | no [MCP server](../manual/mcp.md)'s tools or resources this run |
+| `--no-skills`, `-ns` | | any command | disable skill discovery for this run (`--skill` paths still load) |
+| `--skill` | PATH | any command | add a skill file or directory for this run (repeatable; works with `--no-skills`) |
+| `--no-prompt-templates`, `-np` | | any command | disable prompt template discovery for this run (`--prompt-template` paths still load) |
+| `--prompt-template` | PATH | any command | add a prompt template file or directory for this run (repeatable; works with `--no-prompt-templates`) |
+| `--no-context-files`, `-nc` | | any command | disable `AGENTS.md` and `CLAUDE.md` discovery for this run |
+| `--no-themes` | | `tui` | disable custom theme file discovery for this run (built-in themes only) |
+| `--approve`, `-a` | | any command | trust the workspace for this run only, without changing saved trust |
+| `--no-approve`, `-na` | | any command | treat the workspace as untrusted for this run only, without changing saved trust |
+| `--offline` | | any command | enable offline mode for this run (same as `PI_OFFLINE=1`), without changing the `offline` setting |
+| `--verbose` | | `tui` | force showing startup details (overrides `quietStartup`) |
 | `--mcp-config` | FILE or JSON | any command | as Claude Code's: MCP servers (an `mcpServers` object) for this run beside yours; repeatable ([MCP servers](../manual/mcp.md#for-one-run)) |
 | `--strict-mcp-config` | | any command | only `--mcp-config`'s MCP servers this run, not yours nor a project's |
 | `--tui-mode` | MODE | `tui` | fullscreen (the default) or regular; setting `tuiMode` |
@@ -41,6 +53,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--no-session` | | any command | keep nothing: a throwaway journal removed at exit |
 | `--continue`, `-c` | | `-p`, `ask`, `tui`, `chat`, `bash`, `--mode rpc` | continue the latest conversation |
 | `--session` | ID | `-p`, `ask`, `tui`, `chat`, `bash`, `submit`, `--mode rpc`, `loop` | continue that conversation |
+| `--fork` | ID | `tui`, `-p`, `ask`, `--mode json`, `--mode rpc` | fork conversation `ID` and continue the new fork directly |
+| `--name`, `-n` | NAME | `tui`, `-p`, `ask`, `--mode json`, `--mode rpc` | set the initial display name of the new or continued conversation |
 | `--image` | PATH | `ask` | attach an image file (png, jpeg, gif, webp) after the text |
 | `--unset` | KEY | `settings` | remove a setting |
 | `--api-key` | | `auth login` | store an API key instead of signing in |
@@ -69,7 +83,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--undo` | | `rewind` | put back the files the latest rewind changed |
 | `--script` | FILE | `run`, `fork --summarize` | a scripted provider, for tests |
 | `--api-url` | URL | `run`, `fork --summarize` | the provider's endpoint |
-| `--provider` | NAME | `run` | the provider to run against |
+| `--provider` | NAME | any command (with `--model`), `run` | provider name for `--model ID` (`NAME/ID`), or the provider `run` uses |
 | `--html` | ID | `export` | a conversation as one self-contained HTML page |
 | `--pi` | [DIR or -] | `export` | conversations as Pi session lines |
 | `--since` | ENTRY | `export` | finished entries after ENTRY |

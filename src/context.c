@@ -190,6 +190,7 @@ static void project_context(context_text *t, char *real) {
 static const char *replace_arg;
 static const char *append_arg[PIC_SYSTEM_APPEND_MAX];
 static size_t append_n;
+static int ctx_no_context_files;
 
 void pic_system_prompt_args(const char *replace, const char *const *append, size_t n) {
     replace_arg = replace;
@@ -198,6 +199,8 @@ void pic_system_prompt_args(const char *replace, const char *const *append, size
         append_arg[i] = append[i];
     }
 }
+
+void pic_context_files_disable(int disabled) { ctx_no_context_files = disabled ? 1 : 0; }
 
 /* The contents of the regular file at path (a byte-order mark dropped), or NULL. */
 static char *read_text(const char *path) {
@@ -237,6 +240,9 @@ static char *discovered(const char *real, const char *name) {
 char *pic_project_instructions(const char *workspace) {
     context_text t = {NULL, 0, 0, 0};
     char real[PATH_MAX];
+    if (ctx_no_context_files) {
+        return strdup("");
+    }
     if (!realpath(workspace, real)) {
         (void)snprintf(real, sizeof real, "%s", workspace);
     }

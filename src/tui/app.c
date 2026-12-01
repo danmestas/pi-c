@@ -143,7 +143,7 @@ static void run_ended(app_child *c, int status) {
 
 typedef struct {
     const pic_tui_options *o;
-    char model[160], conversation[64], name[128];
+    char model[160], conversation[64], name[128], pending_name[128];
     char conv_title[192]; /* the conversation's title, as pic sessions shows it, when it has no name */
     int title_guess;      /* conv_title is the first prompt's line until the request ends and pic says */
     long window;
@@ -1645,7 +1645,7 @@ static void close_fds(const int *fds, size_t n) {
 /* argv for this pic with the journal, workspace and model, then ARGS. commands:
  * its stdin is a pipe (c->in) for Pi's RPC lines, else /dev/null. */
 static int spawn_in(app *a, app_child *c, const char *const *args, int commands) {
-    const char *argv[200];
+    const char *argv[384];
     char exec_s[16], window_s[24], cfg_path[SPAWN_CONFIGS][32];
     int n = 0, out[2], err[2], in[2] = {-1, -1}, keyfd, cfg_fd[SPAWN_CONFIGS];
     size_t ncfg = 0;
@@ -1689,9 +1689,34 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
     if (a->o->no_mcp) {
         argv[n++] = "--no-mcp";
     }
+    if (a->o->offline) {
+        argv[n++] = "--offline";
+    }
+    if (a->o->trust_override == 1) {
+        argv[n++] = "--approve";
+    } else if (a->o->trust_override == 0) {
+        argv[n++] = "--no-approve";
+    }
+    if (a->o->no_skills) {
+        argv[n++] = "--no-skills";
+    }
+    if (a->o->no_prompt_templates) {
+        argv[n++] = "--no-prompt-templates";
+    }
+    if (a->o->no_context_files) {
+        argv[n++] = "--no-context-files";
+    }
+    for (size_t k = 0; k < a->o->nskills && n < 260; k++) {
+        argv[n++] = "--skill";
+        argv[n++] = a->o->skills[k];
+    }
+    for (size_t k = 0; k < a->o->nprompt_templates && n < 340; k++) {
+        argv[n++] = "--prompt-template";
+        argv[n++] = a->o->prompt_templates[k];
+    }
     /* --mcp-config's servers, secrets and all, go as files only this child can
      * read (text_fd), not as text on its argv; it closes each once read (mcp.c). */
-    for (size_t k = 0; k < a->o->mcp_nconfigs && k < SPAWN_CONFIGS && n < 150; k++) {
+    for (size_t k = 0; k < a->o->mcp_nconfigs && k < SPAWN_CONFIGS && n < 365; k++) {
         if ((cfg_fd[ncfg] = text_fd(a->o->mcp_configs[k])) < 0) {
             close_fds(cfg_fd, ncfg);
             return -1;
@@ -1718,7 +1743,7 @@ static int spawn_in(app *a, app_child *c, const char *const *args, int commands)
         argv[n++] = "--thinking";
         argv[n++] = a->level;
     }
-    for (; *args && n < 199; args++) {
+    for (; *args && n < 383; args++) {
         argv[n++] = *args;
     }
     argv[n] = NULL;
@@ -2152,7 +2177,7 @@ static int run_spawn(app *a, const char *const *args, int commands) {
 }
 
 static void start_request(app *a, const char *msg, const tui_attachment *images, size_t nimages) {
-    const char *args[6 + 2 * PIC_REQUEST_IMAGES + 2];
+    const char *args[12 + 2 * PIC_REQUEST_IMAGES];
     char paths[PIC_REQUEST_IMAGES][24];
     int fds[PIC_REQUEST_IMAGES], n = 0, nfd = 0, bad = 0;
     if (a->ext_running && !nimages) { /* a request from elsewhere runs: this goes to it, as a steer */
@@ -2177,6 +2202,10 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
         free(line);
     }
     args[n++] = "--json";
+    if (!a->conversation[0] && a->pending_name[0]) {
+        args[n++] = "--name";
+        args[n++] = a->pending_name;
+    }
     if (a->perm_next[0]) { /* the conversation's mode from this request on */
         args[n++] = "--permission-mode";
         args[n++] = a->perm_next;
@@ -2226,6 +2255,7 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
         notice(a, RED, "pic: could not start the request: %s", strerror(errno));
         return;
     }
+    a->pending_name[0] = '\0';
     if (a->perm_next[0]) { /* the request gives it to the conversation; the footer reads it back */
         (void)snprintf(a->perm, sizeof a->perm, "%s", a->perm_next);
         a->perm_next[0] = '\0';
@@ -3843,7 +3873,7 @@ static void err_line(const char *err, char *out, size_t cap) {
 
 /* This conversation was deleted: the next message starts a new one, as after /new. */
 static void deleted_current(app *a) {
-    a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+    a->conversation[0] = a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
     a->in = a->out = a->context = 0;
     a->cost = 0;
     notice(a, DIM, "\xe2\x94\x80 this conversation was deleted; your next message starts a new one \xe2\x94\x80");
@@ -4043,7 +4073,7 @@ static void resume(app *a, const char *id) {
         hook_end(a, "other");
     }
     (void)snprintf(a->conversation, sizeof a->conversation, "%s", id);
-    a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+    a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
             char *lid, *name, *title, *pending, *model;
@@ -4574,8 +4604,8 @@ static void use_model(app *a, int i, int explicit_save) {
  * 1 when one is running now. */
 static int refresh_catalog(app *a) {
     const char *mode = getenv("PIC_MODEL_CATALOG");
-    char *offline = a->refreshing ? NULL : cl_setting("offline");
-    int off = (mode && strcmp(mode, "offline") == 0) || (offline && strcmp(offline, "true") == 0);
+    char *offline = a->refreshing || a->o->offline ? NULL : cl_setting("offline");
+    int off = a->o->offline || (mode && strcmp(mode, "offline") == 0) || (offline && strcmp(offline, "true") == 0);
     free(offline);
     if (!a->refreshing && !off) {
         const char *args[] = {"models", "--refresh", "--json", NULL};
@@ -5453,7 +5483,9 @@ static void theme_use(app *a, const char *setting) {
 static void themes_load(app *a) {
     char real[PATH_MAX], *w = NULL, *set;
     tui_themeset_free(&a->themes);
-    if (tui_themeset_load(&a->themes, home_dir(), a->o->workspace, cl_trust_get(trust_path(a, real)) == 1, &w) != 0) {
+    if (tui_themeset_load(&a->themes, a->o->no_themes ? NULL : home_dir(),
+                          a->o->no_themes ? NULL : a->o->workspace,
+                          a->o->no_themes ? 0 : cl_trust_get(trust_path(a, real)) == 1, &w) != 0) {
         warn_add(a, "could not read the themes\n");
     }
     warn_add(a, w);
@@ -5953,7 +5985,7 @@ static void fork_go(app *a) {
         if (!a->working) {
             hook_end(a, "other");
         }
-        a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+        a->conversation[0] = a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
         notice(a, DIM, "\xe2\x94\x80 forked: a new conversation \xe2\x94\x80");
     } else {
         const char *args[] = {"fork", a->conversation, "--at", row, NULL};
@@ -6127,7 +6159,7 @@ static void rewind_go(app *a, const char *id, int force) {
                    a->rw_undone == 1 ? "" : "s", a->rw_undone == 1 ? "is" : "are", conv);
             resume(a, conv);
         } else {
-            a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+            a->conversation[0] = a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
             notice(a, DIM, "\xe2\x94\x80 rewound: a new conversation \xe2\x94\x80");
         }
         tui_editor_set(a->ed, text ? text : "");
@@ -9151,16 +9183,21 @@ static void key_footer(app *a) {
  * the passphrase), so a slow provider cannot stall the interface; it records what it learns in the
  * credential table, which the footer and /key read. Opening /key checks every key not checked in
  * ten minutes; starting up checks the active one, and gives up on it after two seconds. */
-static int keychk_setting_offline(void) {
-    char *offline = cl_setting("offline");
-    int on = offline && strcmp(offline, "true") == 0;
+static int keychk_setting_offline(const app *a) {
+    char *offline;
+    int on;
+    if (a && a->o->offline) {
+        return 1;
+    }
+    offline = cl_setting("offline");
+    on = offline && strcmp(offline, "true") == 0;
     free(offline);
     return on;
 }
 
 static int keychk_start(app *a, const char *const *args, long limit_ms) {
     const char *off = getenv("PIC_NO_KEY_CHECKS"); /* a test seam */
-    if ((off && *off) || keychk_setting_offline()) { /* no check goes out on its own */
+    if ((off && *off) || keychk_setting_offline(a)) { /* no check goes out on its own */
         return 0;
     }
     if (a->keychk_on) {
@@ -9769,7 +9806,7 @@ static void au_key(app *a, const tui_key *k) {
         au_remove(a, 0);
     } else if (c == 'c') {
         const char *check[] = {"auth", "status", "--check", "--refresh", NULL};
-        if (keychk_setting_offline()) {
+        if (keychk_setting_offline(a)) {
             au_note(a, 0, "%s%sOffline is on, so checks are off; rows show what was last known.", "", "");
         } else {
             (void)keychk_start(a, check, 12000);
@@ -11535,7 +11572,7 @@ static void app_command(app *a, char *line) {
         if (a->conversation[0] && !a->working) {
             hook_end(a, "clear");
         }
-        a->conversation[0] = a->name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+        a->conversation[0] = a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
         a->in = a->out = a->context = 0;
         a->cost = 0;
         notice(a, DIM, had ? "\xe2\x94\x80 new conversation (the last one is in /resume) \xe2\x94\x80" : "\xe2\x94\x80 new conversation \xe2\x94\x80");
@@ -12993,8 +13030,15 @@ static void add_section(app *a, const char *name, char **items, size_t n, int so
 static void startup_header(app *a) {
     char hints[512], real[PATH_MAX], **items;
     tui_lines l = {NULL, 0, 0};
-    char *ctx = cl_ask("get_context_files", "", NULL, 0);
+    char *qs = a->o->verbose ? NULL : cl_setting("quietStartup");
+    int quiet_all = qs && strcmp(qs, "true") == 0;
+    int quiet_details = quiet_all || (qs && strcmp(qs, "header") == 0);
+    char *ctx;
     size_t n = 0, cap;
+    free(qs);
+    if (quiet_all) {
+        return;
+    }
     notice(a, BOLD, "pic %s", a->model);
     if (a->o->model_note && !a->told_model && !(a->o->resume && !a->o->model_named)) { /* resume says why, from the conversation */
         a->told_model = 1;
@@ -13013,6 +13057,10 @@ static void startup_header(app *a) {
     }
     (void)tui_lines_add(&l, "", 0);
     commit_lines(a, &l);
+    if (quiet_details) {
+        return;
+    }
+    ctx = cl_ask("get_context_files", "", NULL, 0);
     if (!realpath(a->o->workspace, real)) {
         (void)snprintf(real, sizeof real, "%s", a->o->workspace);
     }
@@ -13095,7 +13143,7 @@ static void up_start(app *a) {
  * look says to do nothing; started now and every ten minutes. */
 static void up_kick(app *a) {
     pid_t pid;
-    if (getenv("PIC_NO_AUTO_UPDATE")) { /* the tests' seam: no clone or build from a test's pic */
+    if (a->o->offline || getenv("PIC_NO_AUTO_UPDATE")) { /* offline, or the tests' seam: no clone or build */
         return;
     }
     a->up_kick = now_ms() + 600000;
@@ -13174,7 +13222,7 @@ static void up_pump(app *a) {
  * in a pipe (cred.h's pic_cred_handoff, as pic remote does). Returns only when it could not. */
 static void up_exec(const app *a) {
     const pic_tui_options *o = a->o;
-    const char *argv[16];
+    const char *argv[320];
     int n = 0, keyfd;
     argv[n++] = a->up_exe;
     if (o->tui_mode) {
@@ -13184,6 +13232,41 @@ static void up_exec(const app *a) {
     if (o->theme) {
         argv[n++] = "--theme";
         argv[n++] = o->theme;
+    }
+    if (o->offline) {
+        argv[n++] = "--offline";
+    }
+    if (o->trust_override == 1) {
+        argv[n++] = "--approve";
+    } else if (o->trust_override == 0) {
+        argv[n++] = "--no-approve";
+    }
+    if (o->no_skills) {
+        argv[n++] = "--no-skills";
+    }
+    if (o->no_prompt_templates) {
+        argv[n++] = "--no-prompt-templates";
+    }
+    if (o->no_context_files) {
+        argv[n++] = "--no-context-files";
+    }
+    if (o->no_themes) {
+        argv[n++] = "--no-themes";
+    }
+    if (o->verbose) {
+        argv[n++] = "--verbose";
+    }
+    for (size_t k = 0; k < o->nskills && n < 150; k++) {
+        argv[n++] = "--skill";
+        argv[n++] = o->skills[k];
+    }
+    for (size_t k = 0; k < o->nprompt_templates && n < 240; k++) {
+        argv[n++] = "--prompt-template";
+        argv[n++] = o->prompt_templates[k];
+    }
+    for (size_t k = 0; k < o->nscoped_models && n < 300; k++) {
+        argv[n++] = "--models";
+        argv[n++] = o->scoped_models[k];
     }
     argv[n++] = "--db";
     argv[n++] = o->db;
@@ -13227,11 +13310,27 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)snprintf(hook_owner, sizeof hook_owner, "tui-%ld-%lld", (long)getpid(), (long long)pic_platform_get()->wall_ns());
     { /* what stop_check runs, when there are hooks to end conversations for */
         if (cl_hooks_configured()) {
-            const char *argv[] = {o->self, "--db", o->db, "--workspace", o->workspace, "hooks", "end", "other", NULL};
+            const char *argv[12];
+            int hn = 0, reason_at;
             char owner[96];
+            argv[hn++] = o->self;
+            argv[hn++] = "--db";
+            argv[hn++] = o->db;
+            argv[hn++] = "--workspace";
+            argv[hn++] = o->workspace;
+            if (o->trust_override == 1) {
+                argv[hn++] = "--approve";
+            } else if (o->trust_override == 0) {
+                argv[hn++] = "--no-approve";
+            }
+            argv[hn++] = "hooks";
+            argv[hn++] = "end";
+            reason_at = hn;
+            argv[hn++] = "other";
+            argv[hn] = NULL;
             (void)snprintf(owner, sizeof owner, "PIC_HOOK_OWNER=%s", hook_owner);
             (void)pic_host_exec_prepare(&stop_exec, argv, owner);
-            argv[7] = "prompt_input_exit";
+            argv[reason_at] = "prompt_input_exit";
             (void)pic_host_exec_prepare(&quit_exec, argv, owner);
         }
     }
@@ -13323,6 +13422,19 @@ int pic_tui_main(const pic_tui_options *o) {
         }
     } else {
         history_seed(&a);
+    }
+    if (o->name && *o->name) {
+        if (a.conversation[0]) {
+            const char *nargs[] = {"name", a.conversation, o->name, NULL};
+            char *nout = NULL;
+            if (run_sync(&a, nargs, &nout) == 0) {
+                (void)snprintf(a.name, sizeof a.name, "%s", o->name);
+            }
+            free(nout);
+        } else {
+            (void)snprintf(a.name, sizeof a.name, "%s", o->name);
+            (void)snprintf(a.pending_name, sizeof a.pending_name, "%s", o->name);
+        }
     }
     if (o->pick) {
         open_picker(&a);
