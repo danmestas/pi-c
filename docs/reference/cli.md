@@ -123,6 +123,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--no-follow` | | `attach` | print what is committed, then exit |
 | `--link` | | `rc` | print the phone page's address for the conversation alone |
 | `--ssh` | | `rc` | print the ssh command and its checks instead of the phone's address |
+| `--cancel` | | `agents stop` | cancel the current turn and keep the subagent session idle and steerable |
+| `--always` | | `agents allow` | approve the pending subagent permission request with `allow_always` |
 | `--help`, `-h` | | | print the usage text below |
 | `--version`, `-v` | | | print the version: the date of the newest change, `pic 2026-11-23` |
 
@@ -325,6 +327,10 @@ See [remote control](../manual/remote-control.md) for the relay.
   workspace directory. Supports `initialize`, `session/new` (including `_meta.systemPrompt` and
   `_meta.pic` fork/model/permission/db options), `session/load`, `session/resume`, `session/list`,
   `session/close`, `session/prompt`, `session/cancel`, and bidirectional `session/request_permission`.
+- `pic agents [list] [--json]`, `pic agents inspect ID`, `pic agents steer ID MESSAGE`, `pic agents
+  stop ID [--cancel]`, `pic agents allow ID [--always]`, `pic agents deny ID`: list, inspect,
+  steer, stop, and decide pending permission requests for subagents in the workspace journal
+  ([subagents](../manual/subagents.md)).
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser] [--json]`: sign in with
   PROVIDER's subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with
   `--api-key` (and for a provider with no sign-in). `--as LABEL` stores another API key beside the provider's

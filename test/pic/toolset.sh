@@ -23,6 +23,7 @@ FLAGS=
 # are Pi's, and on again for the last one.
 mkdir -p "$HOME/.pic"
 "$PIC" settings loops.tool false > /dev/null
+"$PIC" settings subagents.enabled false > /dev/null
 
 # case_ SPEC...: a fresh journal, workspace and fake server, one submission.
 case_() {

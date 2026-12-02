@@ -55,10 +55,14 @@ int pic_acp_harness_remove(const char *name);
  * [self_exe, "acp", ...] when no custom "pic" row is saved in picu_harness. */
 void pic_acp_set_self_exe(const char *path);
 
-/* Opens a live ACP connection to saved harness NAME (cwd optional, timeout_ms <= 0 defaults to
- * 30000). When NAME is "pic" and no custom row is saved, opens this executable in `pic acp`
- * server mode over stdio when available. Unlocks and attaches any sealed credential transparently
- * and wipes buffers immediately. Returns NULL with err on failure. */
+/* Opens a live ACP connection to saved harness NAME (cwd optional, env optional NULL-ended
+ * "NAME=VALUE" additions for stdio harnesses, db_path optional journal path forwarded to built-in
+ * "pic" via --db, timeout_ms <= 0 defaults to 30000). When NAME is "pic" and no custom row is
+ * saved, opens this executable in `pic acp` server mode over stdio when available. Unlocks and
+ * attaches any sealed credential transparently and wipes buffers immediately. Returns NULL with
+ * err on failure. */
+pic_acp_conn *pic_acp_harness_open_env(const char *name, const char *cwd, const char *const *env, const char *db_path,
+                                       int timeout_ms, char *err, size_t errcap);
 pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeout_ms, char *err, size_t errcap);
 
 /* Connects to NAME, runs ACP initialize, persists agent_name/agent_version/capabilities/checked_ms

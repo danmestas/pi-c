@@ -1,0 +1,1 @@
+- Universal ACP subagents with parent-operator tools (`agent`, `agent_inspect`, `agent_steer`, `agent_stop`, `agent_permission`), terse non-human prompt, inbox steering, live permission mediation, `/agents` TUI panel, `pic agents` CLI, RPC commands, and `SubagentStart`/`SubagentStop` hooks.

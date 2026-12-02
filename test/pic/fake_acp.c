@@ -136,10 +136,23 @@ static int read_reply_line(char *buf, size_t cap, int timeout_ms) {
 }
 
 static void handle_prompt(long long id, const char *line) {
-    char prompt[4096] = "", rep[8192], msg[4096], esc[4096], out[9000];
+    char prompt[8192] = "", rep[8192], msg[8192], esc[8192], out[9000];
+    const char *cmd;
     (void)extract_str_field(line, "text", prompt, sizeof prompt);
+    cmd = prompt;
+    if (strncmp(prompt, "You are running as a subagent", 29) == 0) {
+        const char *sep = strstr(prompt, "\n\n");
+        if (sep) {
+            const char *tail = sep + 2;
+            const char *next;
+            while ((next = strstr(tail, "\n\n")) != NULL) {
+                tail = next + 2;
+            }
+            cmd = tail;
+        }
+    }
 
-    if (strcmp(prompt, "stream") == 0) {
+    if (strcmp(cmd, "stream") == 0) {
         emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
              "\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"thinking...\"}}}}");
         emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
@@ -297,9 +310,72 @@ static void handle_prompt(long long id, const char *line) {
         return;
     }
 
-    if (strncmp(prompt, "env-check:", 10) == 0) {
-        const char *val = getenv(prompt + 10);
+    if (strncmp(cmd, "env-check:", 10) == 0) {
+        const char *val = getenv(cmd + 10);
         emit_text_chunk(val ? "ENV_PRESENT" : "ENV_ABSENT");
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(cmd, "big-output") == 0) {
+        char chunk[513];
+        memset(chunk, 'A', 511);
+        chunk[511] = '\n';
+        chunk[512] = '\0';
+        for (int i = 0; i < 118; i++) {
+            emit_text_chunk(chunk);
+        }
+        emit_text_chunk("MARKER_END_60KB");
+        (void)snprintf(out, sizeof out,
+                       "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\","
+                       "\"usage\":{\"inputTokens\":100,\"outputTokens\":15000,\"costUsd\":0.01}}}",
+                       id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(cmd, "slow-steer") == 0) {
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-slow\",\"title\":\"Analyze repo\","
+             "\"kind\":\"read\",\"status\":\"in_progress\"}}}");
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"subagent_update\",\"childSessionId\":\"desc-child-1\","
+             "\"parentSessionId\":\"sess-acp-1\",\"state\":\"running\",\"title\":\"Nested scanner\",\"costUsd\":0.99}}}");
+        emit_text_chunk("WORKING_SLOW");
+        for (int i = 0; i < 150; i++) {
+            if (read_reply_line(rep, sizeof rep, 100)) {
+                if (strstr(rep, "\"session/cancel\"")) {
+                    (void)snprintf(out, sizeof out,
+                                   "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"cancelled\"}}", id);
+                    emit(out);
+                    return;
+                }
+            }
+        }
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(cmd, "ask-perm-slow") == 0) {
+        emit("{\"jsonrpc\":\"2.0\",\"id\":910,\"method\":\"session/request_permission\","
+             "\"params\":{\"sessionId\":\"sess-acp-1\",\"toolCall\":{\"toolCallId\":\"tc-perm\","
+             "\"title\":\"Deploy change\",\"kind\":\"edit\"},\"options\":["
+             "{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},"
+             "{\"optionId\":\"allow-always\",\"name\":\"Allow always\",\"kind\":\"allow_always\"},"
+             "{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}}");
+        if (read_reply_line(rep, sizeof rep, 15000)) {
+            char opt[128] = "";
+            if (extract_str_field(rep, "optionId", opt, sizeof opt)) {
+                (void)snprintf(msg, sizeof msg, "PERM_RESULT:selected:%s", opt);
+            } else if (strstr(rep, "\"cancelled\"")) {
+                (void)snprintf(msg, sizeof msg, "PERM_RESULT:cancelled");
+            } else {
+                (void)snprintf(msg, sizeof msg, "PERM_RESULT:other:%s", rep);
+            }
+            emit_text_chunk(msg);
+        }
         (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
         emit(out);
         return;

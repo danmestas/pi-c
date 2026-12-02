@@ -48,7 +48,8 @@ static char *msv_text(sqlite3 *db, const char *sql, const char *a, const char *b
 static int msv_served(const char *name) {
     const pic_tool_def *d = pic_tool_named(name);
     return d && d->builtin && pic_toolset_on(name) && !pic_tool_deferred(d) && strcmp(name, "send_message") != 0 &&
-           strcmp(name, "wake") != 0;
+           strcmp(name, "wake") != 0 && strcmp(name, "agent") != 0 && strcmp(name, "agent_inspect") != 0 &&
+           strcmp(name, "agent_steer") != 0 && strcmp(name, "agent_stop") != 0 && strcmp(name, "agent_permission") != 0;
 }
 
 /* tools/list's tools: a JSON array (malloc'd). */

@@ -79,6 +79,12 @@ static const struct {
     {"permissionMode", PIC_APPLY_NEW_CONVERSATION},
     {"readOnlyTools", PIC_APPLY_NEXT_REQUEST},
     {"branchSummary.skipPrompt", PIC_APPLY_NOW},
+    {"subagents.enabled", PIC_APPLY_NEXT_REQUEST},
+    {"subagents.defaultHarness", PIC_APPLY_NEXT_USE},
+    {"subagents.maxDepth", PIC_APPLY_NEXT_USE},
+    {"subagents.maxConcurrent", PIC_APPLY_NEXT_USE},
+    {"subagents.maxSpend", PIC_APPLY_NEXT_USE},
+    {"subagents.terseMode", PIC_APPLY_NEXT_USE},
     {"compaction.enabled", PIC_APPLY_NEXT_REQUEST},
     {"compaction.reserveTokens", PIC_APPLY_NEXT_REQUEST},
     {"compaction.keepRecentTokens", PIC_APPLY_NEXT_REQUEST},
@@ -212,6 +218,9 @@ static void text_checks(void) {
     assert(ok(row("shellCommandPrefix"), "set -eu") && !ok(row("shellCommandPrefix"), "") &&
            !ok(row("shellCommandPrefix"), "   "));
     assert(ok(row("passphraseCommand"), "security find-generic-password -w -s pic"));
+    assert(ok(row("subagents.maxSpend"), "0") && ok(row("subagents.maxSpend"), "2.50") &&
+           !ok(row("subagents.maxSpend"), "-1") && !ok(row("subagents.maxSpend"), "1.2.3") &&
+           !ok(row("subagents.maxSpend"), "abc") && !ok(row("subagents.maxSpend"), ""));
     assert(!ok(row("scopedModels"), "anything"));
     printf("PASS: text rows check their kind\n");
 }

@@ -331,6 +331,46 @@ static const char inbox_sql[] =
     "  settled_ms INTEGER);"
     "CREATE INDEX IF NOT EXISTS pic_inbox_waiting ON pic_inbox(session_id, state);";
 
+/* Subagents (subagent.c): durable state for delegated subharnesses and cross-process controls. */
+static const char subagent_sql[] =
+    "CREATE TABLE IF NOT EXISTS pic_subagent("
+    "  id TEXT PRIMARY KEY,"
+    "  parent_session TEXT NOT NULL,"
+    "  parent_effect INTEGER NOT NULL DEFAULT 0,"
+    "  harness TEXT NOT NULL,"
+    "  protocol TEXT NOT NULL DEFAULT 'acp',"
+    "  agent_name TEXT,"
+    "  title TEXT,"
+    "  task TEXT NOT NULL,"
+    "  role_name TEXT,"
+    "  model TEXT,"
+    "  context_mode TEXT NOT NULL,"
+    "  permission_mode TEXT NOT NULL,"
+    "  deliver_mode TEXT NOT NULL,"
+    "  state TEXT NOT NULL CHECK(state IN ('running','requires_action','idle','done','stopped','failed')),"
+    "  child_session_id TEXT,"
+    "  output_text TEXT,"
+    "  output_truncated INTEGER NOT NULL DEFAULT 0,"
+    "  tool_summary TEXT,"
+    "  descendants_json TEXT,"
+    "  pending_perm_json TEXT,"
+    "  pending_ask_id TEXT,"
+    "  error TEXT,"
+    "  turns INTEGER NOT NULL DEFAULT 0,"
+    "  input_tokens INTEGER NOT NULL DEFAULT 0,"
+    "  output_tokens INTEGER NOT NULL DEFAULT 0,"
+    "  cost_usd REAL NOT NULL DEFAULT 0.0,"
+    "  has_cost INTEGER NOT NULL DEFAULT 0,"
+    "  created_ms INTEGER NOT NULL,"
+    "  updated_ms INTEGER NOT NULL,"
+    "  finished_ms INTEGER,"
+    "  ctrl_seq INTEGER NOT NULL DEFAULT 0,"
+    "  ctrl_action TEXT,"
+    "  ctrl_message TEXT,"
+    "  ctrl_interrupt INTEGER NOT NULL DEFAULT 1,"
+    "  ctrl_ack_seq INTEGER NOT NULL DEFAULT 0);"
+    "CREATE INDEX IF NOT EXISTS pic_subagent_parent_idx ON pic_subagent(parent_session, created_ms);";
+
 /* The file history (filelog.c). */
 static const char files_sql[] =
     /* A file as a write or edit (effect_id) found it before touching it, or
@@ -1826,7 +1866,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, reveal_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 || pic_exec(s, usage_sql) != 0 || pic_exec(s, usage_trim_sql) != 0 || pic_exec(s, usage_trim_new_sql) != 0 || pic_exec(s, path_usage_sql) != 0 || pic_exec(s, path_usage_new_sql) != 0 || pic_exec(s, nested_sql) != 0 || pic_exec(s, ask_sql) != 0 || pic_exec(s, pic_perm_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, subagent_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, reveal_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 || pic_exec(s, usage_sql) != 0 || pic_exec(s, usage_trim_sql) != 0 || pic_exec(s, usage_trim_new_sql) != 0 || pic_exec(s, path_usage_sql) != 0 || pic_exec(s, path_usage_new_sql) != 0 || pic_exec(s, nested_sql) != 0 || pic_exec(s, ask_sql) != 0 || pic_exec(s, pic_perm_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         /* the journal's identity, for a peer's sender and keys (docs/design/grapevine.md): random,
          * so a copied file is told apart only by where it is, and never changed */

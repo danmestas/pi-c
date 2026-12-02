@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 61 |
-| bundled | 107 |
+| bundled | 109 |
 | client | 42 |
 | root | 1 |
 | data | 6 |
@@ -222,6 +222,8 @@ Generated; do not edit between the markers.
 | `src/sse.c` | core | - | os | server-sent-event framing |
 | `src/sse.h` | core | - | os | SSE framing interface |
 | `src/store.c` | core | - | durability | journal, schema, leases, migrations |
+| `src/subagent.c` | bundled | tool | vendor | universal ACP subagent manager, pluggable protocol driver seam, parent-operator tools, and RPC commands |
+| `src/subagent.h` | bundled | tool | vendor | subagent manager and protocol driver seam interface |
 | `src/toolpar.c` | core | - | durability | parallel tool-call execution |
 | `src/toolpar.h` | core | - | durability | parallel tool interface |
 | `src/toolreg.c` | core | - | durability | the tool registry: each tool's schema, replay safety, tier and executor, and the tools in play |

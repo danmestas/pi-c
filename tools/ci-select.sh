@@ -16,7 +16,7 @@ CORE_TARGETS="test-docs test-standalone test-capacity \
 test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush \
 test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise \
 test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp \
-test-mcp-oauth test-acp test-sqlite3 test-smoke-run run-amal-print"
+test-mcp-oauth test-acp test-subagent test-sqlite3 test-smoke-run run-amal-print"
 
 TUI_DEV_TARGETS="run-tui_session-dev run-tui_editor-dev run-tui_screen-dev run-tui_recovery-dev \
 run-paste-dev run-tui_images-dev run-themes-dev run-search-dev run-settings-dev run-replies-dev run-mouse-dev \
@@ -146,9 +146,9 @@ analyze() {
                 ;;
         esac
         case "$p" in
-            src/acp*|test/pic/acp*|test/pic/fake_acp*|test/pic/test_acp*|tools/pic-acp-sidecar.py)
+            src/acp*|src/subagent*|test/pic/acp*|test/pic/fake_acp*|test/pic/test_acp*|test/pic/subagents*|test/pic/test_subagent*|tools/pic-acp-sidecar.py)
                 matched=1
-                add_targets run-acp-dev run-acp-serve-dev
+                add_targets run-acp-dev run-acp-serve-dev run-subagents-dev
                 ;;
         esac
         case "$p" in

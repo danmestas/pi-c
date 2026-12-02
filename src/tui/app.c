@@ -351,6 +351,20 @@ typedef struct {
         char head[300], confirm[200], server[200];
         app_child c;
     } mc;
+    /* /agents: live and recent subagents from get_subagents, with inline steer input, stop, and
+     * first-writer-wins permission approval/denial. */
+    struct {
+        int on;
+        tui_panel p;
+        tui_settings l;
+        long at;
+        char head[300];
+        char steer_id[64];
+        char steer_buf[512];
+        size_t steer_len;
+        int running, perm;
+        long foot_at;
+    } ag;
     /* an overlay: /scoped-models, /thinking, /tree, /trust, /share, the theme picker */
     int ov;
     char ov_title[160], ov_hint[200], ov_filter[128];
@@ -499,6 +513,7 @@ static long now_ms(void) { return (long)(pic_platform_get()->mono_ns() / 1000000
 static void key_footer(app *a);
 static void up_restart_ask(app *a);
 static void wk_mark(const app *a, char *out, size_t cap);
+static void ag_mark(app *a, char *out, size_t cap);
 static const char *perm_shown(const app *a);
 static const char *wk_word(const char *kind);
 static const char *wk_Word(const char *kind);
@@ -1441,10 +1456,10 @@ static void ep_lines(app *a, tui_lines *tail);
 /* The model picker's box is at most this wide: its columns need more room than the settings. */
 #define MP_BOX_COLS 100
 
-/* The panel on screen: the settings panel over /auth over /mcp, or NULL when none is open. */
+/* The panel on screen: the settings panel over /auth over /mcp over /agents, or NULL when none is open. */
 static tui_panel *stg_panel(app *a, tui_settings **l) {
-    *l = a->sp.on ? &a->sp.l : a->au.on ? &a->au.l : &a->mc.l;
-    return a->sp.on ? &a->sp.p : a->au.on ? &a->au.p : a->mc.on ? &a->mc.p : NULL;
+    *l = a->sp.on ? &a->sp.l : a->au.on ? &a->au.l : a->mc.on ? &a->mc.l : &a->ag.l;
+    return a->sp.on ? &a->sp.p : a->au.on ? &a->au.p : a->mc.on ? &a->mc.p : a->ag.on ? &a->ag.p : NULL;
 }
 
 /* The layer over everything, the settings panel or /auth (stg_panel) or else the model picker, as a box
@@ -1647,11 +1662,18 @@ static void draw(app *a) {
             }
             mark = watching;
         }
-        char wakes[160], both[300], all[340];
+        char wakes[160], ags[80], both[320], all[380];
         const char *perm = perm_shown(a);
         wk_mark(a, wakes, sizeof wakes);
-        if (wakes[0]) { /* the loops, before remote control's mark */
-            (void)snprintf(both, sizeof both, "%s%s%s", wakes, mark ? " \xc2\xb7 " : "", mark ? mark : "");
+        ag_mark(a, ags, sizeof ags);
+        if (ags[0]) { /* active subagents, before remote control's mark */
+            (void)snprintf(both, sizeof both, "%s%s%s", ags, mark ? " \xc2\xb7 " : "", mark ? mark : "");
+            mark = both;
+        }
+        if (wakes[0]) { /* the loops, before subagents and remote control */
+            char tmp[320];
+            (void)snprintf(tmp, sizeof tmp, "%s%s%s", wakes, mark ? " \xc2\xb7 " : "", mark ? mark : "");
+            (void)snprintf(both, sizeof both, "%s", tmp);
             mark = both;
         }
         if (perm) { /* the permission mode, when it asks or refuses, first */
@@ -1705,11 +1727,11 @@ footer_done:
     }
     /* The settings panel: a box over the transcript where there is room, everything above it as it
      * was; otherwise it takes the place of what is above the footer. */
-    if (!stg_float(a, (int)tail.n) && (a->sp.on || a->au.on || a->mc.on || a->mp_open)) {
+    if (!stg_float(a, (int)tail.n) && (a->sp.on || a->au.on || a->mc.on || a->ag.on || a->mp_open)) {
         tui_lines dock = tail;
         tail = (tui_lines){NULL, 0, 0};
         crow = -1;
-        if (a->sp.on || a->au.on || a->mc.on) {
+        if (a->sp.on || a->au.on || a->mc.on || a->ag.on) {
             stg_lines(a, &tail, &crow, &ccol);
         } else {
             picker_dock(a, &tail, &crow, &ccol);
@@ -2121,6 +2143,9 @@ static void au_open(app *a, const char *note);
 static void mc_command(app *a, const char *arg);
 static void mc_key(app *a, const tui_key *k);
 static void mc_tick(app *a);
+static void ag_command(app *a, const char *arg);
+static void ag_key(app *a, const tui_key *k);
+static void ag_tick(app *a);
 static void au_build(app *a);
 static void key_chosen(app *a, const char *id);
 
@@ -8857,6 +8882,7 @@ static const struct {
     {"key", "", "the same as /auth"},
     {"mcp", "[add ARGS | login NAME | logout NAME]",
      "the MCP servers, their state, sign-in and tools; add takes pic mcp add's arguments"},
+    {"agents", "[inspect|steer|stop|allow|deny ID ...]", "watch, steer, stop and approve subagents"},
     {"codemode", "[on|off]", "switch the codemode tool (scripts that call the other tools) for this session"},
     {"permissions", "[MODE]", "which tool calls ask you first: allow, ask-edits, ask-all or read-only, for this conversation"},
     {"mouse", "[on|off]", "capture the mouse in fullscreen or leave it to the terminal, for this session (alt+m)"},
@@ -11613,6 +11639,593 @@ static void mc_tick(app *a) {
     }
 }
 
+/* ---- /agents panel & slash commands --------------------------------------------------------- */
+
+static const char ag_hint[] = "enter: inspect \xc2\xb7 s: steer \xc2\xb7 x/X: cancel/kill \xc2\xb7 a/A/d: perm \xc2\xb7 r: refresh \xc2\xb7 esc: close";
+
+static void ag_note(app *a, int err, const char *fmt, const char *x, const char *y) {
+    (void)snprintf(a->ag.p.note, sizeof a->ag.p.note, fmt, x ? x : "", y ? y : "");
+    a->ag.p.note_err = err;
+}
+
+static void ag_refresh_counts(app *a, const char *data) {
+    sqlite3_stmt *q = NULL;
+    int running = 0, perm = 0;
+    if (data && cl_db &&
+        sqlite3_prepare_v2(
+            cl_db,
+            "SELECT sum(CASE WHEN json_extract(value,'$.state') = 'running' THEN 1 ELSE 0 END),"
+            " sum(CASE WHEN json_extract(value,'$.state') = 'requires_action' THEN 1 ELSE 0 END)"
+            " FROM json_each(?1, '$.subagents')",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            running = sqlite3_column_int(q, 0);
+            perm = sqlite3_column_int(q, 1);
+        }
+    }
+    sqlite3_finalize(q);
+    a->ag.running = running;
+    a->ag.perm = perm;
+    a->ag.foot_at = now_ms();
+}
+
+static void ag_mark(app *a, char *out, size_t cap) {
+    long now = now_ms();
+    out[0] = '\0';
+    if (!a->conversation[0]) {
+        a->ag.running = 0;
+        a->ag.perm = 0;
+        return;
+    }
+    if (!a->ag.on && (a->ag.foot_at == 0 || now - a->ag.foot_at >= 2000)) {
+        char *data = cl_ask("get_subagents", "", NULL, 0);
+        if (data) {
+            ag_refresh_counts(a, data);
+            free(data);
+        } else {
+            a->ag.foot_at = now;
+        }
+    }
+    if (a->ag.running > 0 && a->ag.perm > 0) {
+        (void)snprintf(out, cap, "agents: %d running, %d perm", a->ag.running, a->ag.perm);
+    } else if (a->ag.perm > 0) {
+        (void)snprintf(out, cap, "agents: %d perm", a->ag.perm);
+    } else if (a->ag.running > 0) {
+        (void)snprintf(out, cap, "agents: %d running", a->ag.running);
+    }
+}
+
+static int ag_append_row(app *a, size_t *cap, tui_setting **out) {
+    if (a->ag.l.n == *cap) {
+        size_t more = *cap ? 2 * (*cap) : 8;
+        tui_setting *grown = realloc(a->ag.l.s, more * sizeof *grown);
+        if (!grown) {
+            return -1;
+        }
+        a->ag.l.s = grown;
+        *cap = more;
+    }
+    *out = &a->ag.l.s[a->ag.l.n++];
+    memset(*out, 0, sizeof **out);
+    return 0;
+}
+
+static void ag_build(app *a) {
+    char *data = cl_ask("get_subagents", a->conversation[0] ? "" : "\"all\":true", NULL, 0);
+    sqlite3_stmt *q = NULL;
+    size_t cap = 0;
+    int total = 0, running = 0, perm = 0;
+    tui_settings_free(&a->ag.l);
+    if (data) {
+        ag_refresh_counts(a, data);
+    }
+    if (data && cl_db &&
+        sqlite3_prepare_v2(
+            cl_db,
+            "SELECT json_extract(value,'$.id'), coalesce(json_extract(value,'$.harness'),'pic'),"
+            " coalesce(json_extract(value,'$.title'),''), coalesce(json_extract(value,'$.state'),''),"
+            " coalesce(json_extract(value,'$.outputPreview'),''), coalesce(json_extract(value,'$.toolSummary'),''),"
+            " coalesce(json_extract(value,'$.pendingPermission.title'),''),"
+            " coalesce(json_extract(value,'$.error'),''), coalesce(json_extract(value,'$.costUsd'),0.0),"
+            " coalesce(json_extract(value,'$.hasCost'),0), coalesce(json_extract(value,'$.descendants'),'[]')"
+            " FROM json_each(?1, '$.subagents')"
+            " ORDER BY CASE json_extract(value,'$.state') WHEN 'requires_action' THEN 0 WHEN 'running' THEN 1"
+            " WHEN 'idle' THEN 2 ELSE 3 END, coalesce(json_extract(value,'$.updatedMs'), 0) DESC",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *id = (const char *)sqlite3_column_text(q, 0);
+            const char *har = (const char *)sqlite3_column_text(q, 1);
+            const char *title = (const char *)sqlite3_column_text(q, 2);
+            const char *st = (const char *)sqlite3_column_text(q, 3);
+            const char *prev = (const char *)sqlite3_column_text(q, 4);
+            const char *tools = (const char *)sqlite3_column_text(q, 5);
+            const char *ptitle = (const char *)sqlite3_column_text(q, 6);
+            const char *emsg = (const char *)sqlite3_column_text(q, 7);
+            double cost = sqlite3_column_double(q, 8);
+            int has_cost = sqlite3_column_int(q, 9);
+            const char *desc = (const char *)sqlite3_column_text(q, 10);
+            int is_perm = st && strcmp(st, "requires_action") == 0;
+            int is_run = st && strcmp(st, "running") == 0;
+            int is_idle = st && strcmp(st, "idle") == 0;
+            int is_fail = st && strcmp(st, "failed") == 0;
+            tui_setting *row = NULL;
+            char buf[700];
+            if (!id || !*id) {
+                continue;
+            }
+            if (ag_append_row(a, &cap, &row) != 0) {
+                break;
+            }
+            row->id = strdup(id);
+            row->key = strdup(st ? st : "");
+            row->kind = strdup("info");
+            row->def = strdup("");
+            row->def_label = strdup("subagent");
+            row->group = strdup(is_perm ? "Needs permission" : is_run ? "Running" : is_idle ? "Idle" : "Completed");
+            (void)snprintf(buf, sizeof buf, "%s [%s] %.48s", id, har ? har : "pic", title ? title : "");
+            row->name = strdup(buf);
+            if (has_cost) {
+                (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 $%.4f", is_perm ? "PERM!" : (st ? st : ""), cost);
+            } else {
+                (void)snprintf(buf, sizeof buf, "%s", is_perm ? "PERM!" : (st ? st : ""));
+            }
+            row->value = strdup(buf);
+            row->valid = !(is_perm || is_fail);
+            if (is_perm && ptitle && *ptitle) {
+                (void)snprintf(buf, sizeof buf, "Permission needed: %.240s", ptitle);
+            } else if (is_fail && emsg && *emsg) {
+                (void)snprintf(buf, sizeof buf, "Error: %.240s", emsg);
+            } else if (prev && *prev && tools && *tools) {
+                (void)snprintf(buf, sizeof buf, "%.180s | tools: %.120s", prev, tools);
+            } else if (prev && *prev) {
+                (void)snprintf(buf, sizeof buf, "%.260s", prev);
+            } else if (tools && *tools) {
+                (void)snprintf(buf, sizeof buf, "tools: %.240s", tools);
+            } else {
+                (void)snprintf(buf, sizeof buf, "(waiting for output)");
+            }
+            row->description = strdup(buf);
+            row->applies = strdup(is_perm ? "a: allow \xc2\xb7 A: allow always \xc2\xb7 d: deny \xc2\xb7 enter: inspect \xc2\xb7 x/X: cancel/kill"
+                                          : "enter: inspect \xc2\xb7 s: steer \xc2\xb7 x: cancel/stop \xc2\xb7 X: terminate \xc2\xb7 r: refresh");
+            total++;
+            running += is_run;
+            perm += is_perm;
+
+            /* Indented rows for mirrored ACP subagent_update descendants. */
+            if (desc && *desc == '[' && strcmp(desc, "[]") != 0) {
+                sqlite3_stmt *dq = NULL;
+                if (sqlite3_prepare_v2(
+                        cl_db,
+                        "SELECT coalesce(json_extract(value,'$.childSessionId'),''),"
+                        " coalesce(json_extract(value,'$.state'),''), coalesce(json_extract(value,'$.title'),''),"
+                        " coalesce(json_extract(value,'$.costUsd'),0.0), json_type(value,'$.costUsd') IS NOT NULL"
+                        " FROM json_each(?1)",
+                        -1, &dq, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(dq, 1, desc, -1, SQLITE_STATIC);
+                    while (sqlite3_step(dq) == SQLITE_ROW) {
+                        const char *cid = (const char *)sqlite3_column_text(dq, 0);
+                        const char *cst = (const char *)sqlite3_column_text(dq, 1);
+                        const char *ctitle = (const char *)sqlite3_column_text(dq, 2);
+                        double ccost = sqlite3_column_double(dq, 3);
+                        int chas = sqlite3_column_int(dq, 4);
+                        tui_setting *drow = NULL;
+                        if (!cid || !*cid || ag_append_row(a, &cap, &drow) != 0) {
+                            break;
+                        }
+                        (void)snprintf(buf, sizeof buf, "desc:%s:%s", id, cid);
+                        drow->id = strdup(buf);
+                        drow->key = strdup(cst ? cst : "");
+                        drow->kind = strdup("info");
+                        drow->def = strdup("");
+                        drow->def_label = strdup("desc");
+                        drow->group = strdup(is_perm ? "Needs permission" : is_run ? "Running" : is_idle ? "Idle" : "Completed");
+                        (void)snprintf(buf, sizeof buf, "  `- %.24s %.36s", cid, ctitle ? ctitle : "");
+                        drow->name = strdup(buf);
+                        if (chas) {
+                            (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 $%.4f", cst ? cst : "", ccost);
+                        } else {
+                            (void)snprintf(buf, sizeof buf, "%s", cst ? cst : "");
+                        }
+                        drow->value = strdup(buf);
+                        drow->valid = 1;
+                        (void)snprintf(buf, sizeof buf, "Mirrored descendant of %s (%s)", id, cid);
+                        drow->description = strdup(buf);
+                        drow->applies = strdup("mirrored ACP descendant (select parent row to steer or stop)");
+                    }
+                }
+                sqlite3_finalize(dq);
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    free(data);
+    if (total == 0) {
+        tui_setting *row = NULL;
+        if (ag_append_row(a, &cap, &row) == 0) {
+            row->id = strdup("none");
+            row->key = strdup("");
+            row->kind = strdup("info");
+            row->def = strdup("");
+            row->def_label = strdup("empty");
+            row->group = strdup("");
+            row->name = strdup("No subagents yet");
+            row->value = strdup("");
+            row->valid = 1;
+            row->description = strdup("Subagents spawned via the agent tool appear here with live output and controls.");
+            row->applies = strdup("r: refresh \xc2\xb7 esc: close");
+        }
+    }
+    (void)snprintf(a->ag.head, sizeof a->ag.head, "%d subagent%s \xc2\xb7 %d running%s%s", total,
+                   total == 1 ? "" : "s", running, perm ? " \xc2\xb7 " : "",
+                   perm ? "permission waiting" : "");
+    a->ag.at = now_ms();
+}
+
+static void ag_close(app *a) {
+    a->ag.on = 0;
+    a->ag.steer_id[0] = '\0';
+    a->ag.steer_buf[0] = '\0';
+    a->ag.steer_len = 0;
+    tui_settings_free(&a->ag.l);
+}
+
+static void ag_open(app *a) {
+    memset(&a->ag.p, 0, sizeof a->ag.p);
+    a->ag.p.title = "Subagents";
+    a->ag.p.head = a->ag.head;
+    a->ag.p.hint = ag_hint;
+    a->ag.steer_id[0] = '\0';
+    a->ag.steer_buf[0] = '\0';
+    a->ag.steer_len = 0;
+    a->ag.on = 1;
+    ag_build(a);
+}
+
+static void ag_inspect_one(app *a, const char *id, int in_panel) {
+    char err[PIC_ERR_CAP] = "";
+    char *m = cl_member("id", id);
+    char *data = m ? cl_ask("inspect_subagent", m, err, sizeof err) : NULL;
+    free(m);
+    if (!data) {
+        if (in_panel) {
+            ag_note(a, 1, "%s%s", err[0] ? err : "cannot inspect subagent", "");
+        } else {
+            notice(a, RED, "%s", err[0] ? err : "cannot inspect subagent");
+        }
+        return;
+    }
+    {
+        char *har = cl_get(data, "$.subagent.harness");
+        char *st = cl_get(data, "$.subagent.state");
+        char *out = cl_get(data, "$.subagent.output");
+        char *tools = cl_get(data, "$.subagent.toolSummary");
+        char *ptitle = cl_get(data, "$.subagent.pendingPermission.title");
+        notice(a, DIM, "subagent %s [%s] (%s)%s%s%s%s\n%s", id, har ? har : "pic", st ? st : "",
+               ptitle && *ptitle ? " | PERM: " : "", ptitle && *ptitle ? ptitle : "",
+               tools && *tools ? " | tools: " : "", tools && *tools ? tools : "",
+               out && *out ? out : "(no output yet)");
+        if (in_panel) {
+            ag_note(a, 0, "Inspected %s (%s) — details shown in transcript.", id, st ? st : "");
+        }
+        free(har);
+        free(st);
+        free(out);
+        free(tools);
+        free(ptitle);
+    }
+    free(data);
+}
+
+static void ag_send_steer(app *a, const char *id, const char *msg, int in_panel) {
+    char err[PIC_ERR_CAP] = "";
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *m, *data;
+    sqlite3_str_appendall(t, "\"id\":");
+    cl_quote_to(t, id);
+    sqlite3_str_appendall(t, ",\"message\":");
+    cl_quote_to(t, msg);
+    sqlite3_str_appendall(t, ",\"interrupt\":true");
+    m = sqlite3_str_finish(t);
+    data = m ? cl_ask("steer_subagent", m, err, sizeof err) : NULL;
+    sqlite3_free(m);
+    if (!data) {
+        if (in_panel) {
+            ag_note(a, 1, "%s%s", err[0] ? err : "cannot steer subagent", "");
+        } else {
+            notice(a, RED, "%s", err[0] ? err : "cannot steer subagent");
+        }
+    } else {
+        if (in_panel) {
+            ag_note(a, 0, "Steered %s.%s", id, "");
+        } else {
+            notice(a, DIM, "steered subagent %s", id);
+        }
+    }
+    free(data);
+}
+
+static void ag_send_stop(app *a, const char *id, const char *action, int in_panel) {
+    char err[PIC_ERR_CAP] = "";
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *m, *data;
+    sqlite3_str_appendall(t, "\"id\":");
+    cl_quote_to(t, id);
+    sqlite3_str_appendall(t, ",\"action\":");
+    cl_quote_to(t, action);
+    m = sqlite3_str_finish(t);
+    data = m ? cl_ask("stop_subagent", m, err, sizeof err) : NULL;
+    sqlite3_free(m);
+    if (!data) {
+        if (in_panel) {
+            ag_note(a, 1, "%s%s", err[0] ? err : "cannot stop subagent", "");
+        } else {
+            notice(a, RED, "%s", err[0] ? err : "cannot stop subagent");
+        }
+    } else {
+        if (in_panel) {
+            ag_note(a, 0, "%s %s.", strcmp(action, "cancel") == 0 ? "Cancelled" : "Terminated", id);
+        } else {
+            notice(a, DIM, "%s subagent %s", strcmp(action, "cancel") == 0 ? "cancelled" : "terminated", id);
+        }
+    }
+    free(data);
+}
+
+static void ag_send_perm(app *a, const char *id, const char *decision, int in_panel) {
+    char err[PIC_ERR_CAP] = "";
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *m, *data;
+    sqlite3_str_appendall(t, "\"id\":");
+    cl_quote_to(t, id);
+    sqlite3_str_appendall(t, ",\"decision\":");
+    cl_quote_to(t, decision);
+    sqlite3_str_appendall(t, ",\"by\":\"terminal\"");
+    m = sqlite3_str_finish(t);
+    data = m ? cl_ask("decide_subagent_permission", m, err, sizeof err) : NULL;
+    sqlite3_free(m);
+    if (!data) {
+        if (in_panel) {
+            ag_note(a, 1, "%s%s", err[0] ? err : "cannot decide permission", "");
+        } else {
+            notice(a, RED, "%s", err[0] ? err : "cannot decide permission");
+        }
+    } else {
+        if (in_panel) {
+            ag_note(a, 0, "Permission '%s' sent to %s.", decision, id);
+        } else {
+            notice(a, DIM, "permission '%s' sent to subagent %s", decision, id);
+        }
+    }
+    free(data);
+}
+
+static void ag_command(app *a, const char *arg) {
+    const char *p = arg ? arg : "";
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (!*p) {
+        ag_open(a);
+        return;
+    }
+    if (strncmp(p, "inspect ", 8) == 0) {
+        p += 8;
+        while (*p == ' ') {
+            p++;
+        }
+        if (*p) {
+            ag_inspect_one(a, p, 0);
+            return;
+        }
+    } else if (strncmp(p, "steer ", 6) == 0) {
+        char id[64] = "";
+        const char *sp;
+        p += 6;
+        while (*p == ' ') {
+            p++;
+        }
+        sp = strchr(p, ' ');
+        if (sp && sp > p && (size_t)(sp - p) < sizeof id) {
+            memcpy(id, p, (size_t)(sp - p));
+            id[sp - p] = '\0';
+            while (*sp == ' ') {
+                sp++;
+            }
+            if (*sp) {
+                ag_send_steer(a, id, sp, 0);
+                return;
+            }
+        }
+    } else if (strncmp(p, "stop ", 5) == 0) {
+        char id[64] = "";
+        const char *sp;
+        int cancel = 0;
+        p += 5;
+        while (*p == ' ') {
+            p++;
+        }
+        sp = strchr(p, ' ');
+        if (sp) {
+            size_t n = (size_t)(sp - p);
+            if (n < sizeof id) {
+                memcpy(id, p, n);
+                id[n] = '\0';
+            }
+            while (*sp == ' ') {
+                sp++;
+            }
+            cancel = strcmp(sp, "--cancel") == 0;
+        } else {
+            (void)snprintf(id, sizeof id, "%s", p);
+        }
+        if (id[0]) {
+            ag_send_stop(a, id, cancel ? "cancel" : "terminate", 0);
+            return;
+        }
+    } else if (strncmp(p, "allow ", 6) == 0) {
+        char id[64] = "";
+        const char *sp;
+        int always = 0;
+        p += 6;
+        while (*p == ' ') {
+            p++;
+        }
+        sp = strchr(p, ' ');
+        if (sp) {
+            size_t n = (size_t)(sp - p);
+            if (n < sizeof id) {
+                memcpy(id, p, n);
+                id[n] = '\0';
+            }
+            while (*sp == ' ') {
+                sp++;
+            }
+            always = strcmp(sp, "--always") == 0;
+        } else {
+            (void)snprintf(id, sizeof id, "%s", p);
+        }
+        if (id[0]) {
+            ag_send_perm(a, id, always ? "allow_always" : "allow", 0);
+            return;
+        }
+    } else if (strncmp(p, "deny ", 5) == 0) {
+        p += 5;
+        while (*p == ' ') {
+            p++;
+        }
+        if (*p) {
+            ag_send_perm(a, p, "deny", 0);
+            return;
+        }
+    }
+    notice(a, DIM, "usage: /agents [inspect ID | steer ID MSG | stop ID [--cancel] | allow ID [--always] | deny ID]");
+}
+
+static void ag_key(app *a, const tui_key *k) {
+    tui_panel_act act;
+    char c = k->kind == TUI_KEY_CHAR && k->text[1] == '\0' ? k->text[0] : 0;
+    a->esc_at = 0;
+    a->ctrl_c_at = 0;
+
+    /* Inline steer input mode */
+    if (a->ag.steer_id[0]) {
+        if (k->kind == TUI_KEY_ESC || k->kind == TUI_KEY_CTRL_C) {
+            a->ag.steer_id[0] = '\0';
+            a->ag.steer_buf[0] = '\0';
+            a->ag.steer_len = 0;
+            a->ag.p.note[0] = '\0';
+            return;
+        }
+        if (k->kind == TUI_KEY_ENTER) {
+            char sid[64], msg[512];
+            (void)snprintf(sid, sizeof sid, "%s", a->ag.steer_id);
+            (void)snprintf(msg, sizeof msg, "%s", a->ag.steer_buf);
+            a->ag.steer_id[0] = '\0';
+            a->ag.steer_buf[0] = '\0';
+            a->ag.steer_len = 0;
+            if (msg[0]) {
+                ag_send_steer(a, sid, msg, 1);
+                ag_build(a);
+            } else {
+                a->ag.p.note[0] = '\0';
+            }
+            return;
+        }
+        if (k->kind == TUI_KEY_BACKSPACE) {
+            if (a->ag.steer_len > 0) {
+                a->ag.steer_buf[--a->ag.steer_len] = '\0';
+            }
+        } else if (k->kind == TUI_KEY_CHAR && k->text[0]) {
+            size_t n = strlen(k->text);
+            if (a->ag.steer_len + n + 1 < sizeof a->ag.steer_buf) {
+                memcpy(a->ag.steer_buf + a->ag.steer_len, k->text, n);
+                a->ag.steer_len += n;
+                a->ag.steer_buf[a->ag.steer_len] = '\0';
+            }
+        }
+        ag_note(a, 0, "steer %s> %s_", a->ag.steer_id, a->ag.steer_buf);
+        return;
+    }
+
+    if (k->kind == TUI_KEY_MOUSE) {
+        int line, col, hit = tui_render_hit(a->r, k->mx, k->my, &line, &col);
+        if (hit == TUI_HIT_VIEW) {
+            return;
+        }
+        if (k->mouse == TUI_MOUSE_WHEEL) {
+            tui_key step = {.kind = k->button < 0 ? TUI_KEY_UP : TUI_KEY_DOWN};
+            (void)tui_panel_key(&a->ag.p, &a->ag.l, &step, &act);
+        } else if (k->mouse == TUI_MOUSE_PRESS && k->button == 0 && line >= 0) {
+            (void)tui_panel_click(&a->ag.p, &a->ag.l, (size_t)line);
+        }
+        return;
+    }
+
+    a->ag.p.note[0] = '\0';
+    switch (k->kind) {
+    case TUI_KEY_UP:
+    case TUI_KEY_DOWN:
+    case TUI_KEY_PAGEUP:
+    case TUI_KEY_PAGEDOWN:
+    case TUI_KEY_HOME:
+    case TUI_KEY_END:
+    case TUI_KEY_CTRL_HOME:
+    case TUI_KEY_CTRL_END: (void)tui_panel_key(&a->ag.p, &a->ag.l, k, &act); return;
+    case TUI_KEY_ESC:
+    case TUI_KEY_CTRL_C: ag_close(a); return;
+    case TUI_KEY_ENTER: {
+        const tui_setting *row = tui_settings_get(&a->ag.l, a->ag.p.sel);
+        if (row && row->def_label && strcmp(row->def_label, "subagent") == 0) {
+            ag_inspect_one(a, row->id, 1);
+        }
+        return;
+    }
+    default: break;
+    }
+
+    if (c == 'r') {
+        ag_build(a);
+        ag_note(a, 0, "Refreshed subagent list.%s", "", "");
+        return;
+    }
+    {
+        const tui_setting *row = tui_settings_get(&a->ag.l, a->ag.p.sel);
+        if (!row || !row->def_label || strcmp(row->def_label, "subagent") != 0) {
+            return;
+        }
+        if (c == 's') {
+            (void)snprintf(a->ag.steer_id, sizeof a->ag.steer_id, "%s", row->id);
+            a->ag.steer_buf[0] = '\0';
+            a->ag.steer_len = 0;
+            ag_note(a, 0, "steer %s> _ (enter sends, esc cancels)", a->ag.steer_id, "");
+        } else if (c == 'x') {
+            int running = row->key && (strcmp(row->key, "running") == 0 || strcmp(row->key, "requires_action") == 0);
+            char id[64];
+            (void)snprintf(id, sizeof id, "%s", row->id);
+            ag_send_stop(a, id, running ? "cancel" : "terminate", 1);
+            ag_build(a);
+        } else if (c == 'X') {
+            char id[64];
+            (void)snprintf(id, sizeof id, "%s", row->id);
+            ag_send_stop(a, id, "terminate", 1);
+            ag_build(a);
+        } else if (c == 'a' || c == 'A' || c == 'd') {
+            char id[64];
+            (void)snprintf(id, sizeof id, "%s", row->id);
+            ag_send_perm(a, id, c == 'a' ? "allow" : c == 'A' ? "allow_always" : "deny", 1);
+            ag_build(a);
+        }
+    }
+}
+
+static void ag_tick(app *a) {
+    if (a->ag.on && !a->ag.steer_id[0] && now_ms() - a->ag.at >= 500) {
+        ag_build(a);
+    }
+}
+
 typedef struct {
     const char *skip;
     char best[PIC_CRED_LABEL_CAP];
@@ -12736,6 +13349,8 @@ static void app_command(app *a, char *line) {
         au_open(a, NULL);
     } else if (strcmp(line, "/mcp") == 0) {
         mc_command(a, arg);
+    } else if (strcmp(line, "/agents") == 0) {
+        ag_command(a, arg);
     } else if (strcmp(line, "/codemode") == 0) {
         codemode_switch(a, arg);
     } else if (strcmp(line, "/permissions") == 0) {
@@ -14669,6 +15284,11 @@ int pic_tui_main(const pic_tui_options *o) {
                 free(k.paste);
                 continue;
             }
+            if (a.ag.on) {
+                ag_key(&a, &k);
+                free(k.paste);
+                continue;
+            }
             if (a.km && tui_keymap_has(a.km, "app.settings.open", &k)) {
                 a.esc_at = 0;
                 stg_open(&a, NULL);
@@ -14727,6 +15347,7 @@ int pic_tui_main(const pic_tui_options *o) {
         up_tick(&a);
         up_pump(&a);
         mc_tick(&a);
+        ag_tick(&a);
     }
     if (a.lg == LG_WAIT) { /* quitting under a sign-in: it closes its listener and ends */
         (void)kill(a.lg_child.pid, SIGTERM);
@@ -14827,6 +15448,7 @@ done:
     pick_close(&a);
     ov_free(&a);
     tui_settings_free(&a.sp.l);
+    tui_settings_free(&a.ag.l);
     app_models_free(&a);
     free(a.last_reply);
     bash_settle(&a);

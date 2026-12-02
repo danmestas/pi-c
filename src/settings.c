@@ -37,6 +37,7 @@
 #define T_LINE "text"
 #define T_THEME "theme"
 #define T_CMD "command"
+#define T_USD "USD"
 
 static const pic_setting_def pst_rows[] = {
     /* main.c: the model when --model is not given (pic models --default) */
@@ -56,7 +57,7 @@ static const pic_setting_def pst_rows[] = {
      NULL, "every model with a key",
      "The models Ctrl+P cycles through. Enter opens the list of patterns.", PIC_APPLY_NOW},
     /* main.c, search.c pic_toolset_configure */
-    {"defaultTools", "read,bash,edit,write,send_message,wake,web_fetch,web_search", "defaultTools", NULL, G_MODEL, "Default tools", PIC_SET_TEXT, {NULL}, {NULL},
+    {"defaultTools", "read,bash,edit,write,send_message,wake,web_fetch,web_search,agent,agent_inspect,agent_steer,agent_stop,agent_permission", "defaultTools", NULL, G_MODEL, "Default tools", PIC_SET_TEXT, {NULL}, {NULL},
      0, 0, T_TOOLS, NULL,
      "The tools a request offers, as --tools takes them: names, or +name and -name to change the default; empty is none.",
      PIC_APPLY_NEXT_REQUEST},
@@ -224,6 +225,25 @@ static const pic_setting_def pst_rows[] = {
     {"branchSummary.skipPrompt", "false", "branchSummary", "skipPrompt", G_BEHAVIOUR, "Skip branch summary prompt",
      PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
      "Leave a branch in /tree without asking whether to summarize it.", PIC_APPLY_NOW},
+    /* subagent.c: subagent orchestration over ACP harnesses */
+    {"subagents.enabled", "true", "subagents.enabled", NULL, G_BEHAVIOUR, "Subagents", PIC_SET_CHOICE, TRUE_FALSE,
+     {NULL}, 0, 0, NULL, NULL, "Offer the agent tools to delegate work to subagents over ACP.",
+     PIC_APPLY_NEXT_REQUEST},
+    {"subagents.defaultHarness", "pic", "subagents.defaultHarness", NULL, G_BEHAVIOUR, "Default subagent harness",
+     PIC_SET_TEXT, {NULL}, {NULL}, 0, 0, T_LINE, NULL, "ACP harness used when the agent tool omits harness.",
+     PIC_APPLY_NEXT_USE},
+    {"subagents.maxDepth", "1", "subagents.maxDepth", NULL, G_BEHAVIOUR, "Max subagent depth", PIC_SET_NUMBER, {NULL},
+     {NULL}, 1, 3, "levels", NULL, "Maximum nesting depth for subagents spawning subagents (1 to 3).",
+     PIC_APPLY_NEXT_USE},
+    {"subagents.maxConcurrent", "4", "subagents.maxConcurrent", NULL, G_BEHAVIOUR, "Max concurrent subagents",
+     PIC_SET_NUMBER, {NULL}, {NULL}, 1, 16, "agents", NULL,
+     "Maximum active subagents running at once per conversation (1 to 16).", PIC_APPLY_NEXT_USE},
+    {"subagents.maxSpend", "0", "subagents.maxSpend", NULL, G_BEHAVIOUR, "Max subagent spend", PIC_SET_TEXT, {NULL},
+     {NULL}, 0, 0, T_USD, NULL, "Total USD spend cap across a conversation's subagent tree (0 is unlimited).",
+     PIC_APPLY_NEXT_USE},
+    {"subagents.terseMode", "true", "subagents.terseMode", NULL, G_BEHAVIOUR, "Terse subagent prompt", PIC_SET_CHOICE,
+     TRUE_FALSE, {NULL}, 0, 0, NULL, NULL, "Prepend a concise non-human operator prompt to every subagent.",
+     PIC_APPLY_NEXT_USE},
 
     /* compact.c pic_compaction_settings_get: only false turns it off */
     {"compaction.enabled", "true", "compaction", "enabled", G_CONTEXT, "Auto-compact", PIC_SET_CHOICE, TRUE_FALSE, {NULL},
@@ -489,6 +509,20 @@ int pic_settings_check(const pic_setting_def *d, const char *value, char *err, s
         } else if (strcmp(d->unit, T_CMD) == 0) {
             if (!pst_line(value, 1024) || !value[strspn(value, " \t")]) {
                 why = "a non-empty command with no control characters";
+            }
+        } else if (strcmp(d->unit, T_USD) == 0) {
+            int dots = 0, digits = 0, bad = !*value || strlen(value) > 32;
+            for (const char *p = value; !bad && *p; p++) {
+                if (isdigit((unsigned char)*p)) {
+                    digits++;
+                } else if (*p == '.' && !dots) {
+                    dots = 1;
+                } else {
+                    bad = 1;
+                }
+            }
+            if (bad || !digits) {
+                why = "a non-negative dollar amount (0 for unlimited)";
             }
         } else if (!pst_line(value, 1024)) {
             why = "one line of text";
