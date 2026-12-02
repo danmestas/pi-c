@@ -6,6 +6,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -268,10 +269,10 @@ done:
 
 static long long ep_fetch_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
 
-/* Strips path components, trailing ".json", and control chars from a CLIProxyAPI filename/label. */
+/* Strips path components, trailing ".json", and terminal/control chars from a CLIProxyAPI label. */
 static void ep_clean_label(const char *raw, char *out, size_t cap) {
     const char *s = raw ? raw : "", *slash;
-    size_t n = 0;
+    size_t n;
     if (!out || !cap) {
         return;
     }
@@ -281,13 +282,8 @@ static void ep_clean_label(const char *raw, char *out, size_t cap) {
     if ((slash = strrchr(s, '\\'))) {
         s = slash + 1;
     }
-    for (; *s && n + 1 < cap && n < 48; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c >= ' ' && c != 0x7f) {
-            out[n++] = (char)c;
-        }
-    }
-    out[n] = '\0';
+    pic_endpoint_sanitize(s, out, cap, 48);
+    n = strlen(out);
     if (n > 5 && out[n - 5] == '.' && (out[n - 4] == 'j' || out[n - 4] == 'J') &&
         (out[n - 3] == 's' || out[n - 3] == 'S') && (out[n - 2] == 'o' || out[n - 2] == 'O') &&
         (out[n - 1] == 'n' || out[n - 1] == 'N')) {
@@ -317,10 +313,14 @@ static int ep_origin(const char *url, char *out, size_t cap) {
 /* Preserves prior grants/accounts in PREV_JSON while marking reachable=false and error=REASON. */
 static char *ep_status_unreachable(sqlite3 *db, const char *prev_json, const char *obj_type, const char *reason) {
     sqlite3_stmt *q = NULL;
-    char *out = NULL;
+    char *out = NULL, clean_reason[164];
     const char *fallback = strcmp(obj_type, "cliproxy.status") == 0
                                ? "{\"object\":\"cliproxy.status\",\"reachable\":false,\"accounts\":[]}"
                                : "{\"object\":\"valet.status\",\"reachable\":false,\"grants\":[]}";
+    pic_endpoint_sanitize(reason ? reason : "unreachable", clean_reason, sizeof clean_reason, 160);
+    if (!clean_reason[0]) {
+        (void)snprintf(clean_reason, sizeof clean_reason, "unreachable");
+    }
     if (sqlite3_prepare_v2(db,
                            "SELECT json_set(CASE WHEN ?1 IS NOT NULL AND json_valid(?1) THEN ?1 ELSE ?2 END,"
                            " '$.reachable', json('false'), '$.error', ?3)",
@@ -331,7 +331,7 @@ static char *ep_status_unreachable(sqlite3 *db, const char *prev_json, const cha
             sqlite3_bind_null(q, 1);
         }
         sqlite3_bind_text(q, 2, fallback, -1, SQLITE_STATIC);
-        sqlite3_bind_text(q, 3, reason ? reason : "unreachable", -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 3, clean_reason, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
             out = strdup((const char *)sqlite3_column_text(q, 0));
         }
@@ -340,68 +340,214 @@ static char *ep_status_unreachable(sqlite3 *db, const char *prev_json, const cha
     return out;
 }
 
-/* Normalizes a Valet GET /v1/status payload into allowlisted non-secret JSON (malloc'd), or NULL. */
+static const char *ep_col_str(sqlite3_stmt *q, int col) {
+    const char *s = (const char *)sqlite3_column_text(q, col);
+    return s ? s : "";
+}
+
+/* Appends a sanitized JSON array of strings from a Valet grant's apis or notices field. */
+static void ep_valet_append_str_array(sqlite3 *db, sqlite3_str *t, const char *grant_json, const char *sql,
+                                      size_t max_bytes) {
+    sqlite3_stmt *q = NULL;
+    int first = 1;
+    sqlite3_str_appendall(t, "[");
+    if (grant_json && sqlite3_prepare_v2(db, sql, -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, grant_json, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            char clean[128];
+            pic_endpoint_sanitize(ep_col_str(q, 0), clean, sizeof clean, max_bytes);
+            if (!clean[0]) {
+                continue;
+            }
+            sqlite3_str_appendall(t, first ? "" : ",");
+            first = 0;
+            pic_rpc_quote(t, clean);
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_str_appendall(t, "]");
+}
+
+/* Appends sanitized, type-checked windows[] from a Valet grant object. */
+static void ep_valet_append_windows(sqlite3 *db, sqlite3_str *t, const char *grant_json) {
+    sqlite3_stmt *q = NULL;
+    int first = 1;
+    sqlite3_str_appendall(t, "[");
+    if (grant_json &&
+        sqlite3_prepare_v2(
+            db,
+            "SELECT CASE json_type(w.value, '$.name') WHEN 'text' THEN json_extract(w.value, '$.name')"
+            "  ELSE CASE json_type(w.value, '$.label') WHEN 'text' THEN json_extract(w.value, '$.label') ELSE '' END END,"
+            " CASE WHEN json_type(w.value, '$.used_pct') IN ('integer','real') THEN json_extract(w.value, '$.used_pct') END,"
+            " CASE WHEN json_type(w.value, '$.remaining') IN ('integer','real') THEN CAST(json_extract(w.value, '$.remaining') AS INTEGER) END,"
+            " CASE WHEN json_type(w.value, '$.limit') IN ('integer','real') THEN CAST(json_extract(w.value, '$.limit') AS INTEGER) END,"
+            " CASE WHEN json_type(w.value, '$.reset_ms') IN ('integer','real') THEN CAST(json_extract(w.value, '$.reset_ms') AS INTEGER) ELSE 0 END"
+            " FROM json_each(CASE json_type(?1, '$.windows') WHEN 'array' THEN json_extract(?1, '$.windows') ELSE '[]' END) w"
+            " WHERE w.type = 'object'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, grant_json, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            char wname[32];
+            pic_endpoint_sanitize(ep_col_str(q, 0), wname, sizeof wname, 24);
+            if (!wname[0]) {
+                continue;
+            }
+            sqlite3_str_appendall(t, first ? "{\"name\":" : ",{\"name\":");
+            first = 0;
+            pic_rpc_quote(t, wname);
+            sqlite3_str_appendall(t, ",\"used_pct\":");
+            if (sqlite3_column_type(q, 1) == SQLITE_INTEGER || sqlite3_column_type(q, 1) == SQLITE_FLOAT) {
+                double pct = sqlite3_column_double(q, 1);
+                if (isfinite(pct) && pct >= 0.0 && pct <= 100.0) {
+                    sqlite3_str_appendf(t, "%.1f", pct);
+                } else {
+                    sqlite3_str_appendall(t, "null");
+                }
+            } else {
+                sqlite3_str_appendall(t, "null");
+            }
+            sqlite3_str_appendall(t, ",\"remaining\":");
+            if (sqlite3_column_type(q, 2) == SQLITE_INTEGER) {
+                sqlite3_str_appendf(t, "%lld", sqlite3_column_int64(q, 2));
+            } else {
+                sqlite3_str_appendall(t, "null");
+            }
+            sqlite3_str_appendall(t, ",\"limit\":");
+            if (sqlite3_column_type(q, 3) == SQLITE_INTEGER) {
+                sqlite3_str_appendf(t, "%lld", sqlite3_column_int64(q, 3));
+            } else {
+                sqlite3_str_appendall(t, "null");
+            }
+            sqlite3_str_appendf(t, ",\"reset_ms\":%lld}", sqlite3_column_int64(q, 4));
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_str_appendall(t, "]");
+}
+
+/* Normalizes a Valet GET /v1/status payload into allowlisted, sanitized non-secret JSON (malloc'd), or NULL. */
 static char *ep_valet_normalize(sqlite3 *db, const char *body) {
     sqlite3_stmt *q = NULL;
-    char *out = NULL;
+    sqlite3_str *t;
+    char *res, *out = NULL;
+    int valid_obj = 0, has_ledger = 0, lvalid = 1, lschema = 0, hb_age = 0, needs_attn = 0, first = 1;
+    char maint[40] = "";
     if (!body || !*body) {
         return NULL;
     }
     if (sqlite3_prepare_v2(
             db,
-            "SELECT json_object("
-            " 'object', 'valet.status',"
-            " 'reachable', json('true'),"
-            " 'error', NULL,"
-            " 'ledger', CASE WHEN json_type(?1, '$.ledger') = 'object' THEN json_object("
-            "   'valid', json(iif(json_extract(?1, '$.ledger.valid'), 'true', 'false')),"
-            "   'schema', coalesce(json_extract(?1, '$.ledger.schema'), 0),"
-            "   'maintenance', coalesce(json_extract(?1, '$.ledger.maintenance'), ''),"
-            "   'heartbeat_age_s', coalesce(json_extract(?1, '$.ledger.heartbeat_age_s'), 0),"
-            "   'needs_attention', coalesce(json_extract(?1, '$.ledger.needs_attention'), 0)) END,"
-            " 'grants', json(coalesce((SELECT json_group_array(json_object("
-            "   'alias', coalesce(json_extract(g.value, '$.alias'), ''),"
-            "   'upstream_model', coalesce(json_extract(g.value, '$.upstream_model'), ''),"
-            "   'provider', coalesce(json_extract(g.value, '$.provider'), ''),"
-            "   'apis', json(coalesce((SELECT json_group_array(a.value) FROM json_each(CASE json_type(g.value, '$.apis')"
-            "       WHEN 'array' THEN json_extract(g.value, '$.apis') ELSE '[]' END) a WHERE a.type = 'text'), '[]')),"
-            "   'kind', coalesce(json_extract(g.value, '$.kind'), ''),"
-            "   'family', coalesce(json_extract(g.value, '$.family'), 0),"
-            "   'generation', coalesce(json_extract(g.value, '$.generation'), 0),"
-            "   'epochs', CASE WHEN json_type(g.value, '$.epochs') = 'object' THEN json_object("
-            "     'connection', coalesce(json_extract(g.value, '$.epochs.connection'), 0),"
-            "     'family', coalesce(json_extract(g.value, '$.epochs.family'), 0),"
-            "     'grant', coalesce(json_extract(g.value, '$.epochs.grant'), 0)) END,"
-            "   'enabled', json(iif(coalesce(json_extract(g.value, '$.enabled'), 1), 'true', 'false')),"
-            "   'retired', json(iif(coalesce(json_extract(g.value, '$.retired'), 0), 'true', 'false')),"
-            "   'quarantined', json(iif(coalesce(json_extract(g.value, '$.quarantined'), 0), 'true', 'false')),"
-            "   'due_ms', coalesce(json_extract(g.value, '$.due_ms'), 0),"
-            "   'last_outcome', coalesce(json_extract(g.value, '$.last_outcome'), ''),"
-            "   'notices', json(coalesce((SELECT json_group_array(CASE n.type WHEN 'text' THEN n.value"
-            "       ELSE coalesce(json_extract(n.value, '$.code'), json_extract(n.value, '$.kind'),"
-            "                     json_extract(n.value, '$.message')) END)"
-            "       FROM json_each(CASE json_type(g.value, '$.notices') WHEN 'array' THEN json_extract(g.value, '$.notices')"
-            "       ELSE '[]' END) n WHERE coalesce(CASE n.type WHEN 'text' THEN n.value"
-            "       ELSE coalesce(json_extract(n.value, '$.code'), json_extract(n.value, '$.kind'),"
-            "                     json_extract(n.value, '$.message')) END, '') != ''), '[]')),"
-            "   'windows', json(coalesce((SELECT json_group_array(json_object("
-            "     'name', coalesce(json_extract(w.value, '$.name'), json_extract(w.value, '$.label'), ''),"
-            "     'used_pct', json_extract(w.value, '$.used_pct'),"
-            "     'remaining', json_extract(w.value, '$.remaining'),"
-            "     'limit', json_extract(w.value, '$.limit'),"
-            "     'reset_ms', coalesce(json_extract(w.value, '$.reset_ms'), 0)))"
-            "     FROM json_each(CASE json_type(g.value, '$.windows') WHEN 'array' THEN json_extract(g.value, '$.windows')"
-            "     ELSE '[]' END) w WHERE w.type = 'object'), '[]'))))"
-            "   FROM json_each(CASE json_type(?1, '$.grants') WHEN 'array' THEN json_extract(?1, '$.grants')"
-            "   ELSE '[]' END) g WHERE g.type = 'object'), '[]')))"
-            " WHERE json_valid(?1) AND json_extract(?1, '$.object') = 'valet.status'",
+            "SELECT 1, json_type(?1, '$.ledger') = 'object',"
+            " CASE WHEN json_type(?1, '$.ledger.valid') IN ('true','false','integer') THEN iif(json_extract(?1, '$.ledger.valid'), 1, 0) ELSE 1 END,"
+            " CASE WHEN json_type(?1, '$.ledger.schema') IN ('integer','real') THEN CAST(json_extract(?1, '$.ledger.schema') AS INTEGER) ELSE 0 END,"
+            " CASE json_type(?1, '$.ledger.maintenance') WHEN 'text' THEN json_extract(?1, '$.ledger.maintenance') ELSE '' END,"
+            " CASE WHEN json_type(?1, '$.ledger.heartbeat_age_s') IN ('integer','real') THEN CAST(json_extract(?1, '$.ledger.heartbeat_age_s') AS INTEGER) ELSE 0 END,"
+            " CASE WHEN json_type(?1, '$.ledger.needs_attention') IN ('integer','real') THEN CAST(json_extract(?1, '$.ledger.needs_attention') AS INTEGER) ELSE 0 END"
+            " WHERE json_valid(?1) AND json_type(?1, '$.object') = 'text' AND json_extract(?1, '$.object') = 'valet.status'",
             -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, body, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-            out = strdup((const char *)sqlite3_column_text(q, 0));
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            valid_obj = 1;
+            has_ledger = sqlite3_column_int(q, 1);
+            lvalid = sqlite3_column_int(q, 2);
+            lschema = sqlite3_column_int(q, 3);
+            pic_endpoint_sanitize(ep_col_str(q, 4), maint, sizeof maint, 32);
+            hb_age = sqlite3_column_int(q, 5);
+            needs_attn = sqlite3_column_int(q, 6);
         }
     }
     sqlite3_finalize(q);
+    q = NULL;
+    if (!valid_obj) {
+        return NULL;
+    }
+    t = sqlite3_str_new(NULL);
+    sqlite3_str_appendall(t, "{\"object\":\"valet.status\",\"reachable\":true,\"error\":null,\"ledger\":");
+    if (has_ledger) {
+        sqlite3_str_appendf(t, "{\"valid\":%s,\"schema\":%d,\"maintenance\":", lvalid ? "true" : "false", lschema);
+        pic_rpc_quote(t, maint);
+        sqlite3_str_appendf(t, ",\"heartbeat_age_s\":%d,\"needs_attention\":%d}", hb_age, needs_attn);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
+    sqlite3_str_appendall(t, ",\"grants\":[");
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT g.value,"
+            " CASE json_type(g.value, '$.alias') WHEN 'text' THEN json_extract(g.value, '$.alias') ELSE '' END,"
+            " CASE json_type(g.value, '$.upstream_model') WHEN 'text' THEN json_extract(g.value, '$.upstream_model') ELSE '' END,"
+            " CASE json_type(g.value, '$.provider') WHEN 'text' THEN json_extract(g.value, '$.provider') ELSE '' END,"
+            " CASE json_type(g.value, '$.kind') WHEN 'text' THEN json_extract(g.value, '$.kind') ELSE '' END,"
+            " CASE WHEN json_type(g.value, '$.family') IN ('integer','real') THEN CAST(json_extract(g.value, '$.family') AS INTEGER) ELSE 0 END,"
+            " CASE WHEN json_type(g.value, '$.generation') IN ('integer','real') THEN CAST(json_extract(g.value, '$.generation') AS INTEGER) ELSE 0 END,"
+            " json_type(g.value, '$.epochs') = 'object',"
+            " CASE WHEN json_type(g.value, '$.epochs.connection') IN ('integer','real') THEN CAST(json_extract(g.value, '$.epochs.connection') AS INTEGER) ELSE 0 END,"
+            " CASE WHEN json_type(g.value, '$.epochs.family') IN ('integer','real') THEN CAST(json_extract(g.value, '$.epochs.family') AS INTEGER) ELSE 0 END,"
+            " CASE WHEN json_type(g.value, '$.epochs.grant') IN ('integer','real') THEN CAST(json_extract(g.value, '$.epochs.grant') AS INTEGER) ELSE 0 END,"
+            " CASE WHEN json_type(g.value, '$.enabled') IN ('true','false','integer') THEN iif(json_extract(g.value, '$.enabled'), 1, 0) ELSE 1 END,"
+            " CASE WHEN json_type(g.value, '$.retired') IN ('true','false','integer') THEN iif(json_extract(g.value, '$.retired'), 1, 0) ELSE 0 END,"
+            " CASE WHEN json_type(g.value, '$.quarantined') IN ('true','false','integer') THEN iif(json_extract(g.value, '$.quarantined'), 1, 0) ELSE 0 END,"
+            " CASE WHEN json_type(g.value, '$.due_ms') IN ('integer','real') THEN CAST(json_extract(g.value, '$.due_ms') AS INTEGER) ELSE 0 END,"
+            " CASE json_type(g.value, '$.last_outcome') WHEN 'text' THEN json_extract(g.value, '$.last_outcome') ELSE '' END"
+            " FROM json_each(CASE json_type(?1, '$.grants') WHEN 'array' THEN json_extract(?1, '$.grants') ELSE '[]' END) g"
+            " WHERE g.type = 'object'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, body, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *gjson = ep_col_str(q, 0);
+            char alias[72], upstream[136], prov[56], kind[40], outcome[72];
+            int fam = sqlite3_column_int(q, 5), gen = sqlite3_column_int(q, 6);
+            int has_ep = sqlite3_column_int(q, 7);
+            int ep_c = sqlite3_column_int(q, 8), ep_f = sqlite3_column_int(q, 9), ep_g = sqlite3_column_int(q, 10);
+            int enabled = sqlite3_column_int(q, 11), retired = sqlite3_column_int(q, 12), quar = sqlite3_column_int(q, 13);
+            long long due_ms = sqlite3_column_int64(q, 14);
+            pic_endpoint_sanitize(ep_col_str(q, 1), alias, sizeof alias, 64);
+            pic_endpoint_sanitize(ep_col_str(q, 2), upstream, sizeof upstream, 128);
+            pic_endpoint_sanitize(ep_col_str(q, 3), prov, sizeof prov, 48);
+            pic_endpoint_sanitize(ep_col_str(q, 4), kind, sizeof kind, 32);
+            pic_endpoint_sanitize(ep_col_str(q, 15), outcome, sizeof outcome, 64);
+            sqlite3_str_appendall(t, first ? "{\"alias\":" : ",{\"alias\":");
+            first = 0;
+            pic_rpc_quote(t, alias);
+            sqlite3_str_appendall(t, ",\"upstream_model\":");
+            pic_rpc_quote(t, upstream);
+            sqlite3_str_appendall(t, ",\"provider\":");
+            pic_rpc_quote(t, prov);
+            sqlite3_str_appendall(t, ",\"apis\":");
+            ep_valet_append_str_array(
+                db, t, gjson,
+                "SELECT a.value FROM json_each(CASE json_type(?1, '$.apis') WHEN 'array' THEN json_extract(?1, '$.apis') ELSE '[]' END) a WHERE a.type = 'text'",
+                32);
+            sqlite3_str_appendall(t, ",\"kind\":");
+            pic_rpc_quote(t, kind);
+            sqlite3_str_appendf(t, ",\"family\":%d,\"generation\":%d,\"epochs\":", fam, gen);
+            if (has_ep) {
+                sqlite3_str_appendf(t, "{\"connection\":%d,\"family\":%d,\"grant\":%d}", ep_c, ep_f, ep_g);
+            } else {
+                sqlite3_str_appendall(t, "null");
+            }
+            sqlite3_str_appendf(t, ",\"enabled\":%s,\"retired\":%s,\"quarantined\":%s,\"due_ms\":%lld,\"last_outcome\":",
+                                enabled ? "true" : "false", retired ? "true" : "false", quar ? "true" : "false", due_ms);
+            pic_rpc_quote(t, outcome);
+            sqlite3_str_appendall(t, ",\"notices\":");
+            ep_valet_append_str_array(
+                db, t, gjson,
+                "SELECT CASE n.type WHEN 'text' THEN n.value"
+                " ELSE coalesce(CASE json_type(n.value, '$.code') WHEN 'text' THEN json_extract(n.value, '$.code') END,"
+                "               CASE json_type(n.value, '$.kind') WHEN 'text' THEN json_extract(n.value, '$.kind') END,"
+                "               CASE json_type(n.value, '$.message') WHEN 'text' THEN json_extract(n.value, '$.message') END) END"
+                " FROM json_each(CASE json_type(?1, '$.notices') WHEN 'array' THEN json_extract(?1, '$.notices') ELSE '[]' END) n",
+                64);
+            sqlite3_str_appendall(t, ",\"windows\":");
+            ep_valet_append_windows(db, t, gjson);
+            sqlite3_str_appendall(t, "}");
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_str_appendall(t, "]}");
+    res = sqlite3_str_finish(t);
+    out = res ? strdup(res) : NULL;
+    sqlite3_free(res);
     return out;
 }
 
@@ -533,14 +679,6 @@ static int ep_probe_cliproxy(const char *name, const char *base, const char *ca_
             (void)pic_endpoint_status_note(name, "cliproxy", snap);
         }
     } else if (r.status == 200 && !b.too_big && b.buf && (snap = ep_cliproxy_normalize(db, b.buf)) != NULL) {
-        /* Best-effort quota probe: ignore 404/unsupported silently. */
-        ep_body qb = {NULL, 0, 0};
-        pic_http_resp qr;
-        char qurl[PIC_ENDPOINT_URL_CAP + 64], qerr[128];
-        (void)snprintf(qurl, sizeof qurl, "%s/v0/management/quota/providers", origin);
-        pic_http_resp_init(&qr, ep_on_body, &qb);
-        (void)pic_http_get(net, qurl, headers, 3, &qr, EP_PROBE_TIMEOUT, EP_PROBE_TIMEOUT, qerr, sizeof qerr);
-        free(qb.buf);
         (void)pic_endpoint_status_note(name, "cliproxy", snap);
     } else {
         char why[200];
@@ -753,7 +891,8 @@ int pic_endpoint_add(const char *name, const char *url, const char *api, const c
         }
         (void)pic_cred_trim(mgmt_key, mgmt_trim, sizeof mgmt_trim);
         if (pic_cred_check("the management key", mgmt_trim, err, errcap) != 0 ||
-            pic_endpoint_mgmt_cred_name(name, mgmt_cred, sizeof mgmt_cred) != 0) {
+            pic_endpoint_mgmt_cred_name(name, mgmt_cred, sizeof mgmt_cred) != 0 ||
+            pic_cred_prepare(err, errcap) != 0) {
             pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
             return -1;
         }
@@ -775,27 +914,40 @@ int pic_endpoint_add(const char *name, const char *url, const char *api, const c
         return -1;
     }
     pic_cred_wipe(joined, sizeof joined);
-    if (pic_endpoint_save(name, norm, capi, err, errcap) != 0) {
-        pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
-        return -1;
-    }
-    if ((clear_ca || ca_norm[0]) && pic_endpoint_ca_set(name, clear_ca ? NULL : ca_norm) != 0) {
-        pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
-        (void)snprintf(err, errcap, "cannot save the endpoint in ~/.pic/pic.sqlite");
-        return -1;
-    }
-    if (key && pic_endpoint_basic_set(name, user) != 0) {
-        pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
-        (void)snprintf(err, errcap, "cannot save the endpoint in ~/.pic/pic.sqlite");
-        return -1;
-    }
-    if (clear_mgmt) {
-        (void)pic_endpoint_mgmt_clear(name);
-    } else if (mgmt_key) {
-        int mrc = pic_cred_login(mgmt_cred, mgmt_trim, err, errcap);
-        pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
-        if (mrc != 0) {
+    {
+        char prev_url[PIC_ENDPOINT_URL_CAP] = "";
+        int existed = pic_endpoint_url(name, prev_url, sizeof prev_url);
+        if (pic_endpoint_save(name, norm, capi, err, errcap) != 0) {
+            pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
             return -1;
+        }
+        if ((clear_ca || ca_norm[0]) && pic_endpoint_ca_set(name, clear_ca ? NULL : ca_norm) != 0) {
+            pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
+            if (!existed) {
+                (void)pic_endpoint_remove(name);
+            }
+            (void)snprintf(err, errcap, "cannot save the endpoint in ~/.pic/pic.sqlite");
+            return -1;
+        }
+        if (key && pic_endpoint_basic_set(name, user) != 0) {
+            pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
+            if (!existed) {
+                (void)pic_endpoint_remove(name);
+            }
+            (void)snprintf(err, errcap, "cannot save the endpoint in ~/.pic/pic.sqlite");
+            return -1;
+        }
+        if (clear_mgmt) {
+            (void)pic_endpoint_mgmt_clear(name);
+        } else if (mgmt_key) {
+            int mrc = pic_cred_login(mgmt_cred, mgmt_trim, err, errcap);
+            pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
+            if (mrc != 0) {
+                if (!existed) {
+                    (void)pic_endpoint_remove(name);
+                }
+                return -1;
+            }
         }
     }
     pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);

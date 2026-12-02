@@ -647,6 +647,7 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
         (void)pic_endpoint_ca(out->provider, out->ca_file, sizeof out->ca_file);
         out->saved_endpoint = 1;
         out->endpoint_custom_api = strcmp(def_api, PIC_ENDPOINT_API_DEFAULT) != 0;
+        copy(out->endpoint_api, sizeof out->endpoint_api, def_api);
         out->auth_basic = pic_endpoint_basic_user(out->provider, NULL, 0);
     } else if (builtin) {
         copy(out->api, sizeof out->api, builtin->api);

@@ -147,7 +147,7 @@ int pic_endpoint_url_check(const char *url, char *out, size_t cap, char *err, si
 }
 
 int pic_endpoint_is_loopback(const char *url) {
-    const char *host;
+    const char *host, *end, *after;
     size_t h;
     if (!url) {
         return 0;
@@ -159,19 +159,114 @@ int pic_endpoint_is_loopback(const char *url) {
     } else {
         return 0;
     }
+    end = host + strcspn(host, "/?#");
+    if (end == host || *end == '?' || *end == '#' || memchr(host, '@', (size_t)(end - host))) {
+        return 0;
+    }
     if (host[0] == '[') {
-        const char *rb = strchr(host, ']');
+        const char *rb = memchr(host, ']', (size_t)(end - host));
         if (!rb) {
             return 0;
         }
         h = (size_t)(rb - host + 1);
-        return h == 5 && strncmp(host, "[::1]", 5) == 0 && (host[h] == '\0' || host[h] == ':' || host[h] == '/');
+        if (h != 5 || strncmp(host, "[::1]", 5) != 0) {
+            return 0;
+        }
+        after = host + h;
+    } else {
+        const char *colon = memchr(host, ':', (size_t)(end - host));
+        h = colon ? (size_t)(colon - host) : (size_t)(end - host);
+        if (!((h == 9 && strncmp(host, "127.0.0.1", 9) == 0) ||
+              (h == 9 && strncasecmp(host, "localhost", 9) == 0))) {
+            return 0;
+        }
+        after = host + h;
     }
-    h = strcspn(host, ":/?#");
-    if (host[h] != '\0' && host[h] != ':' && host[h] != '/') {
+    if (after == end) {
+        return 1;
+    }
+    if (*after != ':') {
         return 0;
     }
-    return (h == 9 && strncmp(host, "127.0.0.1", 9) == 0) || (h == 9 && strncasecmp(host, "localhost", 9) == 0);
+    after++;
+    if (after == end || (size_t)(end - after) > 5) {
+        return 0;
+    }
+    {
+        unsigned long port = 0;
+        for (const char *p = after; p < end; p++) {
+            if (!isdigit((unsigned char)*p)) {
+                return 0;
+            }
+            port = port * 10 + (unsigned long)(*p - '0');
+        }
+        return port >= 1 && port <= 65535;
+    }
+}
+
+void pic_endpoint_sanitize(const char *src, char *out, size_t cap, size_t max_bytes) {
+    const unsigned char *p = (const unsigned char *)(src ? src : "");
+    size_t n = 0, limit;
+    if (!out || !cap) {
+        return;
+    }
+    limit = cap - 1;
+    if (max_bytes > 0 && max_bytes < limit) {
+        limit = max_bytes;
+    }
+    while (*p && n < limit) {
+        if ((p[0] == 0x1b && p[1] == '[') || (p[0] == 0xc2 && p[1] == 0x9b)) { /* 7-bit or UTF-8 C1 CSI */
+            p += 2;
+            while (*p >= 0x20 && *p <= 0x3f) {
+                p++;
+            }
+            if (*p >= 0x40 && *p <= 0x7e) {
+                p++;
+            }
+            continue;
+        }
+        if ((p[0] == 0x1b && p[1] == ']') || (p[0] == 0xc2 && p[1] == 0x9d)) { /* 7-bit or UTF-8 C1 OSC */
+            p += 2;
+            while (*p && *p != 0x07) {
+                if ((p[0] == 0x1b && p[1] == '\\') || (p[0] == 0xc2 && p[1] == 0x9c)) {
+                    p += 2;
+                    break;
+                }
+                p++;
+            }
+            if (*p == 0x07) {
+                p++;
+            }
+            continue;
+        }
+        if (p[0] == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) { /* other UTF-8 C1 controls */
+            p += 2;
+            continue;
+        }
+        if (p[0] < 0x20 || p[0] == 0x7f) {
+            p++;
+            continue;
+        }
+        if (p[0] >= 0x80) {
+            size_t clen = (p[0] >= 0xc2 && p[0] <= 0xdf && (p[1] & 0xc0) == 0x80) ? 2
+                          : (p[0] >= 0xe0 && p[0] <= 0xef && (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80) ? 3
+                          : (p[0] >= 0xf0 && p[0] <= 0xf4 && (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80 &&
+                             (p[3] & 0xc0) == 0x80) ? 4 : 0;
+            if (clen == 0) {
+                p++;
+                continue;
+            }
+            if (n + clen > limit) {
+                break;
+            }
+            memcpy(out + n, p, clen);
+            n += clen;
+            p += clen;
+            continue;
+        }
+        out[n++] = (char)*p++;
+    }
+    out[n] = '\0';
 }
 
 const char *pic_endpoint_api_check(const char *api, char *err, size_t errcap) {

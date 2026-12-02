@@ -655,13 +655,15 @@ fi
 # and loopback-only CLIProxyAPI --mgmt-key inspection.
 if [ -n "$PY" ]; then
     stop
-    # --mgmt-key CLI validation: rejected on non-loopback URL, rejects inline value without echoing.
+    # --mgmt-key CLI validation: rejected on non-loopback and userinfo-spoofed URLs, rejects inline value without echoing.
     pic endpoints add rem https://example.com/v1 --mgmt-key 2> "$T/mg1.err" && fail "--mgmt-key accepted non-loopback"
     grep -q 'loopback' "$T/mg1.err" || fail "--mgmt-key non-loopback err: $(cat "$T/mg1.err")"
+    pic endpoints add spoof1 'https://127.0.0.1:80@evil.com/v1' --mgmt-key 2> "$T/mg1b.err" && fail "--mgmt-key accepted spoofed IPv4 authority"
+    pic endpoints add spoof2 'https://[::1]:80@evil.com/v1' --mgmt-key 2> "$T/mg1c.err" && fail "--mgmt-key accepted spoofed IPv6 authority"
     pic endpoints add loc http://127.0.0.1:1/v1 --mgmt-key secret-cli-leak 2> "$T/mg2.err" && fail "--mgmt-key accepted inline value"
     grep -q -- '--mgmt-key takes no value' "$T/mg2.err" || fail "--mgmt-key inline err: $(cat "$T/mg2.err")"
     grep -q 'secret-cli-leak' "$T/mg2.err" && fail "--mgmt-key echoed secret value"
-    printf 'PASS: --mgmt-key rejects non-loopback URLs and inline secret values\n'
+    printf 'PASS: --mgmt-key rejects non-loopback URLs, spoofed authorities, and inline secret values\n'
 
     # Fake multi-wire Valet server: GET /v1/models (with valet_apis/apis), GET /v1/status,
     # POST /v1/messages (Anthropic SSE + quota headers), POST /v1/chat/completions, POST /v1/responses.
@@ -718,9 +720,9 @@ status_body = json.dumps({
             "retired": False,
             "quarantined": True,
             "due_ms": due_ms,
-            "last_outcome": "invalid_grant",
-            "notices": ["invalid_grant"],
-            "windows": [],
+            "last_outcome": "\u001b[31minvalid_grant\u001b[0m",
+            "notices": ["\u001b]52;c;YWJj\u0007invalid_grant\u009b31m"],
+            "windows": [{"name": "badpct", "used_pct": "not-a-number", "remaining": 5, "limit": 10, "reset_ms": 0}],
         },
     ],
 }).encode()
@@ -835,6 +837,16 @@ PY
     grep -q '"mgmtKind":"valet"' "$T/vst.json" || fail "valet json missing mgmtKind: $(cat "$T/vst.json")"
     grep -q '"reachable":true' "$T/vst.json" || fail "valet json missing reachable:true: $(cat "$T/vst.json")"
     grep -q '"used_pct":25.0' "$T/vst.json" || fail "passive 200 quota header not captured on saved endpoint: $(cat "$T/vst.json")"
+    grep -q '"name":"badpct","used_pct":null' "$T/vst.json" || fail "non-numeric used_pct was coerced instead of null: $(cat "$T/vst.json")"
+    "$PY" -c '
+import sys
+for path in sys.argv[1:]:
+    data = open(path, "rb").read()
+    assert b"\x1b" not in data, f"ESC leaked in {path}"
+    assert b"\x07" not in data, f"BEL leaked in {path}"
+    assert b"\xc2\x9b" not in data, f"C1 CSI leaked in {path}"
+    assert b"52;c;YWJj" not in data, f"OSC 52 leaked in {path}"
+' "$T/vst.out" "$T/vst.json" || fail "Valet escape sequences were not stripped"
 
     # Stop Valet server: pic auth status --check reports "Valet not running" while keeping prior grants
     # and leaving local provider keys unaffected (#101).
@@ -870,7 +882,7 @@ auth_files_body = json.dumps({
          "disabled": True, "unavailable": False, "refresh_token": "SECRET-TOKEN-TWO"},
         {"name": "gemini-off.json", "provider": "gemini", "type": "gemini", "status": "disabled",
          "disabled": True, "unavailable": False},
-        {"name": "codex-bad.json", "provider": "codex", "type": "codex", "status": "error",
+        {"name": "codex-bad.json", "provider": "\u001b[31mcodex\u001b[0m", "type": "codex", "status": "\u009b31merror",
          "disabled": False, "unavailable": True, "api_key": "SECRET-TOKEN-THREE"},
     ]
 }).encode()
@@ -924,6 +936,13 @@ PY
         grep -q '"mgmtKind":"cliproxy"' "$T/cpst.json" || fail "cliproxy json missing mgmtKind: $(cat "$T/cpst.json")"
         grep -c -e "$MKEY" -e 'SECRET-TOKEN' "$T/cp.out" "$T/cp.err" "$T/cpst.out" "$T/cpst.err" "$T/cpst.json" |
             grep -qv ':0$' && fail "CLIProxyAPI management key or upstream token leaked!"
+        "$PY" -c '
+import sys
+for path in sys.argv[1:]:
+    data = open(path, "rb").read()
+    assert b"\x1b" not in data, f"ESC leaked in {path}"
+    assert b"\xc2\x9b" not in data, f"C1 CSI leaked in {path}"
+' "$T/cpst.out" "$T/cpst.json" || fail "CLIProxyAPI escape sequences were not stripped"
 
         # Stop CLIProxyAPI server: pic auth status --check shows "CLIProxyAPI not running".
         stop_tls

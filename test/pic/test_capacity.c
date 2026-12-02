@@ -1062,6 +1062,34 @@ static void endpoint_url(void) {
         assert(pic_endpoint_api_check("bogus-api", e, 0) == NULL);
         free(e);
     }
+    /* pic_endpoint_is_loopback: accepts strict loopback host[:port], rejects authority spoofing and bad ports */
+    assert(pic_endpoint_is_loopback("http://127.0.0.1/v1") == 1);
+    assert(pic_endpoint_is_loopback("https://127.0.0.1:8317/v1") == 1);
+    assert(pic_endpoint_is_loopback("http://LOCALHOST:8080/v1") == 1);
+    assert(pic_endpoint_is_loopback("https://[::1]:65535/v1") == 1);
+    assert(pic_endpoint_is_loopback("http://[::1]") == 1);
+    assert(pic_endpoint_is_loopback("https://127.0.0.1:80@evil.com/v1") == 0);
+    assert(pic_endpoint_is_loopback("https://[::1]:80@evil.com/v1") == 0);
+    assert(pic_endpoint_is_loopback("http://localhost@evil.com/v1") == 0);
+    assert(pic_endpoint_is_loopback("http://127.0.0.1?q=1") == 0);
+    assert(pic_endpoint_is_loopback("http://127.0.0.1#frag") == 0);
+    assert(pic_endpoint_is_loopback("http://127.0.0.1:0/v1") == 0);
+    assert(pic_endpoint_is_loopback("http://127.0.0.1:65536/v1") == 0);
+    assert(pic_endpoint_is_loopback("http://127.0.0.1:abc/v1") == 0);
+    assert(pic_endpoint_is_loopback("http://127.0.0.1:/v1") == 0);
+    assert(pic_endpoint_is_loopback("https://example.com/v1") == 0);
+    /* pic_endpoint_sanitize: strips 7-bit CSI/OSC, UTF-8 C1 CSI/OSC, C0/DEL without splitting UTF-8 */
+    {
+        char sbuf[64];
+        pic_endpoint_sanitize("\x1b[31mred\x1b[0m \x1b]52;c;YWJj\x07ok \xc2\x9b" "32mgreen\x7f\r\n", sbuf, sizeof sbuf, 60);
+        assert(strcmp(sbuf, "red ok green") == 0);
+        pic_endpoint_sanitize("a\xc3\xa9" "b", sbuf, sizeof sbuf, 2); /* 2-byte UTF-8 not split at limit 2 */
+        assert(strcmp(sbuf, "a") == 0);
+        out2 = (char *)hb(1);
+        pic_endpoint_sanitize("abc", out2, 1, 10);
+        assert(out2[0] == '\0');
+        free(out2);
+    }
     puts("ok pic_endpoint_url_check at its exact sizes");
 }
 

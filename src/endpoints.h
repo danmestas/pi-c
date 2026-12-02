@@ -30,6 +30,9 @@ int pic_endpoint_name_check(const char *name, char *err, size_t errcap);
 int pic_endpoint_url_check(const char *url, char *out, size_t cap, char *err, size_t errcap);
 /* Whether URL points to a loopback host (127.0.0.1, localhost, [::1]): 1 or 0. */
 int pic_endpoint_is_loopback(const char *url);
+/* Copies SRC into OUT (at most MAX_BYTES or CAP - 1 bytes), stripping ANSI CSI/OSC sequences,
+ * C0 (< 0x20), DEL (0x7f), and UTF-8 C1 (U+0080..U+009F) without splitting UTF-8 characters. */
+void pic_endpoint_sanitize(const char *src, char *out, size_t cap, size_t max_bytes);
 /* Wire API check: NULL defaults to "openai-completions"; otherwise must be one of
  * "openai-completions", "anthropic-messages", "openai-responses". Returns the canonical string,
  * or NULL with err. */

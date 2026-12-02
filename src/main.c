@@ -2242,13 +2242,18 @@ static void status_appendf(char *buf, size_t cap, size_t *pos, const char *fmt, 
     }
 }
 
+static const char *status_col_str(sqlite3_stmt *q, int col) {
+    const char *s = (const char *)sqlite3_column_text(q, col);
+    return s ? s : "";
+}
+
 static void status_valet(status_ctx *c, const pic_endpoint *e, int is_basic, const char *user, const pic_key_health *eh) {
     sqlite3 *db = NULL;
     sqlite3_stmt *q = NULL;
     char head[512] = "", age[32] = "";
     size_t pos = 0;
     int reachable = 1, ledger_valid = 1, lschema = 0, needs_attn = 0;
-    char maint[32] = "", err_msg[200] = "";
+    char maint[40] = "", err_msg[200] = "";
     if (!e->status_json || sqlite3_open(":memory:", &db) != SQLITE_OK) {
         sqlite3_close(db);
         return;
@@ -2266,10 +2271,10 @@ static void status_valet(status_ctx *c, const pic_endpoint *e, int is_basic, con
         sqlite3_bind_text(q, 1, e->status_json, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
             reachable = sqlite3_column_int(q, 0);
-            (void)snprintf(err_msg, sizeof err_msg, "%s", (const char *)sqlite3_column_text(q, 1));
+            pic_endpoint_sanitize(status_col_str(q, 1), err_msg, sizeof err_msg, 160);
             ledger_valid = sqlite3_column_int(q, 2);
             lschema = sqlite3_column_int(q, 3);
-            (void)snprintf(maint, sizeof maint, "%s", (const char *)sqlite3_column_text(q, 4));
+            pic_endpoint_sanitize(status_col_str(q, 4), maint, sizeof maint, 32);
             needs_attn = sqlite3_column_int(q, 5);
         }
     }
@@ -2320,36 +2325,39 @@ static void status_valet(status_ctx *c, const pic_endpoint *e, int is_basic, con
             "SELECT coalesce(json_extract(g.value, '$.alias'), ''),"
             " coalesce(json_extract(g.value, '$.provider'), ''),"
             " coalesce(json_extract(g.value, '$.kind'), ''),"
-            " coalesce((SELECT group_concat(a.value, ', ') FROM json_each(g.value, '$.apis') a WHERE a.type = 'text'), ''),"
+            " coalesce((SELECT group_concat(a.value, ', ') FROM json_each(CASE json_type(g.value, '$.apis')"
+            "   WHEN 'array' THEN json_extract(g.value, '$.apis') ELSE '[]' END) a WHERE a.type = 'text'), ''),"
             " iif(coalesce(json_extract(g.value, '$.enabled'), 1), 1, 0),"
             " iif(coalesce(json_extract(g.value, '$.retired'), 0), 1, 0),"
             " iif(coalesce(json_extract(g.value, '$.quarantined'), 0), 1, 0),"
             " coalesce(json_extract(g.value, '$.due_ms'), 0),"
             " coalesce(json_extract(g.value, '$.last_outcome'), ''),"
-            " coalesce((SELECT group_concat(n.value, ', ') FROM json_each(g.value, '$.notices') n WHERE n.type = 'text'), ''),"
+            " coalesce((SELECT group_concat(n.value, ', ') FROM json_each(CASE json_type(g.value, '$.notices')"
+            "   WHEN 'array' THEN json_extract(g.value, '$.notices') ELSE '[]' END) n WHERE n.type = 'text'), ''),"
             " coalesce(json_extract(g.value, '$.windows'), '[]')"
             " FROM json_each(?1, '$.grants') g WHERE json_valid(?1) AND g.type = 'object'",
             -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, e->status_json, -1, SQLITE_STATIC);
         while (sqlite3_step(q) == SQLITE_ROW) {
-            const char *alias = (const char *)sqlite3_column_text(q, 0);
-            const char *prov = (const char *)sqlite3_column_text(q, 1);
-            const char *kind = (const char *)sqlite3_column_text(q, 2);
-            const char *apis = (const char *)sqlite3_column_text(q, 3);
+            char alias[72], prov[56], kind[40], apis[160], outcome[72], notices[200];
             int enabled = sqlite3_column_int(q, 4);
             int retired = sqlite3_column_int(q, 5);
             int quar = sqlite3_column_int(q, 6);
             long long due_ms = sqlite3_column_int64(q, 7);
-            const char *outcome = (const char *)sqlite3_column_text(q, 8);
-            const char *notices = (const char *)sqlite3_column_text(q, 9);
-            const char *wjson = (const char *)sqlite3_column_text(q, 10);
+            const char *wjson = status_col_str(q, 10);
             char col2[64], detail[640] = "", due[48] = "", win_in[220] = "";
             pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
             int nw = pic_cred_windows_decode(wjson, wins, PIC_QUOTA_MAX_WINDOWS);
             int exh = 0;
             size_t dpos = 0;
-            (void)snprintf(col2, sizeof col2, "%s%s%s%s", prov && *prov ? prov : "-", kind && *kind ? " (" : "",
-                           kind && *kind ? kind : "", kind && *kind ? ")" : "");
+            pic_endpoint_sanitize(status_col_str(q, 0), alias, sizeof alias, 64);
+            pic_endpoint_sanitize(status_col_str(q, 1), prov, sizeof prov, 48);
+            pic_endpoint_sanitize(status_col_str(q, 2), kind, sizeof kind, 32);
+            pic_endpoint_sanitize(status_col_str(q, 3), apis, sizeof apis, 150);
+            pic_endpoint_sanitize(status_col_str(q, 8), outcome, sizeof outcome, 64);
+            pic_endpoint_sanitize(status_col_str(q, 9), notices, sizeof notices, 180);
+            (void)snprintf(col2, sizeof col2, "%s%s%s%s", prov[0] ? prov : "-", kind[0] ? " (" : "",
+                           kind[0] ? kind : "", kind[0] ? ")" : "");
             if (quar) {
                 status_appendf(detail, sizeof detail, &dpos, "%s! quarantined", dpos ? " \xc2\xb7 " : "");
             }
@@ -2359,7 +2367,7 @@ static void status_valet(status_ctx *c, const pic_endpoint *e, int is_basic, con
             if (!enabled) {
                 status_appendf(detail, sizeof detail, &dpos, "%s! disabled", dpos ? " \xc2\xb7 " : "");
             }
-            if (notices && *notices) {
+            if (notices[0]) {
                 status_appendf(detail, sizeof detail, &dpos, "%s! %s", dpos ? " \xc2\xb7 " : "", notices);
             }
             if (nw > 0) {
@@ -2374,15 +2382,15 @@ static void status_valet(status_ctx *c, const pic_endpoint *e, int is_basic, con
                     status_appendf(detail, sizeof detail, &dpos, "%s%s", dpos ? " \xc2\xb7 " : "", due);
                 }
             }
-            if (apis && *apis) {
+            if (apis[0]) {
                 status_appendf(detail, sizeof detail, &dpos, "%s[%s]", dpos ? " \xc2\xb7 " : "", apis);
             }
-            if (outcome && *outcome && strcmp(outcome, "ok") != 0) {
+            if (outcome[0] && strcmp(outcome, "ok") != 0) {
                 status_appendf(detail, sizeof detail, &dpos, "%s! last: %s", dpos ? " \xc2\xb7 " : "", outcome);
             } else if (dpos == 0) {
                 status_appendf(detail, sizeof detail, &dpos, "ok");
             }
-            printf("  %-22s %-20s %s\n", alias && *alias ? alias : "-", col2, detail);
+            printf("  %-22s %-20s %s\n", alias[0] ? alias : "-", col2, detail);
         }
     }
     sqlite3_finalize(q);
@@ -2415,7 +2423,7 @@ static void status_cliproxy(status_ctx *c, const pic_endpoint *e) {
         sqlite3_bind_text(q, 1, e->status_json, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
             reachable = sqlite3_column_int(q, 0);
-            (void)snprintf(err_msg, sizeof err_msg, "%s", (const char *)sqlite3_column_text(q, 1));
+            pic_endpoint_sanitize(status_col_str(q, 1), err_msg, sizeof err_msg, 160);
             total = sqlite3_column_int(q, 2);
             active = sqlite3_column_int(q, 3);
             degraded = total - active;
@@ -2453,14 +2461,20 @@ static void status_cliproxy(status_ctx *c, const pic_endpoint *e) {
             -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, e->status_json, -1, SQLITE_STATIC);
         while (sqlite3_step(q) == SQLITE_ROW) {
-            const char *lab = (const char *)sqlite3_column_text(q, 0);
-            const char *prov = (const char *)sqlite3_column_text(q, 1);
-            const char *type = (const char *)sqlite3_column_text(q, 2);
-            const char *st = (const char *)sqlite3_column_text(q, 3);
+            char lab[64], prov[64], type[64], st[40], pt[64], st_str[128];
             int disabled = sqlite3_column_int(q, 4);
             int unavail = sqlite3_column_int(q, 5);
-            char pt[64], st_str[128];
-            if (type && *type && strcmp(type, prov) != 0) {
+            pic_endpoint_sanitize(status_col_str(q, 0), lab, sizeof lab, 48);
+            pic_endpoint_sanitize(status_col_str(q, 1), prov, sizeof prov, 48);
+            pic_endpoint_sanitize(status_col_str(q, 2), type, sizeof type, 48);
+            pic_endpoint_sanitize(status_col_str(q, 3), st, sizeof st, 32);
+            if (!prov[0]) {
+                (void)snprintf(prov, sizeof prov, "unknown");
+            }
+            if (!lab[0]) {
+                (void)snprintf(lab, sizeof lab, "%s", prov);
+            }
+            if (type[0] && strcmp(type, prov) != 0) {
                 (void)snprintf(pt, sizeof pt, "%s (%s)", prov, type);
             } else {
                 (void)snprintf(pt, sizeof pt, "%s", prov);
@@ -2471,8 +2485,8 @@ static void status_cliproxy(status_ctx *c, const pic_endpoint *e) {
                 (void)snprintf(st_str, sizeof st_str, "! disabled");
             } else if (unavail) {
                 (void)snprintf(st_str, sizeof st_str, "! %s \xc2\xb7 unavailable",
-                               st && *st && strcmp(st, "active") != 0 ? st : "error");
-            } else if (st && *st && strcmp(st, "active") != 0 && strcmp(st, "ok") != 0 && strcmp(st, "valid") != 0) {
+                               st[0] && strcmp(st, "active") != 0 ? st : "error");
+            } else if (st[0] && strcmp(st, "active") != 0 && strcmp(st, "ok") != 0 && strcmp(st, "valid") != 0) {
                 (void)snprintf(st_str, sizeof st_str, "! %s", st);
             } else {
                 (void)snprintf(st_str, sizeof st_str, "active");
@@ -5126,8 +5140,13 @@ static int rpc_ep_status_row(void *ctx, const pic_endpoint *e) {
     } else {
         sqlite3_str_appendall(s->out, "null");
     }
-    if (eh.has_windows && eh.windows_json[0]) {
-        sqlite3_str_appendf(s->out, ",\"windows\":%s", eh.windows_json);
+    if (eh.has_windows) {
+        pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+        char clean[PIC_CRED_WINDOWS_CAP];
+        int nw = pic_cred_windows_decode(eh.windows_json, wins, PIC_QUOTA_MAX_WINDOWS);
+        if (nw > 0 && pic_keyhealth_encode_windows(wins, nw, clean, sizeof clean) > 0) {
+            sqlite3_str_appendf(s->out, ",\"windows\":%s", clean);
+        }
     }
     sqlite3_str_appendchar(s->out, 1, '}');
     return 0;

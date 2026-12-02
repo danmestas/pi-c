@@ -157,10 +157,11 @@ static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, con
     }
     if (r->status == 401 && m->auth_basic) { /* a saved endpoint's user and password */
         size_t used = strlen(err);
+        const char *ep_api = m->endpoint_api[0] ? m->endpoint_api : m->api;
         if (m->endpoint_custom_api) {
             (void)snprintf(err + used, errcap - used,
                            " (the endpoint refused its user and password: pic endpoints add %s %s --api %s --basic sets them again)",
-                           m->provider, m->base_url, m->api);
+                           m->provider, m->base_url, ep_api);
         } else {
             (void)snprintf(err + used, errcap - used,
                            " (the endpoint refused its user and password: pic endpoints add %s %s --basic sets them again)",
@@ -170,11 +171,12 @@ static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, con
     if (r->status == 401 && m->saved_endpoint && !m->auth_basic) { /* a saved endpoint with no key, or a wrong one */
         size_t used = strlen(err);
         int stored = pic_cred_stored(m->provider);
+        const char *ep_api = m->endpoint_api[0] ? m->endpoint_api : m->api;
         if (m->endpoint_custom_api) {
             (void)snprintf(err + used, errcap - used,
                            stored ? " (the saved key was refused: pic endpoints add %s %s --api %s --key asks for a new one)"
                                   : " (this endpoint has no key saved: pic endpoints add %s %s --api %s --key asks for one)",
-                           m->provider, m->base_url, m->api);
+                           m->provider, m->base_url, ep_api);
         } else {
             (void)snprintf(err + used, errcap - used,
                            stored ? " (the saved key was refused: pic endpoints add %s %s --key asks for a new one)"

@@ -272,7 +272,7 @@ VALUES(
   'valet', 'http://127.0.0.1:18080/v1', 'openai-completions',
   '[{"id":"openrouter-auto","owned_by":"openrouter","apis":["anthropic-messages"]}]',
   $now_ms, $now_ms, 'valet', $now_ms,
-  '{"object":"valet.status","reachable":true,"error":null,"ledger":{"valid":true,"schema":12,"maintenance":"recent","heartbeat_age_s":15,"needs_attention":1},"grants":[{"alias":"openrouter-auto","upstream_model":"openrouter/auto","provider":"openrouter","apis":["anthropic-messages","openai-completions"],"kind":"api_key","family":1,"generation":0,"epochs":{"connection":1,"family":1,"grant":1},"enabled":true,"retired":false,"quarantined":false,"due_ms":0,"last_outcome":"ok","notices":[],"windows":[{"name":"5h","used_pct":12.5,"remaining":875,"limit":1000,"reset_ms":$reset_ms}]},{"alias":"claude-oauth","upstream_model":"anthropic/claude-sonnet-5","provider":"anthropic","apis":["anthropic-messages"],"kind":"oauth","family":2,"generation":1,"epochs":{"connection":2,"family":2,"grant":3},"enabled":true,"retired":false,"quarantined":true,"due_ms":$due_ms,"last_outcome":"invalid_grant","notices":["invalid_grant"],"windows":[]}]}'
+  '{"object":"valet.status","reachable":true,"error":null,"ledger":{"valid":true,"schema":12,"maintenance":"recent","heartbeat_age_s":15,"needs_attention":1},"grants":[{"alias":"openrouter-auto","upstream_model":"openrouter/auto","provider":"openrouter","apis":["anthropic-messages","openai-completions"],"kind":"api_key","family":1,"generation":0,"epochs":{"connection":1,"family":1,"grant":1},"enabled":true,"retired":false,"quarantined":false,"due_ms":0,"last_outcome":"ok","notices":[],"windows":[{"name":"5h","used_pct":12.5,"remaining":875,"limit":1000,"reset_ms":$reset_ms}]},{"alias":"claude oauth","upstream_model":"anthropic/claude-sonnet-5","provider":"anthropic","apis":["anthropic-messages"],"kind":"oauth","family":2,"generation":1,"epochs":{"connection":2,"family":2,"grant":3},"enabled":true,"retired":false,"quarantined":true,"due_ms":$due_ms,"last_outcome":"invalid_grant","notices":["\u001b]52;c;YWJj\u0007invalid_grant"],"windows":[]}]}'
 );
 INSERT INTO picu_endpoint(name, url, api, models, added_ms, fetched_ms, mgmt_kind, status_ms, status_json)
 VALUES(
@@ -290,7 +290,7 @@ expect via Valet
 expect valid s12 · maint recent
 expect openrouter-auto
 expect 88%
-expect claude-oauth
+expect claude oauth
 expect ! quarantined · ! invalid_grant
 expect Upstream openrouter/auto
 expect family 1 gen 0 epochs
@@ -300,6 +300,14 @@ send \e[B
 expect Upstream anthropic/claude-sonnet-5
 expect family 2 gen 1 epochs 2/2/3
 expect notices: invalid_grant
+send d
+expect Managed endpoint status is read-only; pic endpoints remove
+send b
+expect rules apply to local keys
+send e
+expect expiry applies to local keys
+send u
+expect budgets apply to local keys
 send \e[B
 send \e[B
 expect CLIProxyAPI
@@ -316,4 +324,5 @@ send \e
 wait 200
 send \x04\x04
 EOFV
-printf 'PASS: /auth shows Valet grants/meters/notices/detail drawer and CLIProxyAPI degraded accounts\n'
+grep -aq '52;c;YWJj' "$T/valet_tui.tx" && fail "valet_tui: OSC 52 payload reached the terminal"
+printf 'PASS: /auth shows Valet grants/meters/notices/detail drawer, read-only guards, and CLIProxyAPI degraded accounts\n'
