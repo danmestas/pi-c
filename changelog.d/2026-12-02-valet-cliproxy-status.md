@@ -1,0 +1,1 @@
+- Saved endpoints route multi-wire models automatically from `valet_apis`/`apis`, probe Valet `/v1/status` and loopback CLIProxyAPI management status (`--mgmt-key`), and display grants, rolling quota meters, notices, and degraded proxy accounts in `pic auth status` and `/auth`.

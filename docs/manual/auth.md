@@ -43,6 +43,23 @@ Opening it runs the free checks of keys not checked in the last ten minutes
 variable or in `models.json` is listed, and Enter can make it the provider's, but pic cannot
 remove it: unset the variable, or edit the file.
 
+Saved endpoints backed by Valet or a loopback CLIProxyAPI instance also appear in `/auth` and
+`pic auth status [--check] [--json]`:
+
+- **Valet endpoints** are probed via `GET {URL}/status` (using the endpoint's saved credentials and
+  pinned `--ca`). The summary row shows `via Valet` and ledger health (`valid s12 · maint recent`,
+  or `Valet not running` when unreachable while keeping the last known grants). Each grant row
+  shows its alias, provider and credential kind, inline rolling quota meters (`█░`) when windows
+  are reported, OAuth renewal countdowns, and warnings for quarantined, retired, disabled or
+  unresolved notice states. Selecting a grant row displays its full non-secret metadata (upstream
+  model, APIs, family/generation/epochs, due time, last outcome, notices and quota reset times).
+- **CLIProxyAPI endpoints** configured with `--mgmt-key` on a loopback host are inspected via
+  `GET /v0/management/auth-files`. The summary row shows active vs total accounts (flagging
+  degraded counts loudly, or `CLIProxyAPI not running` when unreachable), and per-account rows
+  surface `active`, `disabled`, and `error · unavailable` states without storing or showing secrets.
+- Local keys (`anthropic`, `openai`, `openrouter`, `google`) stay independent and keep working when
+  Valet or CLIProxyAPI is down.
+
 It is drawn as [the settings panel](settings-panel.md) is: a box over the conversation in
 fullscreen, the rows above the footer otherwise, and it opens while a reply streams without
 stopping it. No key opens it by default; the action `app.credential.select` can be bound in

@@ -260,3 +260,69 @@ send \x04\x04
 EOF2
 grep -aq 'pic-tui-auth-proxy' "$T/endpoint.tx" && fail "endpoint: the endpoint's key reached the screen"
 printf 'PASS: /auth lists a saved endpoint'"'"'s key under its name\n'
+
+# Valet and CLIProxyAPI status rows, rolling quota meters, warnings, and selected-row detail drawer in /auth.
+"$PIC" --db "$T/j" --workspace "$T/ws" endpoints remove proxy > /dev/null
+now_ms=$(($(date +%s) * 1000))
+reset_ms=$((now_ms + 7200000))
+due_ms=$((now_ms + 5400000))
+"$SQLITE3" "$HOME/.pic/pic.sqlite" <<SQL
+INSERT INTO picu_endpoint(name, url, api, models, added_ms, fetched_ms, mgmt_kind, status_ms, status_json)
+VALUES(
+  'valet', 'http://127.0.0.1:18080/v1', 'openai-completions',
+  '[{"id":"openrouter-auto","owned_by":"openrouter","apis":["anthropic-messages"]}]',
+  $now_ms, $now_ms, 'valet', $now_ms,
+  '{"object":"valet.status","reachable":true,"error":null,"ledger":{"valid":true,"schema":12,"maintenance":"recent","heartbeat_age_s":15,"needs_attention":1},"grants":[{"alias":"openrouter-auto","upstream_model":"openrouter/auto","provider":"openrouter","apis":["anthropic-messages","openai-completions"],"kind":"api_key","family":1,"generation":0,"epochs":{"connection":1,"family":1,"grant":1},"enabled":true,"retired":false,"quarantined":false,"due_ms":0,"last_outcome":"ok","notices":[],"windows":[{"name":"5h","used_pct":12.5,"remaining":875,"limit":1000,"reset_ms":$reset_ms}]},{"alias":"claude oauth","upstream_model":"anthropic/claude-sonnet-5","provider":"anthropic","apis":["anthropic-messages"],"kind":"oauth","family":2,"generation":1,"epochs":{"connection":2,"family":2,"grant":3},"enabled":true,"retired":false,"quarantined":true,"due_ms":$due_ms,"last_outcome":"invalid_grant","notices":["\u001b]52;c;YWJj\u0007invalid_grant"],"windows":[]}]}'
+);
+INSERT INTO picu_endpoint(name, url, api, models, added_ms, fetched_ms, mgmt_kind, status_ms, status_json)
+VALUES(
+  'cliproxy', 'http://127.0.0.1:18317/v1', 'openai-completions',
+  '[{"id":"gpt-x","owned_by":"openai"}]',
+  $now_ms, $now_ms, 'cliproxy', $now_ms,
+  '{"object":"cliproxy.status","reachable":true,"error":null,"accounts":[{"provider":"claude","type":"claude","label":"claude-ok","status":"active","disabled":false,"unavailable":false},{"provider":"claude","type":"claude","label":"claude-off","status":"disabled","disabled":true,"unavailable":false},{"provider":"codex","type":"codex","label":"codex-bad","status":"error","disabled":false,"unavailable":true}]}'
+);
+SQL
+drive valet_tui regular --model valet/openrouter-auto <<'EOFV'
+expect pic valet/openrouter-auto
+send /auth\r
+expect Auth
+expect via Valet
+expect valid s12 · maint recent
+expect openrouter-auto
+expect 88%
+expect claude oauth
+expect ! quarantined · ! invalid_grant
+expect Upstream openrouter/auto
+expect family 1 gen 0 epochs
+expect 1/1/1
+expect 5h: 88% left
+send \e[B
+expect Upstream anthropic/claude-sonnet-5
+expect family 2 gen 1 epochs 2/2/3
+expect notices: invalid_grant
+send d
+expect Managed endpoint status is read-only; pic endpoints remove
+send b
+expect rules apply to local keys
+send e
+expect expiry applies to local keys
+send u
+expect budgets apply to local keys
+send \e[B
+send \e[B
+expect CLIProxyAPI
+expect 1 active / 3 total · ! 2 degraded
+send \e[B
+expect claude-ok
+send \e[B
+expect claude-off
+expect ! disabled
+send \e[B
+expect codex-bad
+expect ! error · unavailable
+send \e
+wait 200
+send \x04\x04
+EOFV
+grep -aq '52;c;YWJj' "$T/valet_tui.tx" && fail "valet_tui: OSC 52 payload reached the terminal"
+printf 'PASS: /auth shows Valet grants/meters/notices/detail drawer, read-only guards, and CLIProxyAPI degraded accounts\n'

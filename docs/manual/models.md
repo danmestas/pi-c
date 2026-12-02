@@ -147,6 +147,20 @@ without `--ca` (or omitting `caFile` in RPC) preserves its pinned CA; changing t
 credentials. TLS connections to literal IPv4 or IPv6 addresses verify the leaf certificate's
 `SubjectAltName` `iPAddress` entry strictly (never falling back to Common Name).
 
+An endpoint that serves several wire APIs (such as Valet) can advertise `"valet_apis"` (or
+`"apis"`) on each entry in `GET /models`. One saved endpoint then handles every model it lists:
+when a model advertises a non-empty `apis` list, pic uses the endpoint's default `--api` if it is
+listed, or else the first recognized wire (`anthropic-messages`, `openai-responses`,
+`openai-completions`, `google-generative-ai`), matching both the request path and auth header. Each
+model still appears once under `NAME/MODEL` (noting its wire in `pic models` when it differs from
+the endpoint's default).
+
+For loopback proxies such as CLIProxyAPI (`127.0.0.1`, `localhost`, `[::1]`), `--mgmt-key` (or RPC
+`mgmtKey`) reads a management key with echo off or from stdin and seals it internally for read-only
+account inspection (`GET /v0/management/auth-files`). Non-loopback URLs reject `--mgmt-key`.
+Re-adding the same URL without `--mgmt-key` preserves it; changing the URL, passing `--mgmt-key
+none`, or running `pic endpoints remove NAME` removes it.
+
 An endpoint never replaces a provider: its name cannot be one pic already has, and adding one
 changes no other model, key or your default. Choosing one of its models is like choosing any
 other: with `rememberModel` on, new conversations start on it. A failed refresh keeps the list

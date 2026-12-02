@@ -650,3 +650,314 @@ EOF
     stop_tls
     printf 'PASS: per-endpoint --ca strict pinning and TLS IP-SAN verification work end-to-end\n'
 fi
+
+# Wave 3: Per-model wire routing (valet_apis/apis), Valet GET /v1/status, passive quota capture,
+# and loopback-only CLIProxyAPI --mgmt-key inspection.
+if [ -n "$PY" ]; then
+    stop
+    # --mgmt-key CLI validation: rejected on non-loopback and userinfo-spoofed URLs, rejects inline value without echoing.
+    pic endpoints add rem https://example.com/v1 --mgmt-key 2> "$T/mg1.err" && fail "--mgmt-key accepted non-loopback"
+    grep -q 'loopback' "$T/mg1.err" || fail "--mgmt-key non-loopback err: $(cat "$T/mg1.err")"
+    pic endpoints add spoof1 'https://127.0.0.1:80@evil.com/v1' --mgmt-key 2> "$T/mg1b.err" && fail "--mgmt-key accepted spoofed IPv4 authority"
+    pic endpoints add spoof2 'https://[::1]:80@evil.com/v1' --mgmt-key 2> "$T/mg1c.err" && fail "--mgmt-key accepted spoofed IPv6 authority"
+    pic endpoints add loc http://127.0.0.1:1/v1 --mgmt-key secret-cli-leak 2> "$T/mg2.err" && fail "--mgmt-key accepted inline value"
+    grep -q -- '--mgmt-key takes no value' "$T/mg2.err" || fail "--mgmt-key inline err: $(cat "$T/mg2.err")"
+    grep -q 'secret-cli-leak' "$T/mg2.err" && fail "--mgmt-key echoed secret value"
+    printf 'PASS: --mgmt-key rejects non-loopback URLs, spoofed authorities, and inline secret values\n'
+
+    # Fake multi-wire Valet server: GET /v1/models (with valet_apis/apis), GET /v1/status,
+    # POST /v1/messages (Anthropic SSE + quota headers), POST /v1/chat/completions, POST /v1/responses.
+    now_ms=$(($(date +%s) * 1000))
+    reset_ms=$((now_ms + 7200000))
+    due_ms=$((now_ms + 5400000))
+    cat > "$T/valet_srv.py" <<'PY'
+import http.server, json, sys
+port_file, log_file, anth_sse, chat_sse, resp_sse, reset_ms, due_ms = sys.argv[1:8]
+reset_ms = int(reset_ms)
+due_ms = int(due_ms)
+anth_body = open(anth_sse, "rb").read()
+chat_body = open(chat_sse, "rb").read()
+resp_body = open(resp_sse, "rb").read()
+models_body = json.dumps({
+    "object": "list",
+    "data": [
+        {"id": "openrouter-auto", "owned_by": "openrouter", "valet_apis": ["anthropic-messages"]},
+        {"id": "gpt-4o-mini", "owned_by": "openai", "valet_apis": ["openai-completions"]},
+        {"id": "o3-mini", "owned_by": "openai", "apis": ["openai-responses"]},
+    ],
+}).encode()
+status_body = json.dumps({
+    "object": "valet.status",
+    "ledger": {"valid": True, "schema": 12, "maintenance": "recent", "heartbeat_age_s": 42, "needs_attention": 1},
+    "grants": [
+        {
+            "alias": "openrouter-auto",
+            "upstream_model": "openrouter/auto",
+            "provider": "openrouter",
+            "apis": ["anthropic-messages", "openai-completions"],
+            "kind": "api_key",
+            "family": 1,
+            "generation": 0,
+            "epochs": {"connection": 1, "family": 1, "grant": 1},
+            "enabled": True,
+            "retired": False,
+            "quarantined": False,
+            "due_ms": 0,
+            "last_outcome": "ok",
+            "notices": [],
+            "windows": [{"name": "5h", "used_pct": 12.5, "remaining": 875, "limit": 1000, "reset_ms": reset_ms}],
+        },
+        {
+            "alias": "claude-oauth",
+            "upstream_model": "anthropic/claude-sonnet-5",
+            "provider": "anthropic",
+            "apis": ["anthropic-messages"],
+            "kind": "oauth",
+            "family": 2,
+            "generation": 1,
+            "epochs": {"connection": 2, "family": 2, "grant": 3},
+            "enabled": True,
+            "retired": False,
+            "quarantined": True,
+            "due_ms": due_ms,
+            "last_outcome": "\u001b[31minvalid_grant\u001b[0m",
+            "notices": ["\u001b]52;c;YWJj\u0007invalid_grant\u009b31m"],
+            "windows": [{"name": "badpct", "used_pct": "not-a-number", "remaining": 5, "limit": 10, "reset_ms": 0}],
+        },
+    ],
+}).encode()
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, fmt, *args): pass
+    def _log(self, body=b""):
+        with open(log_file, "a") as f:
+            f.write(json.dumps({
+                "method": self.command,
+                "path": self.path,
+                "auth": self.headers.get("Authorization", ""),
+                "x_api_key": self.headers.get("x-api-key", ""),
+                "anth_ver": self.headers.get("anthropic-version", ""),
+                "body": body.decode("utf-8", "replace")[:200],
+            }) + "\n")
+    def _send(self, code, ctype, data, extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        self._log()
+        if self.path == "/v1/models":
+            self._send(200, "application/json", models_body)
+        elif self.path == "/v1/status":
+            self._send(200, "application/json", status_body)
+        else:
+            self._send(404, "application/json", b'{"error":"not found"}')
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n) if n else b""
+        self._log(body)
+        if self.path == "/v1/messages":
+            self._send(200, "text/event-stream", anth_body, {
+                "anthropic-ratelimit-unified-5h-utilization": "0.25",
+                "anthropic-ratelimit-unified-5h-reset": str(reset_ms // 1000),
+            })
+        elif self.path == "/v1/chat/completions":
+            self._send(200, "text/event-stream", chat_body)
+        elif self.path == "/v1/responses":
+            self._send(200, "text/event-stream", resp_body)
+        else:
+            self._send(404, "application/json", b'{"error":"not found"}')
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+    "$PY" "$T/valet_srv.py" "$T/valet.port" "$T/valet.log" "$A/text.sse" "$C/text.sse" "$R/reasoning_text.sse" "$reset_ms" "$due_ms" &
+    tpid1=$!
+    i=0
+    while [ ! -s "$T/valet.port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "valet server"; sleep 0.05; done
+    vport=$(cat "$T/valet.port")
+
+    if [ "$FAULTS" = yes ]; then
+        VKEY="pic-valet-key-$$"
+        printf '%s\n' "$VKEY" | PIC_TEST_PASSPHRASE=pass PIC_NO_KEY_CHECKS= pic endpoints add valet "http://127.0.0.1:$vport/v1" --key > "$T/vadd.out" 2> "$T/vadd.err" ||
+            fail "add valet: $(cat "$T/vadd.err")"
+    else
+        PIC_NO_KEY_CHECKS= pic endpoints add valet "http://127.0.0.1:$vport/v1" > "$T/vadd.out" 2> "$T/vadd.err" ||
+            fail "add valet: $(cat "$T/vadd.err")"
+    fi
+    # Each model listed ONCE; non-default wire annotated in pic models.
+    pic models > "$T/vmodels"
+    [ "$(grep -c '^valet/openrouter-auto ' "$T/vmodels")" = 1 ] || fail "valet/openrouter-auto count: $(cat "$T/vmodels")"
+    grep -q '^valet/openrouter-auto .*from valet (anthropic-messages)$' "$T/vmodels" || fail "valet/openrouter-auto wire note: $(grep valet "$T/vmodels")"
+    grep -q '^valet/gpt-4o-mini .*from valet$' "$T/vmodels" || fail "valet/gpt-4o-mini default: $(grep valet "$T/vmodels")"
+    grep -q '^valet/o3-mini .*from valet (openai-responses)$' "$T/vmodels" || fail "valet/o3-mini wire note: $(grep valet "$T/vmodels")"
+
+    # Route all three models over their respective wires through the SINGLE saved endpoint!
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass pic --model valet/openrouter-auto ask 'hi' > "$T/va1.out" 2> "$T/va1.err" || fail "valet anth ask: $(cat "$T/va1.err")"
+        PIC_TEST_PASSPHRASE=pass pic --model valet/gpt-4o-mini ask 'hi' > "$T/va2.out" 2> "$T/va2.err" || fail "valet chat ask: $(cat "$T/va2.err")"
+        PIC_TEST_PASSPHRASE=pass pic --model valet/o3-mini ask 'hi' > "$T/va3.out" 2> "$T/va3.err" || fail "valet resp ask: $(cat "$T/va3.err")"
+        grep -q "\"path\": \"/v1/messages\".*\"x_api_key\": \"$VKEY\"" "$T/valet.log" || fail "valet /v1/messages lacked x-api-key: $(cat "$T/valet.log")"
+        grep -q "\"path\": \"/v1/chat/completions\".*\"auth\": \"Bearer $VKEY\"" "$T/valet.log" || fail "valet /v1/chat/completions lacked Bearer: $(cat "$T/valet.log")"
+        grep -q "\"path\": \"/v1/responses\".*\"auth\": \"Bearer $VKEY\"" "$T/valet.log" || fail "valet /v1/responses lacked Bearer: $(cat "$T/valet.log")"
+    else
+        pic --model valet/openrouter-auto ask 'hi' > "$T/va1.out" 2> "$T/va1.err" || fail "valet anth ask: $(cat "$T/va1.err")"
+        pic --model valet/gpt-4o-mini ask 'hi' > "$T/va2.out" 2> "$T/va2.err" || fail "valet chat ask: $(cat "$T/va2.err")"
+        pic --model valet/o3-mini ask 'hi' > "$T/va3.out" 2> "$T/va3.err" || fail "valet resp ask: $(cat "$T/va3.err")"
+        grep -q '"path": "/v1/messages"' "$T/valet.log" || fail "valet /v1/messages missing: $(cat "$T/valet.log")"
+        grep -q '"path": "/v1/chat/completions"' "$T/valet.log" || fail "valet /v1/chat/completions missing: $(cat "$T/valet.log")"
+        grep -q '"path": "/v1/responses"' "$T/valet.log" || fail "valet /v1/responses missing: $(cat "$T/valet.log")"
+    fi
+    printf 'PASS: single endpoint routes per-model wires (/messages, /chat/completions, /responses) via valet_apis\n'
+
+    # Valet /v1/status in pic auth status --check and --json, plus passive 200 quota header capture.
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass pic auth status --check > "$T/vst.out" 2> "$T/vst.err" || fail "valet status check: $(cat "$T/vst.err")"
+        PIC_TEST_PASSPHRASE=pass pic auth status --json > "$T/vst.json" 2> "$T/vst.jerr" || fail "valet status json: $(cat "$T/vst.jerr")"
+    else
+        pic auth status --check > "$T/vst.out" 2> "$T/vst.err" || fail "valet status check: $(cat "$T/vst.err")"
+        pic auth status --json > "$T/vst.json" 2> "$T/vst.jerr" || fail "valet status json: $(cat "$T/vst.jerr")"
+    fi
+    grep -q 'via Valet' "$T/vst.out" || fail "valet status missing via Valet: $(cat "$T/vst.out")"
+    grep -q 'valid s12' "$T/vst.out" || fail "valet status missing valid s12: $(cat "$T/vst.out")"
+    grep -q 'maint recent' "$T/vst.out" || fail "valet status missing maint recent: $(cat "$T/vst.out")"
+    grep -q 'openrouter-auto' "$T/vst.out" || fail "valet status missing openrouter-auto: $(cat "$T/vst.out")"
+    grep -q '88%' "$T/vst.out" || fail "valet status missing 88% quota meter: $(cat "$T/vst.out")"
+    grep -q 'claude-oauth' "$T/vst.out" || fail "valet status missing claude-oauth: $(cat "$T/vst.out")"
+    grep -q 'quarantined' "$T/vst.out" || fail "valet status missing quarantined: $(cat "$T/vst.out")"
+    grep -q 'invalid_grant' "$T/vst.out" || fail "valet status missing invalid_grant: $(cat "$T/vst.out")"
+    grep -q 'due in' "$T/vst.out" || fail "valet status missing due countdown: $(cat "$T/vst.out")"
+    grep -q '"mgmtKind":"valet"' "$T/vst.json" || fail "valet json missing mgmtKind: $(cat "$T/vst.json")"
+    grep -q '"reachable":true' "$T/vst.json" || fail "valet json missing reachable:true: $(cat "$T/vst.json")"
+    grep -q '"used_pct":25.0' "$T/vst.json" || fail "passive 200 quota header not captured on saved endpoint: $(cat "$T/vst.json")"
+    grep -q '"name":"badpct","used_pct":null' "$T/vst.json" || fail "non-numeric used_pct was coerced instead of null: $(cat "$T/vst.json")"
+    "$PY" -c '
+import sys
+for path in sys.argv[1:]:
+    data = open(path, "rb").read()
+    assert b"\x1b" not in data, f"ESC leaked in {path}"
+    assert b"\x07" not in data, f"BEL leaked in {path}"
+    assert b"\xc2\x9b" not in data, f"C1 CSI leaked in {path}"
+    assert b"52;c;YWJj" not in data, f"OSC 52 leaked in {path}"
+' "$T/vst.out" "$T/vst.json" || fail "Valet escape sequences were not stripped"
+
+    # Stop Valet server: pic auth status --check reports "Valet not running" while keeping prior grants
+    # and leaving local provider keys unaffected (#101).
+    stop_tls
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass ANTHROPIC_API_KEY=local-fallback-test pic auth status --check > "$T/vdown.out" 2> "$T/vdown.err" ||
+            fail "valet down check: $(cat "$T/vdown.err")"
+        PIC_TEST_PASSPHRASE=pass pic auth status --json > "$T/vdown.json" 2>&1 || fail "valet down json"
+    else
+        ANTHROPIC_API_KEY=local-fallback-test pic auth status --check > "$T/vdown.out" 2> "$T/vdown.err" ||
+            fail "valet down check: $(cat "$T/vdown.err")"
+        pic auth status --json > "$T/vdown.json" 2>&1 || fail "valet down json"
+    fi
+    grep -q 'Valet not running' "$T/vdown.out" || fail "valet down missing Valet not running: $(cat "$T/vdown.out")"
+    grep -q 'openrouter-auto' "$T/vdown.out" || fail "valet down dropped prior grants: $(cat "$T/vdown.out")"
+    grep -q 'anthropic.*ANTHROPIC_API_KEY' "$T/vdown.out" || fail "local key missing when Valet down: $(cat "$T/vdown.out")"
+    grep -q '"reachable":false' "$T/vdown.json" || fail "valet down json missing reachable:false: $(cat "$T/vdown.json")"
+    pic endpoints remove valet > /dev/null
+    printf 'PASS: Valet /v1/status grants, quota meters, notices, passive headers, and unreachable fallback work\n'
+
+    # Loopback-only CLIProxyAPI --mgmt-key inspection (1 active, 2 disabled, 1 error/unavailable).
+    if [ "$FAULTS" = yes ]; then
+        MKEY="pic-cliproxy-mgmt-$$"
+        cat > "$T/cliproxy_srv.py" <<'PY'
+import http.server, json, sys
+port_file, expected_key, list_file = sys.argv[1:4]
+list_body = open(list_file, "rb").read()
+auth_files_body = json.dumps({
+    "files": [
+        {"name": "/var/lib/cliproxy/claude-ok.json", "provider": "claude", "type": "claude", "status": "active",
+         "disabled": False, "unavailable": False, "access_token": "SECRET-TOKEN-ONE"},
+        {"name": "claude-off.json", "provider": "claude", "type": "claude", "status": "disabled",
+         "disabled": True, "unavailable": False, "refresh_token": "SECRET-TOKEN-TWO"},
+        {"name": "gemini-off.json", "provider": "gemini", "type": "gemini", "status": "disabled",
+         "disabled": True, "unavailable": False},
+        {"name": "codex-bad.json", "provider": "\u001b[31mcodex\u001b[0m", "type": "codex", "status": "\u009b31merror",
+         "disabled": False, "unavailable": True, "api_key": "SECRET-TOKEN-THREE"},
+    ]
+}).encode()
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, fmt, *args): pass
+    def _send(self, code, data):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        if self.path == "/v1/models":
+            self._send(200, list_body)
+        elif self.path == "/v0/management/auth-files":
+            if self.headers.get("Authorization") != f"Bearer {expected_key}":
+                self._send(401, b'{"error":"unauthorized"}')
+            else:
+                self._send(200, auth_files_body)
+        elif self.path == "/v0/management/quota/providers":
+            self._send(404, b'{"error":"not found"}')
+        else:
+            self._send(404, b'{"error":"not found"}')
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+        "$PY" "$T/cliproxy_srv.py" "$T/cliproxy.port" "$MKEY" "$T/list1.json" &
+        tpid2=$!
+        i=0
+        while [ ! -s "$T/cliproxy.port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "cliproxy server"; sleep 0.05; done
+        cport=$(cat "$T/cliproxy.port")
+
+        printf '%s\n' "$MKEY" | PIC_TEST_PASSPHRASE=pass pic endpoints add cliproxy "http://127.0.0.1:$cport/v1" --mgmt-key > "$T/cp.out" 2> "$T/cp.err" ||
+            fail "add cliproxy --mgmt-key: $(cat "$T/cp.err")"
+        pic endpoints list | grep -q 'cliproxy .*mgmt key stored' || fail "endpoints list lacked mgmt key stored: $(pic endpoints list)"
+        pic keys | grep -q '_ep_mgmt' && fail "internal mgmt key leaked into pic keys: $(pic keys)"
+        PIC_TEST_PASSPHRASE=pass pic auth status --check > "$T/cpst.out" 2> "$T/cpst.err" || fail "cliproxy status check: $(cat "$T/cpst.err")"
+        PIC_TEST_PASSPHRASE=pass pic auth status --json > "$T/cpst.json" 2> "$T/cpst.jerr" || fail "cliproxy status json: $(cat "$T/cpst.jerr")"
+        grep -q 'CLIProxyAPI' "$T/cpst.out" || fail "cliproxy status missing CLIProxyAPI: $(cat "$T/cpst.out")"
+        grep -q '1 active / 4 total' "$T/cpst.out" || fail "cliproxy status missing active/total: $(cat "$T/cpst.out")"
+        grep -q '3 degraded' "$T/cpst.out" || fail "cliproxy status missing degraded count: $(cat "$T/cpst.out")"
+        grep -q 'claude-ok .*active' "$T/cpst.out" || fail "cliproxy missing active account: $(cat "$T/cpst.out")"
+        grep -q 'claude-off .*disabled' "$T/cpst.out" || fail "cliproxy missing disabled account: $(cat "$T/cpst.out")"
+        grep -q 'codex-bad .*error .*unavailable' "$T/cpst.out" || fail "cliproxy missing errored/unavailable account: $(cat "$T/cpst.out")"
+        grep -q '"mgmtKind":"cliproxy"' "$T/cpst.json" || fail "cliproxy json missing mgmtKind: $(cat "$T/cpst.json")"
+        grep -c -e "$MKEY" -e 'SECRET-TOKEN' "$T/cp.out" "$T/cp.err" "$T/cpst.out" "$T/cpst.err" "$T/cpst.json" |
+            grep -qv ':0$' && fail "CLIProxyAPI management key or upstream token leaked!"
+        "$PY" -c '
+import sys
+for path in sys.argv[1:]:
+    data = open(path, "rb").read()
+    assert b"\x1b" not in data, f"ESC leaked in {path}"
+    assert b"\xc2\x9b" not in data, f"C1 CSI leaked in {path}"
+' "$T/cpst.out" "$T/cpst.json" || fail "CLIProxyAPI escape sequences were not stripped"
+
+        # Stop CLIProxyAPI server: pic auth status --check shows "CLIProxyAPI not running".
+        stop_tls
+        PIC_TEST_PASSPHRASE=pass pic auth status --check > "$T/cpdown.out" 2>&1 || fail "cliproxy down check"
+        grep -q 'CLIProxyAPI not running' "$T/cpdown.out" || fail "cliproxy down missing message: $(cat "$T/cpdown.out")"
+
+        # --mgmt-key none clears the sealed management key cleanly; remove cleans it up too.
+        pic endpoints add cliproxy "http://127.0.0.1:$cport/v1" --mgmt-key none > /dev/null 2>&1 || :
+        pic endpoints list | grep -q 'mgmt key stored' && fail "--mgmt-key none did not clear mgmt key"
+        n_mgmt=$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_credential WHERE name = '_ep_mgmt_cliproxy'")
+        [ "$n_mgmt" = 0 ] || fail "--mgmt-key none left sealed credential row"
+        printf '%s\n' "$MKEY" | PIC_TEST_PASSPHRASE=pass pic endpoints add cliproxy "http://127.0.0.1:$cport/v1" --mgmt-key > /dev/null 2>&1 || :
+        pic endpoints remove cliproxy > /dev/null || fail "remove cliproxy"
+        n_mgmt=$("$SQLITE3" "$HOME/.pic/pic.sqlite" "SELECT count(*) FROM picu_credential WHERE name = '_ep_mgmt_cliproxy'")
+        [ "$n_mgmt" = 0 ] || fail "remove cliproxy left sealed management key row"
+        printf 'PASS: loopback CLIProxyAPI --mgmt-key inspection, unreachable handling, and cleanup work\n'
+    fi
+fi

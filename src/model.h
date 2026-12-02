@@ -60,6 +60,7 @@ typedef struct {
     char headers[1024]; /* extra "Name: value" lines, '\n' separated */
     int saved_endpoint;      /* a saved endpoint's model (endpoints.h): its key is the store's row under its name */
     int endpoint_custom_api; /* that saved endpoint's wire API is not the default (for 401/403 hints) */
+    char endpoint_api[32];   /* that saved endpoint's default wire API (for 401 hints when a model routes on another wire) */
     int auth_basic;          /* the stored credential is user:password, sent as HTTP Basic (a saved endpoint's) */
     int reasoning;
     int image_input; /* Pi's input includes "image" (models.json default: text only) */

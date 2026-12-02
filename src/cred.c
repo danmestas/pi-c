@@ -1408,6 +1408,7 @@ int pic_cred_each(int (*fn)(void *ctx, const char *name, const char *kind, long 
     sqlite3 *db = pic_userdb(NULL, 0);
     sqlite3_stmt *q = NULL;
     if (!db || sqlite3_prepare_v2(db, "SELECT name, kind, created_ms, coalesce(used_ms, 0) FROM picu_credential"
+                                      " WHERE substr(name, 1, 1) != '_'"
                                       " ORDER BY created_ms, name",
                                   -1, &q, NULL) != SQLITE_OK) {
         return -1;
@@ -2786,7 +2787,7 @@ int pic_cred_windows_decode(const char *json, pic_quota_window *out, int max) {
     }
     if (db && sqlite3_prepare_v2(
                   db,
-                  "SELECT coalesce(json_extract(value, '$.label'), ''),"
+                  "SELECT coalesce(json_extract(value, '$.label'), json_extract(value, '$.name'), ''),"
                   " coalesce(json_extract(value, '$.used_pct'), -1.0),"
                   " coalesce(json_extract(value, '$.remaining'), -1),"
                   " coalesce(json_extract(value, '$.limit'), -1),"
@@ -2808,6 +2809,9 @@ int pic_cred_windows_decode(const char *json, pic_quota_window *out, int max) {
             out[n].remaining = sqlite3_column_int64(q, 2);
             out[n].limit = sqlite3_column_int64(q, 3);
             (void)snprintf(out[n].unit, sizeof out[n].unit, "%s", (const char *)sqlite3_column_text(q, 4));
+            if (!out[n].unit[0] && out[n].used_pct >= 0.0) {
+                (void)snprintf(out[n].unit, sizeof out[n].unit, "pct");
+            }
             out[n].reset_ms = sqlite3_column_int64(q, 5);
             out[n].observed_ms = sqlite3_column_int64(q, 6);
             (void)snprintf(out[n].source, sizeof out[n].source, "%s", (const char *)sqlite3_column_text(q, 7));

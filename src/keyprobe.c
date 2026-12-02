@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "cred.h"
+#include "endpoints.h"
 #include "http.h"
 #include "keyhealth.h"
 #include "keyprobe.h"
@@ -517,6 +518,12 @@ int pic_keyprobe(const pic_keyprobe_opts *o) {
     }
     free(taken);
     free(g.jobs);
+    if (!o->label) {
+        char ep_url[PIC_ENDPOINT_URL_CAP];
+        if (!o->active_only || (o->provider && pic_endpoint_url(o->provider, ep_url, sizeof ep_url))) {
+            (void)pic_endpoints_probe_all(o->provider, o->no_prompt, o->force);
+        }
+    }
     return (int)started;
 }
 

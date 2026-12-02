@@ -662,7 +662,8 @@ static int list_models_run(int json, int all, int refresh, const char *filter, c
                            " 'rule', ?8) AS o,"
                            " json_extract(?1, '$.endpoint') AS e,"
                            " printf('%-48s %s', ?2 || '/' || json_extract(?1, '$.id'),"
-                           "   coalesce(json_extract(?1, '$.name'), 'from ' || json_extract(?1, '$.endpoint'), '')"
+                           "   coalesce(json_extract(?1, '$.name'), 'from ' || json_extract(?1, '$.endpoint')"
+                           "     || CASE WHEN json_type(?1, '$.wire') = 'text' THEN ' (' || json_extract(?1, '$.wire') || ')' ELSE '' END, '')"
                            "   || CASE WHEN ?3 THEN '' ELSE '  (no key)' END) AS t)",
                            -1, &l.q, NULL) != SQLITE_OK) {
         sqlite3_close(db);
@@ -745,13 +746,15 @@ static int print_endpoint(void *ctx, const pic_endpoint *e) {
     char user[PIC_CRED_KEY_CAP], how[PIC_CRED_KEY_CAP + 32] = ", key stored";
     const char *api = e->api && strcmp(e->api, PIC_ENDPOINT_API_DEFAULT) != 0 ? e->api : NULL;
     const char *ca = e->ca_file && *e->ca_file ? e->ca_file : NULL;
+    int has_mgmt = pic_endpoint_mgmt_stored(e->name);
     if (!pic_cred_stored(e->name)) {
         how[0] = '\0';
     } else if (pic_endpoint_basic_user(e->name, user, sizeof user)) {
         (void)snprintf(how, sizeof how, ", user %s, password set", user);
     }
-    printf("%-16s %s  %d model%s, %s%s%s%s%s%s\n", e->name, e->url, e->count, e->count == 1 ? "" : "s", when,
-           api ? ", " : "", api ? api : "", ca ? ", ca " : "", ca ? ca : "", how);
+    printf("%-16s %s  %d model%s, %s%s%s%s%s%s%s\n", e->name, e->url, e->count, e->count == 1 ? "" : "s", when,
+           api ? ", " : "", api ? api : "", ca ? ", ca " : "", ca ? ca : "", how,
+           has_mgmt ? ", mgmt key stored" : "");
     if (e->error) {
         printf("%-16s the last refresh failed, so this list is older: %s\n", "", e->error);
     }
@@ -782,15 +785,16 @@ static int endpoints_command(int argc, char **argv) {
         return 0;
     }
     if (strcmp(argv[0], "add") == 0 && argc >= 3) {
-        char key[2 * PIC_CRED_KEY_CAP], user[2 * PIC_CRED_KEY_CAP], prompt[160], norm[PIC_ENDPOINT_URL_CAP],
-            ca_norm[PIC_ENDPOINT_CA_CAP] = "";
+        char key[2 * PIC_CRED_KEY_CAP], user[2 * PIC_CRED_KEY_CAP], mgmt_key[2 * PIC_CRED_KEY_CAP];
+        char prompt[160], norm[PIC_ENDPOINT_URL_CAP], ca_norm[PIC_ENDPOINT_CA_CAP] = "";
         const char *api = NULL, *ca = NULL, *capi, *nondef;
-        int rc, want_key = 0, basic = 0;
+        int rc, want_key = 0, basic = 0, want_mgmt = 0, clear_mgmt = 0, seen_mgmt = 0;
         for (int j = 3; j < argc; j++) {
             if (strcmp(argv[j], "--key") == 0 || strcmp(argv[j], "--basic") == 0) {
                 int is_basic = strcmp(argv[j], "--basic") == 0;
                 if (j + 1 < argc && strcmp(argv[j + 1], "--api") != 0 && strcmp(argv[j + 1], "--ca") != 0 &&
-                    strcmp(argv[j + 1], "--key") != 0 && strcmp(argv[j + 1], "--basic") != 0) {
+                    strcmp(argv[j + 1], "--key") != 0 && strcmp(argv[j + 1], "--basic") != 0 &&
+                    strcmp(argv[j + 1], "--mgmt-key") != 0) {
                     fprintf(stderr,
                             "pic: %s takes no value: pic asks for it with echo off (or reads it from stdin), so it stays out of your shell history\n",
                             argv[j]);
@@ -804,6 +808,24 @@ static int endpoints_command(int argc, char **argv) {
                 }
                 want_key = !is_basic;
                 basic = is_basic;
+            } else if (strcmp(argv[j], "--mgmt-key") == 0) {
+                if (seen_mgmt) {
+                    fputs("pic: --mgmt-key given more than once\n", stderr);
+                    return 2;
+                }
+                seen_mgmt = 1;
+                if (j + 1 < argc && strcmp(argv[j + 1], "none") == 0) {
+                    clear_mgmt = 1;
+                    j++;
+                } else if (j + 1 < argc && strcmp(argv[j + 1], "--api") != 0 && strcmp(argv[j + 1], "--ca") != 0 &&
+                           strcmp(argv[j + 1], "--key") != 0 && strcmp(argv[j + 1], "--basic") != 0 &&
+                           strcmp(argv[j + 1], "--mgmt-key") != 0) {
+                    fputs("pic: --mgmt-key takes no value (except none to clear): pic asks for it with echo off (or reads it from stdin), so it stays out of your shell history\n",
+                          stderr);
+                    return 2;
+                } else {
+                    want_mgmt = 1;
+                }
             } else if (strcmp(argv[j], "--api") == 0) {
                 if (api) {
                     fputs("pic: --api given more than once\n", stderr);
@@ -836,7 +858,11 @@ static int endpoints_command(int argc, char **argv) {
             fprintf(stderr, "pic: %s\n", err);
             return 2;
         }
-        key[0] = user[0] = '\0';
+        if (want_mgmt && !pic_endpoint_is_loopback(norm)) {
+            fputs("pic: --mgmt-key is allowed only for loopback endpoints (127.0.0.1, localhost, [::1])\n", stderr);
+            return 2;
+        }
+        key[0] = user[0] = mgmt_key[0] = '\0';
         if (basic) {
             (void)snprintf(prompt, sizeof prompt, "User for %s: ", argv[1]);
             if (read_key(prompt, user, sizeof user, err, sizeof err) < 0) {
@@ -853,19 +879,33 @@ static int endpoints_command(int argc, char **argv) {
             fprintf(stderr, "pic: %s\n", err);
             return 1;
         }
+        if (want_mgmt) {
+            (void)snprintf(prompt, sizeof prompt, "Management key for %s: ", argv[1]);
+            if (read_key(prompt, mgmt_key, sizeof mgmt_key, err, sizeof err) < 0) {
+                pic_cred_wipe(key, sizeof key);
+                pic_cred_wipe(user, sizeof user);
+                pic_cred_wipe(mgmt_key, sizeof mgmt_key);
+                fprintf(stderr, "pic: %s\n", err);
+                return 1;
+            }
+        }
         rc = pic_endpoint_add(argv[1], norm, capi, clear_ca ? "" : ca ? ca_norm : NULL, basic ? user : NULL,
-                              (want_key || basic) ? key : NULL, &count, err, sizeof err);
+                              (want_key || basic) ? key : NULL, clear_mgmt ? "" : want_mgmt ? mgmt_key : NULL, &count, err,
+                              sizeof err);
         pic_cred_wipe(key, sizeof key);
         pic_cred_wipe(user, sizeof user);
+        pic_cred_wipe(mgmt_key, sizeof mgmt_key);
         if (rc < 0) {
             fprintf(stderr, "pic: %s\n", err);
             return 1;
         }
         nondef = strcmp(capi, PIC_ENDPOINT_API_DEFAULT) != 0 ? capi : NULL;
-        printf("Saved the endpoint %s (%s%s%s%s%s)%s.\n", argv[1], norm, nondef ? ", " : "", nondef ? nondef : "",
+        printf("Saved the endpoint %s (%s%s%s%s%s)%s%s.\n", argv[1], norm, nondef ? ", " : "", nondef ? nondef : "",
                ca_norm[0] ? ", ca " : "", ca_norm[0] ? ca_norm : "",
                basic ? " with its user and password, sealed in ~/.pic/pic.sqlite"
-                     : want_key ? " with its key, sealed in ~/.pic/pic.sqlite" : "");
+                     : want_key ? " with its key, sealed in ~/.pic/pic.sqlite" : "",
+               want_mgmt ? (basic || want_key ? " (plus management key)" : " with its management key, sealed in ~/.pic/pic.sqlite")
+                         : "");
         if (rc == 1) {
             fprintf(stderr, "pic: its models could not be fetched: %s (pic endpoints refresh %s tries again)\n", err, argv[1]);
             return 1;
@@ -943,7 +983,7 @@ static void print_usage(FILE *out) {
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
           "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
-          "  pic endpoints | endpoints add NAME URL [--api API] [--key|--basic] [--ca PATH]\n"
+          "  pic endpoints | endpoints add NAME URL [--api API] [--key|--basic] [--ca PATH] [--mgmt-key]\n"
           "  pic endpoints refresh [NAME] | endpoints remove NAME\n"
           "  pic mcp add NAME URL | mcp add NAME -- COMMAND | mcp list | mcp get NAME | mcp remove NAME\n"
           "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status [--check]\n"
@@ -2163,11 +2203,360 @@ static int status_provider(void *ctx, const char *provider) {
     return 0;
 }
 
+/* Formats an OAuth grant renewal due timestamp relative to NOW_MS. */
+static void status_due_str(long long due_ms, long long now_ms, char *out, size_t cap) {
+    long long diff;
+    if (!out || !cap) {
+        return;
+    }
+    out[0] = '\0';
+    if (due_ms <= 0) {
+        return;
+    }
+    diff = due_ms - now_ms;
+    if (diff <= 0) {
+        (void)snprintf(out, cap, "! renewal overdue");
+    } else if (diff < 3600000LL) {
+        long long m = (diff + 59999LL) / 60000LL;
+        (void)snprintf(out, cap, "due in %lldm", m < 1 ? 1 : m);
+    } else if (diff < 86400000LL) {
+        long long mins = (diff + 59999LL) / 60000LL;
+        (void)snprintf(out, cap, "due in %lldh %lldm", mins / 60, mins % 60);
+    } else {
+        (void)snprintf(out, cap, "due in %lldd", (diff + 43200000LL) / 86400000LL);
+    }
+}
+
+static void status_appendf(char *buf, size_t cap, size_t *pos, const char *fmt, ...) {
+    va_list ap;
+    int n;
+    if (!buf || !cap || *pos + 1 >= cap) {
+        return;
+    }
+    va_start(ap, fmt);
+    n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t avail = cap - 1 - *pos;
+        *pos += (size_t)n < avail ? (size_t)n : avail;
+    }
+}
+
+static const char *status_col_str(sqlite3_stmt *q, int col) {
+    const char *s = (const char *)sqlite3_column_text(q, col);
+    return s ? s : "";
+}
+
+static void status_valet(status_ctx *c, const pic_endpoint *e, int is_basic, const char *user, const pic_key_health *eh) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    char head[512] = "", age[32] = "";
+    size_t pos = 0;
+    int reachable = 1, ledger_valid = 1, lschema = 0, needs_attn = 0;
+    char maint[40] = "", err_msg[200] = "";
+    if (!e->status_json || sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        sqlite3_close(db);
+        return;
+    }
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT iif(coalesce(json_extract(?1, '$.reachable'), 1), 1, 0),"
+            " coalesce(json_extract(?1, '$.error'), ''),"
+            " iif(coalesce(json_extract(?1, '$.ledger.valid'), 1), 1, 0),"
+            " coalesce(json_extract(?1, '$.ledger.schema'), 0),"
+            " coalesce(json_extract(?1, '$.ledger.maintenance'), ''),"
+            " coalesce(json_extract(?1, '$.ledger.needs_attention'), 0)"
+            " WHERE json_valid(?1)",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, e->status_json, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            reachable = sqlite3_column_int(q, 0);
+            pic_endpoint_sanitize(status_col_str(q, 1), err_msg, sizeof err_msg, 160);
+            ledger_valid = sqlite3_column_int(q, 2);
+            lschema = sqlite3_column_int(q, 3);
+            pic_endpoint_sanitize(status_col_str(q, 4), maint, sizeof maint, 32);
+            needs_attn = sqlite3_column_int(q, 5);
+        }
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (e->status_ms > 0) {
+        pic_keyhealth_age_str(e->status_ms, c->now, age, sizeof age);
+    }
+    if (!reachable) {
+        status_appendf(head, sizeof head, &pos, "! Valet not running");
+        if (err_msg[0]) {
+            status_appendf(head, sizeof head, &pos, " (%s)", err_msg);
+        }
+    } else {
+        int maint_bad = maint[0] && (strcmp(maint, "stale") == 0 || strcmp(maint, "missing") == 0);
+        status_appendf(head, sizeof head, &pos, "%s%s", ledger_valid ? "valid" : "! ledger invalid", lschema ? " " : "");
+        if (lschema) {
+            status_appendf(head, sizeof head, &pos, "s%d", lschema);
+        }
+        if (maint[0]) {
+            status_appendf(head, sizeof head, &pos, " \xc2\xb7 %smaint %s", maint_bad ? "! " : "", maint);
+        }
+        if (needs_attn > 0) {
+            status_appendf(head, sizeof head, &pos, " \xc2\xb7 ! %d need attention", needs_attn);
+        }
+    }
+    if (is_basic && user && *user) {
+        status_appendf(head, sizeof head, &pos, " \xc2\xb7 user %s, password set", user);
+    }
+    if (eh && eh->has_windows) {
+        pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+        int nw = pic_cred_windows_decode(eh->windows_json, wins, PIC_QUOTA_MAX_WINDOWS);
+        char wtxt[180] = "";
+        int exh = 0;
+        if (nw > 0) {
+            pic_keyhealth_windows_inline(wins, nw, c->now, &exh, wtxt, sizeof wtxt);
+            if (wtxt[0]) {
+                status_appendf(head, sizeof head, &pos, " \xc2\xb7 %s%s", exh ? "! " : "", wtxt);
+            }
+        }
+    }
+    if (age[0]) {
+        status_appendf(head, sizeof head, &pos, " (%s)", age);
+    }
+    printf("%-12s %-10s %-22s %s\n", e->name, "default", "via Valet", head);
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT coalesce(json_extract(g.value, '$.alias'), ''),"
+            " coalesce(json_extract(g.value, '$.provider'), ''),"
+            " coalesce(json_extract(g.value, '$.kind'), ''),"
+            " coalesce((SELECT group_concat(a.value, ', ') FROM json_each(CASE json_type(g.value, '$.apis')"
+            "   WHEN 'array' THEN json_extract(g.value, '$.apis') ELSE '[]' END) a WHERE a.type = 'text'), ''),"
+            " iif(coalesce(json_extract(g.value, '$.enabled'), 1), 1, 0),"
+            " iif(coalesce(json_extract(g.value, '$.retired'), 0), 1, 0),"
+            " iif(coalesce(json_extract(g.value, '$.quarantined'), 0), 1, 0),"
+            " coalesce(json_extract(g.value, '$.due_ms'), 0),"
+            " coalesce(json_extract(g.value, '$.last_outcome'), ''),"
+            " coalesce((SELECT group_concat(n.value, ', ') FROM json_each(CASE json_type(g.value, '$.notices')"
+            "   WHEN 'array' THEN json_extract(g.value, '$.notices') ELSE '[]' END) n WHERE n.type = 'text'), ''),"
+            " coalesce(json_extract(g.value, '$.windows'), '[]')"
+            " FROM json_each(?1, '$.grants') g WHERE json_valid(?1) AND g.type = 'object'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, e->status_json, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            char alias[72], prov[56], kind[40], apis[160], outcome[72], notices[200];
+            int enabled = sqlite3_column_int(q, 4);
+            int retired = sqlite3_column_int(q, 5);
+            int quar = sqlite3_column_int(q, 6);
+            long long due_ms = sqlite3_column_int64(q, 7);
+            const char *wjson = status_col_str(q, 10);
+            char col2[64], detail[640] = "", due[48] = "", win_in[220] = "";
+            pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+            int nw = pic_cred_windows_decode(wjson, wins, PIC_QUOTA_MAX_WINDOWS);
+            int exh = 0;
+            size_t dpos = 0;
+            pic_endpoint_sanitize(status_col_str(q, 0), alias, sizeof alias, 64);
+            pic_endpoint_sanitize(status_col_str(q, 1), prov, sizeof prov, 48);
+            pic_endpoint_sanitize(status_col_str(q, 2), kind, sizeof kind, 32);
+            pic_endpoint_sanitize(status_col_str(q, 3), apis, sizeof apis, 150);
+            pic_endpoint_sanitize(status_col_str(q, 8), outcome, sizeof outcome, 64);
+            pic_endpoint_sanitize(status_col_str(q, 9), notices, sizeof notices, 180);
+            (void)snprintf(col2, sizeof col2, "%s%s%s%s", prov[0] ? prov : "-", kind[0] ? " (" : "",
+                           kind[0] ? kind : "", kind[0] ? ")" : "");
+            if (quar) {
+                status_appendf(detail, sizeof detail, &dpos, "%s! quarantined", dpos ? " \xc2\xb7 " : "");
+            }
+            if (retired) {
+                status_appendf(detail, sizeof detail, &dpos, "%s! retired", dpos ? " \xc2\xb7 " : "");
+            }
+            if (!enabled) {
+                status_appendf(detail, sizeof detail, &dpos, "%s! disabled", dpos ? " \xc2\xb7 " : "");
+            }
+            if (notices[0]) {
+                status_appendf(detail, sizeof detail, &dpos, "%s! %s", dpos ? " \xc2\xb7 " : "", notices);
+            }
+            if (nw > 0) {
+                pic_keyhealth_windows_inline(wins, nw, c->now, &exh, win_in, sizeof win_in);
+                if (win_in[0]) {
+                    status_appendf(detail, sizeof detail, &dpos, "%s%s%s", dpos ? " \xc2\xb7 " : "", exh ? "! " : "", win_in);
+                }
+            }
+            if (due_ms > 0) {
+                status_due_str(due_ms, c->now, due, sizeof due);
+                if (due[0]) {
+                    status_appendf(detail, sizeof detail, &dpos, "%s%s", dpos ? " \xc2\xb7 " : "", due);
+                }
+            }
+            if (apis[0]) {
+                status_appendf(detail, sizeof detail, &dpos, "%s[%s]", dpos ? " \xc2\xb7 " : "", apis);
+            }
+            if (outcome[0] && strcmp(outcome, "ok") != 0) {
+                status_appendf(detail, sizeof detail, &dpos, "%s! last: %s", dpos ? " \xc2\xb7 " : "", outcome);
+            } else if (dpos == 0) {
+                status_appendf(detail, sizeof detail, &dpos, "ok");
+            }
+            printf("  %-22s %-20s %s\n", alias[0] ? alias : "-", col2, detail);
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    c->n++;
+    c->stored++;
+}
+
+static void status_cliproxy(status_ctx *c, const pic_endpoint *e) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    int reachable = 1, total = 0, active = 0, degraded = 0;
+    char err_msg[200] = "", head[400] = "", age[32] = "";
+    size_t pos = 0;
+    if (!e->status_json || sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        sqlite3_close(db);
+        return;
+    }
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT iif(coalesce(json_extract(?1, '$.reachable'), 1), 1, 0),"
+            " coalesce(json_extract(?1, '$.error'), ''),"
+            " coalesce((SELECT count(*) FROM json_each(?1, '$.accounts') a WHERE a.type = 'object'), 0),"
+            " coalesce((SELECT count(*) FROM json_each(?1, '$.accounts') a WHERE a.type = 'object'"
+            "   AND NOT coalesce(json_extract(a.value, '$.disabled'), 0)"
+            "   AND NOT coalesce(json_extract(a.value, '$.unavailable'), 0)"
+            "   AND coalesce(json_extract(a.value, '$.status'), 'active') IN ('active', 'ok', 'valid', '')), 0)"
+            " WHERE json_valid(?1)",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, e->status_json, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            reachable = sqlite3_column_int(q, 0);
+            pic_endpoint_sanitize(status_col_str(q, 1), err_msg, sizeof err_msg, 160);
+            total = sqlite3_column_int(q, 2);
+            active = sqlite3_column_int(q, 3);
+            degraded = total - active;
+        }
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (e->status_ms > 0) {
+        pic_keyhealth_age_str(e->status_ms, c->now, age, sizeof age);
+    }
+    if (!reachable) {
+        status_appendf(head, sizeof head, &pos, "! CLIProxyAPI not running");
+        if (err_msg[0]) {
+            status_appendf(head, sizeof head, &pos, " (%s)", err_msg);
+        }
+    } else {
+        status_appendf(head, sizeof head, &pos, "%d active / %d total", active, total);
+        if (degraded > 0) {
+            status_appendf(head, sizeof head, &pos, " \xc2\xb7 ! %d degraded", degraded);
+        }
+    }
+    if (age[0]) {
+        status_appendf(head, sizeof head, &pos, " (%s)", age);
+    }
+    printf("%-12s %-10s %-22s %s\n", e->name, "mgmt", "CLIProxyAPI", head);
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT coalesce(json_extract(a.value, '$.label'), json_extract(a.value, '$.provider'), '-'),"
+            " coalesce(json_extract(a.value, '$.provider'), 'unknown'),"
+            " coalesce(json_extract(a.value, '$.type'), ''),"
+            " coalesce(json_extract(a.value, '$.status'), ''),"
+            " iif(coalesce(json_extract(a.value, '$.disabled'), 0), 1, 0),"
+            " iif(coalesce(json_extract(a.value, '$.unavailable'), 0), 1, 0)"
+            " FROM json_each(?1, '$.accounts') a WHERE json_valid(?1) AND a.type = 'object'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, e->status_json, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            char lab[64], prov[64], type[64], st[40], pt[64], st_str[128];
+            int disabled = sqlite3_column_int(q, 4);
+            int unavail = sqlite3_column_int(q, 5);
+            pic_endpoint_sanitize(status_col_str(q, 0), lab, sizeof lab, 48);
+            pic_endpoint_sanitize(status_col_str(q, 1), prov, sizeof prov, 48);
+            pic_endpoint_sanitize(status_col_str(q, 2), type, sizeof type, 48);
+            pic_endpoint_sanitize(status_col_str(q, 3), st, sizeof st, 32);
+            if (!prov[0]) {
+                (void)snprintf(prov, sizeof prov, "unknown");
+            }
+            if (!lab[0]) {
+                (void)snprintf(lab, sizeof lab, "%s", prov);
+            }
+            if (type[0] && strcmp(type, prov) != 0) {
+                (void)snprintf(pt, sizeof pt, "%s (%s)", prov, type);
+            } else {
+                (void)snprintf(pt, sizeof pt, "%s", prov);
+            }
+            if (disabled && unavail) {
+                (void)snprintf(st_str, sizeof st_str, "! disabled \xc2\xb7 unavailable");
+            } else if (disabled) {
+                (void)snprintf(st_str, sizeof st_str, "! disabled");
+            } else if (unavail) {
+                (void)snprintf(st_str, sizeof st_str, "! %s \xc2\xb7 unavailable",
+                               st[0] && strcmp(st, "active") != 0 ? st : "error");
+            } else if (st[0] && strcmp(st, "active") != 0 && strcmp(st, "ok") != 0 && strcmp(st, "valid") != 0) {
+                (void)snprintf(st_str, sizeof st_str, "! %s", st);
+            } else {
+                (void)snprintf(st_str, sizeof st_str, "active");
+            }
+            printf("  %-22s %-20s %s\n", lab, pt, st_str);
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    c->n++;
+    c->stored++;
+}
+
+static int status_endpoint(void *ctx, const pic_endpoint *e) {
+    status_ctx *c = ctx;
+    char user[PIC_CRED_KEY_CAP] = "";
+    int is_basic = pic_endpoint_basic_user(e->name, user, sizeof user);
+    int has_key = pic_cred_stored(e->name);
+    pic_key_health eh;
+    if (c->only && strcmp(c->only, e->name) != 0) {
+        return 0;
+    }
+    (void)pic_cred_health_of(e->name, &eh);
+    if (e->mgmt_kind && strcmp(e->mgmt_kind, "valet") == 0 && e->status_json) {
+        status_valet(c, e, is_basic, user, &eh);
+        return 0;
+    }
+    if (e->mgmt_kind && strcmp(e->mgmt_kind, "cliproxy") == 0 && e->status_json) {
+        status_cliproxy(c, e);
+        return 0;
+    }
+    if (!has_key && !eh.has_windows && eh.state == PIC_KEY_UNKNOWN && !c->only) {
+        return 0;
+    }
+    {
+        char state[420] = "", wtxt[180] = "";
+        size_t pos = 0;
+        const char *how = is_basic ? "HTTP Basic" : has_key ? "API key" : "endpoint";
+        if (is_basic) {
+            status_appendf(state, sizeof state, &pos, "user %s, password set", user);
+        } else if (eh.state != PIC_KEY_UNKNOWN) {
+            pic_keyhealth_phrase(&eh, c->now, state, sizeof state);
+            pos = strlen(state);
+        } else if (has_key) {
+            status_appendf(state, sizeof state, &pos, "not checked yet");
+        }
+        if (eh.has_windows) {
+            pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+            int nw = pic_cred_windows_decode(eh.windows_json, wins, PIC_QUOTA_MAX_WINDOWS);
+            if (nw > 0) {
+                pic_keyhealth_windows_cli(wins, nw, c->now, wtxt, sizeof wtxt);
+                if (wtxt[0]) {
+                    status_appendf(state, sizeof state, &pos, "%s%s", pos ? " \xc2\xb7 " : "", wtxt);
+                }
+            }
+        }
+        printf("%-12s %-10s %-22s %s\n", e->name, "default", how, state[0] ? state : "no key");
+        c->n++;
+        if (has_key) {
+            c->stored++;
+        }
+    }
+    return 0;
+}
+
 /* Stored rows of providers pic does not know (a provider gone from the
  * catalog): listed too, so they can be removed. */
 static int status_orphan(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
     status_ctx *c = ctx;
-    char provider[128], probe[160], err[256], user[PIC_CRED_KEY_CAP];
+    char provider[128], probe[160], err[256], ep_url[PIC_ENDPOINT_URL_CAP];
     pic_model m;
     (void)kind;
     (void)created_ms;
@@ -2177,6 +2566,9 @@ static int status_orphan(void *ctx, const char *name, const char *kind, long lon
     if (c->only && strcmp(c->only, provider) != 0) {
         return 0;
     }
+    if (pic_endpoint_url(provider, ep_url, sizeof ep_url)) {
+        return 0; /* listed by status_endpoint */
+    }
     (void)snprintf(probe, sizeof probe, "%s/x", provider);
     if (pic_model_keyname(provider, &m)) {
         printf("%-12s %-10s %-22s %s\n", provider, strchr(name, ':') ? strchr(name, ':') + 1 : "default", "API key",
@@ -2185,11 +2577,6 @@ static int status_orphan(void *ctx, const char *name, const char *kind, long lon
     } else if (pic_model_resolve(probe, &m, err, sizeof err) != 0 || strcmp(m.provider, provider) != 0) {
         printf("%-12s %-10s %-22s %s\n", provider, strchr(name, ':') ? strchr(name, ':') + 1 : "default", "API key",
                "unknown provider");
-        c->n++;
-    } else if (pic_endpoint_basic_user(provider, user, sizeof user)) { /* a saved endpoint's HTTP Basic login */
-        char how[PIC_CRED_KEY_CAP + 32];
-        (void)snprintf(how, sizeof how, "user %s, password set", user);
-        printf("%-12s %-10s %-22s %s\n", provider, "default", "HTTP Basic", how);
         c->n++;
     }
     return 0;
@@ -2300,6 +2687,7 @@ static int auth_status(int argc, char **argv) {
     c.spend = NULL;
     c.nspend = 0;
     c.stored = 0;
+    (void)pic_endpoints_each(status_endpoint, &c);
     (void)pic_cred_each(status_orphan, &c);
     if (c.stored == 0) {
         puts("No stored credentials (pic auth login PROVIDER signs in or stores a key).");
@@ -4714,6 +5102,56 @@ static int rpc_key_provider(void *ctx, const char *provider) {
     return pic_cred_entries(provider, m.key_env, m.key_literal, rpc_key_entry, k) != 0;
 }
 
+typedef struct {
+    sqlite3_str *out;
+    const char *only;
+    int n;
+} rpc_ep_status;
+
+static int rpc_ep_status_row(void *ctx, const pic_endpoint *e) {
+    rpc_ep_status *s = ctx;
+    pic_key_health eh;
+    if (s->only && strcmp(s->only, e->name) != 0) {
+        return 0;
+    }
+    (void)pic_cred_health_of(e->name, &eh);
+    sqlite3_str_appendall(s->out, s->n++ ? ",{\"name\":" : "{\"name\":");
+    rpc_keys_str(s->out, e->name);
+    sqlite3_str_appendall(s->out, ",\"url\":");
+    rpc_keys_str(s->out, e->url);
+    sqlite3_str_appendall(s->out, ",\"api\":");
+    rpc_keys_str(s->out, e->api ? e->api : PIC_ENDPOINT_API_DEFAULT);
+    sqlite3_str_appendf(s->out, ",\"hasKey\":%s,\"hasMgmtKey\":%s,\"mgmtKind\":",
+                        pic_cred_stored(e->name) ? "true" : "false", pic_endpoint_mgmt_stored(e->name) ? "true" : "false");
+    if (e->mgmt_kind && *e->mgmt_kind) {
+        rpc_keys_str(s->out, e->mgmt_kind);
+    } else {
+        sqlite3_str_appendall(s->out, "null");
+    }
+    sqlite3_str_appendall(s->out, ",\"statusAt\":");
+    if (e->status_ms) {
+        sqlite3_str_appendf(s->out, "%lld", e->status_ms);
+    } else {
+        sqlite3_str_appendall(s->out, "null");
+    }
+    sqlite3_str_appendall(s->out, ",\"status\":");
+    if (e->status_json && *e->status_json) {
+        sqlite3_str_appendall(s->out, e->status_json);
+    } else {
+        sqlite3_str_appendall(s->out, "null");
+    }
+    if (eh.has_windows) {
+        pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+        char clean[PIC_CRED_WINDOWS_CAP];
+        int nw = pic_cred_windows_decode(eh.windows_json, wins, PIC_QUOTA_MAX_WINDOWS);
+        if (nw > 0 && pic_keyhealth_encode_windows(wins, nw, clean, sizeof clean) > 0) {
+            sqlite3_str_appendf(s->out, ",\"windows\":%s", clean);
+        }
+    }
+    sqlite3_str_appendchar(s->out, 1, '}');
+    return 0;
+}
+
 /* get_credentials's data for ONLY (NULL: every provider), led by "checked":CHECKED when it is not
  * negative; malloc'd, NULL out of memory. Never a value. */
 static char *credentials_json(const char *only, int checked) {
@@ -4752,6 +5190,11 @@ static char *credentials_json(const char *only, int checked) {
             sqlite3_str_appendchar(k.out, 1, '}');
         }
         free(rules);
+    }
+    sqlite3_str_appendall(k.out, "],\"endpoints\":[");
+    {
+        rpc_ep_status eps = {k.out, only, 0};
+        (void)pic_endpoints_each(rpc_ep_status_row, &eps);
     }
     sqlite3_str_appendall(k.out, "]}");
     json = sqlite3_str_finish(k.out);
