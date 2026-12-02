@@ -388,28 +388,48 @@ static int sa_open_db_ro(const char *db_path, pic_store *s, int *table_exists_ou
         return -1;
     }
     writable = (access(db_path, W_OK) == 0);
-    if (writable && pic_open_narrow(s, db_path) == 0) {
-        (void)sqlite3_busy_timeout(s->db, 5000);
-        if (sa_inspect_table(s->db, &exists, &mask) == 0) {
-            if (exists) {
-                if (mask == SA_MIG_ALL_MASK) {
-                    has_new = 1;
-                } else {
-                    (void)sa_migrate_table(s->db, 1, 0, &has_new);
-                }
-            }
-            if (table_exists_out) {
-                *table_exists_out = exists;
-            }
-            if (has_new_cols_out) {
-                *has_new_cols_out = has_new;
-            }
-            return 0;
+    if (writable) {
+        if (pic_open_narrow(s, db_path) != 0) {
+            sa_errf(err, errcap, "%s", s->err[0] ? s->err : "cannot open journal");
+            pic_close(s);
+            return -1;
         }
-        pic_close(s);
+        (void)sqlite3_busy_timeout(s->db, 5000);
+        if (sa_inspect_table(s->db, &exists, &mask) != 0) {
+            sa_errf(err, errcap, "cannot inspect pic_subagent: %s", sqlite3_errmsg(s->db));
+            pic_close(s);
+            return -1;
+        }
+        if (exists) {
+            if (mask == SA_MIG_ALL_MASK) {
+                has_new = 1;
+            } else {
+                (void)sa_migrate_table(s->db, 1, 0, &has_new);
+            }
+        }
+        if (table_exists_out) {
+            *table_exists_out = exists;
+        }
+        if (has_new_cols_out) {
+            *has_new_cols_out = has_new;
+        }
+        return 0;
+    }
+    {
+        struct stat st;
+        if (stat(db_path, &st) != 0) {
+            sa_errf(err, errcap, "cannot stat journal: %s", strerror(errno));
+            return -1;
+        }
+        if (st.st_uid != getuid()) {
+            sa_errf(err, errcap, "journal is owned by another user");
+            return -1;
+        }
     }
     memset(s, 0, sizeof *s);
     s->lock_fd = -1;
+    s->holder_h = -1;
+    s->live_fd = -1;
     if (sqlite3_open_v2(db_path, &s->db, SQLITE_OPEN_READONLY, pic_platform_get()->vfs) != SQLITE_OK) {
         sa_errf(err, errcap, "cannot open journal: %s", s->db ? sqlite3_errmsg(s->db) : "no memory");
         pic_close(s);
