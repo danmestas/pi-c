@@ -272,7 +272,38 @@ static void test_png(void) {
         pic_rgba_free(&dec);
         free(enc);
     }
-    puts("PASS: png decode (color types 0/2/3/4/6, depths 1/4/8/16, tRNS, 5 filters, Adam7) & encode");
+    /* 7. Multi-IDAT PNG with deflate trailer split across IDAT chunks (including 1-byte IDATs). */
+    {
+        static const unsigned char sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+        unsigned char raw[] = {0, 10, 20, 30, 40, 50, 60, 0, 70, 80, 90, 100, 110, 120};
+        unsigned char ihdr[13] = {0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0};
+        size_t zlen = 0;
+        unsigned char *z = zlib_pack(raw, sizeof raw, &zlen);
+        assert(zlen > 4);
+        /* Split right before the 4-byte Adler-32 trailer, and again byte-by-byte. */
+        for (int mode = 0; mode < 2; mode++) {
+            tbuf b = {NULL, 0, 0};
+            tb_write(&b, sig, 8);
+            tb_png_chunk(&b, "IHDR", ihdr, 13);
+            if (mode == 0) {
+                tb_png_chunk(&b, "IDAT", z, zlen - 4);
+                tb_png_chunk(&b, "IDAT", z + zlen - 4, 4);
+            } else {
+                for (size_t k = 0; k < zlen; k++) {
+                    tb_png_chunk(&b, "IDAT", z + k, 1);
+                }
+            }
+            tb_png_chunk(&b, "IEND", NULL, 0);
+            pic_rgba dec;
+            assert(pic_image_decode(b.d, b.len, &dec) == 0 && dec.w == 2 && dec.h == 2);
+            assert(dec.px[0] == 10 && dec.px[1] == 20 && dec.px[2] == 30 && dec.px[3] == 255);
+            assert(dec.px[12] == 100 && dec.px[13] == 110 && dec.px[14] == 120 && dec.px[15] == 255);
+            pic_rgba_free(&dec);
+            free(b.d);
+        }
+        free(z);
+    }
+    puts("PASS: png decode (color types 0/2/3/4/6, depths 1/4/8/16, tRNS, 5 filters, Adam7, multi-IDAT) & encode");
 }
 
 /* ---- JPEG tests (baseline, progressive, DRI/RST, EXIF 1..8) --------------------------------- */
@@ -577,7 +608,35 @@ static void test_jpeg(void) {
         pic_rgba_free(&dec);
         free(pjpg);
     }
-    puts("PASS: jpeg decode (baseline, progressive, DRI/RST, EXIF 1..8) & encode");
+    /* 4. Q=100 high-contrast checkerboard JPEG roundtrip (negative DCT coeffs & max-magnitude clamping). */
+    {
+        unsigned char *px = calloc(16 * 16 * 4, 1);
+        assert(px);
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                unsigned char *p = px + (y * 16 + x) * 4;
+                int hi = ((x >> 3) ^ (y >> 3)) & 1;
+                p[0] = hi ? 255 : 0;
+                p[1] = hi ? 0 : 255;
+                p[2] = hi ? 255 : 0;
+                p[3] = 255;
+            }
+        }
+        pic_rgba src = {px, 16, 16}, dec;
+        unsigned char *jpg = NULL;
+        size_t jlen = 0;
+        assert(pic_image_encode_jpeg(&src, 100, &jpg, &jlen) == 0 && jlen > 100);
+        assert(pic_image_decode(jpg, jlen, &dec) == 0 && dec.w == 16 && dec.h == 16);
+        /* Top-left (2,2) green (0,255,0), top-right (10,2) magenta (255,0,255). */
+        assert(dec.px[(2 * 16 + 2) * 4] < 20 && dec.px[(2 * 16 + 2) * 4 + 1] > 235 &&
+               dec.px[(2 * 16 + 2) * 4 + 2] < 20);
+        assert(dec.px[(2 * 16 + 10) * 4] > 235 && dec.px[(2 * 16 + 10) * 4 + 1] < 20 &&
+               dec.px[(2 * 16 + 10) * 4 + 2] > 235);
+        pic_rgba_free(&dec);
+        free(jpg);
+        free(px);
+    }
+    puts("PASS: jpeg decode (baseline, progressive, DRI/RST, EXIF 1..8, Q=100) & encode");
 }
 
 /* ---- GIF tests ------------------------------------------------------------------------------ */
@@ -890,7 +949,91 @@ static void test_webp(void) {
     free(bw.b.d);
     free(riff.d);
 
-    /* 2. Lossy VP8 header: pic_image_decode returns -1 cleanly; pic_image_process passes through if small. */
+    /* 2. VP8L Predictor transform (mode 3 = TR) verifying RFC 9649 §3.7.1 right-edge TR = px[row].
+     * 2x2 image with 1x1 predictor block (bits=2, sub-image mode=3 in green channel):
+     * Stored residuals (G,R,B,A):
+     *   (0,0): (20, 10, 30, 0)  -> + 0xff000000 = RGBA(10, 20, 30, 255)
+     *   (1,0): (30, 30, 30, 0)  -> + L(10,20,30,255) = RGBA(40, 50, 60, 255)
+     *   (0,1): (60, 60, 60, 0)  -> + T(10,20,30,255) = RGBA(70, 80, 90, 255)
+     *   (1,1): (0, 0, 0, 0)     -> + TR; at right edge x=1, TR must be px[row] = (0,1) = RGBA(70, 80, 90, 255)! */
+    {
+        lsb_bw pbw;
+        memset(&pbw, 0, sizeof pbw);
+        tb_put(&pbw.b, 0x2f);
+        lbw_put(&pbw, 1, 14); /* w = 2 */
+        lbw_put(&pbw, 1, 14); /* h = 2 */
+        lbw_put(&pbw, 1, 1);  /* alpha_is_used */
+        lbw_put(&pbw, 0, 3);  /* version 0 */
+        /* Transform: Predictor (type 0), bits = 2 (stored 0 -> 0+2), 1x1 sub-image with G=3 (mode 3 = TR). */
+        lbw_put(&pbw, 1, 1);
+        lbw_put(&pbw, 0, 2);
+        lbw_put(&pbw, 0, 3);
+        lbw_put(&pbw, 0, 1); /* sub-image: no color cache */
+        lbw_simple1(&pbw, 3); /* G = 3 (mode 3 = TR) */
+        lbw_simple1(&pbw, 0); /* R */
+        lbw_simple1(&pbw, 0); /* B */
+        lbw_simple1(&pbw, 0); /* A */
+        lbw_simple1(&pbw, 0); /* Dist */
+        lbw_put(&pbw, 0, 1); /* no more transforms */
+        /* Main image: no color cache, no meta Huffman.
+         * Use normal 2-bit fixed-length Huffman trees for 4 distinct values in G, R, B, and 1-sym 0 for A and Dist.
+         * Easier: simple 2-symbol codes (bit 0 -> s0, bit 1 -> s1) where residuals use {0, 60}:
+         *   (0,0): R=0, G=0, B=0, A=0   -> (0, 0, 0, 255)
+         *   (1,0): R=0, G=0, B=0, A=0   -> (0, 0, 0, 255)
+         *   (0,1): R=60, G=60, B=60, A=0 -> + T(0,0,0,255) = (60, 60, 60, 255)
+         *   (1,1): R=0, G=0, B=0, A=0   -> + TR = px[row] = (60, 60, 60, 255) (vs bug: px[0]=(0,0,0,255))! */
+        lbw_put(&pbw, 0, 1); /* no color cache */
+        lbw_put(&pbw, 0, 1); /* no meta huffman */
+        /* Simple 2-sym code {0, 60}: simple=1, nsym=2(bit=1), is8=0(s0=0), s1=60(8 bits). */
+        for (int ch = 0; ch < 3; ch++) {
+            lbw_put(&pbw, 1, 1);
+            lbw_put(&pbw, 1, 1);
+            lbw_put(&pbw, 0, 1);
+            lbw_put(&pbw, 0, 1);
+            lbw_put(&pbw, 60, 8);
+        }
+        lbw_simple1(&pbw, 0); /* A = 0 */
+        lbw_simple1(&pbw, 0); /* Dist = 0 */
+        /* Pixel (0,0): G=0(0), R=0(0), B=0(0) */
+        lbw_put(&pbw, 0, 1);
+        lbw_put(&pbw, 0, 1);
+        lbw_put(&pbw, 0, 1);
+        /* Pixel (1,0): G=0(0), R=0(0), B=0(0) */
+        lbw_put(&pbw, 0, 1);
+        lbw_put(&pbw, 0, 1);
+        lbw_put(&pbw, 0, 1);
+        /* Pixel (0,1): G=60(1), R=60(1), B=60(1) */
+        lbw_put(&pbw, 1, 1);
+        lbw_put(&pbw, 1, 1);
+        lbw_put(&pbw, 1, 1);
+        /* Pixel (1,1): G=0(0), R=0(0), B=0(0) -> must inherit TR = px[row] = (60,60,60,255)! */
+        lbw_put(&pbw, 0, 1);
+        lbw_put(&pbw, 0, 1);
+        lbw_put(&pbw, 0, 1);
+        lbw_flush(&pbw);
+
+        tbuf priff = {NULL, 0, 0};
+        uint32_t pcsz = (uint32_t)pbw.b.len;
+        uint32_t prsz = 4 + 8 + pcsz + (pcsz & 1U);
+        tb_write(&priff, "RIFF", 4);
+        tb_le32(&priff, prsz);
+        tb_write(&priff, "WEBP", 4);
+        tb_write(&priff, "VP8L", 4);
+        tb_le32(&priff, pcsz);
+        tb_write(&priff, pbw.b.d, pbw.b.len);
+        if (pcsz & 1U) {
+            tb_put(&priff, 0);
+        }
+        assert(pic_image_decode(priff.d, priff.len, &dec) == 0 && dec.w == 2 && dec.h == 2);
+        assert(dec.px[0] == 0 && dec.px[1] == 0 && dec.px[2] == 0 && dec.px[3] == 255);
+        assert(dec.px[8] == 60 && dec.px[9] == 60 && dec.px[10] == 60 && dec.px[11] == 255);
+        assert(dec.px[12] == 60 && dec.px[13] == 60 && dec.px[14] == 60 && dec.px[15] == 255);
+        pic_rgba_free(&dec);
+        free(pbw.b.d);
+        free(priff.d);
+    }
+
+    /* 3. Lossy VP8 header: pic_image_decode returns -1 cleanly; pic_image_process passes through if small. */
     {
         static const unsigned char vp8[] = {'R', 'I', 'F', 'F', 22, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ',
                                             10,  0,   0,   0,   0x10, 0, 0, 0x9d, 0x01, 0x2a, 40, 0, 30, 0};
@@ -1124,7 +1267,52 @@ static void test_hostile(void) {
         assert(pic_image_decode(bad_bmp, sizeof bad_bmp, &out) == -1);
     }
 
-    /* 5. Truncated prefixes of every valid format (under ASan/UBSan). */
+    /* 5. Hostile JPEG DHT with over-subscribed 1-bit codes (counts[0]=3 and counts[0]=255). */
+    for (int bad_cnt = 0; bad_cnt < 2; bad_cnt++) {
+        int n = bad_cnt == 0 ? 3 : 255;
+        tbuf j = {NULL, 0, 0};
+        tb_put(&j, 0xff);
+        tb_put(&j, 0xd8);
+        tb_put(&j, 0xff);
+        tb_put(&j, 0xc4);
+        tb_be16(&j, (uint16_t)(2 + 1 + 16 + n));
+        tb_put(&j, 0x00);
+        tb_put(&j, (unsigned char)n);
+        for (int i = 1; i < 16; i++) {
+            tb_put(&j, 0);
+        }
+        for (int i = 0; i < n; i++) {
+            tb_put(&j, (unsigned char)i);
+        }
+        tb_put(&j, 0xff);
+        tb_put(&j, 0xd9);
+        assert(pic_image_decode(j.d, j.len, &out) == -1);
+        free(j.d);
+    }
+
+    /* 6. Hostile GIF with tiny canvas (1x1) and huge image descriptor (65535x65535). */
+    {
+        static const unsigned char huge_gif[] = {
+            'G',  'I',  'F',  '8',  '9',  'a',
+            1,    0,    1,    0,    0x80, 0,    0,
+            0,    0,    0,    255,  255,  255,
+            0x2c, 0,    0,    0,    0,    0xff, 0xff, 0xff, 0xff, 0x00,
+            2,    1,    0x04, 0,    0x3b};
+        assert(pic_image_decode(huge_gif, sizeof huge_gif, &out) == -1);
+    }
+
+    /* 7. Declared MIME matching: reject "image/bmpfoo", accept " image/bmp ; charset=binary". */
+    {
+        size_t blen = 0;
+        unsigned char *bmp = make_bmp_24(2, 2, 0, &blen);
+        pic_image_result res;
+        assert(pic_image_process(bmp, blen, "image/bmpfoo", 1, &res, NULL, 0) == PIC_IMAGE_MISMATCH);
+        assert(pic_image_process(bmp, blen, " image/bmp ; charset=binary", 1, &res, NULL, 0) == PIC_IMAGE_OK);
+        pic_image_result_free(&res);
+        free(bmp);
+    }
+
+    /* 8. Truncated prefixes of every valid format (under ASan/UBSan). */
     {
         unsigned char px[16] = {10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255};
         pic_rgba src = {px, 2, 2};

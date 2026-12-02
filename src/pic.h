@@ -471,7 +471,7 @@ const char *pic_errno_name(int e);
  * else an id or unique prefix. The session joined is copied to session_out. */
 int pic_submit(pic_store *s, const char *request_key, const char *content, const char *session, int *duplicate,
                char *session_out, size_t session_cap);
-/* pic_submit with images after the text (pic_image_prepare'd: inline types
+/* pic_submit with images after the text (pic_image_prepare_ex'd: inline types
  * within the limit), journaled in the same transaction as its entry. */
 int pic_submit_images(pic_store *s, const char *request_key, const char *content, const pic_image *images,
                       size_t nimages, const char *session, int *duplicate, char *session_out, size_t session_cap);
@@ -778,7 +778,7 @@ char *pic_bash_text(const pic_bash_msg *m);
  * request that fails or is cancelled returns what it held: never run, and
  * reported as a queue_returned event. */
 int pic_queue_add(pic_store *s, const char *kind, const char *text);
-/* pic_queue_add with images (pic_image_prepare'd), journaled with it. */
+/* pic_queue_add with images (pic_image_prepare_ex'd), journaled with it. */
 int pic_queue_add_images(pic_store *s, const char *kind, const char *text, const pic_image *images, size_t nimages);
 /* pic_queue_add_images for a message hooks have seen: its UserPromptSubmit
  * runs from PROMPT_HOOKS on (0: none) go with it to the request that takes it. */

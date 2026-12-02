@@ -565,28 +565,29 @@ static int imgc_decode_png(const unsigned char *data, size_t len, pic_rgba *out)
         } else if (memcmp(ctype, "IDAT", 4) == 0) {
             size_t rem = clen;
             const unsigned char *in = cdata;
+            unsigned char probe = 0;
             seen_idat = 1;
             while (rem > 0 && zrc != Z_STREAM_END) {
                 uInt chunk = rem > (size_t)UINT_MAX ? UINT_MAX : (uInt)rem;
+                int probing = (zs.avail_out == 0);
+                if (probing) {
+                    zs.next_out = &probe;
+                    zs.avail_out = 1;
+                }
                 zs.next_in = (Bytef *)(uintptr_t)in;
                 zs.avail_in = chunk;
                 zrc = inflate(&zs, Z_NO_FLUSH);
                 if (zrc != Z_OK && zrc != Z_STREAM_END) {
                     goto fail;
                 }
+                if (probing) {
+                    if (zs.avail_out == 0 || (zs.avail_in == chunk && zrc != Z_STREAM_END)) {
+                        goto fail; /* zip-bomb or stalled stream past exact expected size */
+                    }
+                    zs.avail_out = 0;
+                }
                 in += chunk - zs.avail_in;
                 rem -= chunk - zs.avail_in;
-                if (zrc != Z_STREAM_END && zs.avail_out == 0 && zs.avail_in > 0) {
-                    /* Strict anti-zip-bomb cap: more output than expected. */
-                    unsigned char probe[1];
-                    zs.next_out = probe;
-                    zs.avail_out = 1;
-                    zrc = inflate(&zs, Z_NO_FLUSH);
-                    if (zrc != Z_STREAM_END || zs.avail_out == 0) {
-                        goto fail;
-                    }
-                    break;
-                }
             }
         } else if (memcmp(ctype, "IEND", 4) == 0) {
             break;
@@ -598,6 +599,11 @@ static int imgc_decode_png(const unsigned char *data, size_t len, pic_rgba *out)
         goto fail;
     }
     if (zrc != Z_STREAM_END) {
+        unsigned char probe = 0;
+        if (zs.avail_out == 0) {
+            zs.next_out = &probe;
+            zs.avail_out = 1;
+        }
         zs.next_in = NULL;
         zs.avail_in = 0;
         zrc = inflate(&zs, Z_FINISH);
@@ -669,7 +675,7 @@ typedef struct {
 typedef struct {
     int id, h, v, tq;
     int td, ta;
-    int dc_pred;
+    int64_t dc_pred;
     int bx, by;
     int16_t *coeff;
 } imgc_jpg_comp;
@@ -694,6 +700,9 @@ static int imgc_jpg_build_huff(imgc_jpg_huff *h, const unsigned char counts[16],
     for (bits = 1; bits <= 16; bits++) {
         h->valoffset[bits] = k - code;
         for (i = 0; i < counts[bits - 1]; i++) {
+            if (code >= (1 << bits)) {
+                return -1;
+            }
             if (bits <= 8) {
                 int pad = 8 - bits;
                 int base = code << pad;
@@ -708,9 +717,6 @@ static int imgc_jpg_build_huff(imgc_jpg_huff *h, const unsigned char counts[16],
             k++;
         }
         h->maxcode[bits] = code;
-        if (code > (1 << bits)) {
-            return -1;
-        }
         code <<= 1;
     }
     h->valid = 1;
@@ -843,24 +849,17 @@ static void imgc_jpg_reset_rst(imgc_jpg_bits *bs, imgc_jpg_comp *comps, int ncom
     }
 }
 
-/* Precomputed 8x8 DCT/IDCT basis matrix: C[u][x] = alpha(u) * cos((2x+1)*u*pi/16). */
-static double imgc_dct_c[8][8];
-static int imgc_dct_ready;
-
-static void imgc_dct_init(void) {
-    static const double pi = 3.14159265358979323846;
-    int u, x;
-    if (imgc_dct_ready) {
-        return;
-    }
-    for (u = 0; u < 8; u++) {
-        double a = u == 0 ? 0.3535533905932737622 : 0.5;
-        for (x = 0; x < 8; x++) {
-            imgc_dct_c[u][x] = a * cos(((2.0 * x + 1.0) * u * pi) / 16.0);
-        }
-    }
-    imgc_dct_ready = 1;
-}
+/* Compile-time 8x8 DCT/IDCT basis matrix: C[u][x] = alpha(u) * cos((2x+1)*u*pi/16). */
+static const double imgc_dct_c[8][8] = {
+    {0.35355339059327373, 0.35355339059327373, 0.35355339059327373, 0.35355339059327373, 0.35355339059327373, 0.35355339059327373, 0.35355339059327373, 0.35355339059327373},
+    {0.49039264020161522, 0.41573480615127262, 0.27778511650980114, 0.097545161008064166, -0.097545161008064096, -0.27778511650980098, -0.41573480615127267, -0.49039264020161522},
+    {0.46193976625564337, 0.19134171618254492, -0.19134171618254486, -0.46193976625564337, -0.46193976625564342, -0.19134171618254517, 0.191341716182545, 0.46193976625564326},
+    {0.41573480615127262, -0.097545161008064096, -0.49039264020161522, -0.27778511650980109, 0.27778511650980092, 0.49039264020161522, 0.097545161008064388, -0.41573480615127256},
+    {0.35355339059327379, -0.35355339059327373, -0.35355339059327384, 0.35355339059327368, 0.35355339059327384, -0.35355339059327334, -0.35355339059327362, 0.35355339059327329},
+    {0.27778511650980114, -0.49039264020161522, 0.097545161008064152, 0.41573480615127273, -0.41573480615127256, -0.097545161008064013, 0.49039264020161533, -0.27778511650980076},
+    {0.19134171618254492, -0.46193976625564342, 0.46193976625564326, -0.19134171618254495, -0.19134171618254528, 0.46193976625564337, -0.4619397662556432, 0.19134171618254478},
+    {0.097545161008064166, -0.27778511650980109, 0.41573480615127273, -0.49039264020161533, 0.49039264020161522, -0.41573480615127251, 0.27778511650980076, -0.097545161008064291},
+};
 
 static void imgc_idct_8x8(const int16_t coeff[64], const uint16_t qt[64], unsigned char out[64]) {
     double tmp[64];
@@ -913,7 +912,10 @@ static int imgc_jpg_dec_block_seq(imgc_jpg_bits *bs, int16_t blk[64], imgc_jpg_c
     if (s < 0 || s > 11) {
         return -1;
     }
-    c->dc_pred += imgc_jpg_extend(imgc_jpg_get_bits(bs, s), s);
+    c->dc_pred += (int64_t)imgc_jpg_extend(imgc_jpg_get_bits(bs, s), s);
+    if (c->dc_pred < -32768 || c->dc_pred > 32767) {
+        return -1;
+    }
     blk[0] = (int16_t)c->dc_pred;
     while (k < 64) {
         int rs = imgc_jpg_huff_dec(bs, ac_h);
@@ -949,8 +951,11 @@ static int imgc_jpg_dec_dc_first(imgc_jpg_bits *bs, int16_t blk[64], imgc_jpg_co
     if (s < 0 || s > 11) {
         return -1;
     }
-    c->dc_pred += imgc_jpg_extend(imgc_jpg_get_bits(bs, s), s);
-    blk[0] = (int16_t)((unsigned)c->dc_pred << al);
+    c->dc_pred += (int64_t)imgc_jpg_extend(imgc_jpg_get_bits(bs, s), s);
+    if (c->dc_pred < -32768 || c->dc_pred > 32767) {
+        return -1;
+    }
+    blk[0] = (int16_t)((uint32_t)(int32_t)c->dc_pred << al);
     return bs->err ? -1 : 0;
 }
 
@@ -1078,7 +1083,6 @@ static int imgc_decode_jpeg(const unsigned char *data, size_t len, pic_rgba *out
     if (len < 4 || data[0] != 0xff || data[1] != 0xd8) {
         return -1;
     }
-    imgc_dct_init();
     memset(qtab, 0, sizeof qtab);
     memset(huff, 0, sizeof huff);
     memset(comps, 0, sizeof comps);
@@ -1597,7 +1601,7 @@ static int imgc_decode_gif(const unsigned char *data, size_t len, pic_rgba *out)
             ih = (int)imgc_u16le(data, pos + 6);
             flags = data[pos + 8];
             pos += 9;
-            if (iw <= 0 || ih <= 0) {
+            if (!imgc_valid_dims(iw, ih)) {
                 return -1;
             }
             lct_flag = (flags & 0x80) != 0;
@@ -2520,7 +2524,8 @@ static int imgc_decode_vp8l(const unsigned char *data, size_t len, pic_rgba *out
                                                  (size_t)(x >> xf[i].bits)] >>
                                       8) &
                                      0x0fU);
-                    uint32_t tr = (x + 1 < cur_w) ? px[row - (size_t)cur_w + (size_t)x + 1] : px[row - (size_t)cur_w];
+                    /* RFC 9649 §3.7.1: at the right edge (x + 1 == cur_w), TR is the leftmost pixel of row y (px[row]). */
+                    uint32_t tr = (x + 1 < cur_w) ? px[row - (size_t)cur_w + (size_t)x + 1] : px[row];
                     uint32_t pred =
                         imgc_vp8l_predict(mode, px[row + (size_t)x - 1], px[row - (size_t)cur_w + (size_t)x],
                                           px[row - (size_t)cur_w + (size_t)x - 1], tr);
@@ -2998,7 +3003,7 @@ int pic_image_encode_png(const pic_rgba *img, unsigned char **out, size_t *out_l
                 zs.next_out = zbuf.d + zbuf.len;
                 zs.avail_out = (uInt)(zbuf.cap - zbuf.len > 65536 ? 65536 : zbuf.cap - zbuf.len);
                 rc = deflate(&zs, flush);
-                if (rc == Z_STREAM_ERROR) {
+                if (rc != Z_OK && rc != Z_STREAM_END) {
                     goto fail;
                 }
                 zbuf.len = (size_t)(zs.next_out - zbuf.d);
@@ -3171,12 +3176,18 @@ static void imgc_jenc_block(imgc_jenc_bw *bw, const double in[64], const unsigne
     }
     for (j = 0; j < 8; j++) {
         for (i = 0; i < 8; i++) {
-            double s = 0.0;
+            double s = 0.0, q;
             int qv;
             for (k = 0; k < 8; k++) {
                 s += imgc_dct_c[i][k] * tmp[k * 8 + j];
             }
-            qv = (int)floor(s / (double)qt[i * 8 + j] + (s >= 0.0 ? 0.5 : -0.5));
+            q = s / (double)qt[i * 8 + j];
+            qv = (int)(q >= 0.0 ? floor(q + 0.5) : ceil(q - 0.5));
+            if (qv < -1023) {
+                qv = -1023;
+            } else if (qv > 1023) {
+                qv = 1023;
+            }
             qblk[i * 8 + j] = qv;
         }
     }
@@ -3244,7 +3255,6 @@ int pic_image_encode_jpeg(const pic_rgba *img, int quality, unsigned char **out,
     }
     *out = NULL;
     *out_len = 0;
-    imgc_dct_init();
 
     if (quality < 1) {
         quality = 1;

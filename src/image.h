@@ -110,9 +110,6 @@ void pic_image_prep_free(pic_image_prep *p);
 char *pic_image_prepare_ex(const char *text, pic_image *images, size_t *n, pic_image_prep *p, char *err,
                            size_t errcap);
 
-/* Legacy wrapper over pic_image_prepare_ex with auto_resize=0, block_images=0. */
-char *pic_image_prepare(const char *text, pic_image *images, size_t *n, char *err, size_t errcap);
-
 /* Pi's detectSupportedImageMimeType: image/jpeg, png (not animated), gif,
  * webp or bmp from the leading bytes, else NULL. */
 const char *pic_image_sniff(const unsigned char *b, size_t n);

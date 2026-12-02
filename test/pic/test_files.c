@@ -114,18 +114,23 @@ static void images(void) {
     }
     /* A BMP becomes Pi's note after a blank line; good images keep their
      * sniffed type; anything else fails the message, naming the image. */
-    list[0] = (pic_image){"image/bmp", bmp, sizeof bmp, 0, 0};
-    list[1] = (pic_image){"image/jpg", png, sizeof png, 0, 0};
-    n = 2;
-    text = pic_image_prepare("look", list, &n, enc, sizeof enc);
-    assert(!text && strcmp(enc, "image 2: declared image/jpg but the data is image/png") == 0);
-    list[1] = (pic_image){NULL, png, sizeof png, 0, 0};
-    list[2] = (pic_image){"image/bmp", bmp, sizeof bmp, 0, 0};
-    n = 3;
-    text = pic_image_prepare("look", list, &n, enc, sizeof enc);
-    assert(text && n == 1 && strcmp(list[0].mime, "image/png") == 0 && list[0].width == 1);
-    assert(strcmp(text, "look\n\n" PIC_IMAGE_UNCONVERTIBLE "\n" PIC_IMAGE_UNCONVERTIBLE) == 0);
-    free(text);
+    {
+        pic_image_prep prep = {0, 0, NULL, 0};
+        list[0] = (pic_image){"image/bmp", bmp, sizeof bmp, 0, 0};
+        list[1] = (pic_image){"image/jpg", png, sizeof png, 0, 0};
+        n = 2;
+        text = pic_image_prepare_ex("look", list, &n, &prep, enc, sizeof enc);
+        assert(!text && strcmp(enc, "image 2: declared image/jpg but the data is image/png") == 0);
+        pic_image_prep_free(&prep);
+        list[1] = (pic_image){NULL, png, sizeof png, 0, 0};
+        list[2] = (pic_image){"image/bmp", bmp, sizeof bmp, 0, 0};
+        n = 3;
+        text = pic_image_prepare_ex("look", list, &n, &prep, enc, sizeof enc);
+        assert(text && n == 1 && strcmp(list[0].mime, "image/png") == 0 && list[0].width == 1);
+        assert(strcmp(text, "look\n\n" PIC_IMAGE_UNCONVERTIBLE "\n" PIC_IMAGE_UNCONVERTIBLE) == 0);
+        pic_image_prep_free(&prep);
+        free(text);
+    }
     puts("PASS: images: detection, limit, notes and base64 as Pi's");
 }
 

@@ -265,6 +265,25 @@ static int set_why(char *why, size_t cap, int rc, const char *fmt, long a, long 
     return rc;
 }
 
+static const char *img_declared_mime(const char *declared) {
+    size_t n = 0;
+    const char *want = pic_image_inline_mime(declared);
+    if (want || !declared) {
+        return want;
+    }
+    while (declared[n] && declared[n] != ';') {
+        n++;
+    }
+    while (n > 0 && (declared[n - 1] == ' ' || declared[n - 1] == '\t')) {
+        n--;
+    }
+    while (n > 0 && (*declared == ' ' || *declared == '\t')) {
+        declared++;
+        n--;
+    }
+    return n == 9 && strncasecmp(declared, "image/bmp", 9) == 0 ? "image/bmp" : NULL;
+}
+
 int pic_image_inspect(pic_image *img, const char *declared, char *why, size_t cap) {
     const char *mime = pic_image_sniff(img->data, img->len < 4100 ? img->len : 4100), *want = NULL;
     long w = 0, h = 0;
@@ -274,10 +293,7 @@ int pic_image_inspect(pic_image *img, const char *declared, char *why, size_t ca
         return set_why(why, cap, PIC_IMAGE_INVALID, "not a PNG, JPEG, GIF, WebP or BMP image", 0, 0);
     }
     if (declared) {
-        want = pic_image_inline_mime(declared);
-        if (!want && strncasecmp(declared, "image/bmp", 9) == 0) {
-            want = "image/bmp";
-        }
+        want = img_declared_mime(declared);
     }
     if (declared && (!want || strcmp(want, mime) != 0)) {
         if (why && cap) {
@@ -463,6 +479,10 @@ static int img_resize_rgba(unsigned char *px, int orig_w, int orig_h, const char
     return set_why(why, cap, PIC_IMAGE_TOO_LARGE, "could not be resized below the 4.5MB inline limit", 0, 0);
 }
 
+static int img_codec_full(void) {
+    return img_codec && img_codec->decode && img_codec->scale && img_codec->encode_png && img_codec->encode_jpeg;
+}
+
 int pic_image_process(const unsigned char *data, size_t len, const char *declared, int auto_resize,
                       pic_image_result *out, char *why, size_t cap) {
     pic_image img;
@@ -524,6 +544,10 @@ int pic_image_process(const unsigned char *data, size_t len, const char *declare
                 return set_why(why, cap, PIC_IMAGE_UNSUPPORTED, "BMP could not be converted to PNG", 0, 0);
             }
         }
+        if (!img_codec_full()) {
+            free(px);
+            return set_why(why, cap, PIC_IMAGE_TOO_LARGE, "could not be resized below the 4.5MB inline limit", 0, 0);
+        }
         return img_resize_rgba(px, bw, bh, "image/bmp", out, why, cap);
     }
     if (rc != PIC_IMAGE_OK) {
@@ -556,7 +580,7 @@ int pic_image_process(const unsigned char *data, size_t len, const char *declare
             out->height = out->orig_height = img.height;
             return PIC_IMAGE_OK;
         }
-        if (!img_codec || !img_codec->decode) {
+        if (!img_codec_full()) {
             rc = pic_image_fit(&img, why, cap);
             if (rc != PIC_IMAGE_OK) {
                 return rc;
@@ -704,13 +728,6 @@ fail:
         pic_image_prep_free(p);
     }
     return NULL;
-}
-
-char *pic_image_prepare(const char *text, pic_image *images, size_t *n, char *err, size_t errcap) {
-    pic_image_prep p = {0, 0, NULL, 0};
-    char *out = pic_image_prepare_ex(text, images, n, &p, err, errcap);
-    pic_image_prep_free(&p);
-    return out;
 }
 
 static const char img_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
