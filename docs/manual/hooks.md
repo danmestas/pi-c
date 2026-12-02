@@ -49,7 +49,11 @@ rewrite and not the original. A PostToolUse hook can replace what the model sees
 call with `hookSpecificOutput.updatedToolOutput`: the text parts of its `content` are written over
 the call's result and the `tool_result` entry, in one transaction, so the original text is not left
 behind; the whole of a long output, which `read` could fetch, goes with it, and so do the
-result's images (a replacement carries text only). A hook reads the
+result's images (a replacement carries text only). A client reading the run's events sees the
+same: `tool_execution_end` waits for the PostToolUse hooks and carries the replaced text, and the
+`entry_appended` event for the call is held with it, so the raw result is written nowhere a client
+can read it. A partial result cannot wait for a hook, so with a PostToolUse hook configured
+`tool_execution_update` is not sent; the call's output arrives once, at its end. A hook reads the
 conversation in `transcript_path` up to the results its PostToolUse hooks have not finished with,
 so the original is not written there either. Context a hook adds is journaled, so a resumed
 conversation sends it again without running the hook again. A hook that times out (default 10 s,

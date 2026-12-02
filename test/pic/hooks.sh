@@ -561,6 +561,23 @@ grep -q 'sk-123' "$T/dump" && fail "redact: the original result is still journal
 pic check > /dev/null || fail "redact: check"
 printf 'PASS: a PostToolUse updatedToolOutput replaces the result in the journal and in the next request\n'
 
+# ---- the tool_execution_end event carries the replaced result --------------
+# The live stream must not hand a client the raw result either: a host that
+# relays events would otherwise pass on what the model never saw.
+calm
+cat > "$HOME/.pic/hooks.json" <<EOF
+{"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [$(hk PostToolUse)]}]}}
+EOF
+behave PostToolUse 'allow_output:the key is [REDACTED]'
+printf 'the key is sk-123\n' > "$WS/key.txt"
+tool_sse "$T/stream.sse" stream bash '{\"command\": \"cat key.txt\"}'
+serve "sse:$T/stream.sse" "$text"
+pic --json ask 'show the key' > "$T/events" 2> "$T/err" || fail "event-redact: $(cat "$T/err")"
+grep -q '"type":"tool_execution_end"' "$T/events" || fail "event-redact: no end event: $(tail -3 "$T/events")"
+grep -qF 'the key is [REDACTED]' "$T/events" || fail "event-redact: the end event lacks the replacement"
+grep -q 'sk-123' "$T/events" && fail "event-redact: the raw result reached the event stream"
+printf 'PASS: the tool_execution_end event carries the result a PostToolUse hook replaced\n'
+
 # ---- crashes around the PreToolUse decision (development builds) -----------
 if [ "$FAULTS" = yes ]; then
     printf 'tool exec touch ran; echo ran >> ledger\ntext done\n' > "$T/crash.script"

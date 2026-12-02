@@ -14,8 +14,8 @@ one JSON object with a `type`.
 | `message_update` | streamed text or thinking; `pic attach` sends the text (not thinking) of a reply another pic is streaming |
 | `message_end` | a message is complete |
 | `tool_execution_start` | a tool call starts; a call a codemode script made carries `parentToolCallId`, its script's call, and the id `SCRIPT/N` |
-| `tool_execution_update` | a tool call's partial output (`parentToolCallId` as above) |
-| `tool_execution_end` | a tool call's result (`parentToolCallId` as above) |
+| `tool_execution_update` | a tool call's partial output (`parentToolCallId` as above); not sent while a PostToolUse hook is configured, since a hook may replace the result |
+| `tool_execution_end` | a tool call's result (`parentToolCallId` as above); sent after the PostToolUse hooks, with the text a hook replaced it with ([hooks](../manual/hooks.md)) |
 | `auto_retry_start` | a failed reply request will be retried |
 | `auto_retry_end` | a retried reply request succeeded (`success` true, `attempt`) or stopped retrying (`success` false, `finalError`) |
 | `entry_appended` | a journal entry committed during a run, in Pi's session entry shape (`entry`) |

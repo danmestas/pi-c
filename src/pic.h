@@ -23,6 +23,14 @@ struct pic_provider;
 struct pic_context_policy;
 struct pic_stop_policy;
 
+/* A call that ran, whose tool_execution_end waits for the submission's PostToolUse hooks (loop.c):
+ * so the event carries the result the model sees, and not the one a hook replaced. */
+typedef struct pic_pending_end {
+    char *call_id, *tool, *raw, *images; /* raw: the tool's own result; images: JSON blocks, or NULL */
+    long long effect;                    /* the pic_effect row a hook may replace */
+    int is_error;
+} pic_pending_end;
+
 typedef struct pic_store {
     sqlite3 *db;
     int lock_fd;                /* the journal lock, held shared */
@@ -32,6 +40,14 @@ typedef struct pic_store {
     struct pic_lease *leases;   /* the conversations this store may advance */
     size_t nleases;
     struct pic_events *events; /* live events while running (events.h), or NULL */
+    /* Calls whose tool_execution_end is held until the submission's PostToolUse hooks have run, so
+     * a replaced result is what the event carries. */
+    pic_pending_end *ends;
+    size_t nends, cap_ends;
+    /* The entry_appended event those ends wait with: the journal entries of the calls that ran,
+     * emitted after the hooks too, so the tool_result entry is the replaced one. */
+    long long pend_entries_sub, pend_entries_before;
+    int pend_entries;
     int64_t running;           /* the request pic_run drives, or last drove (0: none yet) */
     int64_t inbox_seen;        /* the last inbox row of its conversation the delivery looked at (inbox.c) */
     int64_t run_since;         /* the journal's last entry when pic_run took that request up */

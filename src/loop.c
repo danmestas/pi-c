@@ -1067,6 +1067,11 @@ static int store_reveals(pic_store *s, sqlite3_int64 effect, const char *names) 
 
 static void emit_partial(void *p, const char *text) {
     partial_ctx *c = p;
+    /* A PostToolUse hook may replace the result, and a stream cannot wait for it: with one
+     * configured, the output goes out once, as the end event's replaced text. */
+    if (pic_hooks_has(c->s->hooks, "PostToolUse")) {
+        return;
+    }
     pic_ev_tool_update(c->s, c->call_id, c->tool, c->input, text);
 }
 
@@ -1083,6 +1088,85 @@ typedef struct {
 } nest_ctx;
 
 static int nested_call(void *ctx, pic_nested_call *calls, size_t n);
+
+/* A call that ran: its tool_execution_end is held until the submission's PostToolUse hooks have
+ * run, so the event carries the result the model sees — a hook's updatedToolOutput replaces the
+ * journaled result, and the event must not arrive first carrying the raw text. 0, or -1. */
+static int pend_tool_end(pic_store *s, const char *call_id, const char *tool, sqlite3_int64 effect, const char *result,
+                         const char *images, int is_error) {
+    pic_pending_end *end;
+    if (!s->events || !s->events->json) {
+        return 0;
+    }
+    if (s->nends == s->cap_ends) {
+        size_t cap = s->cap_ends ? s->cap_ends * 2 : 8;
+        pic_pending_end *grown = realloc(s->ends, cap * sizeof *grown);
+        if (!grown) {
+            return -1;
+        }
+        s->ends = grown;
+        s->cap_ends = cap;
+    }
+    end = &s->ends[s->nends];
+    end->call_id = strdup(call_id ? call_id : "");
+    end->tool = strdup(tool ? tool : "");
+    end->raw = strdup(result ? result : "");
+    end->images = images ? strdup(images) : NULL;
+    end->effect = (long long)effect;
+    end->is_error = is_error;
+    if (!end->call_id || !end->tool || !end->raw) {
+        free(end->call_id);
+        free(end->tool);
+        free(end->raw);
+        free(end->images);
+        return -1;
+    }
+    s->nends++;
+    return 0;
+}
+
+/* The entry_appended event for calls that ran, held with their ends: the tool_result entry it
+ * names is the one a PostToolUse hook writes over, so emitting it before the hooks would carry
+ * the raw text. before is the journal's last entry when the first call finished. */
+static void pend_entries_after(pic_store *s, sqlite3_int64 submission, sqlite3_int64 before) {
+    if (!s->pend_entries || before < s->pend_entries_before) {
+        s->pend_entries_before = (long long)before;
+    }
+    s->pend_entries_sub = (long long)submission;
+    s->pend_entries = 1;
+}
+
+/* The ends pend_tool_end held back, each carrying its journaled result as it stands after the
+ * submission's PostToolUse hooks. A replaced result carries no images: a replacement is text. */
+static void flush_tool_ends(pic_store *s) {
+    for (size_t i = 0; i < s->nends; i++) {
+        pic_pending_end *end = &s->ends[i];
+        sqlite3_stmt *q = NULL;
+        char *final = NULL;
+        if (sqlite3_prepare_v2(s->db, "SELECT result FROM pic_effect WHERE id = ?", -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(q, 1, end->effect);
+            if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+                final = strdup((const char *)sqlite3_column_text(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+        if (final && strcmp(final, end->raw) != 0) {
+            pic_ev_tool_end(s, end->call_id, end->tool, final, NULL, end->is_error); /* a replacement is text */
+        } else {
+            pic_ev_tool_end(s, end->call_id, end->tool, end->raw, end->images, end->is_error);
+        }
+        free(final);
+        free(end->call_id);
+        free(end->tool);
+        free(end->raw);
+        free(end->images);
+    }
+    s->nends = 0;
+    if (s->pend_entries) {
+        pic_ev_entries_after(s, s->pend_entries_sub, s->pend_entries_before);
+        s->pend_entries = 0;
+    }
+}
 
 static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 effect,
                       sqlite3_int64 submission, const char *tool, const pic_tool_args *args, const char *plan,
@@ -1170,8 +1254,12 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
         }
         free_tool_images(&image, &extra_images);
         if (!failed) {
-            pic_ev_tool_end(s, call_id, tool, result, images, is_error);
-            pic_ev_entries_after(s, submission, before);
+            if (pend_tool_end(s, call_id, tool, effect, result, images, is_error) != 0) {
+                pic_ev_tool_end(s, call_id, tool, result, images, is_error); /* out of memory: the raw result */
+                pic_ev_entries_after(s, submission, before);
+            } else {
+                pend_entries_after(s, submission, before);
+            }
         }
     }
     free(images);
@@ -2402,11 +2490,14 @@ static void par_done(void *ctx, char *result, int is_error) {
             if (nattached > 0 && s->events && s->events->json) {
                 images = image_blocks(s, attached, nattached);
             }
-            pic_ev_tool_end(s, r->p.call_id ? r->p.call_id : "", r->p.tool, r->result, images, r->is_error);
+            if (pend_tool_end(s, r->p.call_id ? r->p.call_id : "", r->p.tool, r->p.effect, r->result, images,
+                              r->is_error) != 0) {
+                pic_ev_tool_end(s, r->p.call_id ? r->p.call_id : "", r->p.tool, r->result, images, r->is_error);
+            }
             free(images);
             par_free_result(r);
         }
-        pic_ev_entries_after(s, b->submission, before);
+        pend_entries_after(s, b->submission, before);
     }
     pic_fault("after-result");
 }
@@ -4634,6 +4725,7 @@ static int run_requests(pic_store *s, const char *workspace, pic_provider *provi
                     return -1;
                 }
                 pic_ev_entries_after(s, submission, before);
+                flush_tool_ends(s); /* every start has its end, the cancel's included */
                 request_event(s, provider, submission, 0);
                 if (s->cancelled) {
                     s->cancelled(s);
@@ -4660,6 +4752,9 @@ static int run_requests(pic_store *s, const char *workspace, pic_provider *provi
         } else if (rc == 1 && (rc = pic_hooks_post_tools(s, submission)) == 0) {
             rc = stop_gate(s, submission, workspace, exec_seconds);
         }
+        /* The tool ends the hooks have been waiting for, now that a replaced result is what the
+         * journal holds: the event carries what the model sees. */
+        flush_tool_ends(s);
         if (rc == 1) {
             rc = generate(s, workspace, provider, submission);
             if (rc == 1) {

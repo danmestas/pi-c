@@ -3,6 +3,15 @@
 What changed in pic, newest first, one section per day (UTC). Add an entry
 here with each landing; `/changelog` shows this file.
 
+## 2026-12-02
+
+- A PostToolUse hook's replaced result now reaches the live events too: `tool_execution_end` waits
+  for the submission's PostToolUse hooks and carries the text a `hookSpecificOutput.updatedToolOutput`
+  replaced it with, the call's `entry_appended` event is held with it, and — since a stream cannot
+  wait for a hook — `tool_execution_update` is not sent while a PostToolUse hook is configured. A
+  client that relays events (a supervisor, a phone, a front) no longer receives the result the model
+  was shielded from.
+
 ## 2026-12-01
 
 - Added Pi settings parity in `~/.pic/pic.sqlite`, `pic settings`, and `/settings`: `externalEditor`, `shellPath`, `shellCommandPrefix`, `defaultProjectTrust`, persisted `steeringMode` and `followUpMode` startup defaults, `enableSkillCommands`, `thinkingBudgets.*`, `treeFilterMode`, `terminal.showTerminalProgress`, `codemode.mode`, and `codemode.inlineBudget`.
