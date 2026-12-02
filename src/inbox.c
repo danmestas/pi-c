@@ -537,6 +537,8 @@ static char *inbox_response(pic_store *s, const char *line, const char *type, co
 typedef struct {
     pic_events *e;
     FILE *out, *notes;     /* the real streams */
+    void (*emit)(void *ctx, const char *json);
+    void *emit_ctx;
     FILE *mem_out, *mem_notes;
     char *buf_out, *buf_notes;
     size_t len_out, len_notes;
@@ -563,7 +565,10 @@ static void inbox_hold(pic_store *s, inbox_held *h) {
     h->e = s->events;
     h->out = h->e->out;
     h->notes = h->e->notes;
+    h->emit = h->e->emit;
+    h->emit_ctx = h->e->emit_ctx;
     h->e->out = h->mem_out;
+    h->e->emit = NULL;
     if (h->notes) {
         h->e->notes = h->mem_notes;
     }
@@ -576,14 +581,32 @@ static void inbox_release(pic_store *s, inbox_held *h, int committed) {
     }
     h->e->out = h->out;
     h->e->notes = h->notes;
+    h->e->emit = h->emit;
+    h->e->emit_ctx = h->emit_ctx;
     fclose(h->mem_out);
     if (h->mem_notes) {
         fclose(h->mem_notes);
     }
     if (committed) {
-        if (h->len_out) {
+        if (h->len_out && h->out) {
             (void)fwrite(h->buf_out, 1, h->len_out, h->out);
             (void)fflush(h->out);
+        }
+        if (h->len_out && h->emit) {
+            char *p = h->buf_out, *end = h->buf_out + h->len_out;
+            while (p < end) {
+                char *nl = memchr(p, '\n', (size_t)(end - p));
+                if (nl) {
+                    *nl = '\0';
+                }
+                if (*p) {
+                    h->emit(h->emit_ctx, p);
+                }
+                if (!nl) {
+                    break;
+                }
+                p = nl + 1;
+            }
         }
         if (h->len_notes && h->notes) {
             (void)fwrite(h->buf_notes, 1, h->len_notes, h->notes);

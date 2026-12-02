@@ -15,6 +15,14 @@
 
 static long long ask_now_ms(void) { return pic_wake_now_ms(); }
 
+static void (*ask_open_fn)(void *ctx, const char *id, const pic_ask_new *a);
+static void *ask_open_ctx;
+
+void pic_ask_on_open(void (*fn)(void *ctx, const char *id, const pic_ask_new *a), void *ctx) {
+    ask_open_fn = fn;
+    ask_open_ctx = ctx;
+}
+
 static int ask_sql_fail(pic_store *s) {
     (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
     return -1;
@@ -176,6 +184,9 @@ int pic_ask_open(pic_store *s, const pic_ask_new *a, char id[PIC_ASK_ID_LEN + 1]
     if (pic_commit(s) != 0) {
         pic_rollback(s);
         return -1;
+    }
+    if (ask_open_fn) {
+        ask_open_fn(ask_open_ctx, id, a);
     }
     return 0;
 }

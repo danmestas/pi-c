@@ -1,4 +1,7 @@
 /* Live events while pic runs: Pi's JSON mode shapes, or streamed text. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +16,48 @@ void pic_events_init(pic_events *e, FILE *out, FILE *notes, int json, int stream
     e->json = json;
     e->stream = stream;
     e->block = -1;
+}
+
+typedef struct {
+    FILE *f;
+    char *buf;
+    size_t len;
+    int mem;
+} ev_line_buf;
+
+static FILE *ev_begin(pic_events *e, ev_line_buf *l) {
+    l->buf = NULL;
+    l->len = 0;
+    l->mem = 0;
+    if (e->emit) {
+        l->f = open_memstream(&l->buf, &l->len);
+        if (l->f) {
+            l->mem = 1;
+            return l->f;
+        }
+    }
+    l->f = e->out;
+    return l->f;
+}
+
+static void ev_end(pic_events *e, ev_line_buf *l) {
+    if (l->mem) {
+        fclose(l->f);
+        if (l->buf) {
+            e->emit(e->emit_ctx, l->buf);
+            if (e->out) {
+                (void)fwrite(l->buf, 1, l->len, e->out);
+                fputc('\n', e->out);
+                fflush(e->out);
+            }
+            free(l->buf);
+        }
+        return;
+    }
+    if (e->out) {
+        fputc('\n', e->out);
+        fflush(e->out);
+    }
 }
 
 /* A JSON string: quotes, backslashes and control characters escaped; other
@@ -42,14 +87,9 @@ static void jstr(FILE *f, const char *s, size_t n) {
 
 static void js(FILE *f, const char *s) { jstr(f, s ? s : "", s ? strlen(s) : 0); }
 
-static void line_end(pic_events *e) {
-    fputc('\n', e->out);
-    fflush(e->out);
-}
-
 /* Text mode: finish a streamed line before anything else is written. */
 static void settle(pic_events *e) {
-    if (!e->json && e->midline) {
+    if (!e->json && e->midline && e->out) {
         fputc('\n', e->out);
         fflush(e->out);
         e->midline = 0;
@@ -58,8 +98,12 @@ static void settle(pic_events *e) {
 
 static void turn_end(pic_events *e) {
     if (e->turn_open && e->json) {
-        fputs("{\"type\":\"turn_end\"}", e->out);
-        line_end(e);
+        ev_line_buf l;
+        FILE *f = ev_begin(e, &l);
+        if (f) {
+            fputs("{\"type\":\"turn_end\"}", f);
+            ev_end(e, &l);
+        }
     }
     e->turn_open = 0;
 }
@@ -69,13 +113,17 @@ static void auto_retry_end(pic_events *e, int success, const char *error) {
         return;
     }
     if (e->json) {
-        fprintf(e->out, "{\"type\":\"auto_retry_end\",\"success\":%s,\"attempt\":%d", success ? "true" : "false", e->retrying);
-        if (!success && error) {
-            fputs(",\"finalError\":", e->out);
-            js(e->out, error);
+        ev_line_buf l;
+        FILE *f = ev_begin(e, &l);
+        if (f) {
+            fprintf(f, "{\"type\":\"auto_retry_end\",\"success\":%s,\"attempt\":%d", success ? "true" : "false", e->retrying);
+            if (!success && error) {
+                fputs(",\"finalError\":", f);
+                js(f, error);
+            }
+            fputc('}', f);
+            ev_end(e, &l);
         }
-        fputc('}', e->out);
-        line_end(e);
     }
     e->retrying = 0;
 }
@@ -85,8 +133,12 @@ static void sum_retry_finished(pic_events *e) {
         return;
     }
     if (e->json) {
-        fputs("{\"type\":\"summarization_retry_finished\"}", e->out);
-        line_end(e);
+        ev_line_buf l;
+        FILE *f = ev_begin(e, &l);
+        if (f) {
+            fputs("{\"type\":\"summarization_retry_finished\"}", f);
+            ev_end(e, &l);
+        }
     }
     e->sum_retrying = 0;
 }
@@ -108,19 +160,25 @@ void pic_ev_agent_start(pic_store *s, const char *request_key, const char *text,
     if (!e->json) {
         return;
     }
-    fputs("{\"type\":\"agent_start\",\"request\":", e->out);
-    js(e->out, request_key);
-    fputs(",\"conversation\":", e->out);
-    js(e->out, conversation);
-    fputs(",\"model\":", e->out);
-    js(e->out, model);
-    fprintf(e->out, ",\"contextWindow\":%ld", context_window);
-    if (thinking && *thinking) {
-        fputs(",\"thinkingLevel\":", e->out);
-        js(e->out, thinking);
+    {
+        ev_line_buf l;
+        FILE *f = ev_begin(e, &l);
+        if (f) {
+            fputs("{\"type\":\"agent_start\",\"request\":", f);
+            js(f, request_key);
+            fputs(",\"conversation\":", f);
+            js(f, conversation);
+            fputs(",\"model\":", f);
+            js(f, model);
+            fprintf(f, ",\"contextWindow\":%ld", context_window);
+            if (thinking && *thinking) {
+                fputs(",\"thinkingLevel\":", f);
+                js(f, thinking);
+            }
+            fputc('}', f);
+            ev_end(e, &l);
+        }
     }
-    fputc('}', e->out);
-    line_end(e);
     pic_ev_user_message(s, text, images);
 }
 
@@ -149,18 +207,23 @@ void pic_ev_user_message_from(pic_store *s, const char *text, const char *images
         return;
     }
     for (int i = 0; i < 2; i++) {
-        fputs(i ? "{\"type\":\"message_end\"" : "{\"type\":\"message_start\"", e->out);
-        fputs(",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":", e->out);
-        js(e->out, text);
-        fputc('}', e->out);
-        more_blocks(e->out, images);
-        fputs("]}", e->out);
-        if (origin && *origin) {
-            fputs(",\"origin\":", e->out);
-            js(e->out, origin);
+        ev_line_buf l;
+        FILE *f = ev_begin(e, &l);
+        if (!f) {
+            continue;
         }
-        fputc('}', e->out);
-        line_end(e);
+        fputs(i ? "{\"type\":\"message_end\"" : "{\"type\":\"message_start\"", f);
+        fputs(",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":", f);
+        js(f, text);
+        fputc('}', f);
+        more_blocks(f, images);
+        fputs("]}", f);
+        if (origin && *origin) {
+            fputs(",\"origin\":", f);
+            js(f, origin);
+        }
+        fputc('}', f);
+        ev_end(e, &l);
     }
 }
 
@@ -169,8 +232,14 @@ void pic_ev_line(pic_store *s, const char *json) {
     if (!e || !e->json || !json) {
         return;
     }
-    fputs(json, e->out);
-    line_end(e);
+    if (e->emit) {
+        e->emit(e->emit_ctx, json);
+    }
+    if (e->out) {
+        fputs(json, e->out);
+        fputc('\n', e->out);
+        fflush(e->out);
+    }
 }
 
 void pic_ev_agent_end(pic_store *s, const char *request_key, const char *status, const char *error,
@@ -186,24 +255,31 @@ void pic_ev_agent_end(pic_store *s, const char *request_key, const char *status,
     if (!e->json) {
         return;
     }
-    fputs("{\"type\":\"agent_end\",\"messages\":[],\"request\":", e->out);
-    js(e->out, request_key);
-    fputs(",\"status\":", e->out);
-    js(e->out, status);
-    if (error) {
-        fputs(",\"errorMessage\":", e->out);
-        js(e->out, error);
+    {
+        ev_line_buf l;
+        FILE *f = ev_begin(e, &l);
+        if (!f) {
+            return;
+        }
+        fputs("{\"type\":\"agent_end\",\"messages\":[],\"request\":", f);
+        js(f, request_key);
+        fputs(",\"status\":", f);
+        js(f, status);
+        if (error) {
+            fputs(",\"errorMessage\":", f);
+            js(f, error);
+        }
+        if (stop_reason) {
+            fputs(",\"stopReason\":", f);
+            js(f, stop_reason);
+        }
+        if (verdict) {
+            fputs(",\"verdict\":", f);
+            js(f, verdict);
+        }
+        fputc('}', f);
+        ev_end(e, &l);
     }
-    if (stop_reason) {
-        fputs(",\"stopReason\":", e->out);
-        js(e->out, stop_reason);
-    }
-    if (verdict) {
-        fputs(",\"verdict\":", e->out);
-        js(e->out, verdict);
-    }
-    fputc('}', e->out);
-    line_end(e);
 }
 
 void pic_ev_turn_start(pic_store *s) {
@@ -216,8 +292,12 @@ void pic_ev_turn_start(pic_store *s) {
     e->msg_open = 0;
     e->block = -1;
     if (e->json) {
-        fputs("{\"type\":\"turn_start\"}", e->out);
-        line_end(e);
+        ev_line_buf l;
+        FILE *f = ev_begin(e, &l);
+        if (f) {
+            fputs("{\"type\":\"turn_start\"}", f);
+            ev_end(e, &l);
+        }
     }
 }
 
@@ -228,8 +308,12 @@ static void message_start(pic_events *e) {
     e->msg_open = 1;
     e->block = -1;
     if (e->json) {
-        fputs("{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[]}}", e->out);
-        line_end(e);
+        ev_line_buf l;
+        FILE *f = ev_begin(e, &l);
+        if (f) {
+            fputs("{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[]}}", f);
+            ev_end(e, &l);
+        }
     }
 }
 
@@ -247,12 +331,16 @@ void pic_ev_delta(void *store, int thinking, const char *text, size_t len) {
         e->thinking = thinking;
     }
     if (e->json) {
-        fprintf(e->out, "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"%s\",\"contentIndex\":%d,\"delta\":",
-                thinking ? "thinking_delta" : "text_delta", e->block);
-        jstr(e->out, text, len);
-        fputs("}}", e->out);
-        line_end(e);
-    } else if (e->stream && !thinking) {
+        ev_line_buf l;
+        FILE *f = ev_begin(e, &l);
+        if (f) {
+            fprintf(f, "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"%s\",\"contentIndex\":%d,\"delta\":",
+                    thinking ? "thinking_delta" : "text_delta", e->block);
+            jstr(f, text, len);
+            fputs("}}", f);
+            ev_end(e, &l);
+        }
+    } else if (e->stream && !thinking && e->out) {
         fwrite(text, 1, len, e->out);
         fflush(e->out);
         e->midline = text[len - 1] != '\n';
@@ -268,23 +356,28 @@ void pic_ev_message_end(pic_store *s, const char *neutral, const char *stop_reas
     }
     settle(e);
     if (e->json) {
+        ev_line_buf l;
+        FILE *f;
         message_start(e);
-        fputs("{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":", e->out);
-        fputs(neutral && *neutral ? neutral : "[]", e->out);
-        fputs(",\"stopReason\":", e->out);
-        js(e->out, stop_reason);
-        fputs(",\"provider\":", e->out);
-        js(e->out, provider);
-        fputs(",\"api\":", e->out);
-        js(e->out, api);
-        fputs(",\"model\":", e->out);
-        js(e->out, model);
-        if (usage && *usage) {
-            fputs(",\"usage\":", e->out);
-            fputs(usage, e->out);
+        f = ev_begin(e, &l);
+        if (f) {
+            fputs("{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":", f);
+            fputs(neutral && *neutral ? neutral : "[]", f);
+            fputs(",\"stopReason\":", f);
+            js(f, stop_reason);
+            fputs(",\"provider\":", f);
+            js(f, provider);
+            fputs(",\"api\":", f);
+            js(f, api);
+            fputs(",\"model\":", f);
+            js(f, model);
+            if (usage && *usage) {
+                fputs(",\"usage\":", f);
+                fputs(usage, f);
+            }
+            fputs("}}", f);
+            ev_end(e, &l);
         }
-        fputs("}}", e->out);
-        line_end(e);
     }
     auto_retry_end(e, 1, NULL);
     e->msg_open = 0;
@@ -298,19 +391,27 @@ static void message_failed(pic_store *s, const char *stop, const char *error, co
     }
     settle(e);
     if (e->json) {
+        ev_line_buf l;
+        FILE *f;
         message_start(e);
-        fprintf(e->out, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stopReason\":\"%s\","
-                        "\"errorMessage\":",
-                stop);
-        js(e->out, error);
-        fputs("}}", e->out);
-        line_end(e);
+        f = ev_begin(e, &l);
+        if (f) {
+            fprintf(f, "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stopReason\":\"%s\","
+                       "\"errorMessage\":",
+                    stop);
+            js(f, error);
+            fputs("}}", f);
+            ev_end(e, &l);
+        }
         if (will_retry) {
-            fprintf(e->out, "{\"type\":\"auto_retry_start\",\"attempt\":%d,\"maxAttempts\":%d,\"delayMs\":0,\"errorMessage\":",
-                    attempt + 1, max_attempts);
-            js(e->out, error);
-            fputc('}', e->out);
-            line_end(e);
+            f = ev_begin(e, &l);
+            if (f) {
+                fprintf(f, "{\"type\":\"auto_retry_start\",\"attempt\":%d,\"maxAttempts\":%d,\"delayMs\":0,\"errorMessage\":",
+                        attempt + 1, max_attempts);
+                js(f, error);
+                fputc('}', f);
+                ev_end(e, &l);
+            }
             e->retrying = attempt + 1;
         } else {
             auto_retry_end(e, 0, retry_error ? retry_error : error);
@@ -337,28 +438,34 @@ void pic_ev_message_retry_aborted(pic_store *s, const char *error) {
 void pic_ev_key_failure(pic_store *s, const char *request_key, const char *provider, const char *credential,
                         const char *label, const char *state, int status, long long until_ms, const char *error) {
     pic_events *e = s->events;
+    ev_line_buf l;
+    FILE *f;
     if (!e || !e->json) {
         return;
     }
     settle(e);
-    fputs("{\"type\":\"key_failure\",\"request\":", e->out);
-    js(e->out, request_key);
-    fputs(",\"provider\":", e->out);
-    js(e->out, provider);
-    fputs(",\"credential\":", e->out);
-    js(e->out, credential);
-    fputs(",\"label\":", e->out);
-    js(e->out, label);
-    fputs(",\"state\":", e->out);
-    js(e->out, state);
-    fprintf(e->out, ",\"status\":%d", status);
-    if (until_ms > 0) {
-        fprintf(e->out, ",\"until\":%lld", until_ms);
+    f = ev_begin(e, &l);
+    if (!f) {
+        return;
     }
-    fputs(",\"errorMessage\":", e->out);
-    js(e->out, error);
-    fputc('}', e->out);
-    line_end(e);
+    fputs("{\"type\":\"key_failure\",\"request\":", f);
+    js(f, request_key);
+    fputs(",\"provider\":", f);
+    js(f, provider);
+    fputs(",\"credential\":", f);
+    js(f, credential);
+    fputs(",\"label\":", f);
+    js(f, label);
+    fputs(",\"state\":", f);
+    js(f, state);
+    fprintf(f, ",\"status\":%d", status);
+    if (until_ms > 0) {
+        fprintf(f, ",\"until\":%lld", until_ms);
+    }
+    fputs(",\"errorMessage\":", f);
+    js(f, error);
+    fputc('}', f);
+    ev_end(e, &l);
 }
 
 void pic_ev_message_aborted(pic_store *s) { message_failed(s, "aborted", "interrupted", "Retry cancelled", 0, 0, 0); }
@@ -379,15 +486,19 @@ static void ev_tool_start(pic_store *s, const char *call_id, const char *tool, c
     }
     settle(e);
     if (e->json) {
-        fputs("{\"type\":\"tool_execution_start\",\"toolCallId\":", e->out);
-        js(e->out, call_id);
-        fputs(",\"toolName\":", e->out);
-        js(e->out, tool);
-        fputs(",\"args\":", e->out);
-        fputs(args_json && *args_json ? args_json : "{}", e->out);
-        parent_field(e->out, parent);
-        fputc('}', e->out);
-        line_end(e);
+        ev_line_buf l;
+        FILE *f = ev_begin(e, &l);
+        if (f) {
+            fputs("{\"type\":\"tool_execution_start\",\"toolCallId\":", f);
+            js(f, call_id);
+            fputs(",\"toolName\":", f);
+            js(f, tool);
+            fputs(",\"args\":", f);
+            fputs(args_json && *args_json ? args_json : "{}", f);
+            parent_field(f, parent);
+            fputc('}', f);
+            ev_end(e, &l);
+        }
     } else if (e->notes) {
         const char *what = summary ? summary : "";
         fprintf(e->notes, "-> %s %.*s%s\n", tool, 100, what, strlen(what) > 100 ? "..." : "");
@@ -407,21 +518,27 @@ void pic_ev_nested_start(pic_store *s, const char *call_id, const char *tool, co
 static void ev_tool_update(pic_store *s, const char *call_id, const char *tool, const char *args_json, const char *text,
                         const char *parent) {
     pic_events *e = s->events;
+    ev_line_buf l;
+    FILE *f;
     if (!e || !e->json) {
         return;
     }
-    fputs("{\"type\":\"tool_execution_update\",\"toolCallId\":", e->out);
-    js(e->out, call_id);
-    fputs(",\"toolName\":", e->out);
-    js(e->out, tool);
-    fputs(",\"args\":", e->out);
-    fputs(args_json && *args_json ? args_json : "{}", e->out);
-    fputs(",\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":", e->out);
-    js(e->out, text);
-    fputs("}],\"details\":{}}", e->out);
-    parent_field(e->out, parent);
-    fputc('}', e->out);
-    line_end(e);
+    f = ev_begin(e, &l);
+    if (!f) {
+        return;
+    }
+    fputs("{\"type\":\"tool_execution_update\",\"toolCallId\":", f);
+    js(f, call_id);
+    fputs(",\"toolName\":", f);
+    js(f, tool);
+    fputs(",\"args\":", f);
+    fputs(args_json && *args_json ? args_json : "{}", f);
+    fputs(",\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":", f);
+    js(f, text);
+    fputs("}],\"details\":{}}", f);
+    parent_field(f, parent);
+    fputc('}', f);
+    ev_end(e, &l);
 }
 
 void pic_ev_tool_update(pic_store *s, const char *call_id, const char *tool, const char *args_json,
@@ -437,6 +554,8 @@ void pic_ev_nested_update(pic_store *s, const char *call_id, const char *tool, c
 /* A transport retry about to wait delay_ms. */
 void pic_ev_retry_wait(pic_store *s, int attempt, int max_attempts, long delay_ms, const char *error) {
     pic_events *e = s->events;
+    ev_line_buf l;
+    FILE *f;
     if (!e) {
         return;
     }
@@ -447,11 +566,14 @@ void pic_ev_retry_wait(pic_store *s, int attempt, int max_attempts, long delay_m
     if (!e->json) {
         return;
     }
-    fprintf(e->out, "{\"type\":\"auto_retry_start\",\"attempt\":%d,\"maxAttempts\":%d,\"delayMs\":%ld,\"errorMessage\":",
-            attempt, max_attempts, delay_ms);
-    js(e->out, error);
-    fputc('}', e->out);
-    line_end(e);
+    f = ev_begin(e, &l);
+    if (f) {
+        fprintf(f, "{\"type\":\"auto_retry_start\",\"attempt\":%d,\"maxAttempts\":%d,\"delayMs\":%ld,\"errorMessage\":",
+                attempt, max_attempts, delay_ms);
+        js(f, error);
+        fputc('}', f);
+        ev_end(e, &l);
+    }
     e->retrying = attempt;
 }
 
@@ -479,6 +601,8 @@ void pic_ev_summarization_resume(pic_store *s, const char *source, const char *r
 
 void pic_ev_summarization_retry_scheduled(pic_store *s, int attempt, int max_attempts, long delay_ms, const char *error) {
     pic_events *e = s->events;
+    ev_line_buf l;
+    FILE *f;
     if (!e) {
         return;
     }
@@ -486,27 +610,37 @@ void pic_ev_summarization_retry_scheduled(pic_store *s, int attempt, int max_att
     if (!e->json) {
         return;
     }
-    fprintf(e->out,
+    f = ev_begin(e, &l);
+    if (!f) {
+        return;
+    }
+    fprintf(f,
             "{\"type\":\"summarization_retry_scheduled\",\"attempt\":%d,\"maxAttempts\":%d,\"delayMs\":%ld,\"errorMessage\":",
             attempt, max_attempts, delay_ms);
-    js(e->out, error);
-    fputc('}', e->out);
-    line_end(e);
+    js(f, error);
+    fputc('}', f);
+    ev_end(e, &l);
 }
 
 void pic_ev_retry_attempt_start(pic_store *s) {
     pic_events *e = s->events;
+    ev_line_buf l;
+    FILE *f;
     if (!e || !e->json || !e->sum_active || !e->sum_retrying) {
         return;
     }
-    fputs("{\"type\":\"summarization_retry_attempt_start\",\"source\":", e->out);
-    js(e->out, e->sum_source[0] ? e->sum_source : "compaction");
-    if (strcmp(e->sum_source, "compaction") == 0 && e->sum_reason[0]) {
-        fputs(",\"reason\":", e->out);
-        js(e->out, e->sum_reason);
+    f = ev_begin(e, &l);
+    if (!f) {
+        return;
     }
-    fputc('}', e->out);
-    line_end(e);
+    fputs("{\"type\":\"summarization_retry_attempt_start\",\"source\":", f);
+    js(f, e->sum_source[0] ? e->sum_source : "compaction");
+    if (strcmp(e->sum_source, "compaction") == 0 && e->sum_reason[0]) {
+        fputs(",\"reason\":", f);
+        js(f, e->sum_reason);
+    }
+    fputc('}', f);
+    ev_end(e, &l);
 }
 
 void pic_ev_summarization_end(pic_store *s) {
@@ -520,13 +654,19 @@ void pic_ev_summarization_end(pic_store *s) {
 
 void pic_ev_entry_appended(pic_store *s, const char *entry_json) {
     pic_events *e = s->events;
+    ev_line_buf l;
+    FILE *f;
     if (!e || !e->json || !entry_json || !*entry_json) {
         return;
     }
-    fputs("{\"type\":\"entry_appended\",\"entry\":", e->out);
-    fputs(entry_json, e->out);
-    fputc('}', e->out);
-    line_end(e);
+    f = ev_begin(e, &l);
+    if (!f) {
+        return;
+    }
+    fputs("{\"type\":\"entry_appended\",\"entry\":", f);
+    fputs(entry_json, f);
+    fputc('}', f);
+    ev_end(e, &l);
 }
 
 static void emit_entries(pic_store *s, const char *session, int64_t submission, int64_t after) {
@@ -608,21 +748,27 @@ void pic_ev_session_entries_after(pic_store *s, const char *session, int64_t aft
 static void ev_tool_end(pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
                      int is_error, const char *parent) {
     pic_events *e = s->events;
+    ev_line_buf l;
+    FILE *f;
     if (!e || !e->json) {
         return;
     }
-    fputs("{\"type\":\"tool_execution_end\",\"toolCallId\":", e->out);
-    js(e->out, call_id);
-    fputs(",\"toolName\":", e->out);
-    js(e->out, tool);
-    fputs(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":", e->out);
-    js(e->out, result);
-    fputc('}', e->out);
-    more_blocks(e->out, images);
-    fprintf(e->out, "]},\"isError\":%s", is_error ? "true" : "false");
-    parent_field(e->out, parent);
-    fputc('}', e->out);
-    line_end(e);
+    f = ev_begin(e, &l);
+    if (!f) {
+        return;
+    }
+    fputs("{\"type\":\"tool_execution_end\",\"toolCallId\":", f);
+    js(f, call_id);
+    fputs(",\"toolName\":", f);
+    js(f, tool);
+    fputs(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":", f);
+    js(f, result);
+    fputc('}', f);
+    more_blocks(f, images);
+    fprintf(f, "]},\"isError\":%s", is_error ? "true" : "false");
+    parent_field(f, parent);
+    fputc('}', f);
+    ev_end(e, &l);
 }
 
 void pic_ev_tool_end(pic_store *s, const char *call_id, const char *tool, const char *result, const char *images,
@@ -644,10 +790,14 @@ void pic_ev_compaction_start(pic_store *s, const char *reason, long long tokens)
     (void)snprintf(e->compaction_reason, sizeof e->compaction_reason, "%s", reason ? reason : "");
     settle(e);
     if (e->json) {
-        fputs("{\"type\":\"compaction_start\",\"reason\":", e->out);
-        js(e->out, reason);
-        fputc('}', e->out);
-        line_end(e);
+        ev_line_buf l;
+        FILE *f = ev_begin(e, &l);
+        if (f) {
+            fputs("{\"type\":\"compaction_start\",\"reason\":", f);
+            js(f, reason);
+            fputc('}', f);
+            ev_end(e, &l);
+        }
     } else if (e->notes) {
         fprintf(e->notes, "pic: compacting the conversation (%lld tokens)\n", tokens);
         fflush(e->notes);
@@ -658,6 +808,8 @@ void pic_ev_compaction_end(pic_store *s, const char *reason, const char *summary
                            long long tokens_before, const char *error) {
     pic_events *e = s->events;
     char saved_reason[24];
+    ev_line_buf l;
+    FILE *f;
     if (!e) {
         return;
     }
@@ -669,20 +821,24 @@ void pic_ev_compaction_end(pic_store *s, const char *reason, const char *summary
     if (!e->json) {
         return;
     }
-    fputs("{\"type\":\"compaction_end\",\"reason\":", e->out);
-    js(e->out, saved_reason);
+    f = ev_begin(e, &l);
+    if (!f) {
+        return;
+    }
+    fputs("{\"type\":\"compaction_end\",\"reason\":", f);
+    js(f, saved_reason);
     if (summary) {
-        fputs(",\"result\":{\"summary\":", e->out);
-        js(e->out, summary);
-        fprintf(e->out, ",\"firstKeptEntryId\":\"%lld\",\"tokensBefore\":%lld}", first_kept, tokens_before);
+        fputs(",\"result\":{\"summary\":", f);
+        js(f, summary);
+        fprintf(f, ",\"firstKeptEntryId\":\"%lld\",\"tokensBefore\":%lld}", first_kept, tokens_before);
     }
-    fputs(",\"aborted\":false,\"willRetry\":false", e->out);
+    fputs(",\"aborted\":false,\"willRetry\":false", f);
     if (error) {
-        fputs(",\"errorMessage\":", e->out);
-        js(e->out, error);
+        fputs(",\"errorMessage\":", f);
+        js(f, error);
     }
-    fputc('}', e->out);
-    line_end(e);
+    fputc('}', f);
+    ev_end(e, &l);
 }
 
 void pic_ev_compaction_abort(pic_store *s, const char *error) {

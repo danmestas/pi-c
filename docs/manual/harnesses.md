@@ -33,18 +33,41 @@ removes the previous key so credentials are never sent to a different host.
   agent's name, version, and capabilities, and prints a summary (exiting 1 if the handshake fails).
 - `pic harnesses remove NAME` forgets the harness and deletes any sealed credential stored for it.
 
+## Serving pic over ACP
+
+`pic acp` runs `pic` itself as an ACP v1 JSON-RPC 2.0 server over stdio so any ACP client (or
+`pic` itself) can drive `pic` sessions with the same protocol as external harnesses:
+
+```sh
+pic acp -C /path/to/workspace
+```
+
+`pic acp` supports `initialize`, `session/new`, `session/load`, `session/resume`, `session/list`,
+`session/close`, `session/prompt`, mid-task `session/cancel`, live `session/update` notifications
+(text, thinking, tool calls, updates, and token usage), and bidirectional
+`session/request_permission` mapped to `pic`'s durable ask and permission-mode gates.
+
+In `session/new`, `_meta.systemPrompt` accepts either a string (appended to the system prompt) or
+`{"replace": "...", "append": "..."}`. Under `_meta.pic`, clients may pass `forkFrom` (and optional
+`forkAt`), `model`, `thinking`, `permissionMode`, `maxRequests`, and `db` to fork an existing `pic`
+conversation or share a journal.
+
+When opening or testing the built-in `"pic"` harness (`pic harnesses test pic`), `pic` launches
+itself as `pic acp` automatically unless a custom `"pic"` row is saved in `~/.pic/pic.sqlite`
+(for example, a remote HTTP+SSE `pic acp` sidecar in process-free builds).
+
 ## Remote sidecar and process-free builds
 
 In builds that cannot spawn local child processes (`make pic-inproc` / `noos` builds), local stdio
 harnesses fail cleanly and direct you to a remote ACP URL. Remote HTTP+SSE harnesses work
 identically in every build.
 
-To expose a local stdio ACP harness over HTTP+SSE (with optional HTTP Basic auth and TLS), run the
-reference stdlib-only sidecar:
+To expose a local stdio ACP harness (including `pic acp`) over HTTP+SSE with optional HTTP Basic
+auth and TLS, run the reference stdlib-only sidecar:
 
 ```sh
 ACP_AUTH='alice:secret' python3 tools/pic-acp-sidecar.py \
-  --cmd 'agy acp' --auth-env ACP_AUTH --cert server.pem --key server.key
+  --harness 'pic=pic acp' --auth-env ACP_AUTH --cert server.pem --key server.key
 ```
 
 ## RPC commands

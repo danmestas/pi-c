@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 61 |
-| bundled | 105 |
+| bundled | 107 |
 | client | 42 |
 | root | 1 |
 | data | 6 |
@@ -77,6 +77,8 @@ Generated; do not edit between the markers.
 |---|---|---|---|---|
 | `src/acp.c` | bundled | tool | vendor | the ACP harness registry: picu_harness rows, sealed credentials, and RPC commands |
 | `src/acp.h` | bundled | tool | vendor | ACP harness registry interface |
+| `src/acp_serve.c` | bundled | tool | vendor | pic acp: ACP v1 JSON-RPC 2.0 server over stdio exposing pic sessions, tools, permissions, cancellation, and forks |
+| `src/acp_serve.h` | bundled | tool | vendor | pic acp server interface |
 | `src/acp_stdio.c` | bundled | tool | os | the ACP stdio transport on a host: a harness program in its own process group, lines on its pipes |
 | `src/acp_stdio.h` | bundled | tool | os | ACP stdio transport interface |
 | `src/acp_wire.c` | bundled | tool | vendor | the ACP v1 protocol: JSON-RPC 2.0 over HTTP+SSE and the pluggable stdio seam |

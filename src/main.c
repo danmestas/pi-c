@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "acp.h"
+#include "acp_serve.h"
 #include "acp_stdio.h"
 #include "anthropic.h"
 #include "ask.h"
@@ -1176,6 +1177,7 @@ static void print_usage(FILE *out) {
           "  pic endpoints refresh [NAME] | endpoints remove NAME\n"
           "  pic mcp add NAME URL | mcp add NAME -- COMMAND | mcp list | mcp get NAME | mcp remove NAME\n"
           "  pic harnesses | harnesses add NAME -- CMD | harnesses add NAME URL | harnesses test/remove NAME\n"
+          "  pic acp [-C DIR]           serve ACP v1 JSON-RPC over stdio\n"
           "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status [--check]\n"
           "  pic auth rekey SOURCE      move the store's key: keychain, file or passphrase\n"
           "  pic login PROVIDER | logout PROVIDER | keys | auth reset [--yes]\n"
@@ -3300,6 +3302,18 @@ static int provider_for(pic_store *s, pic_provider *p, const char *model, const 
     p->free(p);
     *p = next;
     return 0;
+}
+
+static int acp_make_provider(pic_provider *p, const char *name, const char *thinking, const char *url,
+                             const char *workspace, char *err, size_t errcap) {
+    const char *saved = thinking_opt;
+    int rc;
+    if (thinking && *thinking) {
+        thinking_opt = thinking;
+    }
+    rc = model_provider(p, name, url, workspace, err, errcap);
+    thinking_opt = saved;
+    return rc;
 }
 
 /* What TEXT expands to: a skill (/skill:name ARGS) or a prompt template
@@ -6236,8 +6250,9 @@ int main(int argc, char **argv) {
     int exec_seconds = 600;
     struct stat st;
     pic_store s;
-    int i = 1, rc = 0, dashdash = 0, rpc_mode = 0;
+    int i = 1, rc = 0, dashdash = 0, rpc_mode = 0, acp_mode = 0, acp_db_explicit = 0;
     const char *rpc_session = NULL, *session_id = NULL, *mode = NULL;
+    const char *acp_provider_script = NULL, *acp_provider_url = NULL;
     int resume_pick = 0, no_session = 0;
     const char *system_replace = NULL, *system_append[PIC_SYSTEM_APPEND_MAX];
     size_t system_nappend = 0;
@@ -6715,6 +6730,65 @@ int main(int argc, char **argv) {
         fprintf(stderr, "pic: unknown option %s\n", argv[i]);
         return usage();
     }
+    if (!print_mode && !rpc_mode && i < argc && strcmp(argv[i], "acp") == 0) {
+        acp_mode = 1;
+        for (int k = i + 1; k < argc; k++) {
+            if (tool_switch(argv[k])) {
+                *(tool_switch(argv[k]) == 1   ? &no_tools_opt
+                  : tool_switch(argv[k]) == 2 ? &no_builtin_opt
+                  : tool_switch(argv[k]) == 3 ? &no_mcp_opt
+                                              : &strict_mcp_opt) = 1;
+                continue;
+            }
+            if (k + 1 >= argc) {
+                fprintf(stderr, "pic: pic acp: missing value for %s\n", argv[k]);
+                return usage();
+            }
+            if (strcmp(argv[k], "-C") == 0 || strcmp(argv[k], "--workspace") == 0) {
+                workspace = argv[++k];
+            } else if (strcmp(argv[k], "--db") == 0) {
+                db = argv[++k];
+            } else if (strcmp(argv[k], "--model") == 0) {
+                model = model_flag = argv[++k];
+            } else if (strcmp(argv[k], "--thinking") == 0) {
+                const char *tv = argv[++k];
+                if (pic_thinking_index(tv) < 0) {
+                    char list[128];
+                    level_names(list, sizeof list, pic_thinking_names, PIC_THINKING_LEVELS);
+                    fprintf(stderr, "pic: unknown thinking level %s (%s)\n", tv, list);
+                    return 2;
+                }
+                thinking_opt = tv;
+            } else if (strcmp(argv[k], "--permission-mode") == 0) {
+                const char *pv = argv[++k];
+                if (!pic_perm_valid(pv)) {
+                    fprintf(stderr, "pic: --permission-mode is %s, not %s\n", PIC_PERM_MODES, pv);
+                    return 2;
+                }
+                permission_opt = pv;
+            } else if (strcmp(argv[k], "--provider-script") == 0) {
+                acp_provider_script = argv[++k];
+            } else if (strcmp(argv[k], "--provider-url") == 0) {
+                acp_provider_url = argv[++k];
+            } else if (strcmp(argv[k], "--max-requests") == 0) {
+                max_requests_opt = argv[++k];
+            } else if (strcmp(argv[k], "--exec-timeout") == 0) {
+                char *end = NULL;
+                long v = strtol(argv[++k], &end, 10);
+                if (!end || *end || v < 1 || v > 86400) {
+                    return usage();
+                }
+                exec_seconds = (int)v;
+            } else if (tool_option(argv[k]) == 1) {
+                tools_opt = argv[++k];
+            } else if (tool_option(argv[k]) == 2) {
+                exclude_opt = argv[++k];
+            } else {
+                fprintf(stderr, "pic: pic acp: unknown option %s\n", argv[k]);
+                return usage();
+            }
+        }
+    }
     pic_system_prompt_args(system_replace, system_append, system_nappend);
     pic_context_files_disable(no_context_opt);
     pic_skills_configure(no_skills_opt, skill_opt, skill_n);
@@ -6780,6 +6854,7 @@ int main(int argc, char **argv) {
         char self[PATH_MAX];
         self_path(argv[0], self, sizeof self);
         pic_peer_self(self);              /* a peer's wake, and a loop's fire, runs this pic */
+        pic_acp_set_self_exe(self);       /* built-in "pic" ACP harness runs [self, "acp", ...] */
         pic_wake_starter(pic_peer_start); /* a fire nobody works gets a pic run */
         pic_wake_monitors(&pic_monitor_ops); /* a monitor's command, detached */
     }
@@ -6948,6 +7023,7 @@ int main(int argc, char **argv) {
         db = db_path;
         (void)setenv("PIC_PI_EXPORT", "0", 1); /* nothing of it reaches ctx either */
     }
+    acp_db_explicit = db != NULL && !no_session;
     if (!db) {
         if (default_db(workspace, db_path, sizeof db_path) != 0) {
             fprintf(stderr, "pic: cannot create %s/.pic\n", workspace);
@@ -7016,6 +7092,32 @@ int main(int argc, char **argv) {
             }
         }
         return pic_mcp_serve(workspace, exec_seconds); /* pic's own tools to an MCP client (mcp_serve.c) */
+    }
+    if (acp_mode) {
+        pic_acp_serve_opts ao;
+        memset(&ao, 0, sizeof ao);
+        ao.workspace = workspace;
+        ao.db_path = db;
+        ao.db_explicit = acp_db_explicit;
+        ao.model = model;
+        ao.thinking = thinking_opt;
+        ao.permission_mode = permission_opt;
+        ao.provider_script = acp_provider_script;
+        ao.provider_url = acp_provider_url;
+        ao.exec_seconds = exec_seconds;
+        ao.max_requests = bench.max_requests;
+        ao.context_window = context_window;
+        ao.system_replace = system_replace;
+        ao.system_append = system_append;
+        ao.system_nappend = system_nappend;
+        ao.open_store = open_store;
+        ao.default_db = default_db;
+        ao.make_provider = acp_make_provider;
+        ao.provider_for = provider_for;
+        rc = pic_acp_serve(&ao);
+        pic_hooks_free(hooks);
+        free(verify_command);
+        return rc;
     }
     static char forked_id[64];
     if (rpc_mode) {

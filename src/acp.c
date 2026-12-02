@@ -4,6 +4,7 @@
 #define _DEFAULT_SOURCE 1
 #endif
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,16 @@
 #include "provider_http.h"
 #include "sqlite3.h"
 #include "userdb.h"
+
+static char ah_self_exe[PATH_MAX];
+
+void pic_acp_set_self_exe(const char *path) {
+    if (path && *path) {
+        (void)snprintf(ah_self_exe, sizeof ah_self_exe, "%s", path);
+    } else {
+        ah_self_exe[0] = '\0';
+    }
+}
 
 static long long ah_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
 
@@ -422,6 +433,32 @@ pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeou
     sqlite3_finalize(q);
     if (!found) {
         free(cmd_json);
+        if (strcmp(name, "pic") == 0) {
+            if (!pic_acp_stdio_available()) {
+                if (err && errcap) {
+                    (void)snprintf(
+                        err, errcap,
+                        "this build cannot start local pic acp processes; register a remote pic harness via: pic harnesses add pic URL");
+                }
+                return NULL;
+            }
+            if (!ah_self_exe[0]) {
+                if (err && errcap) {
+                    (void)snprintf(err, errcap, "cannot resolve pic executable path for built-in pic harness");
+                }
+                return NULL;
+            }
+            {
+                const char *argv_cwd[5] = {ah_self_exe, "acp", "-C", cwd, NULL};
+                const char *argv_plain[3] = {ah_self_exe, "acp", NULL};
+                memset(&t, 0, sizeof t);
+                t.name = "pic";
+                t.argv = (cwd && cwd[0]) ? argv_cwd : argv_plain;
+                t.cwd = cwd;
+                t.timeout_ms = timeout_ms;
+                return pic_acp_open(&t, err, errcap);
+            }
+        }
         if (err && errcap) {
             (void)snprintf(err, errcap, "no harness is saved as %s (pic harnesses list)", name);
         }
@@ -518,13 +555,23 @@ static void ah_record_test(const char *name, const char *agent_name, const char 
     sqlite3_finalize(q);
 }
 
-int pic_acp_harness_test(const char *name, char *summary, size_t scap, char *err, size_t errcap) {
+static int ah_test_probe(const char *name, char *summary, size_t scap, char *aname, size_t ancap, char *aver,
+                         size_t avcap, char **caps_out, char *err, size_t errcap) {
     char local_err[PIC_ERR_CAP] = "";
     char *ebuf = err && errcap ? err : local_err;
     size_t ecap = err && errcap ? errcap : sizeof local_err;
     pic_acp_conn *ac;
     if (summary && scap) {
         summary[0] = '\0';
+    }
+    if (aname && ancap) {
+        aname[0] = '\0';
+    }
+    if (aver && avcap) {
+        aver[0] = '\0';
+    }
+    if (caps_out) {
+        *caps_out = NULL;
     }
     ac = pic_acp_harness_open(name, NULL, 15000, ebuf, ecap);
     if (!ac) {
@@ -535,6 +582,15 @@ int pic_acp_harness_test(const char *name, char *summary, size_t scap, char *err
         return -1;
     }
     ah_record_test(name, pic_acp_agent_name(ac), pic_acp_agent_version(ac), pic_acp_capabilities(ac), NULL);
+    if (aname && ancap) {
+        (void)snprintf(aname, ancap, "%s", pic_acp_agent_name(ac));
+    }
+    if (aver && avcap) {
+        (void)snprintf(aver, avcap, "%s", pic_acp_agent_version(ac));
+    }
+    if (caps_out) {
+        *caps_out = strdup(pic_acp_capabilities(ac));
+    }
     if (summary && scap) {
         const char *an = pic_acp_agent_name(ac), *av = pic_acp_agent_version(ac);
         int pv = pic_acp_protocol_version(ac);
@@ -548,6 +604,10 @@ int pic_acp_harness_test(const char *name, char *summary, size_t scap, char *err
     }
     pic_acp_close(ac);
     return 0;
+}
+
+int pic_acp_harness_test(const char *name, char *summary, size_t scap, char *err, size_t errcap) {
+    return ah_test_probe(name, summary, scap, NULL, 0, NULL, 0, NULL, err, errcap);
 }
 
 /* ---- RPC commands -------------------------------------------------------------------------- */
@@ -784,7 +844,8 @@ static int ah_test_emit(void *ctx, const pic_acp_harness *h) {
 
 static int ah_test_answer(pic_rpc_call *c) {
     char *name = pic_rpc_text(c, "$.name");
-    char summary[256] = "", terr[PIC_ERR_CAP] = "";
+    char summary[256] = "", terr[PIC_ERR_CAP] = "", aname[128] = "", aver[64] = "";
+    char *caps = NULL;
     sqlite3_str *t;
     ah_test_find f;
     int trc;
@@ -793,19 +854,52 @@ static int ah_test_answer(pic_rpc_call *c) {
         (void)snprintf(c->err, sizeof c->err, "test_harness needs name");
         return -1;
     }
-    trc = pic_acp_harness_test(name, summary, sizeof summary, terr, sizeof terr);
+    trc = ah_test_probe(name, summary, sizeof summary, aname, sizeof aname, aver, sizeof aver, &caps, terr, sizeof terr);
     t = sqlite3_str_new(NULL);
     f.want = name;
     f.out = t;
     f.found = 0;
     (void)pic_acp_harnesses_each(ah_test_emit, &f);
     if (!f.found) {
+        if (strcmp(name, "pic") == 0) {
+            sqlite3_str_appendall(t, "{\"name\":\"pic\",\"ok\":");
+            sqlite3_str_appendall(t, trc == 0 ? "true" : "false");
+            sqlite3_str_appendall(t, ",\"agentName\":");
+            if (trc == 0 && aname[0]) {
+                pic_rpc_quote(t, aname);
+            } else {
+                sqlite3_str_appendall(t, "null");
+            }
+            sqlite3_str_appendall(t, ",\"agentVersion\":");
+            if (trc == 0 && aver[0]) {
+                pic_rpc_quote(t, aver);
+            } else {
+                sqlite3_str_appendall(t, "null");
+            }
+            sqlite3_str_appendall(t, ",\"capabilities\":");
+            if (trc == 0 && caps && caps[0]) {
+                sqlite3_str_appendall(t, caps);
+            } else {
+                sqlite3_str_appendall(t, "null");
+            }
+            sqlite3_str_appendall(t, ",\"error\":");
+            if (trc != 0 && terr[0]) {
+                pic_rpc_quote(t, terr);
+            } else {
+                sqlite3_str_appendall(t, "null");
+            }
+            sqlite3_str_appendall(t, "}");
+            free(caps);
+            free(name);
+            return ah_rpc_done(c, t);
+        }
+        free(caps);
         sqlite3_free(sqlite3_str_finish(t));
         free(name);
         (void)snprintf(c->err, sizeof c->err, "%s", terr[0] ? terr : "no such harness");
         return -1;
     }
-    (void)trc;
+    free(caps);
     free(name);
     return ah_rpc_done(c, t);
 }
