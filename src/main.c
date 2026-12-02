@@ -16,6 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "acp.h"
+#include "acp_stdio.h"
 #include "anthropic.h"
 #include "ask.h"
 #include "attach.h"
@@ -952,6 +954,193 @@ static int endpoints_command(int argc, char **argv) {
     return usage();
 }
 
+/* ---- pic harnesses: saved ACP harnesses (acp.h) ----------------------------- */
+
+static int print_harness(void *ctx, const pic_acp_harness *h) {
+    char when[40] = "not tested";
+    char how[PIC_CRED_KEY_CAP + 32] = "";
+    const char *where = strcmp(h->kind, "http") == 0 ? (h->url ? h->url : "") : (h->command_json ? h->command_json : "");
+    const char *ca = h->ca_file && *h->ca_file ? h->ca_file : NULL;
+    int *n = ctx;
+    if (h->checked_ms) {
+        time_t t = (time_t)(h->checked_ms / 1000);
+        struct tm tm;
+        if (localtime_r(&t, &tm)) {
+            (void)strftime(when, sizeof when, "tested %Y-%m-%d %H:%M", &tm);
+        }
+    }
+    if (h->has_key) {
+        if (h->basic_user && *h->basic_user) {
+            (void)snprintf(how, sizeof how, ", user %s, password set", h->basic_user);
+        } else {
+            (void)snprintf(how, sizeof how, ", key stored");
+        }
+    }
+    printf("%-16s %-5s %s  %s%s%s%s%s%s%s%s\n", h->name, h->kind, where,
+           h->agent_name && *h->agent_name ? h->agent_name : when,
+           h->agent_name && *h->agent_name && h->agent_version && *h->agent_version ? " " : "",
+           h->agent_name && *h->agent_name && h->agent_version && *h->agent_version ? h->agent_version : "",
+           h->agent_name && *h->agent_name ? ", " : "", h->agent_name && *h->agent_name ? when : "",
+           ca ? ", ca " : "", ca ? ca : "", how);
+    if (h->error && *h->error) {
+        printf("%-16s last test failed: %s\n", "", h->error);
+    }
+    ++*n;
+    return 0;
+}
+
+/* pic harnesses [list [--json]] | add NAME -- CMD [ARGS...] | add NAME URL [--key|--basic] [--ca PATH] |
+ * remove NAME | test NAME. */
+static int harnesses_command(int argc, char **argv) {
+    char err[PIC_ERR_CAP];
+    int list_mode = argc == 0 || strcmp(argv[0], "list") == 0 || (argc == 1 && strcmp(argv[0], "--json") == 0);
+    if (list_mode) {
+        int as_json = 0;
+        if (argc == 1 && strcmp(argv[0], "--json") == 0) {
+            as_json = 1;
+        } else if (argc == 2 && strcmp(argv[0], "list") == 0 && strcmp(argv[1], "--json") == 0) {
+            as_json = 1;
+        } else if (argc > 1) {
+            return usage();
+        }
+        if (as_json) {
+            pic_rpc_call call;
+            memset(&call, 0, sizeof call);
+            if (pic_get_harnesses_rpc.answer(&call) != 0) {
+                fprintf(stderr, "pic: %s\n", call.err[0] ? call.err : "cannot read ~/.pic/pic.sqlite");
+                return 1;
+            }
+            puts(call.data);
+            free(call.data);
+            return 0;
+        }
+        {
+            int n = 0;
+            if (pic_acp_harnesses_each(print_harness, &n) != 0) {
+                fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
+                return 1;
+            }
+            if (n == 0) {
+                puts("No saved ACP harnesses (pic harnesses add NAME -- COMMAND or pic harnesses add NAME URL).");
+            }
+            return 0;
+        }
+    }
+    if (strcmp(argv[0], "add") == 0 && argc >= 3) {
+        if (strcmp(argv[2], "--") == 0) {
+            if (argc < 4) {
+                fputs("pic: pic harnesses add NAME -- COMMAND [ARGS...] requires a command after --\n", stderr);
+                return 2;
+            }
+            if (pic_acp_harness_add_stdio(argv[1], (const char *const *)(void *)(argv + 3), (size_t)(argc - 3), err,
+                                          sizeof err) != 0) {
+                fprintf(stderr, "pic: %s\n", err);
+                return 2;
+            }
+            printf("Saved the ACP harness %s (stdio: %s).\n", argv[1], argv[3]);
+            return 0;
+        }
+        {
+            char key[2 * PIC_CRED_KEY_CAP], user[2 * PIC_CRED_KEY_CAP];
+            char prompt[160], norm[PIC_ENDPOINT_URL_CAP], ca_norm[PIC_ENDPOINT_CA_CAP] = "";
+            const char *ca = NULL;
+            int want_key = 0, basic = 0, clear_ca = 0, rc;
+            for (int j = 3; j < argc; j++) {
+                if (strcmp(argv[j], "--key") == 0 || strcmp(argv[j], "--basic") == 0) {
+                    int is_basic = strcmp(argv[j], "--basic") == 0;
+                    if (j + 1 < argc && strcmp(argv[j + 1], "--ca") != 0 && strcmp(argv[j + 1], "--key") != 0 &&
+                        strcmp(argv[j + 1], "--basic") != 0) {
+                        fprintf(stderr,
+                                "pic: %s takes no value: pic asks for it with echo off (or reads it from stdin), so it stays out of your shell history\n",
+                                argv[j]);
+                        return 2;
+                    }
+                    if (want_key || basic) {
+                        fprintf(stderr, "pic: %s %s\n", argv[j],
+                                (is_basic && basic) || (!is_basic && want_key) ? "given more than once"
+                                                                               : "cannot be combined with the other auth flag");
+                        return 2;
+                    }
+                    want_key = !is_basic;
+                    basic = is_basic;
+                } else if (strcmp(argv[j], "--ca") == 0) {
+                    if (ca) {
+                        fputs("pic: --ca given more than once\n", stderr);
+                        return 2;
+                    }
+                    if (j + 1 >= argc) {
+                        fputs("pic: --ca needs a file path\n", stderr);
+                        return 2;
+                    }
+                    ca = argv[++j];
+                } else {
+                    return usage();
+                }
+            }
+            clear_ca = ca && strcmp(ca, "none") == 0;
+            if (pic_acp_name_check(argv[1], err, sizeof err) != 0 ||
+                pic_endpoint_url_check(argv[2], norm, sizeof norm, err, sizeof err) != 0 ||
+                (ca && !clear_ca && pic_endpoint_ca_check(ca, ca_norm, sizeof ca_norm, err, sizeof err) != 0)) {
+                fprintf(stderr, "pic: %s\n", err);
+                return 2;
+            }
+            key[0] = user[0] = '\0';
+            if (basic) {
+                (void)snprintf(prompt, sizeof prompt, "User for %s: ", argv[1]);
+                if (read_key(prompt, user, sizeof user, err, sizeof err) < 0) {
+                    fprintf(stderr, "pic: %s\n", err);
+                    return 1;
+                }
+                (void)snprintf(prompt, sizeof prompt, "Password for %s: ", argv[1]);
+            } else {
+                (void)snprintf(prompt, sizeof prompt, "API key for %s: ", argv[1]);
+            }
+            if ((want_key || basic) && read_key(prompt, key, sizeof key, err, sizeof err) < 0) {
+                pic_cred_wipe(key, sizeof key);
+                pic_cred_wipe(user, sizeof user);
+                fprintf(stderr, "pic: %s\n", err);
+                return 1;
+            }
+            rc = pic_acp_harness_add_http(argv[1], norm, clear_ca ? "" : ca ? ca_norm : NULL, basic ? user : NULL,
+                                          (want_key || basic) ? key : NULL, err, sizeof err);
+            pic_cred_wipe(key, sizeof key);
+            pic_cred_wipe(user, sizeof user);
+            if (rc != 0) {
+                fprintf(stderr, "pic: %s\n", err);
+                return 1;
+            }
+            printf("Saved the ACP harness %s (%s%s%s)%s.\n", argv[1], norm, ca_norm[0] ? ", ca " : "",
+                   ca_norm[0] ? ca_norm : "",
+                   basic ? " with its user and password, sealed in ~/.pic/pic.sqlite"
+                         : want_key ? " with its key, sealed in ~/.pic/pic.sqlite" : "");
+            return 0;
+        }
+    }
+    if (strcmp(argv[0], "remove") == 0 && argc == 2) {
+        int r = pic_acp_harness_remove(argv[1]);
+        if (r < 0) {
+            fputs("pic: cannot remove the harness from ~/.pic/pic.sqlite\n", stderr);
+            return 1;
+        }
+        if (r == 0) {
+            fprintf(stderr, "pic: no harness is saved as %s (pic harnesses list)\n", argv[1]);
+            return 1;
+        }
+        printf("Removed the ACP harness %s and any key stored for it.\n", argv[1]);
+        return 0;
+    }
+    if (strcmp(argv[0], "test") == 0 && argc == 2) {
+        char summary[256] = "";
+        if (pic_acp_harness_test(argv[1], summary, sizeof summary, err, sizeof err) != 0) {
+            fprintf(stderr, "pic: %s: %s\n", argv[1], err);
+            return 1;
+        }
+        printf("%s: %s\n", argv[1], summary);
+        return 0;
+    }
+    return usage();
+}
+
 /* This executable's path, for the TUI's child processes. */
 static void self_path(const char *argv0, char *out, size_t cap) {
     const pic_platform *p = pic_platform_get();
@@ -986,6 +1175,7 @@ static void print_usage(FILE *out) {
           "  pic endpoints | endpoints add NAME URL [--api API] [--key|--basic] [--ca PATH] [--mgmt-key]\n"
           "  pic endpoints refresh [NAME] | endpoints remove NAME\n"
           "  pic mcp add NAME URL | mcp add NAME -- COMMAND | mcp list | mcp get NAME | mcp remove NAME\n"
+          "  pic harnesses | harnesses add NAME -- CMD | harnesses add NAME URL | harnesses test/remove NAME\n"
           "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status [--check]\n"
           "  pic auth rekey SOURCE      move the store's key: keychain, file or passphrase\n"
           "  pic login PROVIDER | logout PROVIDER | keys | auth reset [--yes]\n"
@@ -5731,6 +5921,7 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_refresh_endpoints_rpc, &pic_get_mcp_servers_rpc, &pic_add_mcp_server_rpc,
     &pic_remove_mcp_server_rpc, &pic_refresh_mcp_servers_rpc, &pic_set_mcp_server_enabled_rpc,
     &pic_set_mcp_tool_exposure_rpc, &pic_logout_mcp_server_rpc,
+    &pic_get_harnesses_rpc, &pic_add_harness_rpc, &pic_remove_harness_rpc, &pic_test_harness_rpc,
     &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
     &pic_stop_wake_rpc, &pic_pause_wakes_rpc, &pic_approve_wake_rpc, &pic_decline_wake_rpc, &pic_set_codemode_rpc,
     &pic_get_asks_rpc, &pic_answer_ask_rpc, &pic_get_permission_mode_rpc, &pic_set_permission_mode_rpc};
@@ -6533,6 +6724,9 @@ int main(int argc, char **argv) {
         return 2;
     }
     pic_mcp_pipe_register(&pic_mcp_host_pipes); /* stdio MCP servers, as programs (mcp_stdio.c) */
+#if !defined(PIC_NOOS_ACP) && !defined(PIC_CODEMODE_INPROC)
+    pic_acp_pipe_register(&pic_acp_host_pipes); /* stdio ACP harnesses, as programs (acp_stdio.c) */
+#endif
     if (mcp_config_n || strict_mcp_opt) { /* --mcp-config's servers for this run (mcp.c) */
         char err[PIC_ERR_CAP];
         if (pic_mcp_configs(mcp_config_opt, mcp_config_n, strict_mcp_opt, err, sizeof err) != 0) {
@@ -6647,6 +6841,9 @@ int main(int argc, char **argv) {
     }
     if (i < argc && strcmp(argv[i], "endpoints") == 0) { /* picu_endpoint in ~/.pic/pic.sqlite */
         return endpoints_command(argc - i - 1, argv + i + 1);
+    }
+    if (i < argc && strcmp(argv[i], "harnesses") == 0) { /* picu_harness in ~/.pic/pic.sqlite */
+        return harnesses_command(argc - i - 1, argv + i + 1);
     }
     if (i < argc && strcmp(argv[i], "projects") == 0) { /* picu_project in ~/.pic/pic.sqlite */
         if (argc - i != 1) {

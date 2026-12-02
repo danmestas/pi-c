@@ -9,8 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "acp_wire.h"
 #include "cred.h"
 #include "endpoints.h"
+#include "help.h"
 #include "http.h"
 #include "image.h"
 #include "image_codec.h"
@@ -41,6 +43,7 @@ void pic_ev_retry_wait(pic_store *s, int attempt, int max_attempts, long delay_m
     (void)s, (void)attempt, (void)max_attempts, (void)delay_ms, (void)error;
 }
 void pic_ev_retry_attempt_start(pic_store *s) { (void)s; }
+void pic_version(char *out, size_t cap) { (void)snprintf(out, cap, "0.0.0"); }
 
 /* A heap buffer of exactly N bytes (never 0), filled so a short write shows. */
 static unsigned char *hb(size_t n) {
@@ -1801,6 +1804,46 @@ static void net_cert_ip_san(void) {
     puts("ok net_cert_ip_san at exact sizes");
 }
 
+static void acp_bounds(void) {
+    /* pic_acp_sanitize: exact capacity, 1 byte short, UTF-8 multibyte boundary, CSI/OSC/C1 stripping. */
+    const char *dirty = "\x1b[31mhi\xe2\x9c\x93\x1b]52;c;YQ==\x07\xc2\x9b" "0m!";
+    /* Expected clean output: "hi✓!" = 2 + 3 + 1 = 6 bytes (+ NUL = 7). */
+    for (size_t cap = 1; cap <= 8; cap++) {
+        char *out = (char *)hb(cap);
+        pic_acp_sanitize(dirty, out, cap, 0);
+        assert(strlen(out) < cap);
+        if (cap == 7) {
+            assert(strcmp(out, "hi\xe2\x9c\x93!") == 0);
+        } else if (cap == 4 || cap == 5) {
+            /* Must not split the 3-byte UTF-8 checkmark. */
+            assert(strcmp(out, "hi") == 0);
+        } else if (cap == 6) {
+            assert(strcmp(out, "hi\xe2\x9c\x93") == 0);
+        }
+        free(out);
+    }
+    pic_acp_sanitize(dirty, NULL, 0, 0);
+
+    /* pic_acp_path_in_workspace: exact resolved capacity vs 1 byte less. */
+    {
+        char full[1024], err[128];
+        size_t need;
+        assert(pic_acp_path_in_workspace(".", "Makefile", 0, full, sizeof full, err, sizeof err) == 0);
+        need = strlen(full) + 1;
+        {
+            char *exact = (char *)hb(need);
+            char *short1 = (char *)hb(need - 1);
+            assert(pic_acp_path_in_workspace(".", "Makefile", 0, exact, need, err, sizeof err) == 0);
+            assert(strcmp(exact, full) == 0);
+            assert(pic_acp_path_in_workspace(".", "Makefile", 0, short1, need - 1, err, sizeof err) == -1);
+            free(exact);
+            free(short1);
+        }
+        assert(pic_acp_path_in_workspace(".", "../outside", 0, full, sizeof full, err, sizeof err) == -1);
+    }
+    puts("ok acp_bounds at exact sizes");
+}
+
 int main(void) {
     noise_ik();
     noise_prekey();
@@ -1828,6 +1871,7 @@ int main(void) {
     mcp_oauth_parsers();
     utf8_and_json_sanitizers();
     net_cert_ip_san();
+    acp_bounds();
     puts("ok capacity");
     return 0;
 }

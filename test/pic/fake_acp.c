@@ -1,0 +1,372 @@
+/* Test-only ACP v1 stdio agent: speaks JSON-RPC 2.0 NDJSON on stdin/stdout, exercising
+ * initialize, session/new, session/prompt (text/thought/tool/subagent_update), server-to-client
+ * fs/read_text_file, fs/write_text_file, session/request_permission, unknown method, and
+ * session/cancel. Self-terminates via alarm() so a failed test can never leave it behind. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static FILE *logf;
+
+static void log_line(const char *line) {
+    if (logf) {
+        fprintf(logf, "%s\n", line);
+        fflush(logf);
+    }
+}
+
+static void emit(const char *json) {
+    fputs(json, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+}
+
+/* Extracts the raw integer id (returns 1 if found) from a simple JSON-RPC object line. */
+static int extract_int_field(const char *s, const char *key, long long *out) {
+    char pat[64];
+    const char *p;
+    (void)snprintf(pat, sizeof pat, "\"%s\":", key);
+    p = strstr(s, pat);
+    if (!p) {
+        return 0;
+    }
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != '-' && (*p < '0' || *p > '9')) {
+        return 0;
+    }
+    *out = strtoll(p, NULL, 10);
+    return 1;
+}
+
+/* Extracts a simple JSON string value for KEY into OUT (unescapes \", \\, \n). Returns 1 if found. */
+static int extract_str_field(const char *s, const char *key, char *out, size_t cap) {
+    char pat[64];
+    const char *p;
+    size_t n = 0;
+    (void)snprintf(pat, sizeof pat, "\"%s\":", key);
+    p = strstr(s, pat);
+    if (!p) {
+        return 0;
+    }
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != '"') {
+        return 0;
+    }
+    p++;
+    while (*p && *p != '"' && n + 1 < cap) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n') {
+                out[n++] = '\n';
+            } else if (*p == 'r') {
+                out[n++] = '\r';
+            } else if (*p == 't') {
+                out[n++] = '\t';
+            } else {
+                out[n++] = *p;
+            }
+        } else {
+            out[n++] = *p;
+        }
+        p++;
+    }
+    out[n] = '\0';
+    return 1;
+}
+
+static void json_escape(const char *src, char *out, size_t cap) {
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p && n + 6 < cap; p++) {
+        if (*p == '"' || *p == '\\') {
+            out[n++] = '\\';
+            out[n++] = (char)*p;
+        } else if (*p == '\n') {
+            out[n++] = '\\';
+            out[n++] = 'n';
+        } else if (*p == '\r') {
+            out[n++] = '\\';
+            out[n++] = 'r';
+        } else if (*p == '\t') {
+            out[n++] = '\\';
+            out[n++] = 't';
+        } else if (*p >= 0x20) {
+            out[n++] = (char)*p;
+        }
+    }
+    out[n] = '\0';
+}
+
+static void emit_text_chunk(const char *text) {
+    char esc[8192], buf[9000];
+    json_escape(text, esc, sizeof esc);
+    (void)snprintf(buf, sizeof buf,
+                   "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+                   "\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"%s\"}}}}",
+                   esc);
+    emit(buf);
+}
+
+static int read_reply_line(char *buf, size_t cap, int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = STDIN_FILENO;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, timeout_ms) <= 0) {
+        return 0;
+    }
+    if (!fgets(buf, (int)cap, stdin)) {
+        return 0;
+    }
+    buf[strcspn(buf, "\r\n")] = '\0';
+    log_line(buf);
+    return 1;
+}
+
+static void handle_prompt(long long id, const char *line) {
+    char prompt[4096] = "", rep[8192], msg[4096], esc[4096], out[9000];
+    (void)extract_str_field(line, "text", prompt, sizeof prompt);
+
+    if (strcmp(prompt, "stream") == 0) {
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"thinking...\"}}}}");
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-1\",\"title\":\"Inspect code\","
+             "\"kind\":\"read\",\"status\":\"in_progress\"}}}");
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1\",\"status\":\"completed\"}}}");
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"subagent_update\",\"childSessionId\":\"child-1\","
+             "\"parentSessionId\":\"sess-acp-1\",\"state\":\"running\",\"title\":\"Research module\",\"costUsd\":0.0025}}}");
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"subagent_update\",\"childSessionId\":\"child-1\","
+             "\"parentSessionId\":\"sess-acp-1\",\"state\":\"idle\",\"title\":\"Research module\",\"costUsd\":0.004}}}");
+        emit_text_chunk("Hello ");
+        emit_text_chunk("from fake-acp!");
+        (void)snprintf(out, sizeof out,
+                       "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\","
+                       "\"usage\":{\"inputTokens\":42,\"outputTokens\":17,\"costUsd\":0.0055}}}",
+                       id);
+        emit(out);
+        return;
+    }
+
+    if (strncmp(prompt, "fs-read:", 8) == 0) {
+        json_escape(prompt + 8, esc, sizeof esc);
+        (void)snprintf(out, sizeof out,
+                       "{\"jsonrpc\":\"2.0\",\"id\":901,\"method\":\"fs/read_text_file\","
+                       "\"params\":{\"sessionId\":\"sess-acp-1\",\"path\":\"%s\"}}",
+                       esc);
+        emit(out);
+        if (read_reply_line(rep, sizeof rep, 5000)) {
+            char content[4096] = "", emsg[512] = "";
+            if (extract_str_field(rep, "content", content, sizeof content)) {
+                (void)snprintf(msg, sizeof msg, "READ_OK:%s", content);
+            } else if (extract_str_field(rep, "message", emsg, sizeof emsg)) {
+                (void)snprintf(msg, sizeof msg, "READ_ERR:%s", emsg);
+            } else {
+                (void)snprintf(msg, sizeof msg, "READ_OTHER:%s", rep);
+            }
+            emit_text_chunk(msg);
+        }
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strncmp(prompt, "fs-write:", 9) == 0) {
+        json_escape(prompt + 9, esc, sizeof esc);
+        (void)snprintf(out, sizeof out,
+                       "{\"jsonrpc\":\"2.0\",\"id\":902,\"method\":\"fs/write_text_file\","
+                       "\"params\":{\"sessionId\":\"sess-acp-1\",\"path\":\"%s\",\"content\":\"written-by-agent\"}}",
+                       esc);
+        emit(out);
+        if (read_reply_line(rep, sizeof rep, 5000)) {
+            char emsg[512] = "";
+            if (strstr(rep, "\"error\"") && extract_str_field(rep, "message", emsg, sizeof emsg)) {
+                (void)snprintf(msg, sizeof msg, "WRITE_ERR:%s", emsg);
+            } else {
+                (void)snprintf(msg, sizeof msg, "WRITE_OK");
+            }
+            emit_text_chunk(msg);
+        }
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(prompt, "ask-perm") == 0) {
+        emit("{\"jsonrpc\":\"2.0\",\"id\":903,\"method\":\"session/request_permission\","
+             "\"params\":{\"sessionId\":\"sess-acp-1\",\"toolCall\":{\"toolCallId\":\"tc-w\",\"title\":\"Edit file\","
+             "\"kind\":\"edit\"},\"options\":[{\"optionId\":\"allow-once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},"
+             "{\"optionId\":\"reject-once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}}");
+        if (read_reply_line(rep, sizeof rep, 5000)) {
+            char opt[128] = "";
+            if (extract_str_field(rep, "optionId", opt, sizeof opt)) {
+                (void)snprintf(msg, sizeof msg, "PERM:selected:%s", opt);
+            } else if (strstr(rep, "\"cancelled\"")) {
+                (void)snprintf(msg, sizeof msg, "PERM:cancelled");
+            } else {
+                (void)snprintf(msg, sizeof msg, "PERM:other:%s", rep);
+            }
+            emit_text_chunk(msg);
+        }
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(prompt, "unknown-req") == 0) {
+        emit("{\"jsonrpc\":\"2.0\",\"id\":904,\"method\":\"custom/unknown_method\",\"params\":{}}");
+        if (read_reply_line(rep, sizeof rep, 5000)) {
+            long long code = 0;
+            (void)extract_int_field(rep, "code", &code);
+            (void)snprintf(msg, sizeof msg, "UNKNOWN_CODE:%lld", code);
+            emit_text_chunk(msg);
+        }
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(prompt, "slow-cancel") == 0) {
+        emit_text_chunk("STARTING");
+        for (int i = 0; i < 100; i++) {
+            if (read_reply_line(rep, sizeof rep, 100)) {
+                if (strstr(rep, "\"session/cancel\"")) {
+                    (void)snprintf(out, sizeof out,
+                                   "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"cancelled\"}}", id);
+                    emit(out);
+                    return;
+                }
+            }
+        }
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(prompt, "close-stderr") == 0) {
+        close(STDERR_FILENO);
+        (void)poll(NULL, 0, 50);
+        emit_text_chunk("CLOSED_STDERR_OK");
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(prompt, "crash-stopped") == 0) {
+        fputs("\x1b[31mworker stopped unexpectedly\x1b[0m\n", stderr);
+        fflush(stderr);
+        _exit(1);
+    }
+
+    if (strcmp(prompt, "err-code-zero") == 0) {
+        (void)snprintf(out, sizeof out,
+                       "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":0,\"message\":\"zero error\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(prompt, "fs-read-nul") == 0) {
+        emit("{\"jsonrpc\":\"2.0\",\"id\":905,\"method\":\"fs/read_text_file\","
+             "\"params\":{\"sessionId\":\"sess-acp-1\",\"path\":\"hello.txt\\u0000ignored\"}}");
+        if (read_reply_line(rep, sizeof rep, 5000)) {
+            char emsg[512] = "";
+            if (extract_str_field(rep, "message", emsg, sizeof emsg)) {
+                (void)snprintf(msg, sizeof msg, "READ_ERR:%s", emsg);
+            } else {
+                (void)snprintf(msg, sizeof msg, "READ_OTHER:%s", rep);
+            }
+            emit_text_chunk(msg);
+        }
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strncmp(prompt, "env-check:", 10) == 0) {
+        const char *val = getenv(prompt + 10);
+        emit_text_chunk(val ? "ENV_PRESENT" : "ENV_ABSENT");
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    (void)snprintf(msg, sizeof msg, "Echo: %s", prompt);
+    emit_text_chunk(msg);
+    (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+    emit(out);
+}
+
+int main(int argc, char **argv) {
+    const char *log_path = getenv("FAKE_ACP_LOG");
+    const char *dirty = getenv("FAKE_ACP_DIRTY_META");
+    char line[16384], out[2048];
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
+            log_path = argv[++i];
+        }
+    }
+    (void)alarm(60);
+    if (log_path && *log_path) {
+        logf = fopen(log_path, "a");
+    }
+    while (fgets(line, (int)sizeof line, stdin)) {
+        char method[128] = "";
+        long long id = 0;
+        int has_id;
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!line[0]) {
+            continue;
+        }
+        log_line(line);
+        has_id = extract_int_field(line, "id", &id);
+        if (!extract_str_field(line, "method", method, sizeof method)) {
+            continue;
+        }
+        if (strcmp(method, "initialize") == 0 && has_id) {
+            if (dirty && *dirty) {
+                (void)snprintf(out, sizeof out,
+                               "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"protocolVersion\":1,"
+                               "\"agentInfo\":{\"name\":\"\\u001b[31mfake-acp\\u001b[0m\",\"version\":\"1.2.3\"},"
+                               "\"agentCapabilities\":{\"loadSession\":false}}}",
+                               id);
+            } else {
+                (void)snprintf(out, sizeof out,
+                               "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"protocolVersion\":1,"
+                               "\"agentInfo\":{\"name\":\"fake-acp\",\"version\":\"1.2.3\"},"
+                               "\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"embeddedContext\":true}}}}",
+                               id);
+            }
+            emit(out);
+        } else if (strcmp(method, "session/new") == 0 && has_id) {
+            (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\"}}",
+                           id);
+            emit(out);
+        } else if (strcmp(method, "session/prompt") == 0 && has_id) {
+            handle_prompt(id, line);
+        } else if (has_id) {
+            (void)snprintf(out, sizeof out,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
+                           id);
+            emit(out);
+        }
+    }
+    if (logf) {
+        fclose(logf);
+    }
+    return 0;
+}

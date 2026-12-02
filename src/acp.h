@@ -1,0 +1,66 @@
+/* Generic ACP harness registry (acp.c): saved local stdio and remote HTTP+SSE ACP harnesses in
+ * ~/.pic/pic.sqlite (table picu_harness), sealed credentials under internal provider "_acp_<name>",
+ * live connection opener, test probe, and RPC commands. */
+#ifndef PIC_ACP_H
+#define PIC_ACP_H
+
+#include <stddef.h>
+
+#include "acp_wire.h"
+#include "rpc.h"
+
+#define PIC_ACP_CRED_PREFIX "_acp_"
+#define PIC_ACP_NAME_CAP 33
+
+/* A harness name is 1-32 of a-z, 0-9, '-', '_' and '.', starting with a letter or digit. 0 or -1. */
+int pic_acp_name_check(const char *name, char *err, size_t errcap);
+
+/* Internal credential row name ("_acp_<name>") into out. 0 or -1. */
+int pic_acp_cred_name(const char *name, char *out, size_t cap);
+
+typedef struct {
+    const char *name;
+    const char *kind;         /* "stdio" or "http" */
+    const char *command_json; /* JSON array of argv strings (stdio), or NULL */
+    const char *url;          /* remote ACP URL (http), or NULL */
+    const char *ca_file;      /* pinned CA PEM path (http), or NULL */
+    const char *basic_user;   /* HTTP Basic user name (never password), or NULL */
+    long long added_ms;
+    const char *agent_name;
+    const char *agent_version;
+    const char *capabilities; /* JSON object or NULL */
+    long long checked_ms;     /* 0: never tested */
+    const char *error;        /* last test error, or NULL */
+    int has_key;              /* 1 when sealed credential row exists */
+} pic_acp_harness;
+
+/* Calls fn for each saved harness, ordered by name, until fn returns nonzero. 0 or -1. */
+int pic_acp_harnesses_each(int (*fn)(void *ctx, const pic_acp_harness *h), void *ctx);
+
+/* Saves a local stdio ACP harness (argc >= 1). Replaces any existing row of the same name and
+ * drops any old HTTP credential. 0, or -1 with err. */
+int pic_acp_harness_add_stdio(const char *name, const char *const *argv, size_t argc, char *err, size_t errcap);
+
+/* Saves a remote HTTP+SSE ACP harness at URL, optional CA_FILE (NULL: preserve on same URL; "" or
+ * "none": clear), optional USER (non-NULL: HTTP Basic with KEY as password) and KEY (NULL: preserve
+ * existing sealed key on same URL). Changing URL clears old pin and credential unless provided.
+ * 0, or -1 with err. */
+int pic_acp_harness_add_http(const char *name, const char *url, const char *ca_file, const char *user, const char *key,
+                             char *err, size_t errcap);
+
+/* Deletes NAME's row and its sealed credential: 1 removed, 0 none, -1 error. */
+int pic_acp_harness_remove(const char *name);
+
+/* Opens a live ACP connection to saved harness NAME (cwd optional, timeout_ms <= 0 defaults to
+ * 30000). Unlocks and attaches any sealed credential transparently and wipes buffers immediately.
+ * Returns NULL with err on failure. */
+pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeout_ms, char *err, size_t errcap);
+
+/* Connects to NAME, runs ACP initialize, persists agent_name/agent_version/capabilities/checked_ms
+ * (or error on failure), and writes a concise summary into SUMMARY (may be NULL). 0, or -1 with err. */
+int pic_acp_harness_test(const char *name, char *summary, size_t scap, char *err, size_t errcap);
+
+/* The RPC commands: get_harnesses, add_harness, remove_harness, test_harness. */
+extern const pic_rpc_command pic_get_harnesses_rpc, pic_add_harness_rpc, pic_remove_harness_rpc, pic_test_harness_rpc;
+
+#endif

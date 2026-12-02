@@ -1,0 +1,514 @@
+/* ACP protocol engine and harness registry tests: noos stdio refusal, workspace path containment,
+ * full ACP v1 round-trips (streaming text/thought/tool/subagent_update, fs/read_text_file,
+ * read-only refusal of fs/write_text_file & session/request_permission, unknown method -32601,
+ * stop_fd cancellation) over BOTH local stdio (fake_acp) AND remote HTTP+SSE (pic-acp-sidecar.py
+ * with pic_acp_pipe_register(NULL) proving noos operation). */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#include <errno.h>
+#include <math.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "acp.h"
+#include "acp_stdio.h"
+#include "acp_wire.h"
+#include "pic.h"
+
+static int failures;
+
+static void expect(int ok, const char *what) {
+    if (!ok) {
+        fprintf(stderr, "FAIL: %s\n", what);
+        failures++;
+    }
+}
+
+typedef struct {
+    const char *ws;
+    int text_chunks;
+    int thought_chunks;
+    int tool_events;
+    int subagent_events;
+    int subagent_seen_running;
+    int subagent_seen_idle;
+    double subagent_last_cost;
+    int fs_read_calls;
+    int fs_write_calls;
+    int perm_calls;
+    int stop_write_fd; /* if >= 0, written when "STARTING" text chunk arrives */
+} test_cb_ctx;
+
+static void cb_text(void *ctx, const char *text, size_t len) {
+    test_cb_ctx *t = ctx;
+    t->text_chunks++;
+    if (t->stop_write_fd >= 0 && len >= 8 && strncmp(text, "STARTING", 8) == 0) {
+        char b = 'x';
+        (void)!write(t->stop_write_fd, &b, 1);
+        t->stop_write_fd = -1;
+    }
+}
+
+static void cb_thought(void *ctx, const char *text, size_t len) {
+    test_cb_ctx *t = ctx;
+    (void)text;
+    (void)len;
+    t->thought_chunks++;
+}
+
+static void cb_tool(void *ctx, const pic_acp_tool_event *ev) {
+    test_cb_ctx *t = ctx;
+    if (ev->tool_call_id && strcmp(ev->tool_call_id, "tc-1") == 0) {
+        t->tool_events++;
+    }
+}
+
+static void cb_subagent(void *ctx, const pic_acp_subagent_event *ev) {
+    test_cb_ctx *t = ctx;
+    t->subagent_events++;
+    if (strcmp(ev->child_session_id, "child-1") == 0 && strcmp(ev->parent_session_id, "sess-acp-1") == 0) {
+        if (strcmp(ev->state, "running") == 0) {
+            t->subagent_seen_running = 1;
+        } else if (strcmp(ev->state, "idle") == 0) {
+            t->subagent_seen_idle = 1;
+        }
+        if (ev->has_cost) {
+            t->subagent_last_cost = ev->cost_usd;
+        }
+    }
+}
+
+static pic_acp_perm_decision cb_perm(void *ctx, const char *params_json, int stop_fd, char *option_id_out,
+                                     size_t option_cap) {
+    test_cb_ctx *t = ctx;
+    (void)params_json;
+    (void)stop_fd;
+    t->perm_calls++;
+    (void)snprintf(option_id_out, option_cap, "allow-once");
+    return PIC_ACP_PERM_SELECT;
+}
+
+static int cb_fs_read(void *ctx, const char *path, int line, int limit, char **content_out, size_t *len_out, char *err,
+                      size_t errcap) {
+    test_cb_ctx *t = ctx;
+    t->fs_read_calls++;
+    return pic_acp_fs_read_file(t->ws, path, line, limit, content_out, len_out, err, errcap);
+}
+
+static int cb_fs_write(void *ctx, const char *path, const char *content, size_t len, char *err, size_t errcap) {
+    test_cb_ctx *t = ctx;
+    (void)path;
+    (void)content;
+    (void)len;
+    (void)err;
+    (void)errcap;
+    t->fs_write_calls++;
+    return 0;
+}
+
+static void run_protocol_suite(const char *label, pic_acp_conn *conn, const char *ws) {
+    char sid[128], err[PIC_ERR_CAP];
+    pic_acp_prompt_result res;
+    test_cb_ctx tctx;
+    pic_acp_callbacks cb;
+    char what[256];
+
+    (void)snprintf(what, sizeof what, "%s: agent_name == fake-acp", label);
+    expect(strcmp(pic_acp_agent_name(conn), "fake-acp") == 0, what);
+    (void)snprintf(what, sizeof what, "%s: agent_version == 1.2.3", label);
+    expect(strcmp(pic_acp_agent_version(conn), "1.2.3") == 0, what);
+    (void)snprintf(what, sizeof what, "%s: protocol_version == 1", label);
+    expect(pic_acp_protocol_version(conn) == 1, what);
+    (void)snprintf(what, sizeof what, "%s: capabilities present", label);
+    expect(strstr(pic_acp_capabilities(conn), "embeddedContext") != NULL, what);
+
+    (void)snprintf(what, sizeof what, "%s: session/new succeeds", label);
+    {
+        pic_acp_session_opts sopts;
+        memset(&sopts, 0, sizeof sopts);
+        sopts.cwd = ws;
+        sopts.system_prompt = "Caller is an automated agent. Respond concisely.";
+        sopts.disable_builtin_tools = 1;
+        expect(pic_acp_session_new(conn, &sopts, sid, sizeof sid, err, sizeof err) == 0, what);
+    }
+    expect(strcmp(sid, "sess-acp-1") == 0, "session/new returned sess-acp-1");
+    expect(pic_acp_supports_system_prompt(conn) == 0, "fake-acp does not advertise native systemPrompt");
+    {
+        char *prefixed = pic_acp_prepend_preamble(conn, "TERSE", "hello");
+        expect(prefixed && strcmp(prefixed, "TERSE\n\nhello") == 0, "prepend_preamble prepends when unsupported");
+        free(prefixed);
+    }
+
+    /* 1. Streaming text, thought, tool_call, subagent_update, usage/cost. */
+    memset(&tctx, 0, sizeof tctx);
+    tctx.ws = ws;
+    tctx.stop_write_fd = -1;
+    memset(&cb, 0, sizeof cb);
+    cb.ctx = &tctx;
+    cb.read_only = 1;
+    cb.workspace = ws;
+    cb.on_text = cb_text;
+    cb.on_thought = cb_thought;
+    cb.on_tool = cb_tool;
+    cb.on_subagent = cb_subagent;
+    cb.on_permission = cb_perm;
+    cb.on_fs_read = cb_fs_read;
+    cb.on_fs_write = cb_fs_write;
+    (void)snprintf(what, sizeof what, "%s: stream prompt succeeds", label);
+    expect(pic_acp_prompt(conn, sid, "stream", &cb, -1, &res, err, sizeof err) == 0, what);
+    expect(res.text && strcmp(res.text, "Hello from fake-acp!") == 0, "stream accumulated text");
+    expect(tctx.text_chunks == 2, "stream received 2 text chunks");
+    expect(tctx.thought_chunks == 1, "stream received 1 thought chunk");
+    expect(tctx.tool_events == 2, "stream received 2 tool events");
+    expect(tctx.subagent_events == 2 && tctx.subagent_seen_running && tctx.subagent_seen_idle,
+           "stream received subagent_update running + idle");
+    expect(fabs(tctx.subagent_last_cost - 0.004) < 1e-6, "subagent_update costUsd parsed");
+    expect(res.input_tokens == 42 && res.output_tokens == 17 && res.has_cost && fabs(res.cost_usd - 0.0055) < 1e-6,
+           "stream usage and cost parsed");
+    expect(strcmp(res.stop_reason, "end_turn") == 0 && !res.cancelled, "stream stopReason end_turn");
+    pic_acp_prompt_result_free(&res);
+
+    /* 2. fs/read_text_file inside workspace succeeds. */
+    tctx.fs_read_calls = 0;
+    expect(pic_acp_prompt(conn, sid, "fs-read:hello.txt", &cb, -1, &res, err, sizeof err) == 0, "fs-read in workspace");
+    expect(tctx.fs_read_calls == 1, "fs-read invoked callback");
+    expect(res.text && strcmp(res.text, "READ_OK:hello acp world\n") == 0, "fs-read returned content");
+    pic_acp_prompt_result_free(&res);
+
+    /* 3. fs/read_text_file with .. escape is refused BEFORE callback. */
+    tctx.fs_read_calls = 0;
+    expect(pic_acp_prompt(conn, sid, "fs-read:../outside.txt", &cb, -1, &res, err, sizeof err) == 0,
+           "fs-read .. escape handled");
+    expect(tctx.fs_read_calls == 0, "fs-read .. escape never reached callback");
+    expect(res.text && strstr(res.text, "READ_ERR:") != NULL, "fs-read .. escape returned error");
+    pic_acp_prompt_result_free(&res);
+
+    /* 4. fs/read_text_file via symlink escaping workspace is refused BEFORE callback. */
+    tctx.fs_read_calls = 0;
+    expect(pic_acp_prompt(conn, sid, "fs-read:escape_link", &cb, -1, &res, err, sizeof err) == 0,
+           "fs-read symlink escape handled");
+    expect(tctx.fs_read_calls == 0, "fs-read symlink escape never reached callback");
+    expect(res.text && strstr(res.text, "READ_ERR:") != NULL, "fs-read symlink escape returned error");
+    pic_acp_prompt_result_free(&res);
+
+    /* 5. fs/write_text_file in read_only mode is strictly refused BEFORE callback. */
+    tctx.fs_write_calls = 0;
+    expect(pic_acp_prompt(conn, sid, "fs-write:hello.txt", &cb, -1, &res, err, sizeof err) == 0,
+           "fs-write read_only handled");
+    expect(tctx.fs_write_calls == 0, "fs-write read_only never reached callback");
+    expect(res.text && strstr(res.text, "WRITE_ERR:permission denied: read-only") != NULL,
+           "fs-write read_only returned permission denied");
+    pic_acp_prompt_result_free(&res);
+
+    /* 6. session/request_permission in read_only mode is cancelled BEFORE callback. */
+    tctx.perm_calls = 0;
+    expect(pic_acp_prompt(conn, sid, "ask-perm", &cb, -1, &res, err, sizeof err) == 0, "ask-perm read_only handled");
+    expect(tctx.perm_calls == 0, "ask-perm read_only never reached callback");
+    expect(res.text && strcmp(res.text, "PERM:cancelled") == 0, "ask-perm read_only returned cancelled");
+    pic_acp_prompt_result_free(&res);
+
+    /* 7. session/request_permission when read_only=0 invokes callback and selects option. */
+    cb.read_only = 0;
+    tctx.perm_calls = 0;
+    expect(pic_acp_prompt(conn, sid, "ask-perm", &cb, -1, &res, err, sizeof err) == 0, "ask-perm writable handled");
+    expect(tctx.perm_calls == 1, "ask-perm writable invoked callback");
+    expect(res.text && strcmp(res.text, "PERM:selected:allow-once") == 0, "ask-perm writable selected allow-once");
+    pic_acp_prompt_result_free(&res);
+    cb.read_only = 1;
+
+    /* 8. Unknown server-to-client method returns -32601 without hanging. */
+    expect(pic_acp_prompt(conn, sid, "unknown-req", &cb, -1, &res, err, sizeof err) == 0, "unknown-req handled");
+    expect(res.text && strcmp(res.text, "UNKNOWN_CODE:-32601") == 0, "unknown-req returned -32601");
+    pic_acp_prompt_result_free(&res);
+
+    /* 9. Embedded \u0000 NUL in fs/read_text_file path is rejected with -32602 BEFORE callback. */
+    tctx.fs_read_calls = 0;
+    expect(pic_acp_prompt(conn, sid, "fs-read-nul", &cb, -1, &res, err, sizeof err) == 0, "fs-read-nul handled");
+    expect(tctx.fs_read_calls == 0, "fs-read-nul never reached callback");
+    expect(res.text && strstr(res.text, "READ_ERR:path contains NUL byte") != NULL, "fs-read-nul returned NUL error");
+    pic_acp_prompt_result_free(&res);
+
+    /* 10. JSON-RPC error object with code: 0 is treated as an error, not success. */
+    err[0] = '\0';
+    expect(pic_acp_prompt(conn, sid, "err-code-zero", &cb, -1, &res, err, sizeof err) == -1,
+           "err-code-zero returns -1");
+    expect(strstr(err, "zero error") != NULL, "err-code-zero surfaces error message");
+    pic_acp_prompt_result_free(&res);
+
+    /* 11. Cancellation via stop_fd (even with err == NULL, errcap == 0) sends session/cancel,
+     *     returns 0 with cancelled=1, and a follow-up steering prompt on the SAME live session succeeds! */
+    {
+        int sp[2];
+        expect(pipe(sp) == 0, "stop_fd pipe created");
+        tctx.stop_write_fd = sp[1];
+        expect(pic_acp_prompt(conn, sid, "slow-cancel", &cb, sp[0], &res, NULL, 0) == 0,
+               "slow-cancel with err=NULL returned cleanly");
+        expect(res.cancelled == 1 && strcmp(res.stop_reason, "cancelled") == 0, "slow-cancel marked cancelled");
+        pic_acp_prompt_result_free(&res);
+        close(sp[0]);
+        close(sp[1]);
+
+        expect(pic_acp_prompt(conn, sid, "steered follow-up", &cb, -1, &res, err, sizeof err) == 0,
+               "follow-up steering prompt on same live session after cancel succeeds");
+        expect(res.text && strcmp(res.text, "Echo: steered follow-up") == 0 && !res.cancelled &&
+                   strcmp(res.stop_reason, "end_turn") == 0,
+               "follow-up steering prompt returned expected answer");
+        pic_acp_prompt_result_free(&res);
+    }
+}
+
+static void shell_quote(const char *src, char *dst, size_t cap) {
+    size_t n = 0;
+    if (cap < 3) {
+        if (cap > 0) dst[0] = '\0';
+        return;
+    }
+    dst[n++] = '\'';
+    for (const char *p = src; *p && n + 5 < cap; p++) {
+        if (*p == '\'') {
+            memcpy(dst + n, "'\\''", 4);
+            n += 4;
+        } else {
+            dst[n++] = *p;
+        }
+    }
+    dst[n++] = '\'';
+    dst[n] = '\0';
+}
+
+int main(int argc, char **argv) {
+    const char *fake_acp = argc > 1 ? argv[1] : getenv("FAKE_ACP");
+    const char *sidecar = argc > 2 ? argv[2] : getenv("ACP_SIDECAR");
+    const char *tmp = getenv("TMPDIR");
+    char dir[512], home[600], ws[600], ws2[600], fpath[700], outside[700], linkp[700], logp[700];
+    char resolved[1024], err[PIC_ERR_CAP], summary[256];
+    FILE *f;
+
+    if (!fake_acp || !*fake_acp) {
+        fprintf(stderr, "usage: test_acp FAKE_ACP_BIN [SIDECAR_PY]\n");
+        return 2;
+    }
+    (void)signal(SIGPIPE, SIG_IGN);
+    (void)snprintf(dir, sizeof dir, "%s/pic-test-acp.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) {
+        perror("mkdtemp");
+        return 1;
+    }
+    (void)snprintf(home, sizeof home, "%s/home", dir);
+    (void)snprintf(ws, sizeof ws, "%s/ws", dir);
+    (void)snprintf(ws2, sizeof ws2, "%s/ws2", dir);
+    (void)mkdir(home, 0700);
+    (void)mkdir(ws, 0700);
+    (void)mkdir(ws2, 0700);
+    (void)setenv("HOME", home, 1);
+
+    (void)snprintf(fpath, sizeof fpath, "%s/hello.txt", ws);
+    f = fopen(fpath, "w");
+    expect(f != NULL, "create hello.txt");
+    if (f) {
+        fputs("hello acp world\n", f);
+        fclose(f);
+    }
+    (void)snprintf(outside, sizeof outside, "%s/outside.txt", dir);
+    f = fopen(outside, "w");
+    expect(f != NULL, "create outside.txt");
+    if (f) {
+        fputs("secret outside\n", f);
+        fclose(f);
+    }
+    (void)snprintf(fpath, sizeof fpath, "%s/sib.txt", ws2);
+    f = fopen(fpath, "w");
+    if (f) {
+        fputs("sibling\n", f);
+        fclose(f);
+    }
+    (void)snprintf(linkp, sizeof linkp, "%s/escape_link", ws);
+    expect(symlink(outside, linkp) == 0, "create escape symlink");
+
+    /* Name checks & sanitize. */
+    expect(pic_acp_name_check("agy", err, sizeof err) == 0, "valid harness name");
+    expect(pic_acp_name_check("my-acp_1.0", err, sizeof err) == 0, "valid harness name with punctuation");
+    expect(pic_acp_name_check("", err, sizeof err) == -1, "empty harness name rejected");
+    expect(pic_acp_name_check("BadUpper", err, sizeof err) == -1, "uppercase harness name rejected");
+    expect(pic_acp_name_check("a/b", err, sizeof err) == -1, "slash harness name rejected");
+    {
+        char clean[64];
+        pic_acp_sanitize("\x1b[31mhi\x1b[0m\x1b]52;c;YWJj\x07\xc2\x9b" "32m\xe2\x80\xae\xe2\x81\xa6!", clean,
+                         sizeof clean, 60);
+        expect(strcmp(clean, "hi!") == 0, "sanitize strips CSI/OSC/C1 and bidi controls");
+    }
+
+    /* Path containment unit checks. */
+    expect(pic_acp_path_in_workspace(ws, "hello.txt", 0, resolved, sizeof resolved, err, sizeof err) == 0,
+           "relative path inside workspace allowed");
+    expect(pic_acp_path_in_workspace(ws, "../outside.txt", 0, resolved, sizeof resolved, err, sizeof err) == -1,
+           "dotdot escape rejected");
+    expect(pic_acp_path_in_workspace(ws, "../ws2/sib.txt", 0, resolved, sizeof resolved, err, sizeof err) == -1,
+           "sibling prefix escape rejected");
+    expect(pic_acp_path_in_workspace(ws, "escape_link", 0, resolved, sizeof resolved, err, sizeof err) == -1,
+           "symlink escape rejected");
+    expect(pic_acp_path_in_workspace(ws, "newfile.txt", 1, resolved, sizeof resolved, err, sizeof err) == 0,
+           "new file inside workspace allowed for write");
+    expect(pic_acp_path_in_workspace(ws, "newfile.txt", 0, resolved, sizeof resolved, err, sizeof err) == -1,
+           "missing file rejected for read");
+
+    /* noos check: unregistered stdio pipes must fail cleanly. */
+    pic_acp_pipe_register(NULL);
+    expect(pic_acp_stdio_available() == 0, "stdio unavailable when pipe ops NULL");
+    {
+        const char *argv_fake[] = {fake_acp, NULL};
+        pic_acp_target t;
+        memset(&t, 0, sizeof t);
+        t.name = "local-test";
+        t.argv = argv_fake;
+        expect(pic_acp_open(&t, err, sizeof err) == NULL, "noos stdio open fails");
+        expect(strstr(err, "cannot start local harness processes") != NULL, "noos stdio error mentions remote ACP URL");
+    }
+
+    /* Hosted stdio check: register host pipes and run full protocol suite. */
+    pic_acp_pipe_register(&pic_acp_host_pipes);
+    expect(pic_acp_stdio_available() == 1, "stdio available after registering host pipes");
+    (void)snprintf(logp, sizeof logp, "%s/stdio.log", dir);
+    {
+        const char *argv_fake[] = {fake_acp, "--log", logp, NULL};
+        pic_acp_target t;
+        pic_acp_conn *conn;
+        memset(&t, 0, sizeof t);
+        t.name = "stdio-fake";
+        t.argv = argv_fake;
+        t.cwd = ws;
+        t.timeout_ms = 5000;
+        conn = pic_acp_open(&t, err, sizeof err);
+        expect(conn != NULL, "stdio pic_acp_open succeeds");
+        if (conn) {
+            run_protocol_suite("stdio", conn, ws);
+            /* Regression: child closing stderr does not spin or error. */
+            {
+                pic_acp_prompt_result r2;
+                expect(pic_acp_prompt(conn, "sess-acp-1", "close-stderr", NULL, -1, &r2, err, sizeof err) == 0,
+                       "stdio close-stderr completes cleanly");
+                expect(r2.text && strcmp(r2.text, "CLOSED_STDERR_OK") == 0, "close-stderr returned expected text");
+                pic_acp_prompt_result_free(&r2);
+            }
+            pic_acp_close(conn);
+        }
+        /* Regression: on a fresh child with open stderr, a crash whose stderr contains "stopped" + ANSI
+         * escapes fails with -1 (NOT clean cancel) and sanitizes escapes from err. */
+        conn = pic_acp_open(&t, err, sizeof err);
+        expect(conn != NULL, "fresh stdio conn for crash-stopped");
+        if (conn) {
+            pic_acp_session_opts sopts;
+            char csid[64];
+            pic_acp_prompt_result r3;
+            memset(&sopts, 0, sizeof sopts);
+            sopts.cwd = ws;
+            expect(pic_acp_session_new(conn, &sopts, csid, sizeof csid, err, sizeof err) == 0,
+                   "crash-stopped session/new");
+            err[0] = '\0';
+            expect(pic_acp_prompt(conn, csid, "crash-stopped", NULL, -1, &r3, err, sizeof err) == -1,
+                   "crash-stopped returns -1, not clean cancel");
+            expect(!r3.cancelled, "crash-stopped did not mark cancelled");
+            expect(strstr(err, "worker stopped unexpectedly") != NULL, "crash-stopped preserved sanitized stderr");
+            expect(strchr(err, '\x1b') == NULL, "crash-stopped stripped ANSI escapes from stderr");
+            pic_acp_prompt_result_free(&r3);
+            pic_acp_close(conn);
+        }
+        /* Verify log recorded disableBuiltInTools and session/cancel. */
+        f = fopen(logp, "r");
+        expect(f != NULL, "stdio fake_acp log created");
+        if (f) {
+            char buf[8192];
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            buf[n] = '\0';
+            fclose(f);
+            expect(strstr(buf, "\"disableBuiltInTools\":true") != NULL, "stdio session/new sent disableBuiltInTools");
+            expect(strstr(buf, "\"systemPrompt\":\"Caller is an automated agent. Respond concisely.\"") != NULL,
+                   "stdio session/new sent _meta.systemPrompt");
+            expect(strstr(buf, "\"session/cancel\"") != NULL, "stdio cancellation sent session/cancel");
+        }
+    }
+
+    /* Registry check for stdio harness. */
+    {
+        const char *argv_reg[] = {fake_acp, NULL};
+        expect(pic_acp_harness_add_stdio("local", argv_reg, 1, err, sizeof err) == 0, "registry add stdio");
+        expect(pic_acp_harness_test("local", summary, sizeof summary, err, sizeof err) == 0, "registry test stdio");
+        expect(strstr(summary, "fake-acp 1.2.3") != NULL, "registry test summary includes agent name/version");
+        expect(pic_acp_harness_remove("local") == 1, "registry remove stdio");
+        expect(pic_acp_harness_remove("local") == 0, "registry second remove returns 0");
+    }
+
+    /* Remote HTTP+SSE check via tools/pic-acp-sidecar.py WITH pic_acp_pipe_register(NULL) (noos proof!). */
+    if (sidecar && *sidecar && access(sidecar, R_OK) == 0) {
+        char port_file[700], http_log[700], q_acp[1024], q_log[1024], cmd_arg[2200], url[256];
+        pid_t spid;
+        (void)snprintf(port_file, sizeof port_file, "%s/sidecar.port", dir);
+        (void)snprintf(http_log, sizeof http_log, "%s/http.log", dir);
+        shell_quote(fake_acp, q_acp, sizeof q_acp);
+        shell_quote(http_log, q_log, sizeof q_log);
+        (void)snprintf(cmd_arg, sizeof cmd_arg, "%s --log %s", q_acp, q_log);
+        spid = fork();
+        if (spid == 0) {
+            const char *py = getenv("PIC_PYTHON");
+            if (!py || !*py) {
+                py = access("/opt/homebrew/bin/python3", X_OK) == 0 ? "/opt/homebrew/bin/python3"
+                     : access("/usr/bin/python3", X_OK) == 0        ? "/usr/bin/python3"
+                                                                    : "python3";
+            }
+            execlp(py, py, sidecar, "--host", "127.0.0.1", "--port-file", port_file, "--cmd", cmd_arg, (char *)NULL);
+            _exit(127);
+        }
+        expect(spid > 0, "started pic-acp-sidecar.py");
+        if (spid > 0) {
+            int port = 0;
+            for (int tries = 0; tries < 200; tries++) {
+                FILE *pf = fopen(port_file, "r");
+                if (pf) {
+                    if (fscanf(pf, "%d", &port) == 1 && port > 0) {
+                        fclose(pf);
+                        break;
+                    }
+                    fclose(pf);
+                }
+                {
+                    struct timespec nap = {0, 25000000};
+                    (void)nanosleep(&nap, NULL);
+                }
+            }
+            expect(port > 0, "sidecar wrote port file");
+            if (port > 0) {
+                pic_acp_conn *conn;
+                /* Unregister stdio pipes to prove HTTP+SSE works in noos! */
+                pic_acp_pipe_register(NULL);
+                (void)snprintf(url, sizeof url, "http://127.0.0.1:%d/v1/acp", port);
+                expect(pic_acp_harness_add_http("rem", url, NULL, NULL, NULL, err, sizeof err) == 0,
+                       "registry add http harness in noos");
+                expect(pic_acp_harness_test("rem", summary, sizeof summary, err, sizeof err) == 0,
+                       "registry test http harness in noos");
+                expect(strstr(summary, "fake-acp 1.2.3") != NULL, "http test summary has fake-acp");
+                conn = pic_acp_harness_open("rem", ws, 5000, err, sizeof err);
+                expect(conn != NULL, "http pic_acp_harness_open succeeds in noos");
+                if (conn) {
+                    expect(pic_acp_http_session(conn)[0] != '\0', "http captured Acp-Session-Id");
+                    run_protocol_suite("http-sse-noos", conn, ws);
+                    pic_acp_close(conn);
+                }
+                expect(pic_acp_harness_remove("rem") == 1, "registry remove http harness");
+            }
+            (void)kill(spid, SIGTERM);
+            (void)waitpid(spid, NULL, 0);
+        }
+    }
+
+    if (failures == 0) {
+        puts("PASS: ACP wire (stdio + HTTP+SSE noos), path containment, read-only guard, cancellation, and registry");
+    }
+    return failures != 0;
+}

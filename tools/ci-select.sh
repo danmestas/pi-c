@@ -16,7 +16,7 @@ CORE_TARGETS="test-docs test-standalone test-capacity \
 test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush \
 test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise \
 test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp \
-test-mcp-oauth test-sqlite3 test-smoke-run run-amal-print"
+test-mcp-oauth test-acp test-sqlite3 test-smoke-run run-amal-print"
 
 TUI_DEV_TARGETS="run-tui_session-dev run-tui_editor-dev run-tui_screen-dev run-tui_recovery-dev \
 run-paste-dev run-tui_images-dev run-themes-dev run-search-dev run-settings-dev run-replies-dev run-mouse-dev \
@@ -143,6 +143,12 @@ analyze() {
             src/mcp*|test/pic/mcp*|test/pic/fake_mcp*|test/pic/fake_oauth*|test/tui/mcp.sh)
                 matched=1
                 add_targets run-mcp-dev run-mcpreach-dev run-mcpmore-dev run-mcpoauth-dev run-mcptui-dev run-toolsearch-dev run-codemode-dev
+                ;;
+        esac
+        case "$p" in
+            src/acp*|test/pic/acp*|test/pic/fake_acp*|test/pic/test_acp*|tools/pic-acp-sidecar.py)
+                matched=1
+                add_targets run-acp-dev
                 ;;
         esac
         case "$p" in
@@ -286,6 +292,7 @@ selftest() {
     printf 'src/tui/editor.c\ntest/tui/ergo.sh\n' > "$T/tui.changed"
     check_case tui-file "$T/tui.changed" scoped 0 "run-tui_session-dev run-tui_screen-dev run-replies-rel run-ergo-dev run-ergo-rel" "run-remote_pair-dev run-mcp-dev"
     check_case mcp-only "src/mcp.c test/pic/mcp_reach.sh" scoped 1 "run-mcp-dev run-mcpreach-dev run-mcpreach-rel run-mcptui-dev run-toolsearch-dev" "run-remote_pair-dev run-tui_session-dev"
+    check_case acp-only "src/acp.c test/pic/acp.sh" scoped 1 "test-acp run-acp-dev run-acp-rel" "run-remote_pair-dev run-tui_session-dev"
     check_case remote-only "src/remote.c" scoped 1 "run-remote_pair-dev run-remote_stream-dev run-remote-soak-dev run-remote-interop-dev run-agent-dev run-rc-dev run-remote_pair-rel" "run-tui_session-dev run-mcp-dev"
     check_case tui-remote "src/tui/remote.c" scoped 0 "run-tui_session-dev run-remote_pair-dev run-rc-dev run-replies-rel" "run-mcp-dev"
     check_case provider-fuzz "src/anthropic.c" scoped 0 "run-provider-dev run-endpoints-dev" "run-remote_pair-dev"
