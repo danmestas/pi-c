@@ -100,6 +100,16 @@ static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, con
     if (strrchr(auth_line, ' ')) { /* the value of the key's header line */
         pic_cred_scrub(msg, strrchr(auth_line, ' ') + 1);
     }
+    if (r->status == 403 && m->saved_endpoint) {
+        /* A saved endpoint's 403 is a model, route or grant refusal, not bad credentials. */
+        s->key_state = (int)PIC_KEY_OTHER;
+        s->key_status = r->status;
+        s->key_until_ms = 0;
+        (void)snprintf(err, errcap,
+                       "HTTP 403: %.300s (%s refused the model or API route: check the endpoint's --api type or grant)",
+                       msg[0] ? msg : "Forbidden", m->provider);
+        return 0;
+    }
     pic_cred_classify(m->provider, r->status, body, msg, r->ratelimit, r->retry_after, now, &h);
     if (s->credential[0]) {
         (void)pic_cred_health_note(s->credential, &h);
@@ -119,7 +129,7 @@ static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, con
         (void)snprintf(err + used, errcap - used, " %s is also set, but the stored key is the one in use (pic auth use %s env picks the variable).",
                        m->key_env, m->provider);
     }
-    if ((r->status == 401 || r->status == 403) && m->auth_basic) { /* a saved endpoint's user and password */
+    if (r->status == 401 && m->auth_basic) { /* a saved endpoint's user and password */
         size_t used = strlen(err);
         if (m->endpoint_custom_api) {
             (void)snprintf(err + used, errcap - used,
@@ -131,7 +141,7 @@ static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, con
                            m->provider, m->base_url);
         }
     }
-    if ((r->status == 401 || r->status == 403) && m->saved_endpoint && !m->auth_basic) { /* a saved endpoint with no key, or a wrong one */
+    if (r->status == 401 && m->saved_endpoint && !m->auth_basic) { /* a saved endpoint with no key, or a wrong one */
         size_t used = strlen(err);
         int stored = pic_cred_stored(m->provider);
         if (m->endpoint_custom_api) {

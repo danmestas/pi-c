@@ -13,32 +13,39 @@
 
 static long long ep_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
 
-/* Opens the user database and ensures picu_endpoint has its api column (an older pic.sqlite
- * lacked it; kept here rather than userdb.c so core stays free of vendor names). */
-static sqlite3 *ep_db(char *err, size_t errcap) {
-    sqlite3 *db = pic_userdb(err, errcap);
+/* Ensures picu_endpoint has COL; runs ALTER_SQL if absent. */
+static int ep_ensure_col(sqlite3 *db, const char *col, const char *alter_sql, char *err, size_t errcap) {
     sqlite3_stmt *q = NULL;
     int have = 0;
-    if (!db) {
-        return NULL;
-    }
-    if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('picu_endpoint') WHERE name = 'api'", -1, &q, NULL) !=
-        SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('picu_endpoint') WHERE name = ?1", -1, &q, NULL) != SQLITE_OK) {
         if (err && errcap) {
             (void)snprintf(err, errcap, "cannot inspect picu_endpoint in ~/.pic/pic.sqlite: %s", sqlite3_errmsg(db));
         }
-        return NULL;
+        return -1;
     }
+    sqlite3_bind_text(q, 1, col, -1, SQLITE_STATIC);
     have = sqlite3_step(q) == SQLITE_ROW;
     sqlite3_finalize(q);
     /* two openers may both get here: the loser's "duplicate column" is no failure */
-    if (!have &&
-        sqlite3_exec(db, "ALTER TABLE picu_endpoint ADD COLUMN api TEXT NOT NULL DEFAULT 'openai-completions'", NULL, NULL,
-                     NULL) != SQLITE_OK &&
-        sqlite3_errcode(db) != SQLITE_ERROR) {
+    if (!have && sqlite3_exec(db, alter_sql, NULL, NULL, NULL) != SQLITE_OK && sqlite3_errcode(db) != SQLITE_ERROR) {
         if (err && errcap) {
             (void)snprintf(err, errcap, "cannot upgrade picu_endpoint in ~/.pic/pic.sqlite: %s", sqlite3_errmsg(db));
         }
+        return -1;
+    }
+    return 0;
+}
+
+/* Opens the user database and ensures picu_endpoint has its api and ca_file columns (older
+ * pic.sqlite lacked them; kept here rather than userdb.c so core stays free of vendor names). */
+static sqlite3 *ep_db(char *err, size_t errcap) {
+    sqlite3 *db = pic_userdb(err, errcap);
+    if (!db) {
+        return NULL;
+    }
+    if (ep_ensure_col(db, "api", "ALTER TABLE picu_endpoint ADD COLUMN api TEXT NOT NULL DEFAULT 'openai-completions'", err,
+                      errcap) != 0 ||
+        ep_ensure_col(db, "ca_file", "ALTER TABLE picu_endpoint ADD COLUMN ca_file TEXT", err, errcap) != 0) {
         return NULL;
     }
     return db;
@@ -168,6 +175,7 @@ int pic_endpoint_save(const char *name, const char *url, const char *api, char *
     if (sqlite3_prepare_v2(db,
                            "INSERT INTO picu_endpoint(name, url, api, models, added_ms) VALUES(?1, ?2, ?3, '[]', ?4)"
                            " ON CONFLICT(name) DO UPDATE SET url = excluded.url, api = excluded.api,"
+                           " ca_file = iif(url = excluded.url, ca_file, NULL),"
                            " models = iif(url = excluded.url AND api = excluded.api, models, '[]'),"
                            " fetched_ms = iif(url = excluded.url AND api = excluded.api, fetched_ms, NULL),"
                            " error = iif(url = excluded.url AND api = excluded.api, error, NULL)",
@@ -288,7 +296,7 @@ int pic_endpoints_each(int (*fn)(void *ctx, const pic_endpoint *e), void *ctx) {
     sqlite3 *db = ep_db(NULL, 0);
     sqlite3_stmt *q = NULL;
     if (!db || sqlite3_prepare_v2(db,
-                                  "SELECT name, url, coalesce(api, 'openai-completions'), models, error,"
+                                  "SELECT name, url, coalesce(api, 'openai-completions'), ca_file, models, error,"
                                   " json_array_length(models), added_ms, coalesce(fetched_ms, 0)"
                                   " FROM picu_endpoint ORDER BY name",
                                   -1, &q, NULL) != SQLITE_OK) {
@@ -300,17 +308,53 @@ int pic_endpoints_each(int (*fn)(void *ctx, const pic_endpoint *e), void *ctx) {
         e.name = (const char *)sqlite3_column_text(q, 0);
         e.url = (const char *)sqlite3_column_text(q, 1);
         e.api = (const char *)sqlite3_column_text(q, 2);
-        e.models = (const char *)sqlite3_column_text(q, 3);
-        e.error = (const char *)sqlite3_column_text(q, 4);
-        e.count = sqlite3_column_int(q, 5);
-        e.added_ms = sqlite3_column_int64(q, 6);
-        e.fetched_ms = sqlite3_column_int64(q, 7);
+        e.ca_file = (const char *)sqlite3_column_text(q, 3);
+        e.models = (const char *)sqlite3_column_text(q, 4);
+        e.error = (const char *)sqlite3_column_text(q, 5);
+        e.count = sqlite3_column_int(q, 6);
+        e.added_ms = sqlite3_column_int64(q, 7);
+        e.fetched_ms = sqlite3_column_int64(q, 8);
         if (fn(ctx, &e)) {
             break;
         }
     }
     sqlite3_finalize(q);
     return 0;
+}
+
+int pic_endpoint_ca(const char *name, char *out, size_t cap) {
+    sqlite3 *db = ep_db(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int found = 0;
+    if (db && sqlite3_prepare_v2(db, "SELECT ca_file FROM picu_endpoint WHERE name = ?1 AND ca_file IS NOT NULL AND ca_file != ''",
+                                 -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            if (out && cap) {
+                (void)snprintf(out, cap, "%s", (const char *)sqlite3_column_text(q, 0));
+            }
+            found = 1;
+        }
+    }
+    sqlite3_finalize(q);
+    return found;
+}
+
+int pic_endpoint_ca_set(const char *name, const char *ca_file) {
+    sqlite3 *db = ep_db(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int rc = -1;
+    if (db && sqlite3_prepare_v2(db, "UPDATE picu_endpoint SET ca_file = ?2 WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        if (ca_file && *ca_file) {
+            sqlite3_bind_text(q, 2, ca_file, -1, SQLITE_STATIC);
+        } else {
+            sqlite3_bind_null(q, 2);
+        }
+        rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+    }
+    sqlite3_finalize(q);
+    return rc;
 }
 
 int pic_endpoint_url(const char *name, char *out, size_t cap) {

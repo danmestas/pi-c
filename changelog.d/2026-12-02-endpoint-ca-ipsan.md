@@ -1,0 +1,1 @@
+- Saved endpoints support per-endpoint CA pinning (`--ca PATH`, RPC `caFile`), TLS certificates with IP-address Subject Alternative Names, and clearer HTTP 401 vs 403 refusal messages.

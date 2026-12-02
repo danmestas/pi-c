@@ -54,6 +54,7 @@ typedef struct {
     char id[192];       /* the model id sent on the wire */
     char api[32];       /* the wire API's name, as Pi's models name it; its adapter is registered under it */
     char base_url[256]; /* without a trailing slash */
+    char ca_file[512];  /* optional pinned CA PEM path (saved endpoints); "" means default trust store */
     char key_env[64];   /* variable holding the key; "" means no key */
     char key_literal[256]; /* a key written into models.json, if that is how it was given */
     char headers[1024]; /* extra "Name: value" lines, '\n' separated */

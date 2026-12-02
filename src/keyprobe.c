@@ -102,7 +102,7 @@ static void kp_more(kp_job *j, pic_net *net) {
 static void *kp_worker(void *arg) {
     kp_job *j = arg;
     char err[160] = "", neterr[160];
-    pic_net *net = pic_net_new(neterr, sizeof neterr);
+    pic_net *net = pic_net_new_ca(j->model.ca_file[0] ? j->model.ca_file : NULL, neterr, sizeof neterr);
     pic_http_resp resp;
     if (net) {
         pic_http_resp_init(&resp, kp_body, j);
