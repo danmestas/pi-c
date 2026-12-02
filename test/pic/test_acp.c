@@ -222,6 +222,21 @@ static void run_protocol_suite(const char *label, pic_acp_conn *conn, const char
            "usage-only result populated context_used/context_size/cost_usd");
     pic_acp_prompt_result_free(&res);
 
+    /* 1c. Bogus non-numeric/boolean used/size and negative costs must NEVER overwrite valid telemetry. */
+    tctx.usage_calls = 0;
+    tctx.last_usage_used = 0;
+    tctx.last_usage_size = 0;
+    tctx.last_usage_cost = 0.0;
+    tctx.last_usage_has_cost = 0;
+    expect(pic_acp_prompt(conn, sid, "usage-bogus", &cb, -1, &res, err, sizeof err) == 0, "usage-bogus succeeds");
+    expect(res.text && strcmp(res.text, "USAGE_BOGUS_OK") == 0, "usage-bogus text");
+    expect(tctx.usage_calls == 1 && tctx.last_usage_used == 50000 && tctx.last_usage_size == 200000 &&
+               tctx.last_usage_has_cost && fabs(tctx.last_usage_cost - 0.04) < 1e-6,
+           "usage-bogus ignored non-numeric/boolean/negative updates in callback");
+    expect(res.context_used == 50000 && res.context_size == 200000 && res.has_cost && fabs(res.cost_usd - 0.04) < 1e-6,
+           "usage-bogus ignored non-numeric/boolean/negative updates in prompt result");
+    pic_acp_prompt_result_free(&res);
+
     /* 2. fs/read_text_file inside workspace succeeds. */
     tctx.fs_read_calls = 0;
     expect(pic_acp_prompt(conn, sid, "fs-read:hello.txt", &cb, -1, &res, err, sizeof err) == 0, "fs-read in workspace");
@@ -496,8 +511,8 @@ int main(int argc, char **argv) {
             buf[n] = '\0';
             fclose(f);
             expect(strstr(buf, "\"disableBuiltInTools\":true") != NULL, "stdio session/new sent disableBuiltInTools");
-            expect(strstr(buf, "\"systemPrompt\":\"Caller is an automated agent. Respond concisely.\"") != NULL,
-                   "stdio session/new sent _meta.systemPrompt");
+            expect(strstr(buf, "\"systemPrompt\"") == NULL,
+                   "stdio session/new omitted _meta.systemPrompt when harness advertises neither spec nor _meta");
             expect(strstr(buf, "\"forkFrom\":\"abcd1234\"") != NULL, "stdio session/new sent _meta.pic.forkFrom");
             expect(strstr(buf, "\"forkAt\":7") != NULL, "stdio session/new sent _meta.pic.forkAt");
             expect(strstr(buf, "\"permissionMode\":\"ask-all\"") != NULL,
@@ -558,6 +573,46 @@ int main(int argc, char **argv) {
                    "spec session/new emitted top-level override systemPrompt");
             expect(strstr(buf, "\"_meta\":{\"systemPrompt\"") == NULL,
                    "spec session/new omitted legacy _meta.systemPrompt");
+        }
+    }
+
+    /* Legacy _meta.systemPrompt capability: emits _meta.systemPrompt and NO top-level systemPrompt. */
+    {
+        char metalog[700];
+        const char *argv_meta[] = {fake_acp, "--meta-sysprompt", "--log", metalog, NULL};
+        pic_acp_target t;
+        pic_acp_conn *conn;
+        (void)snprintf(metalog, sizeof metalog, "%s/meta_sys.log", dir);
+        memset(&t, 0, sizeof t);
+        t.name = "stdio-meta";
+        t.argv = argv_meta;
+        t.cwd = ws;
+        t.timeout_ms = 10000;
+        conn = pic_acp_open(&t, err, sizeof err);
+        expect(conn != NULL, "meta-sysprompt fake_acp open succeeds");
+        if (conn) {
+            char msid[64];
+            pic_acp_session_opts sopts;
+            expect(pic_acp_supports_spec_system_prompt(conn) == 0, "meta-only agent does not report spec systemPrompt");
+            expect(pic_acp_supports_system_prompt(conn) == 1, "meta-only agent reports supports_system_prompt");
+            memset(&sopts, 0, sizeof sopts);
+            sopts.cwd = ws;
+            sopts.system_prompt = "Legacy meta prompt.";
+            expect(pic_acp_session_new(conn, &sopts, msid, sizeof msid, err, sizeof err) == 0,
+                   "meta session/new succeeds");
+            pic_acp_close(conn);
+        }
+        f = fopen(metalog, "r");
+        expect(f != NULL, "meta_sys.log created");
+        if (f) {
+            char buf[8192];
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            buf[n] = '\0';
+            fclose(f);
+            expect(strstr(buf, "\"_meta\":{\"systemPrompt\":\"Legacy meta prompt.\"}") != NULL,
+                   "meta session/new emitted _meta.systemPrompt");
+            expect(strstr(buf, "\"systemPrompt\":{\"mode\"") == NULL,
+                   "meta session/new omitted top-level spec systemPrompt");
         }
     }
 

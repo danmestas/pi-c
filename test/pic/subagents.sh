@@ -893,6 +893,14 @@ def wait_for(pred, timeout=15.0):
             raise RuntimeError(f"EOF waiting for event; seen={events}; stderr={p.stderr.read().decode('utf-8', 'replace')}")
         raw_buf.extend(chunk)
 
+# Explicit portal:false or non-portal mode with empty task must NOT be coerced into Portal Mode!
+send({"id": "badp1", "type": "spawn_subagent", "harness": "ext-spec", "portal": False})
+bp1 = wait_for(lambda e: e.get("id") == "badp1")
+assert not bp1.get("success"), bp1
+send({"id": "badp2", "type": "spawn_subagent", "harness": "ext-spec", "mode": "follow_up"})
+bp2 = wait_for(lambda e: e.get("id") == "badp2")
+assert not bp2.get("success"), bp2
+
 # Spawn idle portal subharness with custom name & native spec systemPrompt.
 send({
     "id": "sp1",

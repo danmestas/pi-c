@@ -311,7 +311,10 @@ static void mkdirs(const char *dir) { (void)mkdir(dir, 0755); }
 static void create_session(const char *db_path, const char *sid) {
     pic_store s;
     sqlite3_stmt *q = NULL;
-    assert(pic_open(&s, db_path) == 0);
+    if (pic_open(&s, db_path) != 0) {
+        fprintf(stderr, "create_session(%s, %s) pic_open failed: %s\n", db_path, sid, s.err);
+        assert(0);
+    }
     assert(pic_begin(&s) == 0);
     assert(sqlite3_prepare_v2(s.db,
                               "INSERT OR IGNORE INTO pic_session(id, created_ms, updated_ms) VALUES(?1, 1000, 1000)",
@@ -1301,6 +1304,30 @@ static void test_review_regressions(const char *tmp) {
 /* ---- test 6: Slice A (slugs, kind/transport, suffix resolve, inline/global systemPrompt,
  *              usage/transcript/rich deltas, Portal Mode, legacy ALTER TABLE migration) ------- */
 
+typedef struct {
+    const char *db_path;
+    const char *ws;
+    char id[PIC_SUBAGENT_ID_CAP];
+    int rc;
+} race_spawn_arg;
+
+static void *race_spawn_worker(void *arg) {
+    race_spawn_arg *a = arg;
+    pic_sub_spawn_opts o;
+    char err[PIC_ERR_CAP] = "";
+    memset(&o, 0, sizeof o);
+    o.db_path = a->db_path;
+    o.workspace = a->ws;
+    o.parent_session = "sess-race";
+    o.harness = "a2a-endpoint";
+    o.protocol = "a2a-mock";
+    o.name = "race-slug";
+    o.task = "concurrent spawn";
+    o.deliver_mode = "wait";
+    a->rc = pic_subagent_spawn(&o, a->id, sizeof a->id, err, sizeof err);
+    return NULL;
+}
+
 static void test_slice_a_ux_wire(const char *tmp) {
     char ws[PATH_MAX], db[PATH_MAX], legacy_db[PATH_MAX], err[PIC_ERR_CAP];
     char id1[PIC_SUBAGENT_ID_CAP], id2[PIC_SUBAGENT_ID_CAP], id3[PIC_SUBAGENT_ID_CAP];
@@ -1483,7 +1510,7 @@ static void test_slice_a_ux_wire(const char *tmp) {
         assert(cnt == 0);
     }
 
-    /* 5. Graceful migration of an older pic_subagent table missing the 8 new Slice A columns + legacy sa- ID. */
+    /* 5. Graceful migration & read-only legacy fallback (chmod 0444) for older pic_subagent schema. */
     (void)snprintf(legacy_db, sizeof legacy_db, "%s/legacy.sqlite", tmp);
     create_session(legacy_db, "sess-old");
     {
@@ -1512,6 +1539,8 @@ static void test_slice_a_ux_wire(const char *tmp) {
                    NULL, NULL, NULL) == SQLITE_OK);
         sqlite3_close(ldb);
     }
+    /* First test read-only (0444) legacy DB: list & inspect MUST succeed without ALTER TABLE! */
+    assert(chmod(legacy_db, 0444) == 0);
     list = pic_subagent_list_json(legacy_db, NULL, 1, err, sizeof err);
     assert(list != NULL);
     assert(strstr(list, "\"id\":\"sa-03600ffc\"") != NULL);
@@ -1521,10 +1550,139 @@ static void test_slice_a_ux_wire(const char *tmp) {
     insp = pic_subagent_inspect_json(legacy_db, "sa-03600ffc", 0, 4096, err, sizeof err);
     assert(insp != NULL && strstr(insp, "LEGACY_OK") != NULL && strstr(insp, "\"transcript\":[]") != NULL);
     free(insp);
+    /* Now make writable again and verify full open (pic_open) migrates columns cleanly! */
+    assert(chmod(legacy_db, 0600) == 0);
+    {
+        pic_store ms;
+        assert(pic_open(&ms, legacy_db) == 0);
+        pic_close(&ms);
+    }
+    list = pic_subagent_list_json(legacy_db, NULL, 1, err, sizeof err);
+    assert(list != NULL && strstr(list, "\"id\":\"sa-03600ffc\"") != NULL);
+    free(list);
+
+    /* 6. Review regressions: foo..bar prefix sanitization, maxConcurrent on live idle portals,
+     *    cross-session exact-id must not block another session's suffix lookup, and concurrent slug dedup. */
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+
+    /* 6a. Harness containing ".." produces valid addressable slug without "..". */
+    memset(&mock_cfg, 0, sizeof mock_cfg);
+    mock_cfg.supports_sys = 1;
+    memset(&o, 0, sizeof o);
+    o.db_path = db;
+    o.workspace = ws;
+    o.parent_session = "sess-ux";
+    o.harness = "foo..bar";
+    o.protocol = "a2a-mock";
+    o.name = "check-dots";
+    o.task = "dot test";
+    o.deliver_mode = "wait";
+    assert(pic_subagent_spawn(&o, id1, sizeof id1, err, sizeof err) == 0);
+    assert(pic_sub_id_valid(id1) == 1 && strstr(id1, "..") == NULL);
+    assert(strcmp(id1, "foo.bar/check-dots") == 0);
+
+    /* 6b. Live idle Portal Mode sessions count against subagents.maxConcurrent. */
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+    create_session(db, "sess-pconc");
+    assert(pic_settings_write(pic_settings_find("subagents.maxConcurrent"), "1", err, sizeof err) == 0);
+    memset(&mock_cfg, 0, sizeof mock_cfg);
+    mock_cfg.supports_sys = 1;
+    memset(&o, 0, sizeof o);
+    o.db_path = db;
+    o.workspace = ws;
+    o.parent_session = "sess-pconc";
+    o.harness = "a2a-endpoint";
+    o.protocol = "a2a-mock";
+    o.portal = 1;
+    o.name = "p1";
+    assert(pic_subagent_spawn(&o, id1, sizeof id1, err, sizeof err) == 0);
+    o.name = "p2";
+    assert(pic_subagent_spawn(&o, id2, sizeof id2, err, sizeof err) == -1);
+    assert(strstr(err, "concurrent") != NULL);
+    assert(pic_settings_write(pic_settings_find("subagents.maxConcurrent"), "4", err, sizeof err) == 0);
+
+    /* 6c. Cross-session exact ID ("audit" in sess-a) must NOT block sess-b's suffix lookup ("audit" -> "a2a-endpoint/audit"). */
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+    create_session(db, "sess-a");
+    {
+        pic_store sdb;
+        assert(pic_open_narrow(&sdb, db) == 0);
+        assert(sqlite3_exec(
+                   sdb.db,
+                   "INSERT INTO pic_subagent(id, parent_session, harness, task, context_mode, permission_mode,"
+                   " deliver_mode, state, created_ms, updated_ms)"
+                   " VALUES('audit', 'sess-a', 'a2a-endpoint', 'sess-a exact', 'fresh', 'read-only',"
+                   " 'follow_up', 'done', 1000, 1000)",
+                   NULL, NULL, NULL) == SQLITE_OK);
+        pic_close(&sdb);
+    }
+    {
+        long long eff_b = create_effect_for_session(db, "sess-b");
+        pic_tool_hooks hk;
+        pic_tool_args targs;
+        int is_err = 0;
+        char *tout;
+        memset(&mock_cfg, 0, sizeof mock_cfg);
+        mock_cfg.supports_sys = 1;
+        memset(&o, 0, sizeof o);
+        o.db_path = db;
+        o.workspace = ws;
+        o.parent_session = "sess-b";
+        o.harness = "a2a-endpoint";
+        o.protocol = "a2a-mock";
+        o.name = "audit";
+        o.task = "sess-b audit";
+        o.deliver_mode = "wait";
+        assert(pic_subagent_spawn(&o, id1, sizeof id1, err, sizeof err) == 0);
+        assert(strcmp(id1, "a2a-endpoint/audit") == 0);
+
+        memset(&hk, 0, sizeof hk);
+        memset(&targs, 0, sizeof targs);
+        hk.started = dummy_started;
+        hk.journal = db;
+        hk.effect = eff_b;
+        hk.input = "{\"id\":\"audit\"}";
+        tout = pic_tool_named("agent_inspect")->run(NULL, ws, "agent_inspect", &targs, &hk, &is_err);
+        assert(is_err == 0 && tout && strstr(tout, "a2a-endpoint/audit") != NULL);
+        free(tout);
+    }
+
+    /* 6d. Atomic concurrent slug generation & dedup: 4 parallel spawns with same name -> 4 unique IDs! */
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+    {
+        char race_db[PATH_MAX];
+        pthread_t th[4];
+        race_spawn_arg args[4];
+        (void)snprintf(race_db, sizeof race_db, "%s/race.sqlite", tmp);
+        create_session(race_db, "sess-race");
+        memset(&mock_cfg, 0, sizeof mock_cfg);
+        mock_cfg.supports_sys = 1;
+        for (int i = 0; i < 4; i++) {
+            memset(&args[i], 0, sizeof args[i]);
+            args[i].db_path = race_db;
+            args[i].ws = ws;
+            assert(pthread_create(&th[i], NULL, race_spawn_worker, &args[i]) == 0);
+        }
+        for (int i = 0; i < 4; i++) {
+            pthread_join(th[i], NULL);
+            assert(args[i].rc == 0);
+            assert(pic_sub_id_valid(args[i].id) == 1);
+            assert(strncmp(args[i].id, "a2a-endpoint/race-slug", 22) == 0);
+        }
+        for (int i = 0; i < 4; i++) {
+            for (int j = i + 1; j < 4; j++) {
+                assert(strcmp(args[i].id, args[j].id) != 0);
+            }
+        }
+    }
 
     pic_subagent_shutdown();
     assert(mock_cfg.opens == mock_cfg.closes);
-    printf("PASS: Slice A (slugs/dedup/suffix, kind/transport, inline/global/override systemPrompt, usage/transcript/deltas, portal mode, legacy migration)\n");
+    printf("PASS: Slice A (slugs/dedup/suffix/concurrent, kind/transport, inline/global/override systemPrompt, usage/transcript/deltas, portal mode+maxConcurrent, legacy migration+ro fallback)\n");
 }
 
 int main(int argc, char **argv) {

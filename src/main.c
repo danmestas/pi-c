@@ -1198,6 +1198,7 @@ static int agents_command(const char *db_path, int argc, char **argv) {
                     int has_cost = sqlite3_column_int(q, 9);
                     const char *desc = (const char *)sqlite3_column_text(q, 10);
                     char c_id[72], c_st[32], c_atool[180], c_title[256], kbuf[32], actbuf[260], cbuf[32];
+                    char col_id[32], col_act[40];
                     int is_sub = (kind && *kind) ? (strcmp(kind, "subagent") == 0) : (har && strcmp(har, "pic") == 0);
                     int is_fork = is_sub && ctxm && strcmp(ctxm, "fork") == 0;
                     int is_rem = trans && strcmp(trans, "remote") == 0;
@@ -1223,15 +1224,28 @@ static int agents_command(const char *db_path, int argc, char **argv) {
                     } else {
                         (void)snprintf(actbuf, sizeof actbuf, "%s", c_title);
                     }
+                    if (strlen(c_id) > 28) {
+                        size_t clip = pic_utf8_clip(c_id, 25);
+                        (void)snprintf(col_id, sizeof col_id, "%.*s...", (int)clip, c_id);
+                    } else {
+                        (void)snprintf(col_id, sizeof col_id, "%s", c_id);
+                    }
+                    if (strlen(actbuf) > 32) {
+                        size_t clip = pic_utf8_clip(actbuf, 29);
+                        (void)snprintf(col_act, sizeof col_act, "%.*s...", (int)clip, actbuf);
+                    } else {
+                        (void)snprintf(col_act, sizeof col_act, "%s", actbuf);
+                    }
                     if (has_cost) {
                         (void)snprintf(cbuf, sizeof cbuf, "$%.4f", cost);
                     } else {
                         (void)snprintf(cbuf, sizeof cbuf, "-");
                     }
                     if (n == 0) {
-                        printf("%-28s %-20s %-16s %-32s %s\n", "NAME", "KIND", "STATE", "ACTIVITY / TITLE", "COST");
+                        printf("%-28.28s %-24.24s %-16.16s %-32.32s %s\n", "NAME", "KIND", "STATE", "ACTIVITY / TITLE",
+                               "COST");
                     }
-                    printf("%-28s %-20s %-16s %-32s %s\n", c_id, kbuf, c_st, actbuf, cbuf);
+                    printf("%-28.28s %-24.24s %-16.16s %-32.32s %s\n", col_id, kbuf, c_st, col_act, cbuf);
                     if (desc && *desc == '[' && strcmp(desc, "[]") != 0) {
                         sqlite3_stmt *dq = NULL;
                         if (sqlite3_prepare_v2(
@@ -1245,12 +1259,25 @@ static int agents_command(const char *db_path, int argc, char **argv) {
                                 const char *cid = (const char *)sqlite3_column_text(dq, 0);
                                 const char *cst = (const char *)sqlite3_column_text(dq, 1);
                                 const char *ctitle = (const char *)sqlite3_column_text(dq, 2);
-                                char c_cid[64], c_cst[32], c_ctitle[256];
+                                char c_cid[64], c_cst[32], c_ctitle[256], col_cid[28], col_ctitle[40];
                                 pic_acp_sanitize(cid ? cid : "", c_cid, sizeof c_cid, sizeof c_cid - 1);
                                 pic_acp_sanitize(cst ? cst : "", c_cst, sizeof c_cst, sizeof c_cst - 1);
                                 pic_acp_sanitize(ctitle ? ctitle : "", c_ctitle, sizeof c_ctitle,
                                                  sizeof c_ctitle - 1);
-                                printf("  `- %-23s %-20s %-16s %s\n", c_cid, "descendant", c_cst, c_ctitle);
+                                if (strlen(c_cid) > 23) {
+                                    size_t clip = pic_utf8_clip(c_cid, 20);
+                                    (void)snprintf(col_cid, sizeof col_cid, "%.*s...", (int)clip, c_cid);
+                                } else {
+                                    (void)snprintf(col_cid, sizeof col_cid, "%s", c_cid);
+                                }
+                                if (strlen(c_ctitle) > 32) {
+                                    size_t clip = pic_utf8_clip(c_ctitle, 29);
+                                    (void)snprintf(col_ctitle, sizeof col_ctitle, "%.*s...", (int)clip, c_ctitle);
+                                } else {
+                                    (void)snprintf(col_ctitle, sizeof col_ctitle, "%s", c_ctitle);
+                                }
+                                printf("  `- %-23.23s %-24.24s %-16.16s %-32.32s -\n", col_cid, "descendant", c_cst,
+                                       col_ctitle);
                             }
                         }
                         sqlite3_finalize(dq);

@@ -189,6 +189,25 @@ static void handle_prompt(long long id, const char *line) {
         return;
     }
 
+    if (strcmp(cmd, "usage-bogus") == 0) {
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":50000,\"size\":200000,"
+             "\"cost\":{\"amount\":0.04,\"currency\":\"USD\"}}}}");
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":\"abc\",\"size\":{},"
+             "\"cost\":{\"amount\":-5.0,\"currency\":\"USD\"}}}}");
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":true,\"size\":false,"
+             "\"cost\":{\"amount\":true,\"currency\":\"USD\"}}}}");
+        emit_text_chunk("USAGE_BOGUS_OK");
+        (void)snprintf(out, sizeof out,
+                       "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\","
+                       "\"usage\":{\"costUsd\":-9.99}}}",
+                       id);
+        emit(out);
+        return;
+    }
+
     if (strncmp(prompt, "fs-read:", 8) == 0) {
         json_escape(prompt + 8, esc, sizeof esc);
         (void)snprintf(out, sizeof out,
@@ -405,12 +424,15 @@ int main(int argc, char **argv) {
     const char *dirty = getenv("FAKE_ACP_DIRTY_META");
     const char *spec_env = getenv("FAKE_ACP_SPEC_SYSPROMPT");
     int spec_sysprompt = (spec_env && *spec_env) ? 1 : 0;
+    int meta_sysprompt = 0;
     char line[16384], out[2048];
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
             log_path = argv[++i];
         } else if (strcmp(argv[i], "--spec-sysprompt") == 0) {
             spec_sysprompt = 1;
+        } else if (strcmp(argv[i], "--meta-sysprompt") == 0) {
+            meta_sysprompt = 1;
         }
     }
     (void)alarm(60);
@@ -444,6 +466,14 @@ int main(int argc, char **argv) {
                     "\"agentInfo\":{\"name\":\"fake-acp\",\"version\":\"1.2.3\"},"
                     "\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"embeddedContext\":true},"
                     "\"sessionCapabilities\":{\"systemPrompt\":{\"mode\":{\"override\":{}}}}}}}",
+                    id);
+            } else if (meta_sysprompt) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"protocolVersion\":1,"
+                    "\"agentInfo\":{\"name\":\"fake-acp\",\"version\":\"1.2.3\"},"
+                    "\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"embeddedContext\":true},"
+                    "\"_meta\":{\"systemPrompt\":true}}}}",
                     id);
             } else {
                 (void)snprintf(out, sizeof out,

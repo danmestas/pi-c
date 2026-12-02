@@ -1181,21 +1181,33 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
             char *mty = asv_text(srv->db, "SELECT json_type(?1, '$.systemPrompt.mode')", params, NULL, NULL);
             int is_override = 0;
             if (mty && strcmp(mty, "null") != 0) {
+                sqlite3_stmt *mq = NULL;
+                int mode_ok = 0;
                 if (strcmp(mty, "text") != 0) {
                     free(mty);
                     asv_send_error(srv, srv->db, id_json, -32602, "invalid systemPrompt.mode");
                     goto cleanup;
                 }
-                char *mval = asv_text(srv->db, "SELECT json_extract(?1, '$.systemPrompt.mode')", params, NULL, NULL);
-                if (!mval || (strcmp(mval, "append") != 0 && strcmp(mval, "override") != 0)) {
-                    free(mval);
+                if (sqlite3_prepare_v2(srv->db, "SELECT json_extract(?1, '$.systemPrompt.mode')", -1, &mq, NULL) ==
+                    SQLITE_OK) {
+                    sqlite3_bind_text(mq, 1, params, -1, SQLITE_STATIC);
+                    if (sqlite3_step(mq) == SQLITE_ROW && sqlite3_column_type(mq, 0) == SQLITE_TEXT) {
+                        const char *mval = (const char *)sqlite3_column_text(mq, 0);
+                        int mbytes = sqlite3_column_bytes(mq, 0);
+                        if (mval && mbytes == (int)strlen(mval) &&
+                            (strcmp(mval, "append") == 0 || strcmp(mval, "override") == 0)) {
+                            is_override = strcmp(mval, "override") == 0;
+                            mode_ok = 1;
+                        }
+                    }
+                }
+                sqlite3_finalize(mq);
+                if (!mode_ok) {
                     free(mty);
                     asv_send_error(srv, srv->db, id_json, -32602,
                                    "unsupported systemPrompt.mode (expected append or override)");
                     goto cleanup;
                 }
-                is_override = strcmp(mval, "override") == 0;
-                free(mval);
             }
             free(mty);
             {
@@ -1222,10 +1234,13 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
                     while (sqlite3_step(cq) == SQLITE_ROW) {
                         const char *vty = (const char *)sqlite3_column_text(cq, 0);
                         const char *btype = (const char *)sqlite3_column_text(cq, 1);
+                        int btype_bytes = sqlite3_column_bytes(cq, 1);
                         const char *tty = (const char *)sqlite3_column_text(cq, 2);
                         const char *btxt = (const char *)sqlite3_column_text(cq, 3);
-                        if (!vty || strcmp(vty, "object") != 0 || !btype || strcmp(btype, "text") != 0 || !tty ||
-                            strcmp(tty, "text") != 0 || !btxt || !*btxt) {
+                        int btxt_bytes = sqlite3_column_bytes(cq, 3);
+                        if (!vty || strcmp(vty, "object") != 0 || !btype || btype_bytes != (int)strlen(btype) ||
+                            strcmp(btype, "text") != 0 || !tty || strcmp(tty, "text") != 0 || !btxt || btxt_bytes <= 0 ||
+                            btxt_bytes != (int)strlen(btxt)) {
                             bad_block = 1;
                             break;
                         }

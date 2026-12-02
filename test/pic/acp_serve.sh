@@ -203,12 +203,15 @@ assert isinstance(caps.get("sessionCapabilities", {}).get("systemPrompt"), dict)
 assert caps["_meta"]["pic"]["systemPrompt"] is True, caps
 assert caps["_meta"]["pic"]["forkFrom"] is True, caps
 
-# Spec systemPrompt validation: bad mode, empty content, non-text block, empty text -> -32602.
+# Spec systemPrompt validation: bad mode, empty content, non-text block, empty text, embedded NULs -> -32602.
 for idx, bad_sp in enumerate([
     {"mode": "bogus", "content": [{"type": "text", "text": "hi"}]},
+    {"mode": "append\x00", "content": [{"type": "text", "text": "hi"}]},
     {"mode": "append", "content": []},
     {"mode": "append", "content": [{"type": "image", "data": "abc"}]},
+    {"mode": "append", "content": [{"type": "text\x00", "text": "hi"}]},
     {"mode": "append", "content": [{"type": "text", "text": ""}]},
+    {"mode": "append", "content": [{"type": "text", "text": "hello\x00world"}]},
     "plain-string-not-object",
 ], start=110):
     r, _ = call(idx, "session/new", {"cwd": ws, "mcpServers": [], "systemPrompt": bad_sp})
