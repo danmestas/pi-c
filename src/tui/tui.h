@@ -44,6 +44,7 @@ typedef struct {
     const char *const *scoped_models;  /* --models PATTERNS override */
     size_t nscoped_models;
     const char *name;                  /* --name / -n: initial session display name; NULL: none */
+    const char *harness;               /* --harness NAME: launch directly into Portal Mode on this ACP harness */
     int verbose;                       /* --verbose: force startup details */
     int model_named;                   /* --model was given: a conversation taken up keeps this model */
     const char *model_note;            /* under the banner: why this model, or that there is no key; NULL: none */
@@ -51,6 +52,10 @@ typedef struct {
      * conversation SESSION ("" before one) on MODEL: Pi's response object, malloc'd, or NULL.
      * The interface reaches components and core state only through it. */
     char *(*ask)(const char *session, const char *model, const char *line);
+    /* Push event pipe signaled when in-process workers (e.g. portaled subharnesses) queue
+     * subagent_update JSON events, and the drain callback to read them on the main thread. */
+    int (*event_fd)(void);
+    void (*drain_events)(void (*emit)(void *ctx, const char *json), void *ctx);
 } pic_tui_options;
 
 /* Runs until the person quits; 0, or 1 when the terminal could not be used. */

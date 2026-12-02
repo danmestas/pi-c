@@ -352,18 +352,72 @@ typedef struct {
         app_child c;
     } mc;
     /* /agents: live and recent subagents pushed via subagent_update events, with inline steer/queue,
-     * stop, and first-writer-wins permission approval/denial. Zero polling timers. */
+     * stop, first-writer-wins permission approval/denial, and a persistent live HUD cache. Zero polling timers. */
     struct {
         int on;
         tui_panel p;
         tui_settings l;
         char head[300];
-        char steer_id[64];
+        char steer_id[65];
         char steer_buf[512];
         size_t steer_len;
         int steer_queue;
         int running, perm;
+        struct ag_hud_entry {
+            char id[65];
+            char parent_session[64];
+            char kind[16];
+            char harness[64];
+            char transport[16];
+            char context_mode[16];
+            char title[160];
+            char state[24];
+            char active_tool[180];
+            char perm_title[256];
+            int tool_count;
+            long long started_ms;
+            long long updated_ms;
+            long start_mono_ms;
+            double cost_usd;
+            int has_cost;
+            long long ctx_used;
+            long long ctx_size;
+        } hud[16];
+        int hud_n;
     } ag;
+    /* Interactive Portal Mode: dedicated viewport/transcript isolated from parent a->tr,
+     * wired live to a subagent/subharness via subagent_update push events. */
+    struct {
+        int on;
+        int standalone; /* 1 when started via `pic --harness NAME` */
+        char id[65];
+        char kind[16];
+        char harness[64];
+        char transport[16];
+        char context_mode[16];
+        char perm_mode[24];
+        char title[160];
+        char state[24];
+        char active_tool[180];
+        char perm_title[256];
+        char error[256];
+        int tool_count;
+        double cost_usd;
+        int has_cost;
+        long long ctx_used;
+        long long ctx_size;
+        long long started_ms;
+        tui_transcript *tr;
+        app_text stream;
+        app_text thinking;
+        char live_tool_title[180];
+        char live_tool_status[32];
+        int live_tool_on;
+        char *queued[MAX_QUEUED];
+        int nqueued;
+        char *saved_draft;
+        int last_blank;
+    } pt;
     /* an overlay: /scoped-models, /thinking, /tree, /trust, /share, the theme picker */
     int ov;
     char ov_title[160], ov_hint[200], ov_filter[128];
@@ -515,6 +569,21 @@ static void wk_mark(const app *a, char *out, size_t cap);
 static void ag_mark(app *a, char *out, size_t cap);
 static void ag_build(app *a);
 static void ag_fetch_counts(app *a);
+static int ag_has_running(const app *a);
+static void ag_hud_lines(app *a, tui_lines *tail, const char *spinner);
+static void ag_on_update(app *a, const char *ev);
+static int portal_open(app *a, const char *id, int in_panel);
+static int portal_spawn_and_open(app *a, const char *harness, int standalone);
+static void portal_close(app *a);
+static void portal_command(app *a, const char *arg);
+static void ag_to_command(app *a, const char *arg);
+static void portal_free(app *a);
+static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, const char *spinner);
+static void portal_draw_live(app *a, tui_lines *live, int budget, const char *spinner);
+static int portal_handle_key(app *a, const tui_key *k);
+static void portal_submit(app *a, const char *msg, int interrupt);
+static void ag_drain_push(app *a);
+static char *jsql(app *a, const char *sql, const char *doc);
 static const char *perm_shown(const app *a);
 static const char *wk_word(const char *kind);
 static const char *wk_Word(const char *kind);
@@ -981,7 +1050,9 @@ static char *cl_help_topics(const char *sep) {
 
 static void commit_lines(app *a, tui_lines *l) {
     (void)tui_transcript_lines(a->tr, (const char *const *)l->lines, l->n);
-    (void)tui_render_commit(a->r, (const char *const *)l->lines, l->n);
+    if (!a->pt.on) {
+        (void)tui_render_commit(a->r, (const char *const *)l->lines, l->n);
+    }
     if (l->n) {
         a->last_blank = !*l->lines[l->n - 1];
     }
@@ -991,7 +1062,9 @@ static void commit_lines(app *a, tui_lines *l) {
 /* Commits a tool call, a "!" command or thinking as an item Ctrl+O and Ctrl+T
  * draw again: its lines as they look now go to the screen. */
 static void commit_drawn(app *a, tui_lines *l) {
-    (void)tui_render_commit(a->r, (const char *const *)l->lines, l->n);
+    if (!a->pt.on) {
+        (void)tui_render_commit(a->r, (const char *const *)l->lines, l->n);
+    }
     if (l->n) {
         a->last_blank = !*l->lines[l->n - 1];
     }
@@ -1020,7 +1093,8 @@ static void commit_bash(app *a, const tui_bash *b) {
  * re-renders every block on Ctrl+O and Ctrl+T). */
 static void redraw_transcript(app *a) {
     tui_lines l = {NULL, 0, 0};
-    if (tui_transcript_render(a->tr, a->expand_tools, a->hide_thinking, a->cols > 2 ? (size_t)a->cols : 2, &l) == 0) {
+    tui_transcript *tr = a->pt.on && a->pt.tr ? a->pt.tr : a->tr;
+    if (tui_transcript_render(tr, a->expand_tools, a->hide_thinking, a->cols > 2 ? (size_t)a->cols : 2, &l) == 0) {
         (void)tui_render_replace(a->r, (const char *const *)l.lines, l.n);
     }
     tui_lines_clear(&l);
@@ -1476,8 +1550,9 @@ static int stg_float(app *a, int dock) {
         int r = -1, c = 0;
         if (pp) {
             size_t len = tui_panel_list_len(pp, pl);
-            if (w > STG_BOX_COLS) {
-                w = STG_BOX_COLS;
+            size_t max_w = a->ag.on ? 92 : STG_BOX_COLS;
+            if (w > max_w) {
+                w = max_w;
             }
             if (h > len + TUI_PANEL_CHROME) {
                 h = len + TUI_PANEL_CHROME;
@@ -1583,6 +1658,9 @@ static void draw(app *a) {
             (void)snprintf(line, sizeof line, "  (%d/%d)", a->pick_at + 1, a->npick);
             add_fit(&tail, DIM, line, a->cols);
         }
+    } else if (a->pt.on) {
+        portal_draw_dock(a, &tail, &crow, &ccol, frames[a->spin % 10]);
+        goto after_footer;
     } else {
         const char *bsgr = DIM, *bst = "";
         char bbuf[1024];
@@ -1605,6 +1683,9 @@ static void draw(app *a) {
         } else if (a->status[0]) {
             bst = a->status;
             bsgr = YELLOW;
+        }
+        if (a->ag.hud_n > 0) {
+            ag_hud_lines(a, &tail, frames[a->spin % 10]);
         }
         if (a->nsteer + a->nfollow + a->nqueue > 0) { /* Pi's pending-messages rows */
             (void)tui_lines_add(&tail, "", 0);
@@ -1726,6 +1807,7 @@ footer_done:
         tui_footer_stats(&f, a->cols > 0 ? (size_t)a->cols : 1, mdl, sizeof mdl);
         (void)tui_lines_add(&tail, mdl, strlen(mdl));
     }
+after_footer:
     /* The settings panel: a box over the transcript where there is room, everything above it as it
      * was; otherwise it takes the place of what is above the footer. */
     if (!stg_float(a, (int)tail.n) && (a->sp.on || a->au.on || a->mc.on || a->ag.on || a->mp_open)) {
@@ -1748,7 +1830,9 @@ footer_done:
     if (budget < 2) {
         budget = 2;
     }
-    if (a->stream.len || a->thinking.len || a->nblocks) {
+    if (a->pt.on) {
+        portal_draw_live(a, &live, budget, frames[a->spin % 10]);
+    } else if (a->stream.len || a->thinking.len || a->nblocks) {
         tui_lines s = {NULL, 0, 0};
         if (a->stream.len) {
             stream_lines(a, &s);
@@ -2700,6 +2784,41 @@ static void tool_title(app *a, const char *ev, const char *name, char *out, size
         lines += len > 0 && content[len - 1] != '\n';
         tui_fmt_size(len, size, sizeof size);
         (void)snprintf(out, cap, "%s (%zu %s, %s)", path ? path : "", lines, lines == 1 ? "line" : "lines", size);
+    } else if (strcmp(name, "agent") == 0) {
+        char *har = jget(a, ev, "$.args.harness"), *nm = jget(a, ev, "$.args.name"), *ttl = jget(a, ev, "$.args.title"),
+             *pm = jget(a, ev, "$.args.permissionMode"), *md = jget(a, ev, "$.args.mode"), *ctx = jget(a, ev, "$.args.context");
+        const char *h = har && *har ? har : "pic";
+        const char *kind = strcmp(h, "pic") == 0 ? (ctx && strcmp(ctx, "fork") == 0 ? "subagent (fork)" : "subagent") : "subharness";
+        const char *slug = nm && *nm ? nm : ttl && *ttl ? ttl : "";
+        (void)snprintf(out, cap, "%s %s%s%.40s \xc2\xb7 %s \xc2\xb7 %s", kind, h, slug[0] ? "/" : "", slug,
+                       pm && *pm ? pm : "read-only", md && *md ? md : "follow_up");
+        free(har);
+        free(nm);
+        free(ttl);
+        free(pm);
+        free(md);
+        free(ctx);
+    } else if (strcmp(name, "agent_inspect") == 0) {
+        char *aid = jget(a, ev, "$.args.id");
+        (void)snprintf(out, cap, "%s", aid && *aid ? aid : "all");
+        free(aid);
+    } else if (strcmp(name, "agent_steer") == 0) {
+        char *aid = jget(a, ev, "$.args.id"), *deliv = jget(a, ev, "$.args.delivery"), *intr = jget(a, ev, "$.args.interrupt");
+        int is_q = (deliv && strcmp(deliv, "queue") == 0) || (!deliv && intr && (strcmp(intr, "0") == 0 || strcmp(intr, "false") == 0));
+        (void)snprintf(out, cap, "%s -> %s", is_q ? "queue" : "steer", aid ? aid : "");
+        free(aid);
+        free(deliv);
+        free(intr);
+    } else if (strcmp(name, "agent_stop") == 0) {
+        char *aid = jget(a, ev, "$.args.id"), *act = jget(a, ev, "$.args.action");
+        (void)snprintf(out, cap, "%s -> %s", act && strcmp(act, "cancel") == 0 ? "cancel" : "terminate", aid ? aid : "");
+        free(aid);
+        free(act);
+    } else if (strcmp(name, "agent_permission") == 0) {
+        char *aid = jget(a, ev, "$.args.id"), *dec = jget(a, ev, "$.args.decision");
+        (void)snprintf(out, cap, "%s -> %s", dec ? dec : "decide", aid ? aid : "");
+        free(aid);
+        free(dec);
     } else if (pattern) {
         (void)snprintf(out, cap, "%s%s%s", pattern, path ? " in " : "", path ? path : "");
     } else {
@@ -3002,6 +3121,183 @@ static void tool_start(app *a, const char *ev) {
     free(id);
 }
 
+/* Formats compact structured summaries for agent* tool cards while keeping full raw output in
+ * b->output for ctrl+o expansion. */
+static void agent_tool_summarize(app *a, toolblk *b) {
+    char buf[512];
+    if (!b || b->state != TUI_TOOL_OK || !b->output || !*b->output) {
+        return;
+    }
+    if (strcmp(b->name, "agent_inspect") == 0) {
+        if (b->output[0] == '{') {
+            char *sid = jget(a, b->output, "$.id"), *st = jget(a, b->output, "$.state"),
+                 *prev = jget(a, b->output, "$.outputPreview"), *ptitle = jget(a, b->output, "$.pendingPermission.title"),
+                 *atool = jget(a, b->output, "$.activeTool");
+            long long tc = jnum(a, b->output, "$.toolCount");
+            long long tb = jnum(a, b->output, "$.totalBytes");
+            if (tb <= 0) {
+                tb = jnum(a, b->output, "$.outputLen");
+            }
+            if (sid && *sid) {
+                char sz[24] = "", tools[32] = "";
+                if (tc > 0) {
+                    (void)snprintf(tools, sizeof tools, " \xc2\xb7 %lld tool%s", tc, tc == 1 ? "" : "s");
+                }
+                if (tb > 0) {
+                    char sb[24];
+                    tui_fmt_size((size_t)tb, sb, sizeof sb);
+                    (void)snprintf(sz, sizeof sz, " \xc2\xb7 %s", sb);
+                }
+                (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 %s%s%s", sid, st && *st ? st : "ok", tools, sz);
+                free(b->title);
+                b->title = strdup(buf);
+            }
+            free(b->calls);
+            b->calls = NULL;
+            if (ptitle && *ptitle) {
+                (void)snprintf(buf, sizeof buf, "Permission needed: %.160s", ptitle);
+                b->calls = strdup(buf);
+            } else if (atool && *atool) {
+                (void)snprintf(buf, sizeof buf, "Active: %.160s", atool);
+                b->calls = strdup(buf);
+            } else if (prev && *prev) {
+                char *nl = strchr(prev, '\n');
+                if (nl) {
+                    *nl = '\0';
+                }
+                (void)snprintf(buf, sizeof buf, "%.180s", prev);
+                b->calls = strdup(buf);
+            }
+            free(sid);
+            free(st);
+            free(prev);
+            free(ptitle);
+            free(atool);
+        } else if (b->output[0] == '[') {
+            char *summary = jsql(
+                a,
+                "SELECT count(*) || ' subagent' || CASE WHEN count(*) = 1 THEN '' ELSE 's' END ||"
+                " CASE WHEN sum(CASE WHEN json_extract(value,'$.state')='running' THEN 1 ELSE 0 END) > 0"
+                " THEN ' \xc2\xb7 ' || sum(CASE WHEN json_extract(value,'$.state')='running' THEN 1 ELSE 0 END) || ' running' ELSE '' END ||"
+                " CASE WHEN sum(CASE WHEN json_extract(value,'$.state')='requires_action' THEN 1 ELSE 0 END) > 0"
+                " THEN ' \xc2\xb7 ' || sum(CASE WHEN json_extract(value,'$.state')='requires_action' THEN 1 ELSE 0 END) || ' perm' ELSE '' END"
+                " FROM json_each(?1)",
+                b->output);
+            char *ids = jsql(a, "SELECT group_concat(json_extract(value,'$.id') || ' (' || coalesce(json_extract(value,'$.state'),'') || ')', ', ') FROM json_each(?1)",
+                             b->output);
+            if (summary && *summary) {
+                free(b->title);
+                b->title = summary;
+                summary = NULL;
+            }
+            free(b->calls);
+            b->calls = ids && *ids ? ids : NULL;
+            if (b->calls == ids) {
+                ids = NULL;
+            }
+            free(summary);
+            free(ids);
+        }
+    } else if (strcmp(b->name, "agent") == 0) {
+        if (strncmp(b->output, "Started ", 8) == 0) {
+            const char *p = b->output + 8;
+            const char *lp = strchr(p, '(');
+            size_t len = lp ? (size_t)(lp - p) : strcspn(p, "\n.");
+            while (len > 0 && p[len - 1] == ' ') {
+                len--;
+            }
+            if (len > 0) {
+                const char *mode = strstr(b->output, "mode=");
+                char mstr[24] = "";
+                if (mode) {
+                    size_t ml = strcspn(mode + 5, ",) \n");
+                    if (ml >= sizeof mstr) {
+                        ml = sizeof mstr - 1;
+                    }
+                    memcpy(mstr, mode + 5, ml);
+                    mstr[ml] = '\0';
+                }
+                (void)snprintf(buf, sizeof buf, "%.*s%s%s", (int)len, p, mstr[0] ? " \xc2\xb7 " : "", mstr);
+                free(b->title);
+                b->title = strdup(buf);
+            }
+            free(b->calls);
+            b->calls = NULL;
+        } else if (b->output[0] == '[') {
+            const char *rb = strchr(b->output, ']');
+            if (rb) {
+                size_t hlen = (size_t)(rb - b->output - 1);
+                if (hlen > 0 && hlen < sizeof buf) {
+                    (void)snprintf(buf, sizeof buf, "%.*s", (int)hlen, b->output + 1);
+                    free(b->title);
+                    b->title = strdup(buf);
+                }
+                const char *body = rb + 1;
+                while (*body == '\n' || *body == ' ') {
+                    body++;
+                }
+                free(b->calls);
+                b->calls = *body ? strdup(body) : NULL;
+            }
+        }
+    } else if (strcmp(b->name, "agent_steer") == 0) {
+        if (strncmp(b->output, "Queued message for ", 19) == 0) {
+            const char *p = b->output + 19;
+            size_t len = strcspn(p, " (.\n");
+            (void)snprintf(buf, sizeof buf, "queued -> %.*s", (int)len, p);
+            free(b->title);
+            b->title = strdup(buf);
+            free(b->calls);
+            b->calls = NULL;
+        } else if (strncmp(b->output, "Steered ", 8) == 0) {
+            const char *p = b->output + 8;
+            size_t len = strcspn(p, " (.\n");
+            (void)snprintf(buf, sizeof buf, "steered -> %.*s", (int)len, p);
+            free(b->title);
+            b->title = strdup(buf);
+            free(b->calls);
+            b->calls = NULL;
+        } else if (b->output[0] == '[') {
+            const char *rb = strchr(b->output, ']');
+            if (rb) {
+                (void)snprintf(buf, sizeof buf, "%.*s", (int)(rb - b->output - 1), b->output + 1);
+                free(b->title);
+                b->title = strdup(buf);
+                const char *body = rb + 1;
+                while (*body == '\n' || *body == ' ') {
+                    body++;
+                }
+                free(b->calls);
+                b->calls = *body ? strdup(body) : NULL;
+            }
+        }
+    } else if (strcmp(b->name, "agent_stop") == 0) {
+        if (strncmp(b->output, "Subagent ", 9) == 0) {
+            const char *p = b->output + 9;
+            size_t len = strcspn(p, " \n");
+            int is_cancel = strstr(p, "cancelled") != NULL;
+            (void)snprintf(buf, sizeof buf, "%s -> %.*s", is_cancel ? "cancelled" : "terminated", (int)len, p);
+            free(b->title);
+            b->title = strdup(buf);
+            free(b->calls);
+            b->calls = NULL;
+        }
+    } else if (strcmp(b->name, "agent_permission") == 0) {
+        const char *q1 = strchr(b->output, '\'');
+        const char *q2 = q1 ? strchr(q1 + 1, '\'') : NULL;
+        const char *to = q2 ? strstr(q2 + 1, " to ") : NULL;
+        if (q1 && q2 && to) {
+            const char *id = to + 4;
+            size_t idlen = strcspn(id, ".\n ");
+            (void)snprintf(buf, sizeof buf, "%.*s -> %.*s", (int)(q2 - q1 - 1), q1 + 1, (int)idlen, id);
+            free(b->title);
+            b->title = strdup(buf);
+            free(b->calls);
+            b->calls = NULL;
+        }
+    }
+}
+
 static void tool_end(app *a, const char *ev) {
     char *id, *result;
     toolblk *b = NULL;
@@ -3022,6 +3318,7 @@ static void tool_end(app *a, const char *ev) {
         free(b->output); /* the live tail */
         b->output = result ? result : strdup("");
         result = NULL;
+        agent_tool_summarize(a, b);
         tool_extract_images(a, b, ev, "$.result.content");
     }
     free(id);
@@ -3248,15 +3545,7 @@ static void on_event(app *a, const char *ev) {
         /* What the child lists is journaled: nothing of ours is in flight any more. */
         qfree(a->sent_q, &a->nsent);
     } else if (strcmp(type, "subagent_update") == 0) {
-        char *psess = jget(a, ev, "$.parentSession");
-        if (!a->conversation[0] || !psess || !*psess || strcmp(psess, a->conversation) == 0) {
-            a->ag.running = (int)jnum(a, ev, "$.running");
-            a->ag.perm = (int)jnum(a, ev, "$.pendingPerm");
-            if (a->ag.on && !a->ag.steer_id[0]) {
-                ag_build(a);
-            }
-        }
-        free(psess);
+        ag_on_update(a, ev);
     } else if (strcmp(type, "queue_returned") == 0) {
         /* The request ended without running what it still held. */
         qload(a, ev, "$.steering", a->steer_q, &a->nsteer);
@@ -8909,6 +9198,9 @@ static const struct {
     {"mcp", "[add ARGS | login NAME | logout NAME]",
      "the MCP servers, their state, sign-in and tools; add takes pic mcp add's arguments"},
     {"agents", "[inspect|steer|stop|allow|deny ID ...]", "watch, steer, stop and approve subagents"},
+    {"portal", "[SLUG|HARNESS]", "zoom into a subagent or open a live interactive ACP harness portal"},
+    {"back", "", "exit Portal Mode and return to the parent conversation"},
+    {"to", "SLUG [--interrupt] MSG", "send a direct message to a live subagent (queues by default)"},
     {"codemode", "[on|off]", "switch the codemode tool (scripts that call the other tools) for this session"},
     {"permissions", "[MODE]", "which tool calls ask you first: allow, ask-edits, ask-all or read-only, for this conversation"},
     {"mouse", "[on|off]", "capture the mouse in fullscreen or leave it to the terminal, for this session (alt+m)"},
@@ -11665,38 +11957,139 @@ static void mc_tick(app *a) {
     }
 }
 
-/* ---- /agents panel & slash commands --------------------------------------------------------- */
+/* ---- /agents panel, live HUD, and interactive Portal Mode ----------------------------------- */
 
-static const char ag_hint[] = "enter: inspect \xc2\xb7 s: steer \xc2\xb7 q: queue \xc2\xb7 x/X: stop \xc2\xb7 a/A/d: perm \xc2\xb7 r: reload";
+/* Strictly <= 66 columns so tui_panel_frame never wraps hint rows or steals list height. */
+static const char ag_hint[] = "enter: portal \xc2\xb7 s: steer \xc2\xb7 q: queue \xc2\xb7 x/X: stop \xc2\xb7 a/A/d: perm \xc2\xb7 r";
 
 static void ag_note(app *a, int err, const char *fmt, const char *x, const char *y) {
     (void)snprintf(a->ag.p.note, sizeof a->ag.p.note, fmt, x ? x : "", y ? y : "");
     a->ag.p.note_err = err;
 }
 
-static void ag_refresh_counts(app *a, const char *data) {
-    sqlite3_stmt *q = NULL;
+static void ag_kind_badge(const char *kind, const char *transport, const char *ctx_mode, char *out, size_t cap) {
+    int is_sub = kind && strcmp(kind, "subagent") == 0;
+    if (is_sub && ctx_mode && strcmp(ctx_mode, "fork") == 0) {
+        (void)snprintf(out, cap, "subagent (fork)");
+    } else if (is_sub) {
+        (void)snprintf(out, cap, "subagent");
+    } else if (transport && strcmp(transport, "remote") == 0) {
+        (void)snprintf(out, cap, "subharness (remote)");
+    } else {
+        (void)snprintf(out, cap, "subharness");
+    }
+}
+
+static void ag_hud_recount(app *a) {
     int running = 0, perm = 0;
-    if (data && cl_db &&
-        sqlite3_prepare_v2(
-            cl_db,
-            "SELECT sum(CASE WHEN json_extract(value,'$.state') = 'running' THEN 1 ELSE 0 END),"
-            " sum(CASE WHEN json_extract(value,'$.state') = 'requires_action' THEN 1 ELSE 0 END)"
-            " FROM json_each(?1, '$.subagents')",
-            -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW) {
-            running = sqlite3_column_int(q, 0);
-            perm = sqlite3_column_int(q, 1);
+    for (int i = 0; i < a->ag.hud_n; i++) {
+        if (strcmp(a->ag.hud[i].state, "running") == 0) {
+            running++;
+        } else if (strcmp(a->ag.hud[i].state, "requires_action") == 0) {
+            perm++;
         }
     }
-    sqlite3_finalize(q);
     a->ag.running = running;
     a->ag.perm = perm;
 }
 
+static void ag_hud_remove(app *a, const char *id) {
+    for (int i = 0; i < a->ag.hud_n; i++) {
+        if (strcmp(a->ag.hud[i].id, id) == 0) {
+            if (i + 1 < a->ag.hud_n) {
+                memmove(&a->ag.hud[i], &a->ag.hud[i + 1], (size_t)(a->ag.hud_n - 1 - i) * sizeof a->ag.hud[0]);
+            }
+            a->ag.hud_n--;
+            return;
+        }
+    }
+}
+
+static struct ag_hud_entry *ag_hud_upsert(app *a, const char *id) {
+    for (int i = 0; i < a->ag.hud_n; i++) {
+        if (strcmp(a->ag.hud[i].id, id) == 0) {
+            return &a->ag.hud[i];
+        }
+    }
+    if (a->ag.hud_n >= (int)(sizeof a->ag.hud / sizeof a->ag.hud[0])) {
+        return NULL;
+    }
+    struct ag_hud_entry *e = &a->ag.hud[a->ag.hud_n++];
+    memset(e, 0, sizeof *e);
+    (void)snprintf(e->id, sizeof e->id, "%s", id);
+    e->start_mono_ms = now_ms();
+    return e;
+}
+
+static int ag_has_running(const app *a) {
+    if (a->ag.running > 0) {
+        return 1;
+    }
+    if (a->pt.on && strcmp(a->pt.state, "running") == 0) {
+        return 1;
+    }
+    for (int i = 0; i < a->ag.hud_n; i++) {
+        if (strcmp(a->ag.hud[i].state, "running") == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void ag_sanitize_impl(const char *src, char *out, size_t cap, size_t max_bytes, int keep_nl);
+
+static void ag_refresh_counts(app *a, const char *data) {
+    sqlite3_stmt *q = NULL;
+    a->ag.hud_n = 0;
+    if (data && cl_db &&
+        sqlite3_prepare_v2(
+            cl_db,
+            "SELECT json_extract(value,'$.id'), coalesce(json_extract(value,'$.parentSession'),''),"
+            " coalesce(json_extract(value,'$.kind'),'subagent'), coalesce(json_extract(value,'$.harness'),'pic'),"
+            " coalesce(json_extract(value,'$.transport'),'stdio'), coalesce(json_extract(value,'$.contextMode'),'fresh'),"
+            " coalesce(json_extract(value,'$.title'),''), coalesce(json_extract(value,'$.state'),''),"
+            " coalesce(json_extract(value,'$.activeTool'),''), coalesce(json_extract(value,'$.pendingPermission.title'),''),"
+            " coalesce(json_extract(value,'$.toolCount'),0), coalesce(json_extract(value,'$.startedMs'),0),"
+            " coalesce(json_extract(value,'$.updatedMs'),0), coalesce(json_extract(value,'$.costUsd'),0.0),"
+            " coalesce(json_extract(value,'$.hasCost'),0), coalesce(json_extract(value,'$.contextUsed'),0),"
+            " coalesce(json_extract(value,'$.contextSize'),0)"
+            " FROM json_each(?1, '$.subagents')"
+            " WHERE json_extract(value,'$.state') IN ('running', 'requires_action')"
+            " ORDER BY CASE json_extract(value,'$.state') WHEN 'requires_action' THEN 1 ELSE 0 END,"
+            " coalesce(json_extract(value,'$.startedMs'), 0) ASC",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *id = (const char *)sqlite3_column_text(q, 0);
+            struct ag_hud_entry *e;
+            if (!id || !*id || !(e = ag_hud_upsert(a, id))) {
+                continue;
+            }
+            ag_sanitize_impl((const char *)sqlite3_column_text(q, 1), e->parent_session, sizeof e->parent_session, sizeof e->parent_session - 1, 0);
+            ag_sanitize_impl((const char *)sqlite3_column_text(q, 2), e->kind, sizeof e->kind, sizeof e->kind - 1, 0);
+            ag_sanitize_impl((const char *)sqlite3_column_text(q, 3), e->harness, sizeof e->harness, sizeof e->harness - 1, 0);
+            ag_sanitize_impl((const char *)sqlite3_column_text(q, 4), e->transport, sizeof e->transport, sizeof e->transport - 1, 0);
+            ag_sanitize_impl((const char *)sqlite3_column_text(q, 5), e->context_mode, sizeof e->context_mode, sizeof e->context_mode - 1, 0);
+            ag_sanitize_impl((const char *)sqlite3_column_text(q, 6), e->title, sizeof e->title, sizeof e->title - 1, 0);
+            ag_sanitize_impl((const char *)sqlite3_column_text(q, 7), e->state, sizeof e->state, sizeof e->state - 1, 0);
+            ag_sanitize_impl((const char *)sqlite3_column_text(q, 8), e->active_tool, sizeof e->active_tool, sizeof e->active_tool - 1, 0);
+            ag_sanitize_impl((const char *)sqlite3_column_text(q, 9), e->perm_title, sizeof e->perm_title, sizeof e->perm_title - 1, 0);
+            e->tool_count = sqlite3_column_int(q, 10);
+            e->started_ms = sqlite3_column_int64(q, 11);
+            e->updated_ms = sqlite3_column_int64(q, 12);
+            e->cost_usd = sqlite3_column_double(q, 13);
+            e->has_cost = sqlite3_column_int(q, 14);
+            e->ctx_used = sqlite3_column_int64(q, 15);
+            e->ctx_size = sqlite3_column_int64(q, 16);
+        }
+    }
+    sqlite3_finalize(q);
+    ag_hud_recount(a);
+}
+
 static void ag_fetch_counts(app *a) {
     if (!a->conversation[0]) {
+        a->ag.hud_n = 0;
         a->ag.running = 0;
         a->ag.perm = 0;
         return;
@@ -11710,17 +12103,67 @@ static void ag_fetch_counts(app *a) {
 
 static void ag_mark(app *a, char *out, size_t cap) {
     out[0] = '\0';
-    if (!a->conversation[0]) {
-        a->ag.running = 0;
-        a->ag.perm = 0;
-        return;
-    }
     if (a->ag.running > 0 && a->ag.perm > 0) {
         (void)snprintf(out, cap, "agents: %d running, %d perm", a->ag.running, a->ag.perm);
     } else if (a->ag.perm > 0) {
         (void)snprintf(out, cap, "agents: %d perm", a->ag.perm);
     } else if (a->ag.running > 0) {
         (void)snprintf(out, cap, "agents: %d running", a->ag.running);
+    }
+}
+
+static void ag_hud_lines(app *a, tui_lines *tail, const char *spinner) {
+    int max_show = 4;
+    int total = a->ag.hud_n;
+    int show = total > max_show ? max_show : total;
+    int extra = total > max_show ? total - max_show : 0;
+    long long wall = key_wall_ms();
+    long mono = now_ms();
+    if (total <= 0) {
+        return;
+    }
+    for (int i = 0; i < show; i++) {
+        const struct ag_hud_entry *e = &a->ag.hud[i];
+        int is_perm = strcmp(e->state, "requires_action") == 0;
+        int is_last = (i == show - 1 && extra == 0);
+        const char *branch = is_last ? "\xe2\x94\x94\xe2\x94\x80 " : "\xe2\x94\x9c\xe2\x94\x80 ";
+        char badge[32], line[640], stats[160] = "", elapsed[32] = "";
+        ag_kind_badge(e->kind, e->transport, e->context_mode, badge, sizeof badge);
+        if (is_perm) {
+            (void)snprintf(line, sizeof line, "%s\xe2\x9a\xa0 %-10s %-20s  Permission: %.60s  [ctrl+g: portal \xc2\xb7 /agents]",
+                           branch, badge, e->id, e->perm_title[0] ? e->perm_title : "action required");
+            add_fit(tail, YELLOW, line, a->cols);
+        } else {
+            long long dt = e->started_ms > 0 && wall >= e->started_ms ? (wall - e->started_ms) : (mono - e->start_mono_ms);
+            if (dt < 0) {
+                dt = 0;
+            }
+            (void)snprintf(elapsed, sizeof elapsed, "%.1fs", (double)dt / 1000.0);
+            {
+                size_t sn = 0;
+                if (e->tool_count > 0) {
+                    sn += (size_t)snprintf(stats + sn, sizeof stats - sn, " \xc2\xb7 %d tool%s", e->tool_count,
+                                           e->tool_count == 1 ? "" : "s");
+                }
+                sn += (size_t)snprintf(stats + sn, sizeof stats - sn, " \xc2\xb7 %s", elapsed);
+                if (e->has_cost && e->cost_usd > 0.0) {
+                    sn += (size_t)snprintf(stats + sn, sizeof stats - sn, " \xc2\xb7 $%.3f", e->cost_usd);
+                } else if (e->ctx_size > 0 && e->ctx_used > 0) {
+                    char csz[24];
+                    tui_fmt_tokens(e->ctx_size, csz, sizeof csz);
+                    sn += (size_t)snprintf(stats + sn, sizeof stats - sn, " \xc2\xb7 %.1f%%/%s",
+                                           100.0 * (double)e->ctx_used / (double)e->ctx_size, csz);
+                }
+            }
+            (void)snprintf(line, sizeof line, "%s%s %-10s %-20s  %.44s%s", branch, spinner, badge, e->id,
+                           e->active_tool[0] ? e->active_tool : e->title[0] ? e->title : "working\xe2\x80\xa6", stats);
+            add_fit(tail, CYAN, line, a->cols);
+        }
+    }
+    if (extra > 0) {
+        char more[96];
+        (void)snprintf(more, sizeof more, "\xe2\x94\x94\xe2\x94\x80 +%d more active (/agents or ctrl+g)", extra);
+        add_fit(tail, DIM, more, a->cols);
     }
 }
 
@@ -11851,12 +12294,16 @@ static void ag_build(app *a) {
     if (data && cl_db &&
         sqlite3_prepare_v2(
             cl_db,
-            "SELECT json_extract(value,'$.id'), coalesce(json_extract(value,'$.harness'),'pic'),"
+            "SELECT json_extract(value,'$.id'), coalesce(json_extract(value,'$.kind'),'subagent'),"
+            " coalesce(json_extract(value,'$.harness'),'pic'), coalesce(json_extract(value,'$.transport'),'stdio'),"
+            " coalesce(json_extract(value,'$.contextMode'),'fresh'), coalesce(json_extract(value,'$.permissionMode'),'read-only'),"
             " coalesce(json_extract(value,'$.title'),''), coalesce(json_extract(value,'$.state'),''),"
+            " coalesce(json_extract(value,'$.activeTool'),''), coalesce(json_extract(value,'$.toolCount'),0),"
             " coalesce(json_extract(value,'$.outputPreview'),''), coalesce(json_extract(value,'$.toolSummary'),''),"
             " coalesce(json_extract(value,'$.pendingPermission.title'),''),"
             " coalesce(json_extract(value,'$.error'),''), coalesce(json_extract(value,'$.costUsd'),0.0),"
-            " coalesce(json_extract(value,'$.hasCost'),0), coalesce(json_extract(value,'$.descendants'),'[]')"
+            " coalesce(json_extract(value,'$.hasCost'),0), coalesce(json_extract(value,'$.contextUsed'),0),"
+            " coalesce(json_extract(value,'$.contextSize'),0), coalesce(json_extract(value,'$.descendants'),'[]')"
             " FROM json_each(?1, '$.subagents')"
             " ORDER BY CASE json_extract(value,'$.state') WHEN 'requires_action' THEN 0 WHEN 'running' THEN 1"
             " WHEN 'idle' THEN 2 ELSE 3 END, coalesce(json_extract(value,'$.updatedMs'), 0) DESC",
@@ -11864,48 +12311,65 @@ static void ag_build(app *a) {
         sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
         while (sqlite3_step(q) == SQLITE_ROW) {
             const char *id = (const char *)sqlite3_column_text(q, 0);
-            const char *har = (const char *)sqlite3_column_text(q, 1);
-            const char *title = (const char *)sqlite3_column_text(q, 2);
-            const char *st = (const char *)sqlite3_column_text(q, 3);
-            const char *prev = (const char *)sqlite3_column_text(q, 4);
-            const char *tools = (const char *)sqlite3_column_text(q, 5);
-            const char *ptitle = (const char *)sqlite3_column_text(q, 6);
-            const char *emsg = (const char *)sqlite3_column_text(q, 7);
-            double cost = sqlite3_column_double(q, 8);
-            int has_cost = sqlite3_column_int(q, 9);
-            const char *desc = (const char *)sqlite3_column_text(q, 10);
+            const char *kind = (const char *)sqlite3_column_text(q, 1);
+            const char *har = (const char *)sqlite3_column_text(q, 2);
+            const char *trans = (const char *)sqlite3_column_text(q, 3);
+            const char *ctxm = (const char *)sqlite3_column_text(q, 4);
+            const char *pmode = (const char *)sqlite3_column_text(q, 5);
+            const char *title = (const char *)sqlite3_column_text(q, 6);
+            const char *st = (const char *)sqlite3_column_text(q, 7);
+            const char *atool = (const char *)sqlite3_column_text(q, 8);
+            int tcnt = sqlite3_column_int(q, 9);
+            const char *prev = (const char *)sqlite3_column_text(q, 10);
+            const char *tools = (const char *)sqlite3_column_text(q, 11);
+            const char *ptitle = (const char *)sqlite3_column_text(q, 12);
+            const char *emsg = (const char *)sqlite3_column_text(q, 13);
+            double cost = sqlite3_column_double(q, 14);
+            int has_cost = sqlite3_column_int(q, 15);
+            long long cused = sqlite3_column_int64(q, 16);
+            long long csize = sqlite3_column_int64(q, 17);
+            const char *desc = (const char *)sqlite3_column_text(q, 18);
             int is_perm = st && strcmp(st, "requires_action") == 0;
             int is_run = st && strcmp(st, "running") == 0;
             int is_idle = st && strcmp(st, "idle") == 0;
+            int is_done = st && strcmp(st, "done") == 0;
             int is_fail = st && strcmp(st, "failed") == 0;
+            const char *glyph = is_perm ? "\xe2\x9a\xa0" : is_run ? "\xe2\xa0\x8b" : is_done ? "\xe2\x9c\x93" : is_idle ? "\xe2\x97\x8b" : "\xe2\x9c\x97";
             tui_setting *row = NULL;
-            char buf[700];
-            char c_har[64], c_title[128], c_st[32], c_prev[280], c_tools[260], c_ptitle[260], c_emsg[260];
+            char buf[700], badge[32];
+            char c_id[65], c_har[64], c_pm[32], c_title[128], c_st[32], c_atool[128], c_prev[280], c_tools[260], c_ptitle[260], c_emsg[260];
             if (!id || !*id) {
                 continue;
             }
             if (ag_append_row(a, &cap, &row) != 0) {
                 break;
             }
+            ag_sanitize_impl(id, c_id, sizeof c_id, sizeof c_id - 1, 0);
             ag_sanitize_impl(har ? har : "pic", c_har, sizeof c_har, sizeof c_har - 1, 0);
+            ag_sanitize_impl(pmode ? pmode : "read-only", c_pm, sizeof c_pm, sizeof c_pm - 1, 0);
             ag_sanitize_impl(title ? title : "", c_title, sizeof c_title, sizeof c_title - 1, 0);
             ag_sanitize_impl(st ? st : "", c_st, sizeof c_st, sizeof c_st - 1, 0);
+            ag_sanitize_impl(atool ? atool : "", c_atool, sizeof c_atool, sizeof c_atool - 1, 0);
             ag_sanitize_impl(prev ? prev : "", c_prev, sizeof c_prev, sizeof c_prev - 1, 0);
             ag_sanitize_impl(tools ? tools : "", c_tools, sizeof c_tools, sizeof c_tools - 1, 0);
             ag_sanitize_impl(ptitle ? ptitle : "", c_ptitle, sizeof c_ptitle, sizeof c_ptitle - 1, 0);
             ag_sanitize_impl(emsg ? emsg : "", c_emsg, sizeof c_emsg, sizeof c_emsg - 1, 0);
+            ag_kind_badge(kind, trans, ctxm, badge, sizeof badge);
             row->id = strdup(id);
             row->key = strdup(c_st);
             row->kind = strdup("info");
             row->def = strdup("");
             row->def_label = strdup("subagent");
             row->group = strdup(is_perm ? "Needs permission" : is_run ? "Running" : is_idle ? "Idle" : "Completed");
-            (void)snprintf(buf, sizeof buf, "%s [%s] %.48s", id, c_har[0] ? c_har : "pic", c_title);
+            (void)snprintf(buf, sizeof buf, "%s %s", glyph, c_id);
             row->name = strdup(buf);
-            if (has_cost) {
-                (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 $%.4f", is_perm ? "PERM!" : c_st, cost);
-            } else {
-                (void)snprintf(buf, sizeof buf, "%s", is_perm ? "PERM!" : c_st);
+            {
+                size_t vn = (size_t)snprintf(buf, sizeof buf, "%s \xc2\xb7 %s", badge, is_perm ? "PERM!" : c_st);
+                if (is_run && c_atool[0] && vn < sizeof buf) {
+                    vn += (size_t)snprintf(buf + vn, sizeof buf - vn, " \xc2\xb7 %.36s", c_atool);
+                } else if (has_cost && cost > 0.0 && vn < sizeof buf) {
+                    vn += (size_t)snprintf(buf + vn, sizeof buf - vn, " \xc2\xb7 $%.3f", cost);
+                }
             }
             row->value = strdup(buf);
             row->valid = !(is_perm || is_fail);
@@ -11913,18 +12377,34 @@ static void ag_build(app *a) {
                 (void)snprintf(buf, sizeof buf, "Permission needed: %.240s", c_ptitle);
             } else if (is_fail && c_emsg[0]) {
                 (void)snprintf(buf, sizeof buf, "Error: %.240s", c_emsg);
-            } else if (c_prev[0] && c_tools[0]) {
-                (void)snprintf(buf, sizeof buf, "%.180s | tools: %.120s", c_prev, c_tools);
+            } else if (c_title[0] && c_prev[0]) {
+                (void)snprintf(buf, sizeof buf, "%.90s \xc2\xb7 %.180s", c_title, c_prev);
             } else if (c_prev[0]) {
                 (void)snprintf(buf, sizeof buf, "%.260s", c_prev);
+            } else if (c_title[0]) {
+                (void)snprintf(buf, sizeof buf, "%.240s", c_title);
             } else if (c_tools[0]) {
                 (void)snprintf(buf, sizeof buf, "tools: %.240s", c_tools);
             } else {
                 (void)snprintf(buf, sizeof buf, "(waiting for output)");
             }
             row->description = strdup(buf);
-            row->applies = strdup(is_perm ? "a: allow \xc2\xb7 A: allow always \xc2\xb7 d: deny \xc2\xb7 enter: inspect \xc2\xb7 x/X: cancel/kill"
-                                          : "enter: inspect \xc2\xb7 s: steer \xc2\xb7 q: queue \xc2\xb7 x: cancel/stop \xc2\xb7 X: terminate \xc2\xb7 r: refresh");
+            {
+                size_t an = (size_t)snprintf(buf, sizeof buf, "harness: %s \xc2\xb7 %s", c_har[0] ? c_har : "pic", c_pm);
+                if (tcnt > 0 && an < sizeof buf) {
+                    an += (size_t)snprintf(buf + an, sizeof buf - an, " \xc2\xb7 %d tool%s", tcnt, tcnt == 1 ? "" : "s");
+                }
+                if (csize > 0 && cused > 0 && an < sizeof buf) {
+                    char csz[24];
+                    tui_fmt_tokens(csize, csz, sizeof csz);
+                    an += (size_t)snprintf(buf + an, sizeof buf - an, " \xc2\xb7 %.1f%%/%s",
+                                           100.0 * (double)cused / (double)csize, csz);
+                }
+                if (has_cost && cost > 0.0 && an < sizeof buf) {
+                    (void)snprintf(buf + an, sizeof buf - an, " \xc2\xb7 $%.4f", cost);
+                }
+                row->applies = strdup(buf);
+            }
             total++;
             running += is_run;
             perm += is_perm;
@@ -12337,7 +12817,9 @@ static void ag_key(app *a, const tui_key *k) {
     case TUI_KEY_ENTER: {
         const tui_setting *row = tui_settings_get(&a->ag.l, a->ag.p.sel);
         if (row && row->def_label && strcmp(row->def_label, "subagent") == 0) {
-            ag_inspect_one(a, row->id, 1);
+            char sid[65];
+            (void)snprintf(sid, sizeof sid, "%s", row->id);
+            (void)portal_open(a, sid, 1);
         }
         return;
     }
@@ -12363,20 +12845,1044 @@ static void ag_key(app *a, const tui_key *k) {
                     a->ag.steer_id);
         } else if (c == 'x') {
             int running = row->key && (strcmp(row->key, "running") == 0 || strcmp(row->key, "requires_action") == 0);
-            char id[64];
+            char id[65];
             (void)snprintf(id, sizeof id, "%s", row->id);
             ag_send_stop(a, id, running ? "cancel" : "terminate", 1);
+            ag_drain_push(a);
             ag_build(a);
         } else if (c == 'X') {
-            char id[64];
+            char id[65];
             (void)snprintf(id, sizeof id, "%s", row->id);
             ag_send_stop(a, id, "terminate", 1);
+            ag_drain_push(a);
             ag_build(a);
         } else if (c == 'a' || c == 'A' || c == 'd') {
-            char id[64];
+            char id[65];
             (void)snprintf(id, sizeof id, "%s", row->id);
             ag_send_perm(a, id, c == 'a' ? "allow" : c == 'A' ? "allow_always" : "deny", 1);
+            ag_drain_push(a);
             ag_build(a);
+        }
+    }
+}
+
+static void ag_push_cb(void *ctx, const char *json) {
+    app *a = ctx;
+    if (a && json && *json) {
+        on_event(a, json);
+    }
+}
+
+static void ag_drain_push(app *a) {
+    if (a && a->o && a->o->drain_events) {
+        a->o->drain_events(ag_push_cb, a);
+    }
+}
+
+static void ag_to_command(app *a, const char *arg) {
+    const char *p = arg ? arg : "";
+    char id[65] = "", flag[32] = "";
+    int queue = 1;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (ag_scan_tok(&p, id, sizeof id) == 0 || !*p) {
+        notice(a, DIM, "usage: /to SLUG [--interrupt|--queue] MSG");
+        return;
+    }
+    {
+        const char *saved = p;
+        if (ag_scan_tok(&p, flag, sizeof flag) > 0) {
+            if (strcmp(flag, "--interrupt") == 0) {
+                queue = 0;
+            } else if (strcmp(flag, "--queue") == 0) {
+                queue = 1;
+            } else {
+                p = saved;
+            }
+        }
+    }
+    {
+        size_t mlen = strlen(p);
+        while (mlen > 0 && (p[mlen - 1] == ' ' || p[mlen - 1] == '\t')) {
+            mlen--;
+        }
+        if (mlen == 0) {
+            notice(a, DIM, "usage: /to SLUG [--interrupt|--queue] MSG");
+            return;
+        }
+        char *msg = malloc(mlen + 1);
+        if (msg) {
+            memcpy(msg, p, mlen);
+            msg[mlen] = '\0';
+            ag_send_steer(a, id, msg, queue, 0);
+            ag_drain_push(a);
+            free(msg);
+        }
+    }
+}
+
+/* ---- Interactive Portal Mode ---------------------------------------------------------------- */
+
+static void pt_qfree(app *a) {
+    for (int i = 0; i < a->pt.nqueued; i++) {
+        free(a->pt.queued[i]);
+        a->pt.queued[i] = NULL;
+    }
+    a->pt.nqueued = 0;
+}
+
+static void pt_commit_lines(app *a, tui_lines *l) {
+    if (a->pt.tr) {
+        (void)tui_transcript_lines(a->pt.tr, (const char *const *)l->lines, l->n);
+    }
+    if (a->pt.on) {
+        (void)tui_render_commit(a->r, (const char *const *)l->lines, l->n);
+    }
+    if (l->n) {
+        a->pt.last_blank = !*l->lines[l->n - 1];
+    }
+    tui_lines_clear(l);
+}
+
+static void pt_commit_drawn(app *a, tui_lines *l) {
+    if (a->pt.on) {
+        (void)tui_render_commit(a->r, (const char *const *)l->lines, l->n);
+    }
+    if (l->n) {
+        a->pt.last_blank = !*l->lines[l->n - 1];
+    }
+    tui_lines_clear(l);
+}
+
+static void pt_commit_text(app *a, const char *prefix, const char *s) {
+    tui_lines l = {NULL, 0, 0}, out = {NULL, 0, 0};
+    size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
+    if (tui_wrap(s, strlen(s), cols, &l) != 0) {
+        return;
+    }
+    for (size_t i = 0; i < l.n; i++) {
+        app_text t = {NULL, 0, 0};
+        (void)text_add(&t, prefix, strlen(prefix));
+        (void)text_add(&t, l.lines[i], strlen(l.lines[i]));
+        if (*prefix) {
+            (void)text_add(&t, RESET, strlen(RESET));
+        }
+        (void)tui_lines_add(&out, t.buf ? t.buf : "", t.len);
+        free(t.buf);
+    }
+    tui_lines_clear(&l);
+    pt_commit_lines(a, &out);
+}
+
+static void pt_notice(app *a, const char *style, const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    pt_commit_text(a, style, buf);
+}
+
+static void pt_commit_user(app *a, const char *msg) {
+    tui_lines l = {NULL, 0, 0};
+    if (!a->pt.last_blank) {
+        (void)tui_lines_add(&l, "", 0);
+    }
+    (void)tui_user_message_lines(msg ? msg : "", a->cols > 2 ? (size_t)a->cols : 2, a->links, &l);
+    (void)tui_lines_add(&l, "", 0);
+    pt_commit_lines(a, &l);
+}
+
+static void pt_commit_md(app *a, const char *md) {
+    tui_lines l = {NULL, 0, 0};
+    tui_md_opts o;
+    if (!md || !*md) {
+        return;
+    }
+    md_opts(a, &o);
+    (void)tui_markdown(md, strlen(md), a->cols > 2 ? (size_t)a->cols : 2, &o, &l);
+    if (l.n) {
+        (void)tui_lines_add(&l, "", 0);
+        pt_commit_lines(a, &l);
+    }
+    tui_lines_clear(&l);
+}
+
+static void pt_commit_thinking(app *a, const char *txt) {
+    if (!txt || !txt[strspn(txt, " \t\r\n")]) {
+        return;
+    }
+    tui_lines l = {NULL, 0, 0};
+    if (!a->pt.last_blank) {
+        (void)tui_lines_add(&l, "", 0);
+        pt_commit_lines(a, &l);
+    }
+    if (a->pt.tr) {
+        (void)tui_transcript_thinking(a->pt.tr, txt);
+    }
+    (void)tui_thinking_lines(txt, a->hide_thinking, a->cols > 2 ? (size_t)a->cols : 2, &l);
+    pt_commit_drawn(a, &l);
+    (void)tui_lines_add(&l, "", 0);
+    pt_commit_lines(a, &l);
+}
+
+static void pt_commit_tool(app *a, const char *label, int state) {
+    tui_lines l = {NULL, 0, 0};
+    tui_tool t = {label && *label ? label : "tool", "", NULL, "", state, -1, NULL, NULL};
+    if (a->pt.tr) {
+        (void)tui_transcript_tool(a->pt.tr, &t);
+    }
+    (void)tui_tool_lines(&t, a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &l);
+    pt_commit_drawn(a, &l);
+}
+
+static void pt_flush_live(app *a) {
+    if (a->pt.thinking.len) {
+        pt_commit_thinking(a, a->pt.thinking.buf);
+        text_clear(&a->pt.thinking);
+    }
+    if (a->pt.stream.len) {
+        free(a->last_reply);
+        a->last_reply = strdup(a->pt.stream.buf);
+        pt_commit_md(a, a->pt.stream.buf);
+        text_clear(&a->pt.stream);
+    }
+}
+
+static void pt_breadcrumb(const app *a, char *out, size_t cap) {
+    char badge[32];
+    ag_kind_badge(a->pt.kind, a->pt.transport, a->pt.context_mode, badge, sizeof badge);
+    (void)snprintf(out, cap, "\xe2\xac\xa1 PORTAL \xc2\xb7 %s %s (%s) \xc2\xb7 Ctrl+B or /back to return", badge,
+                   a->pt.id, a->pt.perm_mode[0] ? a->pt.perm_mode : "ask-user");
+}
+
+static void pt_hydrate(app *a, const char *data) {
+    char *id = cl_get(data, "$.subagent.id"), *kind = cl_get(data, "$.subagent.kind"),
+         *har = cl_get(data, "$.subagent.harness"), *trans = cl_get(data, "$.subagent.transport"),
+         *ctxm = cl_get(data, "$.subagent.contextMode"), *pmode = cl_get(data, "$.subagent.permissionMode"),
+         *title = cl_get(data, "$.subagent.title"), *st = cl_get(data, "$.subagent.state"),
+         *atool = cl_get(data, "$.subagent.activeTool"), *ptitle = cl_get(data, "$.subagent.pendingPermission.title"),
+         *emsg = cl_get(data, "$.subagent.error"), *out_txt = cl_get(data, "$.subagent.output"),
+         *cost_s = cl_get(data, "$.subagent.costUsd");
+    char *tc_s = cl_get(data, "$.subagent.toolCount"), *hc_s = cl_get(data, "$.subagent.hasCost"),
+         *cu_s = cl_get(data, "$.subagent.contextUsed"), *cs_s = cl_get(data, "$.subagent.contextSize"),
+         *sm_s = cl_get(data, "$.subagent.startedMs");
+    char bc[320];
+    int tx_count = 0;
+
+    ag_sanitize_impl(id ? id : "", a->pt.id, sizeof a->pt.id, sizeof a->pt.id - 1, 0);
+    ag_sanitize_impl(kind ? kind : "subagent", a->pt.kind, sizeof a->pt.kind, sizeof a->pt.kind - 1, 0);
+    ag_sanitize_impl(har ? har : "pic", a->pt.harness, sizeof a->pt.harness, sizeof a->pt.harness - 1, 0);
+    ag_sanitize_impl(trans ? trans : "stdio", a->pt.transport, sizeof a->pt.transport, sizeof a->pt.transport - 1, 0);
+    ag_sanitize_impl(ctxm ? ctxm : "fresh", a->pt.context_mode, sizeof a->pt.context_mode, sizeof a->pt.context_mode - 1, 0);
+    ag_sanitize_impl(pmode ? pmode : "read-only", a->pt.perm_mode, sizeof a->pt.perm_mode, sizeof a->pt.perm_mode - 1, 0);
+    ag_sanitize_impl(title ? title : "", a->pt.title, sizeof a->pt.title, sizeof a->pt.title - 1, 0);
+    ag_sanitize_impl(st ? st : "idle", a->pt.state, sizeof a->pt.state, sizeof a->pt.state - 1, 0);
+    ag_sanitize_impl(atool ? atool : "", a->pt.active_tool, sizeof a->pt.active_tool, sizeof a->pt.active_tool - 1, 0);
+    ag_sanitize_impl(ptitle ? ptitle : "", a->pt.perm_title, sizeof a->pt.perm_title, sizeof a->pt.perm_title - 1, 0);
+    ag_sanitize_impl(emsg ? emsg : "", a->pt.error, sizeof a->pt.error, sizeof a->pt.error - 1, 0);
+    a->pt.tool_count = tc_s ? atoi(tc_s) : 0;
+    a->pt.has_cost = hc_s && (strcmp(hc_s, "1") == 0 || strcmp(hc_s, "true") == 0);
+    a->pt.cost_usd = cost_s ? strtod(cost_s, NULL) : 0.0;
+    a->pt.ctx_used = cu_s ? strtoll(cu_s, NULL, 10) : 0;
+    a->pt.ctx_size = cs_s ? strtoll(cs_s, NULL, 10) : 0;
+    a->pt.started_ms = sm_s ? strtoll(sm_s, NULL, 10) : 0;
+
+    if (!a->pt.tr) {
+        a->pt.tr = tui_transcript_new();
+    } else {
+        tui_transcript_clear(a->pt.tr);
+    }
+    text_clear(&a->pt.stream);
+    text_clear(&a->pt.thinking);
+    a->pt.live_tool_on = 0;
+    a->pt.live_tool_title[0] = '\0';
+    a->pt.live_tool_status[0] = '\0';
+    pt_qfree(a);
+    a->pt.last_blank = 1;
+
+    /* Hydrate with a->pt.on = 0 so everything is rendered in one single flicker-free replace. */
+    a->pt.on = 0;
+    pt_breadcrumb(a, bc, sizeof bc);
+    pt_commit_text(a, CYAN, bc);
+    if (a->pt.title[0]) {
+        pt_notice(a, DIM, "Task: %s", a->pt.title);
+    }
+    {
+        tui_lines sp = {NULL, 0, 0};
+        (void)tui_lines_add(&sp, "", 0);
+        pt_commit_lines(a, &sp);
+    }
+
+    if (cl_db) {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(
+                cl_db,
+                "SELECT coalesce(json_extract(value,'$.kind'),''), coalesce(json_extract(value,'$.text'),''),"
+                " coalesce(json_extract(value,'$.title'),''), coalesce(json_extract(value,'$.status'),''),"
+                " coalesce(json_extract(value,'$.state'),'')"
+                " FROM json_each(?1, '$.subagent.transcript')",
+                -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                const char *ik = (const char *)sqlite3_column_text(q, 0);
+                const char *itxt = (const char *)sqlite3_column_text(q, 1);
+                const char *ititle = (const char *)sqlite3_column_text(q, 2);
+                const char *istatus = (const char *)sqlite3_column_text(q, 3);
+                const char *istate = (const char *)sqlite3_column_text(q, 4);
+                tx_count++;
+                if (!ik) {
+                    continue;
+                }
+                if (strcmp(ik, "user") == 0) {
+                    char *clean = ag_sanitize_ml_alloc(itxt ? itxt : "");
+                    pt_commit_user(a, clean ? clean : "");
+                    free(clean);
+                } else if (strcmp(ik, "thought") == 0) {
+                    char *clean = ag_sanitize_ml_alloc(itxt ? itxt : "");
+                    pt_commit_thinking(a, clean ? clean : "");
+                    free(clean);
+                } else if (strcmp(ik, "assistant") == 0) {
+                    char *clean = ag_sanitize_ml_alloc(itxt ? itxt : "");
+                    if (clean && *clean) {
+                        free(a->last_reply);
+                        a->last_reply = strdup(clean);
+                        pt_commit_md(a, clean);
+                    }
+                    free(clean);
+                } else if (strcmp(ik, "tool") == 0) {
+                    char clab[180];
+                    int tst = (istatus && (strcmp(istatus, "failed") == 0 || strcmp(istatus, "cancelled") == 0))
+                                  ? TUI_TOOL_ERROR
+                                  : (istatus && strcmp(istatus, "completed") == 0) ? TUI_TOOL_OK
+                                                                                    : TUI_TOOL_PENDING;
+                    ag_sanitize_impl(ititle ? ititle : "tool", clab, sizeof clab, sizeof clab - 1, 0);
+                    if (tst == TUI_TOOL_PENDING && strcmp(a->pt.state, "running") == 0) {
+                        a->pt.live_tool_on = 1;
+                        (void)snprintf(a->pt.live_tool_title, sizeof a->pt.live_tool_title, "%s", clab);
+                    } else {
+                        pt_commit_tool(a, clab, tst == TUI_TOOL_PENDING ? TUI_TOOL_OK : tst);
+                    }
+                } else if (strcmp(ik, "permission") == 0) {
+                    char clab[256], cst[32];
+                    ag_sanitize_impl(ititle ? ititle : "permission", clab, sizeof clab, sizeof clab - 1, 0);
+                    ag_sanitize_impl(istate ? istate : "pending", cst, sizeof cst, sizeof cst - 1, 0);
+                    pt_notice(a, strcmp(cst, "denied") == 0 ? RED : strcmp(cst, "allowed") == 0 ? GREEN : YELLOW,
+                              "\xe2\x9a\xa0 Permission: %s (%s)", clab, cst);
+                } else if (strcmp(ik, "error") == 0) {
+                    char *clean = ag_sanitize_ml_alloc(itxt ? itxt : "");
+                    pt_notice(a, RED, "Error: %s", clean ? clean : "");
+                    free(clean);
+                }
+            }
+        }
+        sqlite3_finalize(q);
+
+        /* Mirrored ACP descendants, if any. */
+        if (sqlite3_prepare_v2(
+                cl_db,
+                "SELECT coalesce(json_extract(value,'$.childSessionId'),''),"
+                " coalesce(json_extract(value,'$.state'),''), coalesce(json_extract(value,'$.title'),'')"
+                " FROM json_each(?1, '$.subagent.descendants')",
+                -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, data, -1, SQLITE_STATIC);
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                const char *cid = (const char *)sqlite3_column_text(q, 0);
+                const char *cst = (const char *)sqlite3_column_text(q, 1);
+                const char *ct = (const char *)sqlite3_column_text(q, 2);
+                char ccid[64], ccst[32], cct[128];
+                if (!cid || !*cid) {
+                    continue;
+                }
+                ag_sanitize_impl(cid, ccid, sizeof ccid, sizeof ccid - 1, 0);
+                ag_sanitize_impl(cst ? cst : "", ccst, sizeof ccst, sizeof ccst - 1, 0);
+                ag_sanitize_impl(ct ? ct : "", cct, sizeof cct, sizeof cct - 1, 0);
+                pt_notice(a, DIM, "  \xe2\x86\xb3 child %s (%s)%s%s", ccid, ccst, cct[0] ? " \xc2\xb7 " : "", cct);
+            }
+        }
+        sqlite3_finalize(q);
+    }
+
+    if (tx_count == 0) {
+        if (out_txt && *out_txt) {
+            char *clean = ag_sanitize_ml_alloc(out_txt);
+            if (clean && *clean) {
+                pt_commit_md(a, clean);
+            }
+            free(clean);
+        } else if (strcmp(a->pt.state, "idle") == 0) {
+            pt_notice(a, DIM, "Live interactive ACP session ready. Type a message below (Ctrl+B or /back to return).");
+        }
+    }
+    if (a->pt.error[0] && strcmp(a->pt.state, "failed") == 0 && tx_count == 0) {
+        pt_notice(a, RED, "Error: %s", a->pt.error);
+    }
+
+    free(id);
+    free(kind);
+    free(har);
+    free(trans);
+    free(ctxm);
+    free(pmode);
+    free(title);
+    free(st);
+    free(atool);
+    free(ptitle);
+    free(emsg);
+    free(out_txt);
+    free(cost_s);
+    free(tc_s);
+    free(hc_s);
+    free(cu_s);
+    free(cs_s);
+    free(sm_s);
+}
+
+static int portal_open(app *a, const char *id, int in_panel) {
+    char err[PIC_ERR_CAP] = "";
+    char *m = cl_member("subagentId", id);
+    char *data = m ? cl_ask("inspect_subagent", m, err, sizeof err) : NULL;
+    free(m);
+    if (!data) {
+        if (in_panel) {
+            ag_note(a, 1, "%s%s", err[0] ? err : "cannot open portal", "");
+        } else {
+            notice(a, RED, "%s", err[0] ? err : "cannot open portal");
+        }
+        return -1;
+    }
+    if (!a->pt.on) {
+        const char *draft = tui_editor_text(a->ed);
+        free(a->pt.saved_draft);
+        a->pt.saved_draft = draft && *draft ? strdup(draft) : NULL;
+        tui_editor_clear(a->ed);
+    }
+    if (a->ag.on) {
+        ag_close(a);
+    }
+    a->ov = OV_NONE;
+    a->picking = 0;
+    a->mp_open = 0;
+    pt_hydrate(a, data);
+    free(data);
+    a->pt.on = 1;
+    redraw_transcript(a);
+    (void)tui_render_edge(a->r, 1);
+    return 0;
+}
+
+static int portal_spawn_and_open(app *a, const char *harness, int standalone) {
+    char err[PIC_ERR_CAP] = "";
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *m, *data, *sid;
+    sqlite3_str_appendall(t, "\"harness\":");
+    cl_quote_to(t, harness);
+    sqlite3_str_appendall(t, ",\"portal\":true");
+    m = sqlite3_str_finish(t);
+    data = m ? cl_ask("spawn_subagent", m, err, sizeof err) : NULL;
+    sqlite3_free(m);
+    if (!data) {
+        notice(a, RED, "portal: %s", err[0] ? err : "failed to start harness");
+        return -1;
+    }
+    sid = cl_get(data, "$.id");
+    free(data);
+    if (!sid || !*sid) {
+        free(sid);
+        notice(a, RED, "portal: spawn_subagent returned no id");
+        return -1;
+    }
+    ag_drain_push(a);
+    {
+        int rc = portal_open(a, sid, 0);
+        if (rc == 0) {
+            a->pt.standalone = standalone;
+        }
+        free(sid);
+        return rc;
+    }
+}
+
+static void portal_close(app *a) {
+    if (!a->pt.on) {
+        return;
+    }
+    a->pt.on = 0;
+    a->pt.standalone = 0;
+    a->pt.id[0] = '\0';
+    a->pt.live_tool_on = 0;
+    text_clear(&a->pt.stream);
+    text_clear(&a->pt.thinking);
+    pt_qfree(a);
+    tui_editor_clear(a->ed);
+    if (a->pt.saved_draft) {
+        tui_editor_set(a->ed, a->pt.saved_draft);
+        free(a->pt.saved_draft);
+        a->pt.saved_draft = NULL;
+    }
+    redraw_transcript(a);
+    (void)tui_render_edge(a->r, 1);
+}
+
+static void portal_free(app *a) {
+    pt_qfree(a);
+    free(a->pt.stream.buf);
+    free(a->pt.thinking.buf);
+    free(a->pt.saved_draft);
+    if (a->pt.tr) {
+        tui_transcript_free(a->pt.tr);
+        a->pt.tr = NULL;
+    }
+    memset(&a->pt, 0, sizeof a->pt);
+}
+
+static void portal_on_update(app *a, const char *ev) {
+    char *st = jget(a, ev, "$.state"), *atool = jget(a, ev, "$.activeTool"),
+         *ptitle = jget(a, ev, "$.pendingPermTitle"), *dk = jget(a, ev, "$.deltaKind"),
+         *delta = jget(a, ev, "$.delta"), *cost_s = jget(a, ev, "$.costUsd");
+    long long tc = jnum(a, ev, "$.toolCount"), cu = jnum(a, ev, "$.contextUsed"), cs = jnum(a, ev, "$.contextSize");
+    int hc = (int)jnum(a, ev, "$.hasCost");
+    char prev_state[24];
+    (void)snprintf(prev_state, sizeof prev_state, "%s", a->pt.state);
+
+    if (st && *st) {
+        ag_sanitize_impl(st, a->pt.state, sizeof a->pt.state, sizeof a->pt.state - 1, 0);
+    }
+    ag_sanitize_impl(atool ? atool : "", a->pt.active_tool, sizeof a->pt.active_tool, sizeof a->pt.active_tool - 1, 0);
+    ag_sanitize_impl(ptitle ? ptitle : "", a->pt.perm_title, sizeof a->pt.perm_title, sizeof a->pt.perm_title - 1, 0);
+    if (tc >= 0) {
+        a->pt.tool_count = (int)tc;
+    }
+    if (cu > 0) {
+        a->pt.ctx_used = cu;
+    }
+    if (cs > 0) {
+        a->pt.ctx_size = cs;
+    }
+    if (hc) {
+        a->pt.has_cost = 1;
+        a->pt.cost_usd = cost_s ? strtod(cost_s, NULL) : a->pt.cost_usd;
+    }
+
+    if (dk && strcmp(dk, "user") == 0) {
+        pt_flush_live(a);
+        a->pt.live_tool_on = 0;
+        if (delta && *delta) {
+            if (a->pt.nqueued > 0 && strcmp(a->pt.queued[0], delta) == 0) {
+                free(a->pt.queued[0]);
+                if (a->pt.nqueued > 1) {
+                    memmove(a->pt.queued, a->pt.queued + 1, (size_t)(a->pt.nqueued - 1) * sizeof a->pt.queued[0]);
+                }
+                a->pt.nqueued--;
+            }
+            char *clean = ag_sanitize_ml_alloc(delta);
+            pt_commit_user(a, clean ? clean : delta);
+            free(clean);
+        }
+    } else if (dk && strcmp(dk, "thought") == 0) {
+        if (delta && *delta) {
+            char *clean = ag_sanitize_ml_alloc(delta);
+            if (clean && *clean) {
+                (void)text_add(&a->pt.thinking, clean, strlen(clean));
+            }
+            free(clean);
+        }
+    } else if (dk && strcmp(dk, "text") == 0) {
+        if (a->pt.thinking.len) {
+            pt_commit_thinking(a, a->pt.thinking.buf);
+            text_clear(&a->pt.thinking);
+        }
+        if (delta && *delta) {
+            char *clean = ag_sanitize_ml_alloc(delta);
+            if (clean && *clean) {
+                (void)text_add(&a->pt.stream, clean, strlen(clean));
+            }
+            free(clean);
+        }
+    } else if (dk && strcmp(dk, "tool") == 0) {
+        pt_flush_live(a);
+        if (delta && *delta) {
+            char clean[256];
+            ag_sanitize_impl(delta, clean, sizeof clean, sizeof clean - 1, 0);
+            char *lp = strrchr(clean, '(');
+            int is_done = 0, is_err = 0;
+            if (lp && lp > clean && lp[-1] == ' ') {
+                if (strncmp(lp, "(completed)", 11) == 0) {
+                    is_done = 1;
+                } else if (strncmp(lp, "(failed)", 8) == 0 || strncmp(lp, "(cancelled)", 11) == 0) {
+                    is_done = 1;
+                    is_err = 1;
+                }
+                lp[-1] = '\0';
+            }
+            if (is_done) {
+                a->pt.live_tool_on = 0;
+                a->pt.live_tool_title[0] = '\0';
+                pt_commit_tool(a, clean, is_err ? TUI_TOOL_ERROR : TUI_TOOL_OK);
+            } else {
+                a->pt.live_tool_on = 1;
+                (void)snprintf(a->pt.live_tool_title, sizeof a->pt.live_tool_title, "%s", clean);
+            }
+        }
+    } else {
+        /* State or usage transition */
+        int settled = strcmp(a->pt.state, "idle") == 0 || strcmp(a->pt.state, "done") == 0 ||
+                      strcmp(a->pt.state, "failed") == 0 || strcmp(a->pt.state, "stopped") == 0;
+        if (settled || strcmp(a->pt.state, "requires_action") == 0) {
+            pt_flush_live(a);
+            if (settled) {
+                a->pt.live_tool_on = 0;
+                if (strcmp(a->pt.state, "stopped") == 0 || strcmp(a->pt.state, "failed") == 0) {
+                    pt_qfree(a);
+                }
+            }
+        }
+        if (strcmp(a->pt.state, "failed") == 0 && strcmp(prev_state, "failed") != 0) {
+            char *m = cl_member("subagentId", a->pt.id);
+            char *data = m ? cl_ask("inspect_subagent", m, NULL, 0) : NULL;
+            free(m);
+            if (data) {
+                char *em = cl_get(data, "$.subagent.error");
+                if (em && *em) {
+                    ag_sanitize_impl(em, a->pt.error, sizeof a->pt.error, sizeof a->pt.error - 1, 0);
+                    pt_notice(a, RED, "Error: %s", a->pt.error);
+                }
+                free(em);
+                free(data);
+            }
+        }
+    }
+
+    free(st);
+    free(atool);
+    free(ptitle);
+    free(dk);
+    free(delta);
+    free(cost_s);
+}
+
+static void ag_on_update(app *a, const char *ev) {
+    char *sid = jget(a, ev, "$.subagentId"), *psess = jget(a, ev, "$.parentSession"),
+         *st = jget(a, ev, "$.state");
+    int same_conv = !a->conversation[0] || !psess || !*psess || strcmp(psess, a->conversation) == 0;
+    if (sid && *sid && same_conv) {
+        int active = st && (strcmp(st, "running") == 0 || strcmp(st, "requires_action") == 0);
+        if (active) {
+            struct ag_hud_entry *e = ag_hud_upsert(a, sid);
+            if (e) {
+                char *kind = jget(a, ev, "$.kind"), *har = jget(a, ev, "$.harness"),
+                     *trans = jget(a, ev, "$.transport"), *ctxm = jget(a, ev, "$.contextMode"),
+                     *title = jget(a, ev, "$.title"), *atool = jget(a, ev, "$.activeTool"),
+                     *ptitle = jget(a, ev, "$.pendingPermTitle"), *cost_s = jget(a, ev, "$.costUsd");
+                ag_sanitize_impl(psess ? psess : "", e->parent_session, sizeof e->parent_session, sizeof e->parent_session - 1, 0);
+                ag_sanitize_impl(kind ? kind : "subagent", e->kind, sizeof e->kind, sizeof e->kind - 1, 0);
+                ag_sanitize_impl(har ? har : "pic", e->harness, sizeof e->harness, sizeof e->harness - 1, 0);
+                ag_sanitize_impl(trans ? trans : "stdio", e->transport, sizeof e->transport, sizeof e->transport - 1, 0);
+                ag_sanitize_impl(ctxm ? ctxm : "fresh", e->context_mode, sizeof e->context_mode, sizeof e->context_mode - 1, 0);
+                ag_sanitize_impl(title ? title : "", e->title, sizeof e->title, sizeof e->title - 1, 0);
+                ag_sanitize_impl(st, e->state, sizeof e->state, sizeof e->state - 1, 0);
+                ag_sanitize_impl(atool ? atool : "", e->active_tool, sizeof e->active_tool, sizeof e->active_tool - 1, 0);
+                ag_sanitize_impl(ptitle ? ptitle : "", e->perm_title, sizeof e->perm_title, sizeof e->perm_title - 1, 0);
+                e->tool_count = (int)jnum(a, ev, "$.toolCount");
+                {
+                    long long sm = jnum(a, ev, "$.startedMs");
+                    if (sm > 0) {
+                        e->started_ms = sm;
+                    }
+                }
+                e->updated_ms = jnum(a, ev, "$.updatedMs");
+                e->has_cost = (int)jnum(a, ev, "$.hasCost");
+                e->cost_usd = cost_s ? strtod(cost_s, NULL) : e->cost_usd;
+                e->ctx_used = jnum(a, ev, "$.contextUsed");
+                e->ctx_size = jnum(a, ev, "$.contextSize");
+                free(kind);
+                free(har);
+                free(trans);
+                free(ctxm);
+                free(title);
+                free(atool);
+                free(ptitle);
+                free(cost_s);
+            }
+        } else {
+            ag_hud_remove(a, sid);
+        }
+        ag_hud_recount(a);
+        if (a->ag.on && !a->ag.steer_id[0]) {
+            ag_build(a);
+        }
+    }
+    if (a->pt.on && sid && strcmp(a->pt.id, sid) == 0) {
+        portal_on_update(a, ev);
+    }
+    free(sid);
+    free(psess);
+    free(st);
+}
+
+static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, const char *spinner) {
+    char bc[320], bst_buf[320], line[512];
+    const char *bsgr = DIM, *bst = "";
+    int is_run = strcmp(a->pt.state, "running") == 0;
+    int is_perm = strcmp(a->pt.state, "requires_action") == 0;
+    size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
+    size_t before;
+    int er = 0, ec = 0;
+
+    if (is_perm) {
+        (void)snprintf(line, sizeof line,
+                       "\xe2\x9a\xa0 Permission required: %.80s  [a] allow \xc2\xb7 [A] allow always \xc2\xb7 [d] deny",
+                       a->pt.perm_title[0] ? a->pt.perm_title : "action required");
+        add_fit(tail, YELLOW, line, a->cols);
+    }
+    if (a->pt.nqueued > 0) {
+        for (int i = 0; i < a->pt.nqueued; i++) {
+            (void)snprintf(line, sizeof line, " Queued: %s", a->pt.queued[i]);
+            add_fit(tail, DIM, line, a->cols);
+        }
+    }
+    pt_breadcrumb(a, bc, sizeof bc);
+    add_fit(tail, CYAN, bc, a->cols);
+
+    if (a->flash[0] && now_ms() < a->flash_until) {
+        bst = a->flash;
+    } else if (a->mouse_released) {
+        bst = a->released_why ? a->released_why : MOUSE_RELEASED;
+    } else if (is_run) {
+        (void)snprintf(bst_buf, sizeof bst_buf, "%s %s (esc to cancel)", spinner,
+                       a->pt.active_tool[0] ? a->pt.active_tool : "Working\xe2\x80\xa6");
+        bst = bst_buf;
+    } else if (is_perm) {
+        bst = "\xe2\x9a\xa0 Waiting for permission (a / A / d, or esc to cancel)";
+        bsgr = YELLOW;
+    } else if (strcmp(a->pt.state, "idle") == 0 || strcmp(a->pt.state, "done") == 0) {
+        bst = "enter: send \xc2\xb7 alt+enter: interrupt \xc2\xb7 ctrl+b or /back: return";
+    } else {
+        bst = a->pt.state;
+        bsgr = strcmp(a->pt.state, "failed") == 0 ? RED : DIM;
+    }
+
+    (void)tui_border_line_titled(CYAN, bsgr, bst, a->pt.id, cols, tail);
+    before = tail->n;
+    if (tui_editor_render(a->ed, cols, tail, &er, &ec) == 0) {
+        *crow = (int)before + er;
+        *ccol = ec;
+    }
+    (void)tui_border_line_in(CYAN, NULL, "", cols, tail);
+    menu_lines(a, tail);
+
+    /* Portal telemetry footer (2 lines matching main pic footer height). */
+    {
+        char badge[32], f1[512];
+        size_t n;
+        ag_kind_badge(a->pt.kind, a->pt.transport, a->pt.context_mode, badge, sizeof badge);
+        n = (size_t)snprintf(f1, sizeof f1, "\xe2\xac\xa1 portal \xc2\xb7 %s %s \xc2\xb7 %s", badge, a->pt.id,
+                             a->pt.state[0] ? a->pt.state : "idle");
+        if (is_run && a->pt.active_tool[0] && n < sizeof f1) {
+            n += (size_t)snprintf(f1 + n, sizeof f1 - n, " \xc2\xb7 %.36s", a->pt.active_tool);
+        }
+        if (a->pt.tool_count > 0 && n < sizeof f1) {
+            n += (size_t)snprintf(f1 + n, sizeof f1 - n, " \xc2\xb7 %d tool%s", a->pt.tool_count,
+                                  a->pt.tool_count == 1 ? "" : "s");
+        }
+        if (a->pt.ctx_size > 0 && a->pt.ctx_used > 0 && n < sizeof f1) {
+            char csz[24];
+            tui_fmt_tokens(a->pt.ctx_size, csz, sizeof csz);
+            n += (size_t)snprintf(f1 + n, sizeof f1 - n, " \xc2\xb7 %.1f%%/%s",
+                                  100.0 * (double)a->pt.ctx_used / (double)a->pt.ctx_size, csz);
+        }
+        if (a->pt.has_cost && n < sizeof f1) {
+            (void)snprintf(f1 + n, sizeof f1 - n, " \xc2\xb7 $%.3f", a->pt.cost_usd);
+        }
+        add_fit(tail, DIM, f1, a->cols);
+        add_fit(tail, DIM,
+                a->pt.standalone
+                    ? "ctrl+d twice to exit \xc2\xb7 ctrl+b or /back for pic \xc2\xb7 alt+enter: interrupt"
+                    : "ctrl+b or /back to return \xc2\xb7 enter: send/queue \xc2\xb7 alt+enter: interrupt \xc2\xb7 esc: cancel/back",
+                a->cols);
+    }
+}
+
+static void portal_draw_live(app *a, tui_lines *live, int budget, const char *spinner) {
+    size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
+    if (a->pt.thinking.len) {
+        tui_lines t = {NULL, 0, 0};
+        (void)tui_thinking_lines(a->pt.thinking.buf, a->hide_thinking, cols, &t);
+        for (size_t i = t.n > (size_t)budget ? t.n - (size_t)budget : 0; i < t.n; i++) {
+            (void)tui_lines_add(live, t.lines[i], strlen(t.lines[i]));
+        }
+        tui_lines_clear(&t);
+    }
+    if (a->pt.stream.len) {
+        tui_lines s = {NULL, 0, 0};
+        tui_md_opts o;
+        md_opts(a, &o);
+        (void)tui_markdown(a->pt.stream.buf, a->pt.stream.len, cols, &o, &s);
+        for (size_t i = s.n > (size_t)budget ? s.n - (size_t)budget : 0; i < s.n; i++) {
+            (void)tui_lines_add(live, s.lines[i], strlen(s.lines[i]));
+        }
+        tui_lines_clear(&s);
+    }
+    if (a->pt.live_tool_on && a->pt.live_tool_title[0]) {
+        char tline[256];
+        (void)snprintf(tline, sizeof tline, "%s %s", spinner, a->pt.live_tool_title);
+        add_fit(live, YELLOW, tline, a->cols);
+    }
+    if (live->n > 0) {
+        (void)tui_lines_add(live, "", 0);
+    }
+}
+
+static void portal_send_prompt(app *a, const char *msg, int interrupt) {
+    char err[PIC_ERR_CAP] = "";
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *m, *data;
+    int was_running = strcmp(a->pt.state, "running") == 0 || strcmp(a->pt.state, "requires_action") == 0;
+    sqlite3_str_appendall(t, "\"subagentId\":");
+    cl_quote_to(t, a->pt.id);
+    sqlite3_str_appendall(t, ",\"message\":");
+    cl_quote_to(t, msg);
+    sqlite3_str_appendall(t, interrupt ? ",\"delivery\":\"interrupt\"" : ",\"delivery\":\"queue\"");
+    m = sqlite3_str_finish(t);
+    data = m ? cl_ask("steer_subagent", m, err, sizeof err) : NULL;
+    sqlite3_free(m);
+    if (!data) {
+        pt_notice(a, RED, "%s", err[0] ? err : "cannot send message to subagent");
+        tui_editor_set(a->ed, msg);
+        return;
+    }
+    free(data);
+    if (interrupt) {
+        pt_qfree(a);
+        (void)snprintf(a->pt.state, sizeof a->pt.state, "running");
+        flash_for(a, "Interrupted and steered", 1500);
+    } else if (was_running) {
+        if (a->pt.nqueued < MAX_QUEUED) {
+            a->pt.queued[a->pt.nqueued++] = strdup(msg);
+        }
+    } else {
+        (void)snprintf(a->pt.state, sizeof a->pt.state, "running");
+    }
+    ag_drain_push(a);
+}
+
+static void portal_decide_perm(app *a, const char *decision) {
+    char err[PIC_ERR_CAP] = "";
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *m, *data;
+    sqlite3_str_appendall(t, "\"subagentId\":");
+    cl_quote_to(t, a->pt.id);
+    sqlite3_str_appendall(t, ",\"decision\":");
+    cl_quote_to(t, decision);
+    sqlite3_str_appendall(t, ",\"by\":\"terminal\"");
+    m = sqlite3_str_finish(t);
+    data = m ? cl_ask("decide_subagent_permission", m, err, sizeof err) : NULL;
+    sqlite3_free(m);
+    if (!data) {
+        pt_notice(a, RED, "%s", err[0] ? err : "cannot decide permission");
+        return;
+    }
+    free(data);
+    flash_for(a, strcmp(decision, "allow") == 0 ? "Permission allowed"
+                 : strcmp(decision, "allow_always") == 0 ? "Permission allowed always" : "Permission denied", 1500);
+    ag_drain_push(a);
+}
+
+static int portal_handle_key(app *a, const tui_key *k) {
+    char c = k->kind == TUI_KEY_CHAR && k->text[1] == '\0' ? k->text[0] : 0;
+    if (k->mods == TUI_MOD_CTRL && strcmp(k->base, "b") == 0) {
+        portal_close(a);
+        return 1;
+    }
+    if (strcmp(a->pt.state, "requires_action") == 0 && tui_editor_empty(a->ed) && (c == 'a' || c == 'A' || c == 'd')) {
+        portal_decide_perm(a, c == 'a' ? "allow" : c == 'A' ? "allow_always" : "deny");
+        return 1;
+    }
+    if (k->kind == TUI_KEY_ESC) {
+        const char *cur = tui_editor_text(a->ed);
+        if (strcmp(a->pt.state, "running") == 0 || strcmp(a->pt.state, "requires_action") == 0) {
+            char err[PIC_ERR_CAP] = "";
+            sqlite3_str *t = sqlite3_str_new(NULL);
+            char *m, *data;
+            sqlite3_str_appendall(t, "\"subagentId\":");
+            cl_quote_to(t, a->pt.id);
+            sqlite3_str_appendall(t, ",\"action\":\"cancel\"");
+            m = sqlite3_str_finish(t);
+            data = m ? cl_ask("stop_subagent", m, err, sizeof err) : NULL;
+            sqlite3_free(m);
+            if (!data) {
+                pt_notice(a, RED, "%s", err[0] ? err : "cannot cancel turn");
+            } else {
+                free(data);
+                pt_qfree(a);
+                flash_for(a, "Cancelled turn", 1500);
+            }
+            ag_drain_push(a);
+            return 1;
+        }
+        if (cur[strspn(cur, " \t\n")]) {
+            long now = now_ms();
+            if (a->esc_at && now - a->esc_at < 500) {
+                a->esc_at = 0;
+                clear_draft(a);
+            } else {
+                a->esc_at = now;
+            }
+            return 1;
+        }
+        if (a->pt.standalone) {
+            flash_for(a, "ctrl+d twice to exit (or /back for pic)", 2000);
+        } else {
+            portal_close(a);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static void portal_submit(app *a, const char *msg, int interrupt) {
+    const char *p = msg ? msg : "";
+    while (*p == ' ' || *p == '\t' || *p == '\n') {
+        p++;
+    }
+    if (!*p) {
+        return;
+    }
+    if (*p == '/') {
+        char pcmd[32] = "";
+        const char *rest = p;
+        ag_scan_tok(&rest, pcmd, sizeof pcmd);
+        if (strcmp(pcmd, "/back") == 0 || strcmp(pcmd, "/exit-portal") == 0) {
+            portal_close(a);
+            return;
+        }
+        if (strcmp(pcmd, "/quit") == 0 || strcmp(pcmd, "/exit") == 0) {
+            a->quit = 1;
+            return;
+        }
+        if (strcmp(pcmd, "/allow") == 0) {
+            portal_decide_perm(a, "allow");
+            return;
+        }
+        if (strcmp(pcmd, "/allow-always") == 0) {
+            portal_decide_perm(a, "allow_always");
+            return;
+        }
+        if (strcmp(pcmd, "/deny") == 0) {
+            portal_decide_perm(a, "deny");
+            return;
+        }
+        if (strcmp(pcmd, "/interrupt") == 0 || strcmp(pcmd, "/steer") == 0) {
+            if (*rest) {
+                portal_send_prompt(a, rest, 1);
+            } else {
+                pt_notice(a, DIM, "usage: %s MESSAGE", pcmd);
+            }
+            return;
+        }
+        if (strcmp(pcmd, "/agents") == 0) {
+            ag_command(a, rest);
+            return;
+        }
+        if (strcmp(pcmd, "/portal") == 0) {
+            portal_command(a, rest);
+            return;
+        }
+        if (strcmp(pcmd, "/settings") == 0 || strcmp(pcmd, "/config") == 0) {
+            stg_open(a, NULL);
+            return;
+        }
+        if (strcmp(pcmd, "/copy") == 0) {
+            copy_last(a);
+            return;
+        }
+        if (strcmp(pcmd, "/hotkeys") == 0) {
+            char *hk = a->km ? tui_keymap_hotkeys(a->km) : NULL;
+            pt_notice(a, DIM, "%s", hk ? hk : "ctrl+b / /back: return · esc: cancel/back · alt+enter: interrupt");
+            free(hk);
+            return;
+        }
+    }
+    portal_send_prompt(a, p, interrupt);
+}
+
+static int ag_harness_known(const char *name) {
+    char *data, *found;
+    if (!name || !*name) {
+        return 0;
+    }
+    if (strcmp(name, "pic") == 0) {
+        return 1;
+    }
+    data = cl_ask("get_harnesses", "", NULL, 0);
+    if (!data) {
+        return 0;
+    }
+    found = cl_sql("SELECT 1 FROM json_each(?1, '$.harnesses') WHERE json_extract(value,'$.name') = ?2 LIMIT 1", data, name);
+    free(data);
+    if (found) {
+        free(found);
+        return 1;
+    }
+    return 0;
+}
+
+static void portal_command(app *a, const char *arg) {
+    const char *p = arg ? arg : "";
+    char target[65] = "";
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (!*p) {
+        if (a->ag.hud_n == 1) {
+            char sid[65];
+            (void)snprintf(sid, sizeof sid, "%s", a->ag.hud[0].id);
+            (void)portal_open(a, sid, 0);
+        } else {
+            ag_open(a);
+        }
+        return;
+    }
+    ag_scan_tok(&p, target, sizeof target);
+    if (*p) {
+        notice(a, DIM, "usage: /portal [SLUG|HARNESS]");
+        return;
+    }
+    /* First try opening an existing subagent by exact id, unique suffix, or unique prefix. */
+    {
+        char err[PIC_ERR_CAP] = "";
+        char *m = cl_member("subagentId", target);
+        char *data = m ? cl_ask("inspect_subagent", m, err, sizeof err) : NULL;
+        free(m);
+        if (data) {
+            if (!a->pt.on) {
+                const char *draft = tui_editor_text(a->ed);
+                free(a->pt.saved_draft);
+                a->pt.saved_draft = draft && *draft ? strdup(draft) : NULL;
+                tui_editor_clear(a->ed);
+            }
+            if (a->ag.on) {
+                ag_close(a);
+            }
+            a->ov = OV_NONE;
+            a->picking = 0;
+            a->mp_open = 0;
+            pt_hydrate(a, data);
+            free(data);
+            a->pt.on = 1;
+            redraw_transcript(a);
+            (void)tui_render_edge(a->r, 1);
+            return;
+        }
+        if (ag_harness_known(target)) {
+            (void)portal_spawn_and_open(a, target, 0);
+            return;
+        }
+        if (a->pt.on) {
+            pt_notice(a, RED, "%s", err[0] ? err : "no subagent or harness with that name");
+        } else {
+            notice(a, RED, "no subagent or harness matching '%s' (use /agents or pic harnesses)", target);
         }
     }
 }
@@ -13507,6 +15013,16 @@ static void app_command(app *a, char *line) {
         mc_command(a, arg);
     } else if (strcmp(line, "/agents") == 0) {
         ag_command(a, arg);
+    } else if (strcmp(line, "/portal") == 0) {
+        portal_command(a, arg);
+    } else if (strcmp(line, "/back") == 0) {
+        if (a->pt.on) {
+            portal_close(a);
+        } else {
+            notice(a, DIM, "not in Portal Mode (use /portal SLUG or /agents)");
+        }
+    } else if (strcmp(line, "/to") == 0) {
+        ag_to_command(a, arg);
     } else if (strcmp(line, "/codemode") == 0) {
         codemode_switch(a, arg);
     } else if (strcmp(line, "/permissions") == 0) {
@@ -14686,6 +16202,27 @@ static void on_key(app *a, tui_key *k) {
         dequeue(a, 1);
         return;
     case TUI_KEY_CTRL_G:
+        if (!a->pt.on && a->ag.hud_n > 0 && tui_editor_empty(a->ed)) {
+            int perm_idx = -1, perm_cnt = 0;
+            for (int i = 0; i < a->ag.hud_n; i++) {
+                if (strcmp(a->ag.hud[i].state, "requires_action") == 0) {
+                    perm_idx = i;
+                    perm_cnt++;
+                }
+            }
+            if (perm_cnt == 1) {
+                char sid[65];
+                (void)snprintf(sid, sizeof sid, "%s", a->ag.hud[perm_idx].id);
+                (void)portal_open(a, sid, 0);
+            } else if (a->ag.hud_n == 1) {
+                char sid[65];
+                (void)snprintf(sid, sizeof sid, "%s", a->ag.hud[0].id);
+                (void)portal_open(a, sid, 0);
+            } else {
+                ag_open(a);
+            }
+            return;
+        }
         external_editor(a);
         return;
     case TUI_KEY_CTRL_Z:
@@ -14831,7 +16368,11 @@ static void on_key(app *a, tui_key *k) {
                 a->status[0] = '\0';
             }
             (void)tui_render_edge(a->r, 1); /* sending a message follows the end again */
-            submit_mode(a, msg, follow_next, images, nimages);
+            if (a->pt.on) {
+                portal_submit(a, msg, follow_next);
+            } else {
+                submit_mode(a, msg, follow_next, images, nimages);
+            }
         }
         for (size_t i = 0; i < nimages; i++) {
             free(images[i].data);
@@ -15280,6 +16821,9 @@ int pic_tui_main(const pic_tui_options *o) {
     if (o->pick) {
         open_picker(&a);
     }
+    if (o->harness && *o->harness) {
+        (void)portal_spawn_and_open(&a, o->harness, 1);
+    }
     keychk_startup(&a);
     up_start(&a);
     {
@@ -15290,8 +16834,9 @@ int pic_tui_main(const pic_tui_options *o) {
         (void)unsetenv("PIC_RESTART_DRAFT");
     }
     while (!a.quit) {
-        struct pollfd p[8]; /* stdin, wake, the request's two pipes, the catalog refresh, a "!" command, a sign-in */
-        int n = 0, timeout = -1;
+        struct pollfd p[16]; /* stdin, wake, push events, request pipes, refresh, bash, sign-in, rc, follower */
+        int n = 0, timeout = -1, push_idx = -1;
+        int push_fd = (a.o && a.o->event_fd) ? a.o->event_fd() : -1;
         tui_key k;
         if (resized) {
             resized = 0;
@@ -15300,7 +16845,7 @@ int pic_tui_main(const pic_tui_options *o) {
             sync_image_opts(&a);
             tui_render_size(a.r, a.cols, a.rows);
             tui_render_invalidate(a.r);
-            if (tui_transcript_has_images(a.tr)) {
+            if (a.pt.on || tui_transcript_has_images(a.tr)) {
                 redraw_transcript(&a);
             }
         }
@@ -15315,6 +16860,10 @@ int pic_tui_main(const pic_tui_options *o) {
         }
         p[n++] = (struct pollfd){STDIN_FILENO, POLLIN, 0};
         p[n++] = (struct pollfd){wake_pipe[0], POLLIN, 0};
+        if (push_fd >= 0) {
+            push_idx = n;
+            p[n++] = (struct pollfd){push_fd, POLLIN, 0};
+        }
         if (a.run.out >= 0) {
             p[n++] = (struct pollfd){a.run.out, POLLIN, 0};
         }
@@ -15366,7 +16915,7 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.sp.on && (timeout < 0 || timeout > STG_POLL_MS)) {
             timeout = STG_POLL_MS; /* a setting changed elsewhere */
         }
-        if (a.working) {
+        if (a.working || ag_has_running(&a)) {
             timeout = 80; /* the spinner */
         }
         if (a.bash.running) {
@@ -15406,6 +16955,9 @@ int pic_tui_main(const pic_tui_options *o) {
             char buf[64];
             while (read(wake_pipe[0], buf, sizeof buf) > 0) {
             }
+        }
+        if (push_idx >= 0 && (p[push_idx].revents & POLLIN)) {
+            ag_drain_push(&a);
         }
         if (p[0].revents & POLLIN) {
             char buf[4096];
@@ -15465,6 +17017,10 @@ int pic_tui_main(const pic_tui_options *o) {
             if (a.km && tui_render_is_fullscreen(a.r) && !a.mp_open && !a.ov && !a.picking && !a.hs.on &&
                 tui_keymap_has(a.km, "tui.altScreen.search", &k)) {
                 (void)tui_render_search_toggle(a.r);
+                free(k.paste);
+                continue;
+            }
+            if (a.pt.on && !a.lg && !a.ep && !a.ov && !a.picking && !a.hs.on && portal_handle_key(&a, &k)) {
                 free(k.paste);
                 continue;
             }
@@ -15604,6 +17160,7 @@ done:
     ov_free(&a);
     tui_settings_free(&a.sp.l);
     tui_settings_free(&a.ag.l);
+    portal_free(&a);
     app_models_free(&a);
     free(a.last_reply);
     bash_settle(&a);

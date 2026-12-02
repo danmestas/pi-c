@@ -32,6 +32,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--mcp-config` | FILE or JSON | any command | as Claude Code's: MCP servers (an `mcpServers` object) for this run beside yours; repeatable ([MCP servers](../manual/mcp.md#for-one-run)) |
 | `--strict-mcp-config` | | any command | only `--mcp-config`'s MCP servers this run, not yours nor a project's |
 | `--tui-mode` | MODE | `tui` | fullscreen (the default) or regular; setting `tuiMode` |
+| `--harness` | NAME | `tui` | launch the terminal interface directly in Portal Mode on the saved ACP harness NAME (or `pic`) |
 | `--theme`, `--use-theme` | NAME | `tui` | the colour theme for this run; setting `theme` |
 | `--json` | | `ask`, `run`, `bash`, `rewind`, listings | Pi's JSON events on stdout, or JSON output for a listing |
 | `--stream` | | `ask`, `run` | stream the reply even when stdout is piped |

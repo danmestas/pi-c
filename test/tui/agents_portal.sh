@@ -1,0 +1,177 @@
+#!/bin/sh
+# Subagents live HUD, multi-row /agents panel, interactive Portal Mode (/portal, /back, Ctrl+B,
+# pic --harness NAME), inline permission card, queueing/interrupting, and compact agent* tool cards.
+set -eu
+PIC=${PIC:?set PIC to the pic binary}
+SERVER=${SERVER:?set SERVER to the fake_server binary}
+DRIVE=${DRIVE:?set DRIVE to the pty_drive binary}
+FAKE_ACP=${ACP:-${FAKE_ACP:?set ACP or FAKE_ACP to the fake_acp binary}}
+S=$(cd "$(dirname "$0")/../pic/streams" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/pic-tui-portal.XXXXXX")
+T=$(cd "$T" && pwd -P)
+spid=
+cleanup() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || :; rm -rf -- "$T"; }
+trap cleanup EXIT HUP INT TERM
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+for v in $(env | sed -nE 's/^([A-Za-z0-9_]*_(API_KEY|TOKEN))=.*/\1/p'); do unset "$v"; done
+unset PIC_TEST_PASSPHRASE
+mkdir "$T/ws" "$T/log" "$T/home"
+export HOME="$T/home" PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline PIC_PI_EXPORT=0 T
+export PIC_NO_NATIVE_CLIPBOARD=1 PIC_NO_AUTO_UPDATE=1 WS="$T/ws"
+
+# Build SSE scripts for Scenario 3:
+# Turn 1: spawn worker-b (wait) and worker-a (follow_up, ask-perm-slow, ask-user)
+# Turn 2: call agent_inspect on fake-acp/worker-b (to test compact structured card!)
+# Turn 3: final short text reply
+esc_b=$(printf '{"harness":"fake-acp","name":"worker-b","task":"hello two","permissionMode":"read-only","mode":"wait"}' | sed 's/\\/\\\\/g; s/"/\\"/g')
+esc_a=$(printf '{"harness":"fake-acp","name":"worker-a","task":"ask-perm-slow","permissionMode":"ask-user","mode":"follow_up"}' | sed 's/\\/\\\\/g; s/"/\\"/g')
+esc_i=$(printf '{"id":"fake-acp/worker-b"}' | sed 's/\\/\\\\/g; s/"/\\"/g')
+
+{
+    printf 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":20,"output_tokens":1}}}\n\n'
+    printf 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_b","name":"agent","input":{}}}\n\n'
+    printf 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"%s"}}\n\n' "$esc_b"
+    printf 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+    printf 'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_a","name":"agent","input":{}}}\n\n'
+    printf 'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"%s"}}\n\n' "$esc_a"
+    printf 'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n'
+    printf 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":30}}\n\n'
+    printf 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+} > "$T/spawn.sse"
+
+{
+    printf 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_02","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":25,"output_tokens":1}}}\n\n'
+    printf 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_i","name":"agent_inspect","input":{}}}\n\n'
+    printf 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"%s"}}\n\n' "$esc_i"
+    printf 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+    printf 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":20}}\n\n'
+    printf 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+} > "$T/inspect.sse"
+
+{
+    printf 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_03","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":30,"output_tokens":1}}}\n\n'
+    printf 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+    printf 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"PARENT_DONE_MARKER"}}\n\n'
+    printf 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+    printf 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":12}}\n\n'
+    printf 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+} > "$T/done.sse"
+
+"$SERVER" "$T/port" "$T/log" 120 "at:/v1/models=status:404:-" \
+    "sse:$T/spawn.sse" "sse:$T/inspect.sse" "sse:$T/done.sse" "sse:$S/text.sse" &
+spid=$!
+i=0
+while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
+port=$(cat "$T/port")
+cat > "$T/models.json" <<EOM
+{"providers":{"fake":{"baseUrl":"http://127.0.0.1:$port","api":"anthropic-messages","apiKey":"\$FAKE_API_KEY","models":[
+  {"id":"m","contextWindow":200000}]}}}
+EOM
+export FAKE_API_KEY=pic-portal-fake
+"$PIC" settings defaultModel fake/m > /dev/null
+"$PIC" settings cacheRetention none > /dev/null
+"$PIC" harnesses add fake-acp -- "$FAKE_ACP" > /dev/null
+
+screen() { perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$1" | grep -v '^\s*$' | tail -20; }
+drive() {
+    name=$1
+    shift
+    "$DRIVE" "$T/$name.tx" 120 34 "$PIC" --tui-mode fullscreen --db "$T/$name.j" --workspace "$T/ws" "$@" || fail "$name: $(screen "$T/$name.tx")"
+}
+
+# 1. pic --harness fake-acp: direct Portal Mode launch, live streaming, inline permission, Esc cancel & hint, /back
+drive cli_harness --harness fake-acp <<'EOF1'
+expect PORTAL
+expect subharness fake-acp/
+expect ask-user
+send stream\r
+expect Inspect code
+expect Hello from fake-acp!
+expect 6.0%/200k
+send ask-perm\r
+expect Permission required: Edit file
+send a
+expect PERM:selected:allow-once
+send slow-cancel\r
+expect Working
+send \x1b
+expect Cancelled turn
+send \x1b
+expect ctrl+d twice to exit
+send /back\r
+expect pic fake/m
+send \x04\x04
+EOF1
+printf 'PASS: pic --harness launches live Portal Mode with streaming, inline permissions, Esc cancel, and /back\n'
+
+# 2. /portal fake-acp: queue while running, /interrupt steer, Ctrl+B return without parent pollution
+drive slash_portal <<'EOF2'
+expect pic fake/m
+send /portal fake-acp\r
+expect PORTAL
+expect subharness fake-acp/
+send slow-steer\r
+expect Analyze repo
+send queued followup\r
+expect Queued: queued followup
+send /interrupt urgent fix\r
+expect Echo: urgent fix
+send \x02
+expect pic fake/m
+send \x04\x04
+EOF2
+printf 'PASS: /portal queues prompts, interrupts via /interrupt, and Ctrl+B returns cleanly\n'
+
+# 3. Live HUD strip above editor, Ctrl+G jump straight into waiting permission portal, inline deny, HUD auto-collapse
+drive hud_ctrl_g <<'EOF3'
+expect pic fake/m
+send /portal fake-acp\r
+expect PORTAL
+send ask-perm-slow\r
+expect Permission required: Deploy change
+send \x02
+expect pic fake/m
+expect subharness
+expect Permission: Deploy change
+send \x07
+expect PORTAL
+expect Permission required: Deploy change
+send d
+expect Permission denied
+expect PERM_RESULT:selected:reject-once
+send \x02
+expect pic fake/m
+send \x04\x04
+EOF3
+printf 'PASS: live HUD appears above editor, Ctrl+G jumps straight to permission portal, and HUD settles cleanly\n'
+
+# 4. Compact agent_inspect card (no raw JSON wall), spacious multi-row /agents panel, Enter -> Portal Mode,
+#    /portal <suffix> hydration, and Esc exiting an idle non-standalone portal cleanly
+drive hud_agents <<'EOF4'
+expect pic fake/m
+send launch workers\r
+expect PARENT_DONE_MARKER
+send /agents\r
+expect Subagents
+expect fake-acp/worker-a
+expect fake-acp/worker-b
+expect enter: portal
+send \r
+expect PORTAL
+expect fake-acp/
+send \x02
+expect PARENT_DONE_MARKER
+send /portal worker-b\r
+expect PORTAL
+expect fake-acp/worker-b
+expect hello two
+send \x1b
+expect PARENT_DONE_MARKER
+send \x04\x04
+EOF4
+plain_hud=$(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/hud_agents.tx")
+printf '%s' "$plain_hud" | grep -q 'ctrl+o to expand' || fail "hud_agents: agent_inspect compact card missing ctrl+o hint"
+if printf '%s' "$plain_hud" | grep -q '"outputPreview"'; then
+    fail "hud_agents: agent_inspect dumped raw JSON into main transcript"
+fi
+printf 'PASS: compact agent_inspect card, multi-row /agents, Enter -> Portal, /portal suffix, and Esc exit work\n'

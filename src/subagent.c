@@ -1756,7 +1756,7 @@ static void sa_ev_push_json(const char *json) {
     pthread_mutex_unlock(&sa_ev_mu);
 }
 
-void pic_subagent_event_drain(pic_store *s) {
+void pic_subagent_event_drain_cb(void (*cb)(void *ctx, const char *json), void *ctx) {
     char *batch[SA_EV_QUEUE_CAP];
     size_t n = 0;
     pthread_mutex_lock(&sa_ev_mu);
@@ -1769,11 +1769,22 @@ void pic_subagent_event_drain(pic_store *s) {
     }
     pthread_mutex_unlock(&sa_ev_mu);
     for (size_t i = 0; i < n; i++) {
-        if (s && s->events) {
-            pic_ev_subagent_update(s, batch[i]);
+        if (cb) {
+            cb(ctx, batch[i]);
         }
         free(batch[i]);
     }
+}
+
+static void sa_ev_drain_store_cb(void *ctx, const char *json) {
+    pic_store *s = ctx;
+    if (s && s->events) {
+        pic_ev_subagent_update(s, json);
+    }
+}
+
+void pic_subagent_event_drain(pic_store *s) {
+    pic_subagent_event_drain_cb(s ? sa_ev_drain_store_cb : NULL, s);
 }
 
 static void sa_push_ready_cb(void) {
