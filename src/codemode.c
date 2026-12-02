@@ -794,11 +794,8 @@ static char *cm_truncate(const char *text, long long max_tokens, const pic_tool_
     if (len <= budget) {
         return strdup(text);
     }
-    head = budget / 2;
+    head = pic_utf8_clip(text, budget / 2);
     tail = budget - head;
-    while (head > 0 && (text[head] & 0xC0) == 0x80) { /* never inside a UTF-8 sequence */
-        head--;
-    }
     while (tail > 0 && (text[len - tail] & 0xC0) == 0x80) {
         tail--;
     }
@@ -896,6 +893,14 @@ static char *cm_finish(sqlite3 *db, const char *done, long long started_ms, long
         } else {
             free(list);
         }
+    }
+    if (body && !pic_utf8_valid(body, strlen(body))) {
+        char *clean = pic_utf8_sanitize(body, strlen(body), NULL);
+        free(body);
+        if (!clean) {
+            return NULL;
+        }
+        body = clean;
     }
     kept = cm_truncate(body ? body : "", max_tokens, h);
     free(body);

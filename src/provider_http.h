@@ -26,6 +26,12 @@ void pic_auth_line(pic_auth_style auth, const char *key, char *out, size_t cap);
  * not JSON or the path is missing or null. */
 int pic_json_get(const char *json, const char *path, char *out, size_t cap);
 
+/* Ensures BODY (LEN bytes) is valid UTF-8 (sanitizing invalid sequences and
+ * unpaired UTF-16 \uD800-\uDFFF JSON escapes) and valid JSON (SQLite
+ * json_valid). Returns a malloc'd valid JSON string (setting *out_len when
+ * non-NULL), or NULL with err filled on invalid JSON or OOM. DB may be NULL. */
+char *pic_json_sanitize(sqlite3 *db, const char *body, size_t len, size_t *out_len, char *err, size_t errcap);
+
 /* A stream decoder for one API. begin() starts a fresh decode for one try;
  * event() takes each SSE event; finish() is called after the stream ended
  * cleanly and returns 0 only when a complete reply was decoded (else -1 with

@@ -1524,6 +1524,161 @@ static void mcp_oauth_parsers(void) {
     puts("ok pic_mcp_oauth parsers at their exact sizes");
 }
 
+static void utf8_and_json_sanitizers(void) {
+    static const char multi[] = "A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80Z";
+    static const size_t expected_clip[] = {0, 1, 1, 3, 3, 3, 6, 6, 6, 6, 10, 11};
+    size_t len = 0;
+    char *s, *exact;
+    char err[128];
+
+    /* Empty input */
+    assert(pic_utf8_valid("", 0) == 1);
+    assert(pic_utf8_clip("", 0) == 0);
+    s = pic_utf8_sanitize("", 0, &len);
+    assert(s && len == 0 && s[0] == '\0');
+    free(s);
+
+    /* Exact-capacity heap slices of multi-byte UTF-8: clip never over-reads or splits a sequence */
+    for (size_t n = 0; n <= sizeof multi - 1; n++) {
+        exact = (char *)hb(n);
+        if (n > 0) {
+            memcpy(exact, multi, n);
+        }
+        assert(pic_utf8_clip(exact, n) == expected_clip[n]);
+        s = pic_utf8_sanitize(exact, n, &len);
+        assert(s && pic_utf8_valid(s, len) == 1 && strlen(s) == len);
+        if (expected_clip[n] == n) {
+            assert(pic_utf8_valid(exact, n) == 1);
+            assert(len == n && memcmp(s, multi, n) == 0);
+        } else {
+            /* Truncated valid prefix becomes a single U+FFFD */
+            assert(pic_utf8_valid(exact, n) == 0);
+            assert(len == expected_clip[n] + 3);
+            assert(memcmp(s, multi, expected_clip[n]) == 0);
+            assert(memcmp(s + expected_clip[n], "\xEF\xBF\xBD", 3) == 0);
+        }
+        free(s);
+        free(exact);
+    }
+
+    /* Boundary codepoints: valid 1..4-byte extremes */
+    {
+        static const char bounds[] =
+            "\x01\x7F"
+            "\xC2\x80\xDF\xBF"
+            "\xE0\xA0\x80\xED\x9F\xBF\xEE\x80\x80\xEF\xBF\xBF"
+            "\xF0\x90\x80\x80\xF4\x8F\xBF\xBF";
+        size_t bn = sizeof bounds - 1;
+        exact = (char *)hb(bn);
+        memcpy(exact, bounds, bn);
+        assert(pic_utf8_valid(exact, bn) == 1);
+        s = pic_utf8_sanitize(exact, bn, &len);
+        assert(s && len == bn && memcmp(s, bounds, bn) == 0);
+        free(s);
+        free(exact);
+    }
+
+    /* Raw NUL in length-bounded buffer replaced by U+FFFD */
+    {
+        exact = (char *)hb(3);
+        exact[0] = 'a';
+        exact[1] = '\0';
+        exact[2] = 'b';
+        assert(pic_utf8_valid(exact, 3) == 0);
+        s = pic_utf8_sanitize(exact, 3, &len);
+        assert(s && len == 5 && strcmp(s, "a\xEF\xBF\xBD" "b") == 0);
+        free(s);
+        free(exact);
+    }
+
+    /* WHATWG maximal subpart rule: overlongs, UTF-16 surrogates, > U+10FFFF, stray bytes, truncated prefixes */
+    {
+        struct {
+            const char *in;
+            size_t in_len;
+            const char *want;
+        } cases[] = {
+            {"\x80", 1, "\xEF\xBF\xBD"},
+            {"\xBF", 1, "\xEF\xBF\xBD"},
+            {"\xC0\x80", 2, "\xEF\xBF\xBD\xEF\xBF\xBD"},                     /* overlong NUL */
+            {"\xC0\xAF", 2, "\xEF\xBF\xBD\xEF\xBF\xBD"},                     /* overlong '/' */
+            {"\xC1\xBF", 2, "\xEF\xBF\xBD\xEF\xBF\xBD"},                     /* overlong U+007F */
+            {"\xE0\x80\xAF", 3, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"},     /* 3-byte overlong */
+            {"\xE0\x9F\xBF", 3, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"},     /* 3-byte overlong max */
+            {"\xED\xA0\x80", 3, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"},     /* U+D800 surrogate */
+            {"\xED\xBF\xBF", 3, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"},     /* U+DFFF surrogate */
+            {"\xF0\x80\x80\xAF", 4, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"}, /* 4-byte overlong */
+            {"\xF0\x8F\xBF\xBF", 4, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"}, /* 4-byte overlong max */
+            {"\xF4\x90\x80\x80", 4, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"}, /* U+110000 > U+10FFFF */
+            {"\xF5\x80\x80\x80", 4, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"}, /* invalid lead 0xF5 */
+            {"\xFE\xFF", 2, "\xEF\xBF\xBD\xEF\xBF\xBD"},
+            {"\xE2\x82X", 3, "\xEF\xBF\xBDX"},                               /* truncated 3-byte prefix + ASCII */
+            {"\xF0\x9F\x98Y", 4, "\xEF\xBF\xBDY"},                           /* truncated 4-byte prefix + ASCII */
+            {"\xF0\x9FZ", 3, "\xEF\xBF\xBDZ"},                               /* 2-byte prefix of 4-byte + ASCII */
+        };
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            exact = (char *)hb(cases[i].in_len);
+            memcpy(exact, cases[i].in, cases[i].in_len);
+            assert(pic_utf8_valid(exact, cases[i].in_len) == 0);
+            s = pic_utf8_sanitize(exact, cases[i].in_len, &len);
+            assert(s && len == strlen(cases[i].want) && strcmp(s, cases[i].want) == 0);
+            assert(pic_utf8_valid(s, len) == 1);
+            free(s);
+            free(exact);
+        }
+    }
+
+    /* pic_utf8_clip leaves already-invalid prefixes and stray continuation runs alone */
+    {
+        static const char bad1[] = "\xE0\x80";
+        static const char bad2[] = "\xED\xA0";
+        static const char bad3[] = "\x80\x80\x80\x80";
+        assert(pic_utf8_clip(bad1, 2) == 2);
+        assert(pic_utf8_clip(bad2, 2) == 2);
+        assert(pic_utf8_clip(bad3, 4) == 4);
+    }
+
+    /* pic_web_utf8 uses the same maximal subpart rule while dropping NUL and controls */
+    {
+        static const char raw[] = "hi\x00\x07\xE2\x82X\xC2\x85Z";
+        s = pic_web_utf8(raw, sizeof raw - 1, 0, &len);
+        assert(s && strcmp(s, "hi\xEF\xBF\xBDXZ") == 0 && len == strlen(s));
+        free(s);
+    }
+
+    /* pic_json_sanitize: valid JSON, raw invalid UTF-8, lone surrogates, valid pairs, escaped backslash, broken JSON */
+    {
+        const char *good = "{\"a\":\"hello \\uD83D\\uDE00 \\\\uD800\"}";
+        s = pic_json_sanitize(NULL, good, strlen(good), &len, err, sizeof err);
+        assert(s && len == strlen(good) && strcmp(s, good) == 0);
+        free(s);
+
+        static const char raw_bad[] = "{\"t\":\"a\xFF\xE2\x82" "b\xED\xA0\x80\"}";
+        exact = (char *)hb(sizeof raw_bad - 1);
+        memcpy(exact, raw_bad, sizeof raw_bad - 1);
+        s = pic_json_sanitize(NULL, exact, sizeof raw_bad - 1, &len, err, sizeof err);
+        assert(s && pic_utf8_valid(s, len) == 1);
+        assert(strcmp(s, "{\"t\":\"a\xEF\xBF\xBD\xEF\xBF\xBD" "b\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\"}") == 0);
+        free(s);
+        free(exact);
+
+        const char *surr = "{\"hi\":\"\\uD800\",\"lo\":\"\\udc00\",\"mix\":\"\\uD800\\uD83D\\uDE00\",\"esc\":\"\\\\uD800\",\"esc2\":\"\\\\\\uD800\"}";
+        const char *want = "{\"hi\":\"\\uFFFD\",\"lo\":\"\\uFFFD\",\"mix\":\"\\uFFFD\\uD83D\\uDE00\",\"esc\":\"\\\\uD800\",\"esc2\":\"\\\\\\uFFFD\"}";
+        s = pic_json_sanitize(NULL, surr, strlen(surr), &len, err, sizeof err);
+        assert(s && len == strlen(want) && strcmp(s, want) == 0);
+        free(s);
+
+        /* Broken JSON rejected locally even with tiny error buffers */
+        for (size_t cap = 1; cap <= 32; cap *= 2) {
+            char *e = (char *)hb(cap);
+            assert(pic_json_sanitize(NULL, "{\"broken\":", 10, NULL, e, cap) == NULL && strlen(e) < cap);
+            assert(pic_json_sanitize(NULL, "", 0, NULL, e, cap) == NULL && strlen(e) < cap);
+            free(e);
+        }
+    }
+    puts("ok utf8 and json sanitizers at exact sizes");
+}
+
 int main(void) {
     noise_ik();
     noise_prekey();
@@ -1549,6 +1704,7 @@ int main(void) {
     atfile_tokens();
     url_splitters();
     mcp_oauth_parsers();
+    utf8_and_json_sanitizers();
     puts("ok capacity");
     return 0;
 }

@@ -4,6 +4,7 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -327,19 +328,213 @@ static int rerun_key(const pic_model *m, pic_auth_style auth, char *auth_line, s
     return rc;
 }
 
+static int phttp_hex(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+static int phttp_u4(const char *p, unsigned *out) {
+    int a = phttp_hex(p[0]), b = phttp_hex(p[1]), c = phttp_hex(p[2]), d = phttp_hex(p[3]);
+    if (a < 0 || b < 0 || c < 0 || d < 0) {
+        return 0;
+    }
+    *out = (unsigned)((a << 12) | (b << 8) | (c << 4) | d);
+    return 1;
+}
+
+/* Scans JSON of LEN bytes for unpaired UTF-16 surrogate escapes (\uD800..\uDFFF)
+ * inside string literals. When MUT is non-NULL, replaces each lone surrogate in
+ * place with \uFFFD (same 6-byte length). Returns 1 if any was found, else 0. */
+static int phttp_scan_surrogates(const char *src, char *mut, size_t len) {
+    int in_str = 0, found = 0;
+    for (size_t i = 0; i < len;) {
+        char c = src[i];
+        if (!in_str) {
+            if (c == '"') {
+                in_str = 1;
+            }
+            i++;
+            continue;
+        }
+        if (c == '"') {
+            in_str = 0;
+            i++;
+            continue;
+        }
+        if (c != '\\') {
+            i++;
+            continue;
+        }
+        if (i + 1 >= len) {
+            break;
+        }
+        if (src[i + 1] != 'u') {
+            i += 2;
+            continue;
+        }
+        if (i + 5 < len) {
+            unsigned u1 = 0;
+            if (phttp_u4(src + i + 2, &u1)) {
+                if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                    unsigned u2 = 0;
+                    if (i + 11 < len && src[i + 6] == '\\' && src[i + 7] == 'u' && phttp_u4(src + i + 8, &u2) &&
+                        u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                        i += 12;
+                        continue;
+                    }
+                    found = 1;
+                    if (mut) {
+                        memcpy(mut + i, "\\uFFFD", 6);
+                    }
+                    i += 6;
+                    continue;
+                }
+                if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+                    found = 1;
+                    if (mut) {
+                        memcpy(mut + i, "\\uFFFD", 6);
+                    }
+                    i += 6;
+                    continue;
+                }
+                i += 6;
+                continue;
+            }
+        }
+        i += 2;
+    }
+    return found;
+}
+
+static int phttp_is_valid_json(sqlite3 *db, const char *s, size_t len) {
+    sqlite3 *owned = NULL;
+    sqlite3_stmt *q = NULL;
+    int ok = 0;
+    if (!s || len == 0 || len > (size_t)INT_MAX) {
+        return 0;
+    }
+    if (!db) {
+        if (sqlite3_open_v2(":memory:", &owned, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY, NULL) != SQLITE_OK) {
+            sqlite3_close(owned);
+            return 0;
+        }
+        db = owned;
+    }
+    if (sqlite3_prepare_v2(db, "SELECT json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, s, (int)len, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            ok = sqlite3_column_int(q, 0) != 0;
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(owned);
+    return ok;
+}
+
+/* Prepares an outbound JSON body: valid UTF-8, no lone UTF-16 surrogates, and
+ * passes SQLite json_valid(). Zero-copy when BODY is already clean (*owned is
+ * NULL and *send points to BODY); otherwise *owned holds the sanitized copy. */
+static int phttp_prepare_body(sqlite3 *db, const char *body, size_t len, const char **send, size_t *send_len, char **owned,
+                              char *err, size_t errcap) {
+    const char *cur = body;
+    size_t cur_len = len;
+    char *buf = NULL;
+    *send = NULL;
+    *send_len = 0;
+    *owned = NULL;
+    if (!body || len == 0) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "request body is not valid JSON");
+        }
+        return -1;
+    }
+    if (!pic_utf8_valid(body, len)) {
+        buf = pic_utf8_sanitize(body, len, &cur_len);
+        if (!buf) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "out of memory");
+            }
+            return -1;
+        }
+        cur = buf;
+        (void)phttp_scan_surrogates(buf, buf, cur_len);
+    } else if (phttp_scan_surrogates(body, NULL, len)) {
+        buf = malloc(len + 1);
+        if (!buf) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "out of memory");
+            }
+            return -1;
+        }
+        memcpy(buf, body, len);
+        buf[len] = '\0';
+        (void)phttp_scan_surrogates(buf, buf, len);
+        cur = buf;
+    }
+    if (!phttp_is_valid_json(db, cur, cur_len)) {
+        free(buf);
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "request body is not valid JSON");
+        }
+        return -1;
+    }
+    *send = cur;
+    *send_len = cur_len;
+    *owned = buf;
+    return 0;
+}
+
+char *pic_json_sanitize(sqlite3 *db, const char *body, size_t len, size_t *out_len, char *err, size_t errcap) {
+    const char *send = NULL;
+    size_t send_len = 0;
+    char *owned = NULL;
+    if (phttp_prepare_body(db, body, len, &send, &send_len, &owned, err, errcap) != 0) {
+        return NULL;
+    }
+    if (!owned) {
+        owned = malloc(send_len + 1);
+        if (!owned) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "out of memory");
+            }
+            return NULL;
+        }
+        memcpy(owned, send, send_len);
+        owned[send_len] = '\0';
+    }
+    if (out_len) {
+        *out_len = send_len;
+    }
+    return owned;
+}
+
 int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *url, pic_auth_style auth,
                     const char *const *extra, size_t nextra, const char *body, const pic_stream_decoder *dec,
                     char *request_id, size_t request_id_cap, int *retryable, char *err, size_t errcap) {
     char auth_line[KEY_CAP + 32], model_headers[sizeof m->headers];
-    const char *headers[MAX_HEADERS];
-    size_t nheaders = 0;
+    const char *headers[MAX_HEADERS], *send_body = NULL;
+    char *owned_body = NULL;
+    size_t nheaders = 0, send_len = 0;
     int rc = -1, refreshed = 0;
     *retryable = 0;
     if (request_id_cap) {
         request_id[0] = '\0';
     }
+    if (phttp_prepare_body(s ? s->db : NULL, body, body ? strlen(body) : 0, &send_body, &send_len, &owned_body, err, errcap) !=
+        0) {
+        return -1;
+    }
     if (request_headers(s, m, url, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers,
                         headers, &nheaders, err, errcap) != 0) {
+        free(owned_body);
         return -1;
     }
     for (int tryno = 1; tryno <= HTTP_TRIES; tryno++) {
@@ -356,7 +551,7 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
         k.resp = &resp;
         k.sse = &sse;
         pic_http_resp_init(&resp, on_body, &k);
-        post = pic_http_post(net, url, headers, nheaders, body, strlen(body), &resp, idle_seconds(), DEADLINE_SECONDS,
+        post = pic_http_post(net, url, headers, nheaders, send_body, send_len, &resp, idle_seconds(), DEADLINE_SECONDS,
                              err, errcap);
         pic_fault("after-response");
         if (resp.status == 200) {
@@ -422,6 +617,7 @@ int pic_stream_post(pic_net *net, pic_store *s, const pic_model *m, const char *
             pic_ev_retry_attempt_start(s);
         }
     }
+    free(owned_body);
     pic_cred_wipe(auth_line, sizeof auth_line);
     if (rc == 0) {
         *retryable = 0;
@@ -461,12 +657,18 @@ static int on_json(void *ctx, const char *bytes, size_t n) {
 int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *url, pic_auth_style auth,
                   const char *const *extra, size_t nextra, const char *body, char **out, char *err, size_t errcap) {
     char auth_line[KEY_CAP + 32], model_headers[sizeof m->headers];
-    const char *headers[MAX_HEADERS];
-    size_t nheaders = 0;
+    const char *headers[MAX_HEADERS], *send_body = NULL;
+    char *owned_body = NULL;
+    size_t nheaders = 0, send_len = 0;
     int rc = -1, refreshed = 0;
     *out = NULL;
+    if (phttp_prepare_body(s ? s->db : NULL, body, body ? strlen(body) : 0, &send_body, &send_len, &owned_body, err, errcap) !=
+        0) {
+        return -1;
+    }
     if (request_headers(s, m, url, auth, extra, nextra, auth_line, sizeof auth_line, model_headers, sizeof model_headers,
                         headers, &nheaders, err, errcap) != 0) {
+        free(owned_body);
         return -1;
     }
     for (int tryno = 1; tryno <= HTTP_TRIES; tryno++) {
@@ -476,7 +678,7 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
         memset(&g, 0, sizeof g);
         g.resp = &resp;
         pic_http_resp_init(&resp, on_json, &g);
-        post = pic_http_post(net, url, headers, nheaders, body, strlen(body), &resp, idle_seconds(), DEADLINE_SECONDS,
+        post = pic_http_post(net, url, headers, nheaders, send_body, send_len, &resp, idle_seconds(), DEADLINE_SECONDS,
                              err, errcap);
         if (post == 0 && resp.status == 200 && g.buf) {
             key_answered(s, m, &resp);
@@ -512,6 +714,7 @@ int pic_json_post(pic_net *net, pic_store *s, const pic_model *m, const char *ur
             }
         }
     }
+    free(owned_body);
     pic_cred_wipe(auth_line, sizeof auth_line);
     return rc;
 }

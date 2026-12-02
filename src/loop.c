@@ -1144,6 +1144,13 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
     }
     pic_fault("after-exec");
     stale_edit_note(s, submission, workspace, tool, args->path, &result, is_error);
+    if (!pic_utf8_valid(result, strlen(result))) {
+        char *clean = pic_utf8_sanitize(result, strlen(result), NULL);
+        if (clean) {
+            free(result);
+            result = clean;
+        }
+    }
     nattached = collect_tool_images(&image, &extra_images, attached, sizeof attached / sizeof attached[0]);
     {
         sqlite3_int64 before = max_entry_seq(s);
@@ -1821,6 +1828,13 @@ static void nested_done(void *ctx, char *result, int is_error) {
     if (!result) {
         it->lost = 1;
         return;
+    }
+    if (!pic_utf8_valid(result, strlen(result))) {
+        char *clean = pic_utf8_sanitize(result, strlen(result), NULL);
+        if (clean) {
+            free(result);
+            result = clean;
+        }
     }
     pic_fault("after-nested-exec");
     memset(&post, 0, sizeof post);

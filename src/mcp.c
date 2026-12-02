@@ -2014,15 +2014,13 @@ static size_t mcp_output_max(void) {
 /* TEXT cut to mcp_output_max() bytes in the middle, as Pi cuts it (malloc'd), naming WHERE the
  * whole text is kept; NULL when it fits. */
 static char *mcp_cut_middle(const char *text, const char *where) {
-    size_t max = mcp_output_max(), len = strlen(text), head = max / 2, tail, lines = 0, removed = 0;
+    size_t max = mcp_output_max(), len = strlen(text), head, tail, lines = 0, removed = 0;
     sqlite3_str *t;
     char *res, *out;
     if (len <= max) {
         return NULL;
     }
-    while (head > 0 && ((unsigned char)text[head] & 0xc0) == 0x80) {
-        head--;
-    }
+    head = pic_utf8_clip(text, max / 2);
     tail = len - (max - max / 2);
     while (tail < len && ((unsigned char)text[tail] & 0xc0) == 0x80) {
         tail++;
@@ -2068,6 +2066,14 @@ static char *mcp_result_text(const char *result, int *is_error) {
         text = mcp_jtext("SELECT json(json_extract(?1, '$.structuredContent'))"
                        " WHERE json_type(?1, '$.structuredContent') IS NOT NULL",
                        result, NULL);
+    }
+    if (text && !pic_utf8_valid(text, strlen(text))) {
+        char *clean = pic_utf8_sanitize(text, strlen(text), NULL);
+        free(text);
+        if (!clean) {
+            return NULL;
+        }
+        text = clean;
     }
     return text ? text : strdup("(no output)");
 }
@@ -2710,6 +2716,13 @@ static char *mcp_res_run(void *state, const char *workspace, const char *tool, c
     if (!out) {
         return mcp_fmt(is_error, 1, "out of memory");
     }
+    if (!pic_utf8_valid(out, strlen(out))) {
+        char *clean = pic_utf8_sanitize(out, strlen(out), NULL);
+        free(out);
+        if (!(out = clean)) {
+            return mcp_fmt(is_error, 1, "out of memory");
+        }
+    }
     if ((cut = mcp_cut_middle(out, h->output && h->output_name ? h->output_name : NULL))) {
         if (h->output && h->output_name) {
             h->output->data = out;
@@ -3274,6 +3287,16 @@ int pic_mcp_mentions(const char *workspace, const char *text, char **out, char *
         }
         body = mcp_res_text(res);
         free(res);
+        if (body && !pic_utf8_valid(body, strlen(body))) {
+            char *clean = pic_utf8_sanitize(body, strlen(body), NULL);
+            free(body);
+            if (!clean) {
+                (void)snprintf(err, errcap, "@%s:%s: MCP server %s: out of memory", server, uri, server);
+                rc = -1;
+                break;
+            }
+            body = clean;
+        }
         cut = body ? mcp_cut_middle(body, NULL) : NULL;
         if (!t) {
             t = sqlite3_str_new(NULL);

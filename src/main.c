@@ -3792,9 +3792,11 @@ static char *read_piped_stdin(void) {
         free(buf);
         return NULL;
     }
-    memmove(buf, buf + start, len - start);
-    buf[len - start] = '\0';
-    return buf;
+    {
+        char *clean = pic_utf8_sanitize(buf + start, len - start, NULL);
+        free(buf);
+        return clean;
+    }
 }
 
 static int grow_text(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
@@ -3861,10 +3863,17 @@ static int attach_files(const char *workspace, char **text, size_t *len, size_t 
                  grow_text(text, len, cap, "\"></file>\n", 10) == 0;
         } else {
             const char *body = n >= 3 && memcmp(data, "\xEF\xBB\xBF", 3) == 0 ? data + 3 : data;
-            ok = grow_text(text, len, cap, "<file name=\"", 12) == 0 && grow_text(text, len, cap, path, strlen(path)) == 0 &&
-                 grow_text(text, len, cap, "\">\n", 3) == 0 && grow_text(text, len, cap, body, strlen(body)) == 0 &&
-                 grow_text(text, len, cap, "\n</file>\n", 9) == 0;
+            size_t body_len = n - (size_t)(body - data), clean_len = 0;
+            char *clean = pic_utf8_sanitize(body, body_len, &clean_len);
             free(data);
+            if (!clean) {
+                fputs("pic: out of memory\n", stderr);
+                return -1;
+            }
+            ok = grow_text(text, len, cap, "<file name=\"", 12) == 0 && grow_text(text, len, cap, path, strlen(path)) == 0 &&
+                 grow_text(text, len, cap, "\">\n", 3) == 0 && grow_text(text, len, cap, clean, clean_len) == 0 &&
+                 grow_text(text, len, cap, "\n</file>\n", 9) == 0;
+            free(clean);
         }
         if (!ok) {
             fputs("pic: out of memory\n", stderr);

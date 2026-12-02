@@ -10,6 +10,7 @@
 #include "help.h"
 #include "http.h"
 #include "image.h"
+#include "input.h"
 #include "mcp_wire.h"
 #include "net.h"
 #include "sqlite3.h"
@@ -557,6 +558,11 @@ static int mw_handshake(pic_mcp_conn *c, char *err, size_t errcap) {
     free(era);
     free(c->instructions);
     c->instructions = mw_text(c->db, "SELECT json_extract(?1, '$.result.instructions')", rep.msg, NULL);
+    if (c->instructions && !pic_utf8_valid(c->instructions, strlen(c->instructions))) {
+        char *clean = pic_utf8_sanitize(c->instructions, strlen(c->instructions), NULL);
+        free(c->instructions);
+        c->instructions = clean;
+    }
     free(c->capabilities);
     c->capabilities = mw_text(c->db, "SELECT coalesce(json(json_extract(?1, '$.result.capabilities')), '{}')", rep.msg, NULL);
     if (rep.session[0]) {
@@ -594,6 +600,11 @@ static int mw_discover(pic_mcp_conn *c, char *err, size_t errcap) {
     if (rep.msg && mw_error_code(c, &rep) == 0) {
         free(c->instructions);
         c->instructions = mw_text(c->db, "SELECT json_extract(?1, '$.result.instructions')", rep.msg, NULL);
+        if (c->instructions && !pic_utf8_valid(c->instructions, strlen(c->instructions))) {
+            char *clean = pic_utf8_sanitize(c->instructions, strlen(c->instructions), NULL);
+            free(c->instructions);
+            c->instructions = clean;
+        }
         free(c->capabilities);
         c->capabilities =
             mw_text(c->db, "SELECT coalesce(json(json_extract(?1, '$.result.capabilities')), '{}')", rep.msg, NULL);

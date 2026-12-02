@@ -156,12 +156,17 @@ int pic_bash_run(pic_store *s, const char *workspace, const char *session, const
             full = (pic_tool_output){NULL, 0};
         }
     }
+    if (!pic_utf8_valid(result, strlen(result))) {
+        char *fixed = pic_utf8_sanitize(result, strlen(result), NULL);
+        if (fixed) {
+            free(result);
+            result = fixed;
+        }
+    }
     out->output = result;
     if (full.data) {
-        full_copy = malloc(full.len + 1); /* the supervisor's copy has no terminator */
+        full_copy = pic_utf8_sanitize(full.data, full.len, NULL);
         if (full_copy) {
-            memcpy(full_copy, full.data, full.len);
-            full_copy[full.len] = '\0';
             clean(full_copy);
             out->full = full_copy;
             out->full_len = strlen(full_copy);

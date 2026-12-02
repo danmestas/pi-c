@@ -59,6 +59,23 @@ setup
 call read '{"path":"missing.txt"}'
 contains 'read: missing file' 'ENOENT'
 
+# UTF-8 sanitization in read: invalid bytes, overlong, surrogate, NUL, truncated prefix
+setup
+printf 'ok\377\300\257\355\240\200\000mid\342\202\nend\342\202\254\n' > "$WS/bad.txt"
+call read '{"path":"bad.txt"}'
+python3 - "$T/result" <<'PY' || fail 'read: UTF-8 sanitization'
+import sys
+raw = open(sys.argv[1], 'rb').read()
+txt = raw.decode('utf-8')
+assert txt.startswith('error=0\n'), repr(txt)
+body = txt[len('error=0\n'):]
+assert 'ok' in body and 'mid' in body and 'end€' in body, repr(body)
+assert '\ufffd' in body, repr(body)
+# 0xFF(1) + 0xC0 0xAF(2) + 0xED 0xA0 0x80(3) + NUL(1) = 7 U+FFFD between ok and mid
+assert 'ok' + '\ufffd' * 7 + 'mid\ufffd\nend€\n' in body, repr(body)
+PY
+printf 'PASS: read: sanitizes invalid UTF-8 and raw NUL bytes\n'
+
 # ---- write
 setup
 call write '{"path":"a/b/c.txt","content":"x\ny"}'
@@ -217,6 +234,25 @@ setup
 call bash '{"command":"true","timeout":-1}'
 printf 'Invalid timeout: must be a finite number of seconds\n' | expect 'bash: invalid timeout' 1
 
+# bash: raw invalid UTF-8 and single >50KB multi-byte line cut at ring boundary stay valid UTF-8
+setup
+call bash '{"command":"printf \"bad\\377\\355\\240\\200end\\n\""}'
+python3 - "$T/result" <<'PY' || fail 'bash: UTF-8 sanitization'
+import sys
+txt = open(sys.argv[1], 'rb').read().decode('utf-8')
+assert txt == 'error=0\nbad' + '\ufffd' * 4 + 'end\n', repr(txt)
+PY
+setup
+call bash '{"command":"python3 -c \"import sys; sys.stdout.buffer.write(b\\\"\\\\xe2\\\\x82\\\\xac\\\" * 20000)\""}'
+python3 - "$T/result" <<'PY' || fail 'bash: multi-byte 50KB tail ring truncation'
+import sys
+txt = open(sys.argv[1], 'rb').read().decode('utf-8')
+assert txt.startswith('error=0\n'), repr(txt[:80])
+assert '\ufffd' not in txt, 'ring cut split a valid multi-byte char'
+assert '€' in txt and '[Showing last ' in txt, repr(txt[-120:])
+PY
+printf 'PASS: bash: sanitizes invalid UTF-8 and clips 50KB tail on UTF-8 boundary\n'
+
 # ---- grep, find, ls (opt-in: Pi's --tools names them)
 TOOLFLAGS='--tools read,bash,edit,write,grep,find,ls'
 setup; printf 'one\ntwo\n' > "$WS/f.txt"
@@ -303,6 +339,20 @@ setup; awk 'BEGIN { s = ""; for (j = 0; j < 400; j++) s = s "y"; for (i = 0; i <
 call grep '{"pattern":"y","limit":1000}'
 contains 'grep: 50KB cap' '[50.0KB limit reached]'
 [ "$(wc -c < "$T/result")" -lt 52000 ] || fail 'grep: result over the cap'
+
+setup
+python3 - "$WS/utf8.txt" <<'PY'
+import sys
+with open(sys.argv[1], 'wb') as f:
+    f.write(b'hit ' + b'\xff\xfe' + '€'.encode('utf-8') * 600 + b'\n')
+PY
+call grep '{"pattern":"hit","path":"utf8.txt"}'
+python3 - "$T/result" <<'PY' || fail 'grep: UTF-8 sanitization and line truncation'
+import sys
+txt = open(sys.argv[1], 'rb').read().decode('utf-8')
+assert 'utf8.txt:1: hit \ufffd\ufffd' in txt and '... [truncated]' in txt, repr(txt[:120])
+PY
+printf 'PASS: grep: sanitizes invalid UTF-8 and clips long multi-byte lines cleanly\n'
 
 # ---- find
 setup; mkdir -p "$WS/src/deep" "$WS/node_modules/p" "$WS/.git"
