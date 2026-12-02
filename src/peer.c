@@ -546,6 +546,7 @@ char *pic_peer_standing(pic_store *s, const char *db, const char *ws, const char
             pic_cred_preflight(m.provider, m.key_env, m.key_literal, target, label[0] ? label : NULL, err,
                                sizeof err) != 0) {
             free(def);
+            (void)pic_inbox_withdraw(s, key, err);
             return peer_fmt(is_error, 1, "Not delivered to conversation %s: %s. Do not expect an answer.", conv, err);
         }
         free(def);

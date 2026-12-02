@@ -322,19 +322,22 @@ grep -q 'FAKE_API_KEY' "$T/out/pre3.err" || fail "pre3: missing var name: $(cat 
     fail "pre4: $(cat "$T/out/pre4.err")"
 [ "$(requests)" = 1 ] && [ "$(sent_key 1)" = "$E2" ] || fail "pre4: request not sent with env key"
 PSID=$("$SQLITE3" "$T/j-pre" "SELECT session_id FROM pic_submission ORDER BY id DESC LIMIT 1")
-# Detached wake with env-pinned key unset fails fast naming FAKE_API_KEY and admits nothing.
+# Detached wake with env-pinned key unset fails fast naming FAKE_API_KEY, refuses the inbox row, and admits nothing.
 "$PIC" --db "$T/j-pre" --workspace "$T/ws" send --session "$PSID" prompt 'wake unset' > "$T/out/pre5.out" 2> "$T/out/pre5.err" < /dev/null ||
     fail "pre5: send: $(cat "$T/out/pre5.err")"
 grep -q 'FAKE_API_KEY' "$T/out/pre5.err" || fail "pre5: detached wake did not name FAKE_API_KEY: $(cat "$T/out/pre5.err")"
 [ "$(requests)" = 1 ] || fail "pre5: detached wake sent an HTTP request"
 [ "$("$SQLITE3" "$T/j-pre" "SELECT count(*) FROM pic_submission")" = 1 ] || fail "pre5: detached wake admitted a submission"
-# Detached wake with env key and custom PATH succeeds cleanly.
+[ "$("$SQLITE3" "$T/j-pre" "SELECT count(*) FROM pic_inbox WHERE state = 'pending'")" = 0 ] ||
+    fail "pre5: left pending inbox row behind"
+# Detached wake with env key and custom PATH succeeds cleanly and delivers the new message (not the refused one).
 (FAKE_API_KEY="$E2" && export FAKE_API_KEY &&
     "$PIC" --db "$T/j-pre" --workspace "$T/ws" send --session "$PSID" prompt 'wake ok' > "$T/out/pre6.out" 2> "$T/out/pre6.err" < /dev/null) ||
     fail "pre6: $(cat "$T/out/pre6.err")"
 i=0
 while [ "$(requests)" -lt 2 ]; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "pre6: detached wake did not run: $(cat "$T/out/pre6.err")"; sleep 0.05; done
 [ "$(sent_key 2)" = "$E2" ] || fail "pre6: detached wake sent wrong key"
+grep -q 'wake ok' "$T/log/2.req" && ! grep -q 'wake unset' "$T/log/2.req" || fail "pre6: delivered refused message instead of wake ok"
 # Wait for detached run to settle before finishing.
 i=0
 while [ "$("$SQLITE3" "$T/j-pre" "SELECT count(*) FROM pic_submission WHERE status = 'admitted'")" != 0 ]; do

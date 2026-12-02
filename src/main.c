@@ -2546,12 +2546,8 @@ static int model_provider(pic_provider *p, const char *name, const char *url, co
  * its own, whoever runs it); the endpoint (--api-url) stays. */
 static int provider_for(pic_store *s, pic_provider *p, const char *model, const char *thinking) {
     pic_provider next;
-    const char *saved = thinking_opt;
+    const char *saved = thinking_opt, *prev_model = p->model[0] ? p->model : built_model;
     int rc;
-    if (strcmp(p->model, built_model) == 0 && strcmp(model, built_model) == 0 &&
-        strcmp(thinking ? thinking : "", built_thinking) == 0) {
-        return 0;
-    }
     memset(&next, 0, sizeof next);
     { /* a model whose credential is unavailable here is not this run's to finish (nor to fail) */
         pic_model m;
@@ -2560,13 +2556,19 @@ static int provider_for(pic_store *s, pic_provider *p, const char *model, const 
         }
         pic_cred_model(model);
         if (pic_cred_ready(m.provider, m.key_env, m.key_literal, s->err, sizeof s->err) != 0) {
+            pic_cred_model(prev_model);
             return -1;
         }
+    }
+    if (strcmp(p->model, built_model) == 0 && strcmp(model, built_model) == 0 &&
+        strcmp(thinking ? thinking : "", built_thinking) == 0) {
+        return 0;
     }
     thinking_opt = thinking && *thinking ? thinking : NULL;
     rc = model_provider(&next, model, built_url, built_workspace, s->err, sizeof s->err);
     thinking_opt = saved;
     if (rc != 0) {
+        pic_cred_model(prev_model);
         if (next.free) {
             next.free(&next);
         }
@@ -6660,14 +6662,15 @@ int main(int argc, char **argv) {
                 if (pic_model_resolve(target, &m, s.err, sizeof s.err) != 0) {
                     rc = -1;
                 } else {
-                    if (!key_opt && label[0] && pic_cred_preflight(m.provider, m.key_env, m.key_literal, target, label,
-                                                                   s.err, sizeof s.err) != 0) {
-                        rc = -1;
-                    } else {
-                        pic_cred_model(target);
-                        if (pic_cred_ready(m.provider, m.key_env, m.key_literal, s.err, sizeof s.err) != 0) {
-                            rc = -1;
+                    if (!key_opt && label[0]) {
+                        (void)pic_cred_override(m.provider, label);
+                    }
+                    pic_cred_model(target);
+                    if (pic_cred_ready(m.provider, m.key_env, m.key_literal, s.err, sizeof s.err) != 0) {
+                        if (!key_opt && label[0]) {
+                            (void)pic_cred_override(m.provider, NULL);
                         }
+                        rc = -1;
                     }
                 }
             }
@@ -6688,7 +6691,9 @@ int main(int argc, char **argv) {
             if (!needs_default) {
                 sqlite3_stmt *q = NULL;
                 if (sqlite3_prepare_v2(s.db, "SELECT EXISTS (SELECT 1 FROM pic_submission WHERE status = 'admitted'"
-                                             " AND coalesce(model, '') = '')", -1, &q, NULL) == SQLITE_OK) {
+                                             " AND (coalesce(model, '') = '' OR model = ?1))",
+                                       -1, &q, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(q, 1, built_model, -1, SQLITE_STATIC);
                     if (sqlite3_step(q) == SQLITE_ROW) {
                         needs_default = sqlite3_column_int(q, 0);
                     }

@@ -1309,7 +1309,7 @@ int pic_host_path(int augment, char *out, size_t cap) {
         out[0] = '\0';
         changed = 1;
     }
-    if (home && *home && snprintf(hb, sizeof hb, "%s/.local/bin", home) < (int)sizeof hb) {
+    if (home && home[0] == '/' && !strchr(home, ':') && snprintf(hb, sizeof hb, "%s/.local/bin", home) < (int)sizeof hb) {
         /* ok */
     } else {
         hb[0] = '\0';
@@ -1352,11 +1352,14 @@ void pic_host_ensure_path(int augment) {
 
 static int host_key_command(const char *command, char *out, size_t cap, char *err, size_t errcap) {
     int op[2] = {-1, -1}, ep[2] = {-1, -1}, status = 0, done = 0;
-    char ebuf[512];
+    char ebuf[512], np[4096];
+    int have_path;
     size_t got = 0, egot = 0;
     pid_t pid;
     uint64_t deadline = host_mono_ns() + 10ull * 1000000000ull;
     out[0] = '\0';
+    /* Compute augmented PATH before fork so the child avoids non-async-signal-safe setenv(). */
+    have_path = pic_host_path(1, np, sizeof np);
     if (pipe(op) != 0 || pipe(ep) != 0) {
         (void)snprintf(err, errcap, "cannot start the key command: %s", strerror(errno));
         goto fail;
@@ -1376,8 +1379,12 @@ static int host_key_command(const char *command, char *out, size_t cap, char *er
         close(ep[0]);
         /* started at login (launchd, systemd), PATH is the system's bare one: a secret manager
          * installed in the usual places is still found, after anything PATH already names */
-        pic_host_ensure_path(1);
-        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+        if (have_path) {
+            execl("/bin/sh", "sh", "-c", "PATH=\"$1\"; export PATH; exec /bin/sh -c \"$2\"", "_", np, command,
+                  (char *)NULL);
+        } else {
+            execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+        }
         _exit(127);
     }
     close(op[1]);
