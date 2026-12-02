@@ -106,7 +106,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--key` | KEY, LABEL | `send`; any other command | `send`: the message's idempotency key (default: a random one), the same key and command again being one message; before a command: the provider the model resolves to uses its key LABEL for this run (`pic auth use P LABEL --for PATTERN` keeps a key for a family of models), and a key it does not have is an error |
 | `--api` | API | `endpoints add` | the endpoint's wire API: `openai-completions` (default), `anthropic-messages` or `openai-responses` |
 | `--basic` | | `endpoints add` | read a user and a password (echo off, or two lines of stdin) and seal them for HTTP Basic, instead of a bearer key |
-| `--ca` | PATH | `endpoints add` | pin this endpoint's TLS trust anchors to the PEM certificate file at PATH (no fallback to system CAs) |
+| `--ca` | PATH | `endpoints add` | pin this endpoint's TLS trust anchors to the PEM certificate file at PATH (no fallback to system CAs; `none` clears a saved pin) |
 | `--hold-key-failures` | | `ask`, `run` | a reply refused for its key leaves the request unfinished instead of failed (the terminal interface's swap prompt) |
 | `--expires` | SECONDS | `send` | not delivered after this (default 600 for steer and abort, 86400 for follow_up; at most 604800) |
 | `--expires` | DATE, Nd, never | `auth login --api-key`, `auth import` | record when the key expires ([expiry](../manual/named-keys.md#expiry)) |
@@ -289,7 +289,8 @@ See [remote control](../manual/remote-control.md) for the relay.
   default `openai-completions`). `add` fetches the model list; `--key` reads a key (echo off, or a
   line of stdin) and seals it under NAME; `--basic` reads a user and a password the same way (two
   lines of stdin) and seals them for HTTP Basic; `--ca PATH` pins TLS trust for that endpoint alone
-  to the PEM file at PATH; a failed `refresh` keeps the list and exits 1.
+  to the PEM file at PATH (omitting `--ca` on the same URL keeps the saved pin; `--ca none` clears
+  it); a failed `refresh` keeps the list and exits 1.
 - `pic mcp add NAME URL | NAME --url URL | NAME -- COMMAND [ARGS...]`, with `--transport`/`-t`
   http or stdio, `--header`/`-H` "Name: value" or Name=value, `--env`/`-e` NAME=value, `--cwd DIR`,
   `--bearer-token-env-var NAME`, `--timeout SECONDS`, `--description TEXT`, `--exposure MODE` (`direct`, `deferred`, `codemode` or `hidden`),

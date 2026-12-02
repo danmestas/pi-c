@@ -553,10 +553,73 @@ PY
         fail "myvalet2 --ca ca2 failed: $(cat "$T/mv2.err")"
     pic endpoints remove myvalet2 > /dev/null
 
-    # RPC: get_endpoints exposes caFile; add_endpoint accepts caFile and rejects bad caFile.
+    # Same-URL re-add without --ca preserves the pinned CA (and stored credentials).
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" > /dev/null 2> "$T/mvp.err" ||
+            fail "same-URL preserve failed: $(cat "$T/mvp.err")"
+    else
+        pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" > /dev/null 2> "$T/mvp.err" ||
+            fail "same-URL preserve failed: $(cat "$T/mvp.err")"
+    fi
+    pic endpoints list > "$T/mvp.list"
+    grep -q "myvalet .*ca $T/ca1.pem" "$T/mvp.list" || fail "same-URL re-add lost ca: $(cat "$T/mvp.list")"
+
+    # Same-URL re-add with a new --ca replaces the pin; --ca none clears it without touching credentials.
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca "$T/ca2.pem" > /dev/null 2> "$T/mvr.err" &&
+            fail "replacing with wrong ca2 succeeded"
+    else
+        pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca "$T/ca2.pem" > /dev/null 2> "$T/mvr.err" &&
+            fail "replacing with wrong ca2 succeeded"
+    fi
+    grep -q "not signed by a trusted CA" "$T/mvr.err" || fail "replace ca2 err: $(cat "$T/mvr.err")"
+    pic endpoints list | grep -q "myvalet .*ca $T/ca2.pem" || fail "replace ca2 did not update row: $(pic endpoints list)"
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca none > /dev/null 2> "$T/mvc.err" &&
+            fail "--ca none against private CA succeeded"
+    else
+        pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca none > /dev/null 2> "$T/mvc.err" &&
+            fail "--ca none against private CA succeeded"
+    fi
+    grep -q "not signed by a trusted CA" "$T/mvc.err" || fail "--ca none err: $(cat "$T/mvc.err")"
+    pic endpoints list > "$T/mvc.list"
+    grep -q "myvalet .*ca " "$T/mvc.list" && fail "--ca none did not clear ca: $(cat "$T/mvc.list")"
+    if [ "$FAULTS" = yes ]; then
+        grep -q "myvalet .*user valetuser, password set" "$T/mvc.list" || fail "--ca none disturbed credentials: $(cat "$T/mvc.list")"
+    fi
+
+    # Changing URL without --ca clears the old pin; re-pinning restores it.
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca "$T/ca1.pem" > /dev/null 2> "$T/mvre.err" ||
+            fail "re-pin ca1 failed: $(cat "$T/mvre.err")"
+        PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport2/v1" > /dev/null 2> "$T/mvu.err" &&
+            fail "URL change without --ca succeeded against private ca2"
+    else
+        pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca "$T/ca1.pem" > /dev/null 2> "$T/mvre.err" ||
+            fail "re-pin ca1 failed: $(cat "$T/mvre.err")"
+        pic endpoints add myvalet "https://127.0.0.1:$tport2/v1" > /dev/null 2> "$T/mvu.err" &&
+            fail "URL change without --ca succeeded against private ca2"
+    fi
+    pic endpoints list | grep -q "myvalet .*ca " && fail "URL change kept old ca: $(pic endpoints list)"
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca "$T/ca1.pem" > /dev/null 2> "$T/mvre2.err" ||
+            fail "re-pin ca1 for rpc failed: $(cat "$T/mvre2.err")"
+    else
+        pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca "$T/ca1.pem" > /dev/null 2> "$T/mvre2.err" ||
+            fail "re-pin ca1 for rpc failed: $(cat "$T/mvre2.err")"
+    fi
+
+    # RPC: get_endpoints exposes caFile; add_endpoint accepts, preserves (omitted), clears (null/"") and rejects bad caFile.
     cat > "$T/ca.rpc.in" <<EOF
 {"id":"c1","type":"get_endpoints"}
 {"id":"c2","type":"add_endpoint","name":"rpcca","url":"https://127.0.0.1:$tport1/v1","caFile":"$T/ca1.pem"}
+{"id":"c2b","type":"add_endpoint","name":"rpcca","url":"https://127.0.0.1:$tport1/v1"}
+{"id":"c2c","type":"get_endpoints"}
+{"id":"c2d","type":"add_endpoint","name":"rpcca","url":"https://127.0.0.1:$tport1/v1","caFile":null}
+{"id":"c2e","type":"get_endpoints"}
+{"id":"c2f","type":"add_endpoint","name":"rpcca","url":"https://127.0.0.1:$tport1/v1","caFile":"$T/ca1.pem"}
+{"id":"c2g","type":"add_endpoint","name":"rpcca","url":"https://127.0.0.1:$tport1/v1","caFile":""}
+{"id":"c2h","type":"get_endpoints"}
 {"id":"c3","type":"add_endpoint","name":"rpcbadca","url":"https://127.0.0.1:$tport1/v1","caFile":"$T/no-such.pem"}
 {"id":"c4","type":"remove_endpoint","name":"rpcca"}
 EOF
@@ -565,6 +628,20 @@ EOF
         fail "get_endpoints caFile: $(grep '"id":"c1"' "$T/ca.rpc.out")"
     grep '"id":"c2"' "$T/ca.rpc.out" | grep -q '"success":true.*"data":{"name":"rpcca","api":"openai-completions","count":2}' ||
         fail "add_endpoint caFile: $(grep '"id":"c2"' "$T/ca.rpc.out")"
+    grep '"id":"c2b"' "$T/ca.rpc.out" | grep -q '"success":true.*"data":{"name":"rpcca","api":"openai-completions","count":2}' ||
+        fail "add_endpoint preserve caFile: $(grep '"id":"c2b"' "$T/ca.rpc.out")"
+    grep '"id":"c2c"' "$T/ca.rpc.out" | grep -q "\"name\":\"rpcca\".*\"caFile\":\"$T/ca1.pem\"" ||
+        fail "get_endpoints preserved caFile: $(grep '"id":"c2c"' "$T/ca.rpc.out")"
+    grep '"id":"c2d"' "$T/ca.rpc.out" | grep -q '"count":0,"error":".*not signed by a trusted CA' ||
+        fail "add_endpoint caFile null: $(grep '"id":"c2d"' "$T/ca.rpc.out")"
+    grep '"id":"c2e"' "$T/ca.rpc.out" | grep -q '"name":"rpcca",.*"caFile":null}\]' ||
+        fail "get_endpoints cleared caFile null: $(grep '"id":"c2e"' "$T/ca.rpc.out")"
+    grep '"id":"c2f"' "$T/ca.rpc.out" | grep -q '"success":true.*"count":2' ||
+        fail "add_endpoint re-pin caFile: $(grep '"id":"c2f"' "$T/ca.rpc.out")"
+    grep '"id":"c2g"' "$T/ca.rpc.out" | grep -q '"count":0,"error":".*not signed by a trusted CA' ||
+        fail "add_endpoint caFile empty: $(grep '"id":"c2g"' "$T/ca.rpc.out")"
+    grep '"id":"c2h"' "$T/ca.rpc.out" | grep -q '"name":"rpcca",.*"caFile":null}\]' ||
+        fail "get_endpoints cleared caFile empty: $(grep '"id":"c2h"' "$T/ca.rpc.out")"
     grep '"id":"c3"' "$T/ca.rpc.out" | grep -q '"success":false' ||
         fail "add_endpoint bad caFile: $(grep '"id":"c3"' "$T/ca.rpc.out")"
     pic endpoints remove myvalet > /dev/null

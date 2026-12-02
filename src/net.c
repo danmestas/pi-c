@@ -494,6 +494,9 @@ static unsigned net_x509_end_chain(const br_x509_class **ctx) {
 
 static const br_x509_pkey *net_x509_get_pkey(const br_x509_class *const *ctx, unsigned *usages) {
     const net_x509_ip_ctx *w = (const net_x509_ip_ctx *)(const void *)ctx;
+    if (w->ip_len > 0 && !w->ip_matched) {
+        return NULL;
+    }
     return w->inner->vtable->get_pkey(&w->inner->vtable, usages);
 }
 

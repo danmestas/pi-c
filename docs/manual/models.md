@@ -141,9 +141,11 @@ An HTTP 403 from a saved endpoint reports that the server refused the model or A
 A server that uses a private CA or self-signed certificate can pin its trust anchors per endpoint
 with `--ca PATH` (and RPC `caFile`), without setting `SSL_CERT_FILE` globally for every other
 provider. pic resolves `PATH` to an absolute path, verifies the file is trusted and holds a usable
-PEM certificate, and trusts only anchors from that file for that endpoint. TLS connections to
-literal IPv4 or IPv6 addresses verify the leaf certificate's `SubjectAltName` `iPAddress` entry
-strictly (never falling back to Common Name).
+PEM certificate, and trusts only anchors from that file for that endpoint. Re-adding the same URL
+without `--ca` (or omitting `caFile` in RPC) preserves its pinned CA; changing the URL, passing
+`--ca none`, or sending `"caFile": null` (or `""` / `"none"`) clears it without disturbing stored
+credentials. TLS connections to literal IPv4 or IPv6 addresses verify the leaf certificate's
+`SubjectAltName` `iPAddress` entry strictly (never falling back to Common Name).
 
 An endpoint never replaces a provider: its name cannot be one pic already has, and adding one
 changes no other model, key or your default. Choosing one of its models is like choosing any

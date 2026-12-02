@@ -828,10 +828,11 @@ static int endpoints_command(int argc, char **argv) {
                 return usage();
             }
         }
+        int clear_ca = ca && strcmp(ca, "none") == 0;
         if (pic_endpoint_name_check(argv[1], err, sizeof err) != 0 ||
             pic_endpoint_url_check(argv[2], norm, sizeof norm, err, sizeof err) != 0 ||
             !(capi = pic_endpoint_api_check(api, err, sizeof err)) ||
-            (ca && pic_endpoint_ca_check(ca, ca_norm, sizeof ca_norm, err, sizeof err) != 0)) {
+            (ca && !clear_ca && pic_endpoint_ca_check(ca, ca_norm, sizeof ca_norm, err, sizeof err) != 0)) {
             fprintf(stderr, "pic: %s\n", err);
             return 2;
         }
@@ -852,8 +853,8 @@ static int endpoints_command(int argc, char **argv) {
             fprintf(stderr, "pic: %s\n", err);
             return 1;
         }
-        rc = pic_endpoint_add(argv[1], norm, capi, ca ? ca_norm : NULL, basic ? user : NULL, (want_key || basic) ? key : NULL,
-                              &count, err, sizeof err);
+        rc = pic_endpoint_add(argv[1], norm, capi, clear_ca ? "" : ca ? ca_norm : NULL, basic ? user : NULL,
+                              (want_key || basic) ? key : NULL, &count, err, sizeof err);
         pic_cred_wipe(key, sizeof key);
         pic_cred_wipe(user, sizeof user);
         if (rc < 0) {

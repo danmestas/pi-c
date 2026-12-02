@@ -83,10 +83,10 @@ int pic_endpoint_remove(const char *name);
  * kept. 0 with *count, or -1 with err. */
 int pic_endpoint_refresh(const char *name, int *count, char *err, size_t errcap);
 /* Saves NAME at URL with API (NULL: openai-completions) and optional CA_FILE (NULL: keep any
- * pinned CA when URL is unchanged), seals KEY (NULL: none; a key already stored stays) under
- * NAME, then fetches its models. With USER (not NULL) KEY is the password: user:password is
- * sealed and sent as HTTP Basic, else KEY is the API key. 0 saved and fetched; 1 saved but the
- * fetch failed (err says why); -1 nothing saved, with err. */
+ * pinned CA when URL is unchanged; "" or "none": clear any pinned CA), seals KEY (NULL: none;
+ * a key already stored stays) under NAME, then fetches its models. With USER (not NULL) KEY is
+ * the password: user:password is sealed and sent as HTTP Basic, else KEY is the API key.
+ * 0 saved and fetched; 1 saved but the fetch failed (err says why); -1 nothing saved, with err. */
 int pic_endpoint_add(const char *name, const char *url, const char *api, const char *ca_file, const char *user,
                      const char *key, int *count, char *err, size_t errcap);
 

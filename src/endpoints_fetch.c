@@ -91,7 +91,7 @@ int pic_endpoint_ca_check(const char *ca_file, char *out, size_t cap, char *err,
     }
     if (!*ca_file) {
         if (err && errcap) {
-            (void)snprintf(err, errcap, "--ca needs a file path");
+            (void)snprintf(err, errcap, "--ca needs a file path (or none to clear)");
         }
         return -1;
     }
@@ -249,10 +249,11 @@ int pic_endpoint_add(const char *name, const char *url, const char *api, const c
                      const char *key, int *count, char *err, size_t errcap) {
     char norm[PIC_ENDPOINT_URL_CAP], ca_norm[PIC_ENDPOINT_CA_CAP] = "", joined[PIC_CRED_KEY_CAP + 1];
     const char *capi;
+    int clear_ca = ca_file && (!*ca_file || strcmp(ca_file, "none") == 0);
     *count = 0;
     if (pic_endpoint_name_check(name, err, errcap) != 0 || pic_endpoint_url_check(url, norm, sizeof norm, err, errcap) != 0 ||
         !(capi = pic_endpoint_api_check(api, err, errcap)) ||
-        pic_endpoint_ca_check(ca_file, ca_norm, sizeof ca_norm, err, errcap) != 0) {
+        (!clear_ca && pic_endpoint_ca_check(ca_file, ca_norm, sizeof ca_norm, err, errcap) != 0)) {
         return -1;
     }
     if (user && (!key || pic_endpoint_basic_check(user, key, err, errcap) != 0)) {
@@ -273,7 +274,7 @@ int pic_endpoint_add(const char *name, const char *url, const char *api, const c
     if (pic_endpoint_save(name, norm, capi, err, errcap) != 0) {
         return -1;
     }
-    if (ca_norm[0] && pic_endpoint_ca_set(name, ca_norm) != 0) {
+    if ((clear_ca || ca_norm[0]) && pic_endpoint_ca_set(name, clear_ca ? NULL : ca_norm) != 0) {
         (void)snprintf(err, errcap, "cannot save the endpoint in ~/.pic/pic.sqlite");
         return -1;
     }
@@ -351,13 +352,31 @@ static int ep_counted(pic_rpc_call *c, const char *name, const char *api, int co
     return ep_done(c, t);
 }
 
+/* 1 when JSON has PATH explicitly set to JSON null (not absent), else 0. */
+static int ep_json_is_null(const char *json, const char *path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    int is_null = 0;
+    if (json && sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT json_type(?1, ?2) = 'null' WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            is_null = sqlite3_column_int(q, 0) != 0;
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    return is_null;
+}
+
 /* add_endpoint name url [api] [caFile] [key]: saved, then its list fetched. A failed fetch keeps
  * the endpoint and answers {"name", "api", "count": 0, "error"}. */
 static int ep_add_answer(pic_rpc_call *c) {
     char *name = pic_rpc_text(c, "$.name"), *url = pic_rpc_text(c, "$.url"), *api = pic_rpc_text(c, "$.api"),
          *ca = pic_rpc_text(c, "$.caFile"), *key = pic_rpc_text(c, "$.key"), *user = pic_rpc_text(c, "$.user"),
          *pass = pic_rpc_text(c, "$.password");
-    const char *capi = NULL;
+    const char *capi = NULL, *ca_arg = ca ? ca : (ep_json_is_null(c->line, "$.caFile") ? "" : NULL);
     int count = 0, rc = -1, got;
     if (!name || !url) {
         (void)snprintf(c->err, sizeof c->err, "add_endpoint needs name and url");
@@ -365,7 +384,7 @@ static int ep_add_answer(pic_rpc_call *c) {
         (void)snprintf(c->err, sizeof c->err, "add_endpoint with a user needs its password");
     } else if (!(capi = pic_endpoint_api_check(api, c->err, sizeof c->err))) {
         rc = -1;
-    } else if ((got = pic_endpoint_add(name, url, capi, ca, user && *user ? user : NULL,
+    } else if ((got = pic_endpoint_add(name, url, capi, ca_arg, user && *user ? user : NULL,
                                        user && *user ? pass : key && *key ? key : NULL, &count, c->err, sizeof c->err)) == 0) {
         rc = ep_counted(c, name, capi, count);
     } else if (got == 1) {
