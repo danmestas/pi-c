@@ -39,6 +39,7 @@
 #include "tui/atfile.h"
 #include "tui/clipboard.h"
 #include "tui/fuzzy.h"
+#include "tui/image.h"
 #include "tui/markdown.h"
 #include "tui/modelpanel.h"
 #include "tui/panel.h"
@@ -113,6 +114,14 @@ typedef struct {
     long start_ms, ms;
 } nestcall;
 
+/* An image returned by a tool call, held until the block commits. */
+typedef struct {
+    unsigned char *data;
+    size_t len;
+    char *mime;
+    char *filename;
+} tool_img;
+
 /* A tool call: shown as a block from its start until it is committed. */
 typedef struct {
     char id[96], name[32];
@@ -120,6 +129,8 @@ typedef struct {
     char *calls;                           /* codemode: its calls' lines, from nested */
     nestcall *nested;
     int nnested;
+    tool_img *imgs;
+    int nimgs;
     int state;
     long start_ms, took_ms;
 } toolblk;
@@ -458,6 +469,10 @@ typedef struct {
     int done_kind;       /* the request ended waiting for the user: 1, or 2 when it failed; 0 otherwise */
     int skill_commands;  /* enableSkillCommands setting cache */
     int show_progress;   /* terminal.showTerminalProgress setting cache */
+    int show_images;     /* terminal.showImages setting cache */
+    int img_proto;       /* detected TUI_IMG_* protocol */
+    int cell_w, cell_h;  /* terminal cell pixel dimensions */
+    int skip_user_imgs;  /* start_request already committed user image previews */
     char tree_filter[16]; /* active /tree filter mode */
 } app;
 
@@ -1042,6 +1057,112 @@ static void commit_user(app *a, const char *msg) {
     (void)tui_user_message_lines(msg, a->cols > 2 ? (size_t)a->cols : 2, a->links, &l);
     (void)tui_lines_add(&l, "", 0);
     commit_lines(a, &l);
+}
+
+/* Commits a scaled image preview (or muted fallback) to the transcript and screen. */
+static void commit_image(app *a, const unsigned char *data, size_t len, const char *mime, const char *filename) {
+    tui_lines l = {NULL, 0, 0};
+    if (!data || !len) {
+        return;
+    }
+    (void)tui_transcript_image(a->tr, data, len, mime, filename);
+    if (tui_image_render(data, len, mime, filename, a->cols > 2 ? a->cols : 2, a->cell_w, a->cell_h, a->img_proto,
+                         a->show_images, &l) == 0 &&
+        l.n > 0) {
+        commit_drawn(a, &l);
+    }
+    tui_lines_clear(&l);
+}
+
+/* Decodes a base64 image string into a freshly malloc'd buffer; NULL on error. */
+static unsigned char *decode_b64_image(const char *b64, size_t *out_len) {
+    size_t n, cap, got;
+    unsigned char *raw;
+    if (!b64 || !*b64) {
+        return NULL;
+    }
+    n = strlen(b64);
+    cap = 3 * (n / 4) + 4;
+    raw = malloc(cap);
+    if (!raw) {
+        return NULL;
+    }
+    got = pic_base64_decode(b64, n, raw);
+    if (got == (size_t)-1 || got == 0) {
+        free(raw);
+        return NULL;
+    }
+    *out_len = got;
+    return raw;
+}
+
+/* Commits every {"type":"image","data":BASE64,"mimeType":TYPE} element of JSON array ARR_PATH. */
+static void commit_json_images(app *a, const char *doc, const char *arr_path, const char *filename) {
+    for (int i = 0; i < 64; i++) {
+        char path[96], *bt, *b64, *mime;
+        (void)snprintf(path, sizeof path, "%s[%d].type", arr_path, i);
+        bt = jget(a, doc, path);
+        if (!bt) {
+            break;
+        }
+        if (strcmp(bt, "image") == 0) {
+            (void)snprintf(path, sizeof path, "%s[%d].data", arr_path, i);
+            b64 = jget(a, doc, path);
+            (void)snprintf(path, sizeof path, "%s[%d].mimeType", arr_path, i);
+            mime = jget(a, doc, path);
+            if (b64) {
+                size_t raw_len = 0;
+                unsigned char *raw = decode_b64_image(b64, &raw_len);
+                if (raw) {
+                    commit_image(a, raw, raw_len, mime ? mime : pic_image_sniff(raw, raw_len), filename);
+                    free(raw);
+                }
+            }
+            free(b64);
+            free(mime);
+        }
+        free(bt);
+    }
+}
+
+/* Extracts {"type":"image"} blocks from JSON array ARR_PATH onto tool block B. */
+static void tool_extract_images(app *a, toolblk *b, const char *doc, const char *arr_path) {
+    const char *fname = strcmp(b->name, "read") == 0 && b->title && b->title[0] ? b->title : NULL;
+    for (int i = 0; i < 64; i++) {
+        char path[96], *bt, *b64, *mime;
+        (void)snprintf(path, sizeof path, "%s[%d].type", arr_path, i);
+        bt = jget(a, doc, path);
+        if (!bt) {
+            break;
+        }
+        if (strcmp(bt, "image") == 0) {
+            (void)snprintf(path, sizeof path, "%s[%d].data", arr_path, i);
+            b64 = jget(a, doc, path);
+            (void)snprintf(path, sizeof path, "%s[%d].mimeType", arr_path, i);
+            mime = jget(a, doc, path);
+            if (b64) {
+                size_t raw_len = 0;
+                unsigned char *raw = decode_b64_image(b64, &raw_len);
+                if (raw) {
+                    tool_img *grown = realloc(b->imgs, (size_t)(b->nimgs + 1) * sizeof *grown);
+                    if (grown) {
+                        const char *m = mime ? mime : pic_image_sniff(raw, raw_len);
+                        b->imgs = grown;
+                        b->imgs[b->nimgs].data = raw;
+                        b->imgs[b->nimgs].len = raw_len;
+                        b->imgs[b->nimgs].mime = m ? strdup(m) : NULL;
+                        b->imgs[b->nimgs].filename = fname ? strdup(fname) : NULL;
+                        b->nimgs++;
+                    } else {
+                        free(raw);
+                    }
+                }
+            }
+            free(b64);
+            free(mime);
+        }
+        free(bt);
+    }
 }
 
 static void md_opts(const app *a, tui_md_opts *o) {
@@ -2275,6 +2396,10 @@ static void start_request(app *a, const char *msg, const tui_attachment *images,
         return;
     }
     commit_user(a, msg);
+    for (size_t i = 0; i < nimages && i < PIC_REQUEST_IMAGES; i++) {
+        commit_image(a, images[i].data, images[i].len, pic_image_sniff(images[i].data, images[i].len), NULL);
+    }
+    a->skip_user_imgs = nimages > 0;
     free(a->last_msg);
     a->last_msg = strdup(msg);
     n = run_spawn(a, args, 1);
@@ -2450,6 +2575,12 @@ static void block_free(toolblk *b) {
         free(b->nested[i].what);
     }
     free(b->nested);
+    for (int i = 0; i < b->nimgs; i++) {
+        free(b->imgs[i].data);
+        free(b->imgs[i].mime);
+        free(b->imgs[i].filename);
+    }
+    free(b->imgs);
     memset(b, 0, sizeof *b);
 }
 
@@ -2469,6 +2600,9 @@ static void blocks_flush(app *a, int force) {
             const toolblk *b = &a->blocks[n];
             tui_tool t = {b->name, b->title ? b->title : "", b->diff, b->output, b->state, b->took_ms, b->content, b->calls};
             commit_tool(a, &t);
+            for (int k = 0; k < b->nimgs; k++) {
+                commit_image(a, b->imgs[k].data, b->imgs[k].len, b->imgs[k].mime, b->imgs[k].filename);
+            }
         }
         block_free(&a->blocks[n]);
         n++;
@@ -2833,6 +2967,7 @@ static void tool_end(app *a, const char *ev) {
         free(b->output); /* the live tail */
         b->output = result ? result : strdup("");
         result = NULL;
+        tool_extract_images(a, b, ev, "$.result.content");
     }
     free(id);
     free(result);
@@ -3067,6 +3202,10 @@ static void on_event(app *a, const char *ev) {
         if (role && strcmp(role, "user") == 0) {
             if (a->skip_user) { /* the request's own text, shown when it was sent */
                 a->skip_user = 0;
+                if (!a->skip_user_imgs) {
+                    commit_json_images(a, ev, "$.message.content", NULL);
+                }
+                a->skip_user_imgs = 0;
             } else { /* steering or a follow-up, delivered where it lands in the reply */
                 char *t = jget(a, ev, "$.message.content[0].text"), *origin = jget(a, ev, "$.origin");
                 if (t && a->ext_running && a->ext_sent[0] && strcmp(a->ext_sent[0], t) == 0) {
@@ -3088,6 +3227,7 @@ static void on_event(app *a, const char *ev) {
                     } else {
                         commit_user(a, t);
                     }
+                    commit_json_images(a, ev, "$.message.content", NULL);
                 }
                 free(t);
                 free(origin);
@@ -3476,8 +3616,20 @@ static void history_result(app *a, const char *line) {
         free(tool);
         free(callid);
     }
+    int target = -1;
     if (ev) {
+        char *cid = jget(a, line, "$.callId");
+        for (int i = 0; i < a->nblocks; i++) {
+            if (a->blocks[i].state == TUI_TOOL_PENDING && (!cid || !a->blocks[i].id[0] || strcmp(a->blocks[i].id, cid) == 0)) {
+                target = i;
+                break;
+            }
+        }
+        free(cid);
         tool_end(a, ev);
+        if (target >= 0 && target < a->nblocks && jget_has(a, line, "$.images")) {
+            tool_extract_images(a, &a->blocks[target], line, "$.images");
+        }
     }
     for (int i = 0; i < a->nblocks; i++) {
         if (a->blocks[i].state != TUI_TOOL_PENDING) {
@@ -3542,6 +3694,9 @@ static void app_show_history(app *a) {
                     free(from);
                 } else {
                     commit_user(a, t ? t : "");
+                }
+                if (jget_has(a, line, "$.images")) {
+                    commit_json_images(a, line, "$.images", NULL);
                 }
                 free(origin);
                 if (t && *t) { /* Up/Down recalls the conversation's messages, oldest first */
@@ -12739,6 +12894,13 @@ static void stg_apply(app *a, const tui_setting *was, const tui_setting *now) {
     } else if (strcmp(id, "terminal.showTerminalProgress") == 0) {
         a->show_progress = strcmp(v, "true") == 0;
         sync_progress(a);
+    } else if (strcmp(id, "terminal.showImages") == 0) {
+        int show = strcmp(v, "false") != 0;
+        if (show != a->show_images) {
+            a->show_images = show;
+            tui_transcript_image_opts(a->tr, a->img_proto, a->cell_w, a->cell_h, a->show_images);
+            redraw_transcript(a);
+        }
     }
 }
 
@@ -13728,13 +13890,18 @@ int pic_tui_main(const pic_tui_options *o) {
         char *hide = cl_setting("hideThinking");
         char *sk = cl_effective("enableSkillCommands");
         char *tp = cl_effective("terminal.showTerminalProgress");
+        char *si = cl_effective("terminal.showImages");
         a.hide_thinking = hide && strcmp(hide, "true") == 0;
         a.skill_commands = !sk || strcmp(sk, "false") != 0;
         a.show_progress = tp && strcmp(tp, "true") == 0;
+        a.show_images = !si || strcmp(si, "false") != 0;
         free(hide);
         free(sk);
         free(tp);
+        free(si);
     }
+    a.img_proto = tui_image_detect();
+    tui_image_cell_px(STDOUT_FILENO, &a.cell_w, &a.cell_h);
     if (sqlite3_open(":memory:", &a.db) != SQLITE_OK ||
         sqlite3_prepare_v2(a.db, "SELECT json_extract(?1, ?2) WHERE json_valid(?1)", -1, &a.get, NULL) != SQLITE_OK ||
         !(a.r = tui_render_new(STDOUT_FILENO)) || !(a.tr = tui_transcript_new()) || !(a.ed = tui_editor_new()) ||
@@ -13765,6 +13932,8 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)signal(SIGPIPE, SIG_IGN);
     (void)signal(SIGINT, SIG_IGN); /* raw mode sends Ctrl+C as a key; a stray SIGINT is ignored */
     tui_term_size(STDOUT_FILENO, &a.cols, &a.rows);
+    tui_image_cell_px(STDOUT_FILENO, &a.cell_w, &a.cell_h);
+    tui_transcript_image_opts(a.tr, a.img_proto, a.cell_w, a.cell_h, a.show_images);
     fs_apply(&a);
     int mouse_left = mouse_apply(&a), full;
     {
@@ -13840,8 +14009,13 @@ int pic_tui_main(const pic_tui_options *o) {
         if (resized) {
             resized = 0;
             tui_term_size(STDOUT_FILENO, &a.cols, &a.rows);
+            tui_image_cell_px(STDOUT_FILENO, &a.cell_w, &a.cell_h);
+            tui_transcript_image_opts(a.tr, a.img_proto, a.cell_w, a.cell_h, a.show_images);
             tui_render_size(a.r, a.cols, a.rows);
             tui_render_invalidate(a.r);
+            if (tui_transcript_has_images(a.tr)) {
+                redraw_transcript(&a);
+            }
         }
         sync_title(&a);
         draw(&a);
@@ -14171,6 +14345,7 @@ done:
         tui_render_free(a.r);
     }
     tui_transcript_free(a.tr);
+    tui_image_cache_clear();
     sqlite3_finalize(a.get);
     sqlite3_close(a.db);
     if (a.restart) {

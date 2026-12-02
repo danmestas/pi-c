@@ -7,7 +7,7 @@
 #endif
 #include "tui/clipboard.h"
 
-#include "image.h"
+#include "../image.h"
 
 #include <errno.h>
 #include <fcntl.h>

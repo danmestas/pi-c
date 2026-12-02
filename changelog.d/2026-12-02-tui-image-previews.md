@@ -1,0 +1,1 @@
+- Terminal UI: scaled inline image previews for attached user images and image tool results in Kitty and iTerm2 terminals, with `terminal.showImages` and `PI_IMAGE_PROTOCOL` controls

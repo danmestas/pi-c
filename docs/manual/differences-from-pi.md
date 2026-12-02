@@ -161,7 +161,10 @@ refused key stops the terminal interface's request with a prompt to switch key, 
 
 ## The terminal interface
 
-- Images are attached and sent, but not drawn inline in the transcript.
+- Inline image previews derive cell pixel size from the terminal's `TIOCGWINSZ` window dimensions
+  (defaulting to 9x18 px), render partially clipped or overlay-obscured fullscreen images as muted
+  text placeholders instead of Kitty source-rectangle crops, and fall back to text for lossy WebP
+  images on Kitty terminals.
 - Some default keys are Claude Code's rather than Pi's; [the key reference](../reference/keys.md)
   lists them with the reasons.
 - pic warns about a key two actions claim; Pi detects the conflict but shows no message.

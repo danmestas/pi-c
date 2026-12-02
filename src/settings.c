@@ -94,6 +94,10 @@ static const pic_setting_def pst_rows[] = {
     {"terminal.showTerminalProgress", "false", "terminal", "showTerminalProgress", G_DISPLAY, "Terminal progress bar",
      PIC_SET_CHOICE, FALSE_TRUE, {NULL}, 0, 0, NULL, NULL,
      "Send OSC 9;4 progress while a request runs in supported terminals.", PIC_APPLY_NOW},
+    /* tui/image.c, tui/app.c */
+    {"terminal.showImages", "true", "terminal", "showImages", G_DISPLAY, "Show inline images",
+     PIC_SET_CHOICE, TRUE_FALSE, {NULL}, 0, 0, NULL, NULL,
+     "Show scaled inline image previews in terminals that support Kitty or iTerm2 graphics.", PIC_APPLY_NOW},
     /* viewport.c tui_scrollbar_mode */
     {"fullscreenScrollbar", "auto", "fullscreenScrollbar", NULL, G_DISPLAY, "Fullscreen scrollbar", PIC_SET_CHOICE,
      {"auto", "always", "hidden"}, {NULL}, 0, 0, NULL, NULL,

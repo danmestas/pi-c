@@ -69,7 +69,7 @@ Generated; do not edit between the markers.
 |---|---|
 | core | 61 |
 | bundled | 99 |
-| client | 40 |
+| client | 42 |
 | root | 1 |
 | data | 6 |
 
@@ -235,6 +235,8 @@ Generated; do not edit between the markers.
 | `src/tui/fuzzy.h` | client | - | taste | fuzzy matching interface |
 | `src/tui/highlight.c` | client | - | taste | syntax highlighting |
 | `src/tui/highlight.h` | client | - | taste | highlighting interface |
+| `src/tui/image.c` | client | - | taste | scaled inline image previews (Kitty and iTerm2 graphics) |
+| `src/tui/image.h` | client | - | taste | image preview interface |
 | `src/tui/keymap.c` | client | - | pi | key actions and defaults |
 | `src/tui/keymap.h` | client | - | pi | keymap interface |
 | `src/tui/markdown.c` | client | - | taste | markdown rendering |

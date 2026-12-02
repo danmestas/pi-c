@@ -48,6 +48,7 @@ static const struct {
     {"hideThinking", PIC_APPLY_NOW},
     {"hyperlinks", PIC_APPLY_NOW},
     {"terminal.showTerminalProgress", PIC_APPLY_NOW},
+    {"terminal.showImages", PIC_APPLY_NOW},
     {"fullscreenScrollbar", PIC_APPLY_NOW},
     {"fullscreenExitOutput", PIC_APPLY_EXIT},
     {"quietStartup", PIC_APPLY_NEXT_USE},
