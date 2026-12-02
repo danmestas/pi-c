@@ -91,10 +91,10 @@ if command -v openssl > /dev/null 2>&1 && [ -n "$PY" ] && [ -f "$SIDECAR" ]; the
         --cert "$T/srv1.pem" --key "$T/srv1.key" &
     spid1=$!
 
-    # Sidecar 2: TLS (ca1) WITH HTTP Basic auth.
+    # Sidecar 2: TLS (ca1) WITH HTTP Basic auth + secondary named route /v1/acp/other.
     ACP_PW="pic-acp-secret-$$"
     ACP_BASIC_CRED="alice:$ACP_PW" "$PY" "$SIDECAR" --host 127.0.0.1 --port-file "$T/s2.port" \
-        --cmd "$ACP" --auth-env ACP_BASIC_CRED --cert "$T/srv1.pem" --key "$T/srv1.key" &
+        --cmd "$ACP" --harness "other=$ACP" --auth-env ACP_BASIC_CRED --cert "$T/srv1.pem" --key "$T/srv1.key" &
     spid2=$!
 
     i=0
@@ -145,10 +145,69 @@ if command -v openssl > /dev/null 2>&1 && [ -n "$PY" ] && [ -f "$SIDECAR" ]; the
         printf 'PASS: remote HTTP+SSE ACP over TLS IP-SAN + --ca works end-to-end\n'
     fi
 
-    # 4. RPC commands: add_harness (stdio + http), get_harnesses, test_harness, remove_harness.
+    # 4. Sidecar hardening regressions: pretty-printed JSON body, unhashable id -> 400,
+    #    cross-route session isolation, and --auth-env scrubbed from child environment.
+    "$PY" - "$port2" "$T/ca1.pem" "alice:$ACP_PW" <<'PY' || fail "sidecar hardening regression failed"
+import base64, json, ssl, sys, urllib.error, urllib.request
+
+port, cafile, auth = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+ctx = ssl.create_default_context(cafile=cafile)
+hdr_auth = "Basic " + base64.b64encode(auth.encode()).decode()
+
+def req(method, path, body=None, sid=None):
+    headers = {"Authorization": hdr_auth}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if sid:
+        headers["Acp-Session-Id"] = sid
+    r = urllib.request.Request(f"https://127.0.0.1:{port}{path}", data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(r, context=ctx, timeout=5) as resp:
+            return resp.status, dict(resp.headers), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read().decode("utf-8", "replace")
+
+# Pretty-printed multi-line JSON initialize works (sidecar re-serializes compact NDJSON).
+pretty_init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}, indent=2).encode()
+code, hdrs, body = req("POST", "/v1/acp", pretty_init)
+assert code == 200, f"pretty init failed: {code} {body}"
+sid = hdrs.get("Acp-Session-Id") or hdrs.get("acp-session-id")
+assert sid, f"missing Acp-Session-Id: {hdrs}"
+
+# Unhashable JSON-RPC id: [] returns 400 cleanly without crashing sidecar.
+bad_id = b'{"jsonrpc":"2.0","id":[],"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}'
+code, _, _ = req("POST", "/v1/acp", bad_id, sid=sid)
+assert code == 400, f"unhashable id expected 400, got {code}"
+
+# Cross-route session isolation: /v1/acp session cannot be used or deleted via /v1/acp/other.
+snew = b'{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}'
+code, _, _ = req("POST", "/v1/acp/other", snew, sid=sid)
+assert code == 404, f"cross-route POST expected 404, got {code}"
+code, _, _ = req("DELETE", "/v1/acp/other", sid=sid)
+assert code == 204, f"cross-route DELETE status {code}"
+
+# Original /v1/acp session is still alive after cross-route DELETE and --auth-env is NOT leaked to child!
+code, _, body = req("POST", "/v1/acp", snew, sid=sid)
+assert code == 200 and "sess-acp-1" in body, f"original session damaged by cross-route DELETE: {code} {body}"
+prompt = json.dumps({
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "session/prompt",
+    "params": {"sessionId": "sess-acp-1", "prompt": [{"type": "text", "text": "env-check:ACP_BASIC_CRED"}]},
+}, indent=2).encode()
+code, _, body = req("POST", "/v1/acp", prompt, sid=sid)
+assert code == 200 and "ENV_ABSENT" in body and "ENV_PRESENT" not in body, f"--auth-env leaked into child: {code} {body}"
+
+code, _, _ = req("DELETE", "/v1/acp", sid=sid)
+assert code == 204
+PY
+    printf 'PASS: sidecar hardening (compact NDJSON, unhashable id 400, route isolation, scrubbed auth env) works\n'
+
+    # 5. RPC commands: add_harness (stdio + http + non-string command rejection), get_harnesses, test_harness, remove_harness.
     cat > "$T/rpc.in" <<EOF
 {"id":"h1","type":"add_harness","name":"rpc-stdio","command":["$ACP"]}
 {"id":"h2","type":"add_harness","name":"rpc-http","url":"https://127.0.0.1:$port1/v1/acp","caFile":"$T/ca1.pem"}
+{"id":"h2b","type":"add_harness","name":"rpc-badcmd","command":["$ACP",123]}
 {"id":"h3","type":"get_harnesses"}
 {"id":"h4","type":"test_harness","name":"rpc-stdio"}
 {"id":"h5","type":"test_harness","name":"rpc-http"}
@@ -159,6 +218,7 @@ EOF
     pic --mode rpc < "$T/rpc.in" > "$T/rpc.out" 2> "$T/rpc.err" || fail "rpc: $(cat "$T/rpc.err")"
     grep '"id":"h1"' "$T/rpc.out" | grep -q '"success":true.*"kind":"stdio"' || fail "rpc add stdio: $(grep '"id":"h1"' "$T/rpc.out")"
     grep '"id":"h2"' "$T/rpc.out" | grep -q '"success":true.*"kind":"http"' || fail "rpc add http: $(grep '"id":"h2"' "$T/rpc.out")"
+    grep '"id":"h2b"' "$T/rpc.out" | grep -q '"success":false' || fail "rpc add non-string command accepted: $(grep '"id":"h2b"' "$T/rpc.out")"
     grep '"id":"h3"' "$T/rpc.out" | grep -q '"name":"rpc-http".*"name":"rpc-stdio"' || fail "rpc get: $(grep '"id":"h3"' "$T/rpc.out")"
     grep '"id":"h4"' "$T/rpc.out" | grep -q '"ok":true,"agentName":"fake-acp","agentVersion":"1.2.3"' || fail "rpc test stdio: $(grep '"id":"h4"' "$T/rpc.out")"
     grep '"id":"h5"' "$T/rpc.out" | grep -q '"ok":true,"agentName":"fake-acp","agentVersion":"1.2.3"' || fail "rpc test http: $(grep '"id":"h5"' "$T/rpc.out")"

@@ -258,6 +258,53 @@ static void handle_prompt(long long id, const char *line) {
         return;
     }
 
+    if (strcmp(prompt, "close-stderr") == 0) {
+        close(STDERR_FILENO);
+        (void)poll(NULL, 0, 50);
+        emit_text_chunk("CLOSED_STDERR_OK");
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(prompt, "crash-stopped") == 0) {
+        fputs("\x1b[31mworker stopped unexpectedly\x1b[0m\n", stderr);
+        fflush(stderr);
+        _exit(1);
+    }
+
+    if (strcmp(prompt, "err-code-zero") == 0) {
+        (void)snprintf(out, sizeof out,
+                       "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":0,\"message\":\"zero error\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(prompt, "fs-read-nul") == 0) {
+        emit("{\"jsonrpc\":\"2.0\",\"id\":905,\"method\":\"fs/read_text_file\","
+             "\"params\":{\"sessionId\":\"sess-acp-1\",\"path\":\"hello.txt\\u0000ignored\"}}");
+        if (read_reply_line(rep, sizeof rep, 5000)) {
+            char emsg[512] = "";
+            if (extract_str_field(rep, "message", emsg, sizeof emsg)) {
+                (void)snprintf(msg, sizeof msg, "READ_ERR:%s", emsg);
+            } else {
+                (void)snprintf(msg, sizeof msg, "READ_OTHER:%s", rep);
+            }
+            emit_text_chunk(msg);
+        }
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strncmp(prompt, "env-check:", 10) == 0) {
+        const char *val = getenv(prompt + 10);
+        emit_text_chunk(val ? "ENV_PRESENT" : "ENV_ABSENT");
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
     (void)snprintf(msg, sizeof msg, "Echo: %s", prompt);
     emit_text_chunk(msg);
     (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);

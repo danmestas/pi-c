@@ -216,6 +216,21 @@ int pic_acp_harness_add_http(const char *name, const char *url, const char *ca_f
         (!clear_ca && pic_endpoint_ca_check(ca_file, ca_norm, sizeof ca_norm, err, errcap) != 0)) {
         return -1;
     }
+    /* http.c requires a path ('/' after host[:port]); normalize pathless URLs consistently. */
+    {
+        const char *scheme = strstr(norm, "://");
+        if (scheme && !strchr(scheme + 3, '/')) {
+            size_t nlen = strlen(norm);
+            if (nlen + 1 >= sizeof norm) {
+                if (err && errcap) {
+                    (void)snprintf(err, errcap, "the URL is longer than %d bytes", PIC_ENDPOINT_URL_CAP - 1);
+                }
+                return -1;
+            }
+            norm[nlen] = '/';
+            norm[nlen + 1] = '\0';
+        }
+    }
     if (pic_acp_cred_name(name, cred, sizeof cred) != 0) {
         if (err && errcap) {
             (void)snprintf(err, errcap, "harness name is too long");
@@ -317,39 +332,6 @@ int pic_acp_harness_remove(const char *name) {
     return rc;
 }
 
-static char **ah_parse_argv(sqlite3 *db, const char *json, size_t *argc_out) {
-    sqlite3_stmt *q = NULL;
-    char **argv = NULL;
-    size_t n = 0;
-    *argc_out = 0;
-    if (!json || sqlite3_prepare_v2(db,
-                                    "SELECT value FROM json_each(?1) WHERE json_valid(?1)"
-                                    " AND json_type(?1) = 'array' AND type = 'text' ORDER BY key",
-                                    -1, &q, NULL) != SQLITE_OK) {
-        sqlite3_finalize(q);
-        return NULL;
-    }
-    sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
-    while (sqlite3_step(q) == SQLITE_ROW) {
-        const char *s = (const char *)sqlite3_column_text(q, 0);
-        char **grown = realloc(argv, (n + 2) * sizeof *grown);
-        if (!grown || !(grown[n] = strdup(s ? s : ""))) {
-            free(grown);
-            for (size_t i = 0; i < n; i++) {
-                free(argv[i]);
-            }
-            free(argv);
-            sqlite3_finalize(q);
-            return NULL;
-        }
-        argv = grown;
-        argv[++n] = NULL;
-    }
-    sqlite3_finalize(q);
-    *argc_out = n;
-    return argv;
-}
-
 static void ah_free_argv(char **argv, size_t argc) {
     if (!argv) {
         return;
@@ -358,6 +340,48 @@ static void ah_free_argv(char **argv, size_t argc) {
         free(argv[i]);
     }
     free(argv);
+}
+
+/* Parses a JSON array of strings into a NULL-terminated argv. Rejects any non-string element. */
+static char **ah_parse_argv(sqlite3 *db, const char *json, size_t *argc_out) {
+    sqlite3_stmt *q = NULL;
+    char **argv = NULL;
+    size_t n = 0;
+    *argc_out = 0;
+    if (!json || sqlite3_prepare_v2(db,
+                                    "SELECT type, value FROM json_each(?1) WHERE json_valid(?1)"
+                                    " AND json_type(?1) = 'array' ORDER BY key",
+                                    -1, &q, NULL) != SQLITE_OK) {
+        sqlite3_finalize(q);
+        return NULL;
+    }
+    sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *ty = (const char *)sqlite3_column_text(q, 0);
+        const char *s = (const char *)sqlite3_column_text(q, 1);
+        char **grown;
+        if (!ty || strcmp(ty, "text") != 0) {
+            ah_free_argv(argv, n);
+            sqlite3_finalize(q);
+            return NULL;
+        }
+        grown = realloc(argv, (n + 2) * sizeof *grown);
+        if (!grown) {
+            ah_free_argv(argv, n);
+            sqlite3_finalize(q);
+            return NULL;
+        }
+        argv = grown;
+        if (!(argv[n] = strdup(s ? s : ""))) {
+            ah_free_argv(argv, n);
+            sqlite3_finalize(q);
+            return NULL;
+        }
+        argv[++n] = NULL;
+    }
+    sqlite3_finalize(q);
+    *argc_out = n;
+    return argv;
 }
 
 pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeout_ms, char *err, size_t errcap) {
@@ -444,6 +468,18 @@ pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeou
         ac = pic_acp_open(&t, err, errcap);
         if (!ac && got == 0 && err && errcap) {
             pic_cred_scrub(err, key);
+            if (basic_user[0]) {
+                const char *colon = strchr(key, ':');
+                if (colon && colon[1]) {
+                    pic_cred_scrub(err, colon + 1);
+                }
+            }
+            {
+                const char *sp = strrchr(auth, ' ');
+                if (sp && sp[1]) {
+                    pic_cred_scrub(err, sp + 1);
+                }
+            }
         }
         pic_cred_wipe(key, sizeof key);
         pic_cred_wipe(auth, sizeof auth);
@@ -492,6 +528,9 @@ int pic_acp_harness_test(const char *name, char *summary, size_t scap, char *err
     }
     ac = pic_acp_harness_open(name, NULL, 15000, ebuf, ecap);
     if (!ac) {
+        char clean[PIC_ERR_CAP];
+        pic_acp_sanitize(ebuf, clean, sizeof clean, sizeof clean - 1);
+        (void)snprintf(ebuf, ecap, "%s", clean[0] ? clean : "test failed");
         ah_record_test(name, NULL, NULL, NULL, ebuf);
         return -1;
     }

@@ -228,14 +228,28 @@ static void run_protocol_suite(const char *label, pic_acp_conn *conn, const char
     expect(res.text && strcmp(res.text, "UNKNOWN_CODE:-32601") == 0, "unknown-req returned -32601");
     pic_acp_prompt_result_free(&res);
 
-    /* 9. Cancellation via stop_fd sends session/cancel and returns cancelled cleanly,
-     *    and a follow-up steering prompt on the SAME live session succeeds! */
+    /* 9. Embedded \u0000 NUL in fs/read_text_file path is rejected with -32602 BEFORE callback. */
+    tctx.fs_read_calls = 0;
+    expect(pic_acp_prompt(conn, sid, "fs-read-nul", &cb, -1, &res, err, sizeof err) == 0, "fs-read-nul handled");
+    expect(tctx.fs_read_calls == 0, "fs-read-nul never reached callback");
+    expect(res.text && strstr(res.text, "READ_ERR:path contains NUL byte") != NULL, "fs-read-nul returned NUL error");
+    pic_acp_prompt_result_free(&res);
+
+    /* 10. JSON-RPC error object with code: 0 is treated as an error, not success. */
+    err[0] = '\0';
+    expect(pic_acp_prompt(conn, sid, "err-code-zero", &cb, -1, &res, err, sizeof err) == -1,
+           "err-code-zero returns -1");
+    expect(strstr(err, "zero error") != NULL, "err-code-zero surfaces error message");
+    pic_acp_prompt_result_free(&res);
+
+    /* 11. Cancellation via stop_fd (even with err == NULL, errcap == 0) sends session/cancel,
+     *     returns 0 with cancelled=1, and a follow-up steering prompt on the SAME live session succeeds! */
     {
         int sp[2];
         expect(pipe(sp) == 0, "stop_fd pipe created");
         tctx.stop_write_fd = sp[1];
-        expect(pic_acp_prompt(conn, sid, "slow-cancel", &cb, sp[0], &res, err, sizeof err) == 0,
-               "slow-cancel returned cleanly");
+        expect(pic_acp_prompt(conn, sid, "slow-cancel", &cb, sp[0], &res, NULL, 0) == 0,
+               "slow-cancel with err=NULL returned cleanly");
         expect(res.cancelled == 1 && strcmp(res.stop_reason, "cancelled") == 0, "slow-cancel marked cancelled");
         pic_acp_prompt_result_free(&res);
         close(sp[0]);
@@ -262,6 +276,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: test_acp FAKE_ACP_BIN [SIDECAR_PY]\n");
         return 2;
     }
+    (void)signal(SIGPIPE, SIG_IGN);
     (void)snprintf(dir, sizeof dir, "%s/pic-test-acp.XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(dir)) {
         perror("mkdtemp");
@@ -306,8 +321,9 @@ int main(int argc, char **argv) {
     expect(pic_acp_name_check("a/b", err, sizeof err) == -1, "slash harness name rejected");
     {
         char clean[64];
-        pic_acp_sanitize("\x1b[31mhi\x1b[0m\x1b]52;c;YWJj\x07\xc2\x9b" "32m!", clean, sizeof clean, 60);
-        expect(strcmp(clean, "hi!") == 0, "sanitize strips CSI/OSC/C1");
+        pic_acp_sanitize("\x1b[31mhi\x1b[0m\x1b]52;c;YWJj\x07\xc2\x9b" "32m\xe2\x80\xae\xe2\x81\xa6!", clean,
+                         sizeof clean, 60);
+        expect(strcmp(clean, "hi!") == 0, "sanitize strips CSI/OSC/C1 and bidi controls");
     }
 
     /* Path containment unit checks. */
@@ -354,6 +370,35 @@ int main(int argc, char **argv) {
         expect(conn != NULL, "stdio pic_acp_open succeeds");
         if (conn) {
             run_protocol_suite("stdio", conn, ws);
+            /* Regression: child closing stderr does not spin or error. */
+            {
+                pic_acp_prompt_result r2;
+                expect(pic_acp_prompt(conn, "sess-acp-1", "close-stderr", NULL, -1, &r2, err, sizeof err) == 0,
+                       "stdio close-stderr completes cleanly");
+                expect(r2.text && strcmp(r2.text, "CLOSED_STDERR_OK") == 0, "close-stderr returned expected text");
+                pic_acp_prompt_result_free(&r2);
+            }
+            pic_acp_close(conn);
+        }
+        /* Regression: on a fresh child with open stderr, a crash whose stderr contains "stopped" + ANSI
+         * escapes fails with -1 (NOT clean cancel) and sanitizes escapes from err. */
+        conn = pic_acp_open(&t, err, sizeof err);
+        expect(conn != NULL, "fresh stdio conn for crash-stopped");
+        if (conn) {
+            pic_acp_session_opts sopts;
+            char csid[64];
+            pic_acp_prompt_result r3;
+            memset(&sopts, 0, sizeof sopts);
+            sopts.cwd = ws;
+            expect(pic_acp_session_new(conn, &sopts, csid, sizeof csid, err, sizeof err) == 0,
+                   "crash-stopped session/new");
+            err[0] = '\0';
+            expect(pic_acp_prompt(conn, csid, "crash-stopped", NULL, -1, &r3, err, sizeof err) == -1,
+                   "crash-stopped returns -1, not clean cancel");
+            expect(!r3.cancelled, "crash-stopped did not mark cancelled");
+            expect(strstr(err, "worker stopped unexpectedly") != NULL, "crash-stopped preserved sanitized stderr");
+            expect(strchr(err, '\x1b') == NULL, "crash-stopped stripped ANSI escapes from stderr");
+            pic_acp_prompt_result_free(&r3);
             pic_acp_close(conn);
         }
         /* Verify log recorded disableBuiltInTools and session/cancel. */

@@ -64,13 +64,31 @@ static void as_keep_stderr(pic_acp_pipe *p) {
     if (p->err < 0) {
         return;
     }
-    while ((n = read(p->err, b, sizeof b)) > 0) {
-        for (ssize_t i = 0; i < n; i++) {
-            if (p->tail_len == AS_STDERR_KEEP) {
-                memmove(p->tail, p->tail + 1, AS_STDERR_KEEP - 1);
-                p->tail_len--;
+    for (;;) {
+        n = read(p->err, b, sizeof b);
+        if (n > 0) {
+            for (ssize_t i = 0; i < n; i++) {
+                if (b[i] == '\0') {
+                    continue;
+                }
+                if (p->tail_len == AS_STDERR_KEEP) {
+                    memmove(p->tail, p->tail + 1, AS_STDERR_KEEP - 1);
+                    p->tail_len--;
+                }
+                p->tail[p->tail_len++] = (b[i] == '\n' || b[i] == '\r') ? ' ' : b[i];
             }
-            p->tail[p->tail_len++] = (b[i] == '\n' || b[i] == '\r') ? ' ' : b[i];
+        } else if (n == 0) {
+            close(p->err);
+            p->err = -1;
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else {
+            close(p->err);
+            p->err = -1;
+            break;
         }
     }
     p->tail[p->tail_len] = '\0';
@@ -187,8 +205,8 @@ static void as_stop(pic_acp_pipe *p) {
                 }
             }
         }
-        (void)kill(-p->pid, SIGKILL);
         if (!done) {
+            (void)kill(-p->pid, SIGKILL);
             while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {
             }
             done = 1;
@@ -241,41 +259,61 @@ static pic_acp_pipe *as_start(const char *const *argv_in, const char *const *env
         goto oom;
     }
     if (pipe(in) != 0 || pipe(out) != 0 || pipe(er) != 0 || pipe(ready) != 0) {
-        (void)snprintf(err, errcap, "cannot make pipes for %s: %s", p->name, strerror(errno));
-        goto fail;
-    }
-    (void)fcntl(ready[1], F_SETFD, FD_CLOEXEC);
-    p->pid = fork();
-    if (p->pid < 0) {
-        (void)snprintf(err, errcap, "cannot start %s: %s", p->name, strerror(errno));
-        goto fail;
-    }
-    if (p->pid == 0) {
-        /* Async-signal-safe child setup only: environ was built pre-fork. */
-        (void)setpgid(0, 0);
-        (void)signal(SIGPIPE, SIG_DFL);
-        (void)signal(SIGINT, SIG_DFL);
-        (void)signal(SIGTERM, SIG_DFL);
-        (void)dup2(in[0], 0);
-        (void)dup2(out[1], 1);
-        (void)dup2(er[1], 2);
-        for (int fd = 3; fd < 256; fd++) {
-            if (fd != ready[1]) {
-                (void)close(fd);
-            }
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "cannot make pipes for %s: %s", p->name, strerror(errno));
         }
-        if (cwd && chdir(cwd) != 0) {
-            const char *msg = "cannot enter working directory";
-            (void)!write(ready[1], msg, strlen(msg));
+        goto fail;
+    }
+    for (int i = 0; i < 2; i++) {
+        (void)fcntl(in[i], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(out[i], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(er[i], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(ready[i], F_SETFD, FD_CLOEXEC);
+    }
+    {
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 256) {
+            max_fd = 256;
+        } else if (max_fd > 65536) {
+            max_fd = 65536;
+        }
+        p->pid = fork();
+        if (p->pid < 0) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "cannot start %s: %s", p->name, strerror(errno));
+            }
+            goto fail;
+        }
+        if (p->pid == 0) {
+            /* Async-signal-safe child setup only: environ and max_fd were prepared pre-fork. */
+            (void)setpgid(0, 0);
+            (void)signal(SIGPIPE, SIG_DFL);
+            (void)signal(SIGINT, SIG_DFL);
+            (void)signal(SIGTERM, SIG_DFL);
+            (void)dup2(in[0], 0);
+            (void)dup2(out[1], 1);
+            (void)dup2(er[1], 2);
+            (void)fcntl(0, F_SETFD, 0);
+            (void)fcntl(1, F_SETFD, 0);
+            (void)fcntl(2, F_SETFD, 0);
+            for (int fd = 3; fd < (int)max_fd; fd++) {
+                if (fd != ready[1]) {
+                    (void)close(fd);
+                }
+            }
+            if (cwd && chdir(cwd) != 0) {
+                const char *msg = "cannot enter working directory";
+                (void)!write(ready[1], msg, strlen(msg));
+                _exit(127);
+            }
+            environ = child_env;
+            execvp(argv[0], argv);
+            {
+                const char *msg = "cannot execute harness command";
+                (void)!write(ready[1], msg, strlen(msg));
+            }
             _exit(127);
         }
-        environ = child_env;
-        execvp(argv[0], argv);
-        {
-            const char *msg = "cannot execute harness command";
-            (void)!write(ready[1], msg, strlen(msg));
-        }
-        _exit(127);
     }
     (void)setpgid(p->pid, p->pid);
     close(in[0]);
@@ -348,6 +386,7 @@ fail:
     return NULL;
 }
 
+/* Writes LINE + '\n' to child stdin; callers ignore SIGPIPE (main.c) so EPIPE is handled cleanly. */
 static int as_send(pic_acp_pipe *p, const char *line, size_t n, char *err, size_t errcap) {
     const char *parts[2] = {line, "\n"};
     size_t lens[2] = {n, 1};
@@ -360,9 +399,13 @@ static int as_send(pic_acp_pipe *p, const char *line, size_t n, char *err, size_
                 continue;
             }
             if (w <= 0) {
+                char clean_tail[320] = "";
                 as_keep_stderr(p);
-                (void)snprintf(err, errcap, "%s is not running%s%.300s", p->name, p->tail_len ? "; it said: " : "",
-                               p->tail);
+                pic_acp_sanitize(p->tail, clean_tail, sizeof clean_tail, 300);
+                if (err && errcap) {
+                    (void)snprintf(err, errcap, "%s is not running%s%s", p->name, clean_tail[0] ? "; it said: " : "",
+                                   clean_tail);
+                }
                 return -1;
             }
             b += w;
@@ -372,20 +415,55 @@ static int as_send(pic_acp_pipe *p, const char *line, size_t n, char *err, size_
     return 0;
 }
 
-static char *as_recv(pic_acp_pipe *p, int timeout_ms, int stop_fd, char *err, size_t errcap) {
+static int as_stop_ready(int stop_fd) {
+    struct pollfd pfd;
+    if (stop_fd < 0) {
+        return 0;
+    }
+    pfd.fd = stop_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    return poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+}
+
+static char *as_recv(pic_acp_pipe *p, int timeout_ms, int stop_fd, int *stopped, char *err, size_t errcap) {
     long long limit_ms = timeout_ms > 0 ? (long long)timeout_ms : 30000;
     long long idle_end = as_now() + limit_ms;
+    if (stopped) {
+        *stopped = 0;
+    }
     for (;;) {
-        char *nl = p->buf ? memchr(p->buf, '\n', p->len) : NULL;
+        char *nl;
         struct pollfd fds[3];
         nfds_t nfds = 2;
         long long rem;
         int wait_ms, r;
+        if (pic_interrupted) {
+            if (stopped) {
+                *stopped = 1;
+            }
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "interrupted");
+            }
+            return NULL;
+        }
+        if (as_stop_ready(stop_fd)) {
+            if (stopped) {
+                *stopped = 1;
+            }
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "stopped");
+            }
+            return NULL;
+        }
+        nl = p->buf ? memchr(p->buf, '\n', p->len) : NULL;
         if (nl) {
             size_t n = (size_t)(nl - p->buf);
             char *line = malloc(n + 1);
             if (!line) {
-                (void)snprintf(err, errcap, "out of memory");
+                if (err && errcap) {
+                    (void)snprintf(err, errcap, "out of memory");
+                }
                 return NULL;
             }
             memcpy(line, p->buf, n);
@@ -397,19 +475,17 @@ static char *as_recv(pic_acp_pipe *p, int timeout_ms, int stop_fd, char *err, si
             p->len -= n + 1;
             return line;
         }
-        if (pic_interrupted) {
-            (void)snprintf(err, errcap, "interrupted");
-            return NULL;
-        }
         rem = idle_end - as_now();
         if (rem <= 0) {
-            (void)snprintf(err, errcap, "timed out (no answer within %lld ms)", limit_ms);
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "timed out (no answer within %lld ms)", limit_ms);
+            }
             return NULL;
         }
         fds[0].fd = p->out;
         fds[0].events = POLLIN;
         fds[0].revents = 0;
-        fds[1].fd = p->err;
+        fds[1].fd = p->err; /* -1 once stderr reached EOF; poll() ignores negative fds */
         fds[1].events = POLLIN;
         fds[1].revents = 0;
         if (stop_fd >= 0) {
@@ -421,20 +497,29 @@ static char *as_recv(pic_acp_pipe *p, int timeout_ms, int stop_fd, char *err, si
         wait_ms = rem > 200 ? 200 : (int)rem;
         r = poll(fds, nfds, wait_ms);
         if (r < 0 && errno != EINTR) {
-            (void)snprintf(err, errcap, "%s", strerror(errno));
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "%s", strerror(errno));
+            }
             return NULL;
         }
         if (r > 0 && stop_fd >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
-            (void)snprintf(err, errcap, "stopped");
+            if (stopped) {
+                *stopped = 1;
+            }
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "stopped");
+            }
             return NULL;
         }
-        if (r > 0 && fds[1].revents) {
+        if (r > 0 && p->err >= 0 && fds[1].revents) {
             as_keep_stderr(p);
         }
         if (r > 0 && fds[0].revents) {
             ssize_t got;
             if (p->len >= AS_LINE_CAP) {
-                (void)snprintf(err, errcap, "%s wrote a line longer than %u MB", p->name, AS_LINE_CAP >> 20);
+                if (err && errcap) {
+                    (void)snprintf(err, errcap, "%s wrote a line longer than %u MB", p->name, AS_LINE_CAP >> 20);
+                }
                 return NULL;
             }
             if (p->len + 65536 + 1 > p->cap) {
@@ -444,7 +529,9 @@ static char *as_recv(pic_acp_pipe *p, int timeout_ms, int stop_fd, char *err, si
                     cap = AS_LINE_CAP + 65536 + 1;
                 }
                 if (!(grown = realloc(p->buf, cap))) {
-                    (void)snprintf(err, errcap, "out of memory");
+                    if (err && errcap) {
+                        (void)snprintf(err, errcap, "out of memory");
+                    }
                     return NULL;
                 }
                 p->buf = grown;
@@ -454,13 +541,19 @@ static char *as_recv(pic_acp_pipe *p, int timeout_ms, int stop_fd, char *err, si
             if (got > 0) {
                 p->len += (size_t)got;
                 if (p->len > AS_LINE_CAP && !memchr(p->buf, '\n', AS_LINE_CAP)) {
-                    (void)snprintf(err, errcap, "%s wrote a line longer than %u MB", p->name, AS_LINE_CAP >> 20);
+                    if (err && errcap) {
+                        (void)snprintf(err, errcap, "%s wrote a line longer than %u MB", p->name, AS_LINE_CAP >> 20);
+                    }
                     return NULL;
                 }
                 idle_end = as_now() + limit_ms;
             } else if (got == 0 || errno != EINTR) {
+                char clean_tail[320] = "";
                 as_keep_stderr(p);
-                (void)snprintf(err, errcap, "%s exited%s%.300s", p->name, p->tail_len ? "; it said: " : "", p->tail);
+                pic_acp_sanitize(p->tail, clean_tail, sizeof clean_tail, 300);
+                if (err && errcap) {
+                    (void)snprintf(err, errcap, "%s exited%s%s", p->name, clean_tail[0] ? "; it said: " : "", clean_tail);
+                }
                 return NULL;
             }
         }

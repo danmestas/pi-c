@@ -10,12 +10,13 @@
 #define PIC_ACP_PROTOCOL_VERSION 1
 #define PIC_ACP_FS_READ_CAP (2u << 20)
 
-/* Pluggable stdio pipe seam (registered by the root on hosted builds; NULL in no-OS builds). */
+/* Pluggable stdio pipe seam (registered by the root on hosted builds; NULL in no-OS builds).
+ * recv sets *stopped = 1 (when non-NULL) ONLY when cancelled via stop_fd or pic_interrupted. */
 typedef struct pic_acp_pipe pic_acp_pipe;
 typedef struct {
     pic_acp_pipe *(*start)(const char *const *argv, const char *const *env, const char *cwd, char *err, size_t errcap);
     int (*send)(pic_acp_pipe *p, const char *line, size_t n, char *err, size_t errcap);
-    char *(*recv)(pic_acp_pipe *p, int timeout_ms, int stop_fd, char *err, size_t errcap);
+    char *(*recv)(pic_acp_pipe *p, int timeout_ms, int stop_fd, int *stopped, char *err, size_t errcap);
     void (*stop)(pic_acp_pipe *p);
 } pic_acp_pipe_ops;
 

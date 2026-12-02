@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,7 @@
 
 #define AW_BODY_CAP (16u << 20)
 #define AW_TEXT_CAP (16u << 20)
+#define AW_CAPS_CAP 65536u
 #define AW_DEFAULT_TIMEOUT_MS 30000
 
 static const pic_acp_pipe_ops *aw_pipes;
@@ -105,8 +107,19 @@ void pic_acp_sanitize(const char *src, char *out, size_t cap, size_t max_bytes) 
                              (p[3] & 0xc0) == 0x80)
                               ? 4
                               : 0;
+            unsigned long cp = 0;
             if (clen == 0) {
                 p++;
+                continue;
+            }
+            cp = clen == 2 ? (unsigned long)(p[0] & 0x1fu)
+                 : clen == 3 ? (unsigned long)(p[0] & 0x0fu)
+                             : (unsigned long)(p[0] & 0x07u);
+            for (size_t k = 1; k < clen; k++) {
+                cp = (cp << 6) | (unsigned long)(p[k] & 0x3fu);
+            }
+            if (pic_cp_steers(cp)) {
+                p += clen;
                 continue;
             }
             if (n + clen > limit) {
@@ -460,23 +473,56 @@ static int aw_is_notification(sqlite3 *db, const char *json) {
                   json, 0) == 1;
 }
 
-static int aw_error_code(sqlite3 *db, const char *json) {
-    return (int)aw_int(db,
-                       "SELECT CASE WHEN json_valid(?1) AND json_type(?1, '$.error.code') = 'integer'"
-                       " THEN json_extract(?1, '$.error.code') ELSE 0 END",
-                       json, 0);
+static char *aw_text_strict(sqlite3 *db, const char *sql, const char *a, int *has_nul) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (has_nul) {
+        *has_nul = 0;
+    }
+    if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) == SQLITE_OK) {
+        if (a) {
+            sqlite3_bind_text(q, 1, a, -1, SQLITE_STATIC);
+        } else {
+            sqlite3_bind_null(q, 1);
+        }
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) == SQLITE_TEXT) {
+            const char *s = (const char *)sqlite3_column_text(q, 0);
+            int nbytes = sqlite3_column_bytes(q, 0);
+            if (s && nbytes >= 0) {
+                if (memchr(s, '\0', (size_t)nbytes) != NULL) {
+                    if (has_nul) {
+                        *has_nul = 1;
+                    }
+                } else {
+                    out = malloc((size_t)nbytes + 1);
+                    if (out) {
+                        memcpy(out, s, (size_t)nbytes);
+                        out[nbytes] = '\0';
+                    }
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+static int aw_has_error(sqlite3 *db, const char *json) {
+    return json && aw_int(db,
+                          "SELECT 1 WHERE json_valid(?1) AND json_type(?1, '$.error') = 'object'",
+                          json, 0) == 1;
 }
 
 static void aw_format_rpc_error(sqlite3 *db, const char *json, char *err, size_t errcap) {
     char *words = aw_text(db,
-                          "SELECT CAST(json_extract(?1, '$.error.code') AS TEXT) || ' ' ||"
+                          "SELECT coalesce(CAST(json_extract(?1, '$.error.code') AS TEXT), 'error') || ' ' ||"
                           " coalesce(json_extract(?1, '$.error.message'), '')"
                           " WHERE json_valid(?1) AND json_type(?1, '$.error') = 'object'",
                           json, NULL);
     if (words) {
         pic_acp_sanitize(words, err, errcap, errcap > 1 ? errcap - 1 : 0);
         free(words);
-    } else {
+    } else if (err && errcap) {
         (void)snprintf(err, errcap, "ACP agent returned an error");
     }
 }
@@ -489,6 +535,7 @@ typedef struct {
     char *body;
     size_t len;
     int too_big;
+    int oom;
     char session[256];
 } aw_reply;
 
@@ -499,9 +546,25 @@ static void aw_reply_free(aw_reply *r) {
 }
 
 static int aw_timeout_sec(int ms) {
-    int base = ms > 0 ? ms : AW_DEFAULT_TIMEOUT_MS;
-    int s = (base + 999) / 1000;
-    return s < 1 ? 1 : s;
+    long long base = ms > 0 ? (long long)ms : (long long)AW_DEFAULT_TIMEOUT_MS;
+    long long s = (base + 999LL) / 1000LL;
+    if (s < 1LL) {
+        s = 1LL;
+    } else if (s > 3600LL) {
+        s = 3600LL;
+    }
+    return (int)s;
+}
+
+static int aw_fd_ready(int fd) {
+    struct pollfd pfd;
+    if (fd < 0) {
+        return 0;
+    }
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    return poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
 }
 
 /* Sends a fire-and-forget JSON-RPC message (notification or server-to-client reply) over HTTP
@@ -776,12 +839,15 @@ static void aw_handle_server_request(pic_acp_conn *c, const char *msg, const pic
             reply = aw_rpc_ok_reply(c->db, msg, "{\"outcome\":{\"outcome\":\"cancelled\"}}");
         }
     } else if (strcmp(method, "fs/read_text_file") == 0) {
-        char *path = aw_text(c->db, "SELECT json_extract(?1, '$.path') WHERE json_type(?1, '$.path') = 'text'",
-                             params ? params : "{}", NULL);
+        int path_nul = 0;
+        char *path = aw_text_strict(c->db, "SELECT json_extract(?1, '$.path') WHERE json_type(?1, '$.path') = 'text'",
+                                    params ? params : "{}", &path_nul);
         int line = (int)aw_int(c->db, "SELECT coalesce(json_extract(?1, '$.line'), 0)", params ? params : "{}", 0);
         int limit = (int)aw_int(c->db, "SELECT coalesce(json_extract(?1, '$.limit'), 0)", params ? params : "{}", 0);
         char ferr[256] = "", resolved[PATH_MAX];
-        if (!path || !*path) {
+        if (path_nul) {
+            reply = aw_rpc_err_reply(c->db, msg, -32602, "path contains NUL byte");
+        } else if (!path || !*path) {
             reply = aw_rpc_err_reply(c->db, msg, -32602, "missing path");
         } else if (!cb || !cb->on_fs_read) {
             reply = aw_rpc_err_reply(c->db, msg, -32601, "fs/read_text_file is not supported");
@@ -801,7 +867,19 @@ static void aw_handle_server_request(pic_acp_conn *c, const char *msg, const pic
                 if (cb->on_fs_read(cb->ctx, use_path, line, limit, &content, &clen, ferr, sizeof ferr) != 0) {
                     reply = aw_rpc_err_reply(c->db, msg, -32000, ferr[0] ? ferr : "cannot read file");
                 } else {
-                    char *res = aw_text(c->db, "SELECT json_object('content', ?1)", content ? content : "", NULL);
+                    sqlite3_stmt *rq = NULL;
+                    char *res = NULL;
+                    if (sqlite3_prepare_v2(c->db, "SELECT json_object('content', ?1)", -1, &rq, NULL) == SQLITE_OK) {
+                        if (content) {
+                            sqlite3_bind_text(rq, 1, content, (int)clen, SQLITE_STATIC);
+                        } else {
+                            sqlite3_bind_text(rq, 1, "", 0, SQLITE_STATIC);
+                        }
+                        if (sqlite3_step(rq) == SQLITE_ROW && sqlite3_column_text(rq, 0)) {
+                            res = strdup((const char *)sqlite3_column_text(rq, 0));
+                        }
+                    }
+                    sqlite3_finalize(rq);
                     reply = aw_rpc_ok_reply(c->db, msg, res);
                     free(res);
                 }
@@ -813,12 +891,18 @@ static void aw_handle_server_request(pic_acp_conn *c, const char *msg, const pic
         if (!cb || cb->read_only || !cb->on_fs_write) {
             reply = aw_rpc_err_reply(c->db, msg, -32000, "permission denied: read-only");
         } else {
-            char *path = aw_text(c->db, "SELECT json_extract(?1, '$.path') WHERE json_type(?1, '$.path') = 'text'",
-                                 params ? params : "{}", NULL);
-            char *content = aw_text(c->db, "SELECT json_extract(?1, '$.content') WHERE json_type(?1, '$.content') = 'text'",
-                                    params ? params : "{}", NULL);
+            int path_nul = 0, content_nul = 0;
+            char *path = aw_text_strict(c->db, "SELECT json_extract(?1, '$.path') WHERE json_type(?1, '$.path') = 'text'",
+                                        params ? params : "{}", &path_nul);
+            char *content = aw_text_strict(
+                c->db, "SELECT json_extract(?1, '$.content') WHERE json_type(?1, '$.content') = 'text'",
+                params ? params : "{}", &content_nul);
             char ferr[256] = "", resolved[PATH_MAX];
-            if (!path || !*path || !content) {
+            if (path_nul) {
+                reply = aw_rpc_err_reply(c->db, msg, -32602, "path contains NUL byte");
+            } else if (content_nul) {
+                reply = aw_rpc_err_reply(c->db, msg, -32602, "content contains NUL byte");
+            } else if (!path || !*path || !content) {
                 reply = aw_rpc_err_reply(c->db, msg, -32602, "missing path or content");
             } else {
                 const char *use_path = path;
@@ -924,6 +1008,7 @@ static int aw_http_body(void *ctx, const char *bytes, size_t n) {
         return 2;
     }
     if (!(grown = realloc(rep->body, rep->len + n + 1))) {
+        rep->oom = 1;
         return 2;
     }
     rep->body = grown;
@@ -934,15 +1019,21 @@ static int aw_http_body(void *ctx, const char *bytes, size_t n) {
 }
 
 static int aw_http_exchange(pic_acp_conn *c, const char *body, long long id, int notify, const pic_acp_callbacks *cb,
-                            pic_acp_prompt_result *out, int stop_fd, aw_reply *rep, char *err, size_t errcap) {
+                            pic_acp_prompt_result *out, int stop_fd, int *stopped, aw_reply *rep, char *err,
+                            size_t errcap) {
     const char *headers[6];
-    char sess[300];
+    char sess[300], herr[256] = "";
     size_t nh = 0;
     pic_http_resp r;
     aw_http_ctx ctx;
-    int idle_s = aw_timeout_sec(c->timeout_ms), deadline_s = idle_s > 60 ? idle_s * 10 : 600;
+    int idle_s = aw_timeout_sec(c->timeout_ms);
+    long long d_ll = (long long)idle_s > 60LL ? (long long)idle_s * 10LL : 600LL;
+    int deadline_s = d_ll > 86400LL ? 86400 : (int)d_ll;
     int rc;
     memset(rep, 0, sizeof *rep);
+    if (stopped) {
+        *stopped = 0;
+    }
     headers[nh++] = "Content-Type: application/json";
     headers[nh++] = "Accept: application/json, text/event-stream";
     headers[nh++] = "User-Agent: pic";
@@ -966,7 +1057,7 @@ static int aw_http_exchange(pic_acp_conn *c, const char *body, long long id, int
     if (stop_fd >= 0) {
         pic_net_stop_fd(c->net, stop_fd);
     }
-    rc = pic_http_post(c->net, c->url, headers, nh, body, strlen(body), &r, idle_s, deadline_s, err, errcap);
+    rc = pic_http_post(c->net, c->url, headers, nh, body, strlen(body), &r, idle_s, deadline_s, herr, sizeof herr);
     if (stop_fd >= 0) {
         pic_net_stop_fd(c->net, -1);
     }
@@ -975,10 +1066,27 @@ static int aw_http_exchange(pic_acp_conn *c, const char *body, long long id, int
     }
     rep->status = r.status;
     (void)snprintf(rep->session, sizeof rep->session, "%s", r.wanted);
+    if (rep->too_big) {
+        return 0; /* aw_say_refusal reports the size cap cleanly */
+    }
+    if (rep->oom) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "out of memory");
+        }
+        return -1;
+    }
     if (rc != 0 && rep->msg) {
         return 0; /* stopped cleanly once matching response arrived */
     }
     if (rc != 0) {
+        if (pic_interrupted || aw_fd_ready(stop_fd)) {
+            if (stopped) {
+                *stopped = 1;
+            }
+        }
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "%s", herr);
+        }
         return -1;
     }
     if (!notify && !rep->msg && r.status == 200 && rep->body) {
@@ -990,9 +1098,13 @@ static int aw_http_exchange(pic_acp_conn *c, const char *body, long long id, int
 /* ---- stdio exchange ------------------------------------------------------------------------ */
 
 static int aw_pipe_exchange(pic_acp_conn *c, const char *body, long long id, int notify, const pic_acp_callbacks *cb,
-                            pic_acp_prompt_result *out, int stop_fd, aw_reply *rep, char *err, size_t errcap) {
+                            pic_acp_prompt_result *out, int stop_fd, int *stopped, aw_reply *rep, char *err,
+                            size_t errcap) {
     char *line;
     memset(rep, 0, sizeof *rep);
+    if (stopped) {
+        *stopped = 0;
+    }
     if (aw_pipes->send(c->pipe, body, strlen(body), err, errcap) != 0) {
         return -1;
     }
@@ -1000,7 +1112,7 @@ static int aw_pipe_exchange(pic_acp_conn *c, const char *body, long long id, int
     if (notify) {
         return 0;
     }
-    while ((line = aw_pipes->recv(c->pipe, c->timeout_ms, stop_fd, err, errcap))) {
+    while ((line = aw_pipes->recv(c->pipe, c->timeout_ms, stop_fd, stopped, err, errcap))) {
         if ((rep->msg = aw_answer_to(c->db, line, id))) {
             free(line);
             return 0;
@@ -1014,16 +1126,21 @@ static int aw_pipe_exchange(pic_acp_conn *c, const char *body, long long id, int
 /* ---- JSON-RPC request builder & sender ----------------------------------------------------- */
 
 static int aw_send(pic_acp_conn *c, const char *method, const char *params, int notify, const pic_acp_callbacks *cb,
-                   pic_acp_prompt_result *out, int stop_fd, aw_reply *rep, char *err, size_t errcap) {
+                   pic_acp_prompt_result *out, int stop_fd, int *stopped, aw_reply *rep, char *err, size_t errcap) {
     long long id = c->next_id++;
     sqlite3_str *b;
     char *p = NULL, *body;
     int rc;
     memset(rep, 0, sizeof *rep);
+    if (stopped) {
+        *stopped = 0;
+    }
     if (params) {
         p = aw_text(c->db, "SELECT json(?1)", params, NULL);
         if (!p) {
-            (void)snprintf(err, errcap, "request parameters are not valid JSON");
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "request parameters are not valid JSON");
+            }
             return -1;
         }
     }
@@ -1039,25 +1156,30 @@ static int aw_send(pic_acp_conn *c, const char *method, const char *params, int 
     sqlite3_str_appendall(b, "}");
     free(p);
     if (!(body = sqlite3_str_finish(b))) {
-        (void)snprintf(err, errcap, "out of memory");
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "out of memory");
+        }
         return -1;
     }
-    rc = c->pipe ? aw_pipe_exchange(c, body, id, notify, cb, out, stop_fd, rep, err, errcap)
-                 : aw_http_exchange(c, body, id, notify, cb, out, stop_fd, rep, err, errcap);
+    rc = c->pipe ? aw_pipe_exchange(c, body, id, notify, cb, out, stop_fd, stopped, rep, err, errcap)
+                 : aw_http_exchange(c, body, id, notify, cb, out, stop_fd, stopped, rep, err, errcap);
     sqlite3_free(body);
     return rc;
 }
 
 static void aw_say_refusal(pic_acp_conn *c, const aw_reply *rep, char *err, size_t errcap) {
     const char *json = rep->msg ? rep->msg : rep->body;
-    if (rep->status == 401) {
+    if (!err || !errcap) {
+        return;
+    }
+    if (rep->too_big) {
+        (void)snprintf(err, errcap, "%s answered with more than %u MB", c->name, AW_BODY_CAP >> 20);
+    } else if (rep->status == 401) {
         (void)snprintf(err, errcap, "%s refused authentication (HTTP 401)", c->name);
     } else if (rep->status == 403) {
         (void)snprintf(err, errcap, "%s refused the request (HTTP 403)", c->name);
-    } else if (json && aw_error_code(c->db, json) != 0) {
+    } else if (aw_has_error(c->db, json)) {
         aw_format_rpc_error(c->db, json, err, errcap);
-    } else if (rep->too_big) {
-        (void)snprintf(err, errcap, "%s answered with more than %u MB", c->name, AW_BODY_CAP >> 20);
     } else {
         (void)snprintf(err, errcap, "%s answered HTTP %d without a JSON-RPC response", c->name, rep->status);
     }
@@ -1078,16 +1200,18 @@ static int aw_initialize(pic_acp_conn *c, char *err, size_t errcap) {
                      " 'clientInfo', json_object('name', 'pic', 'version', ?1))",
                      ver, NULL);
     if (!params) {
-        (void)snprintf(err, errcap, "out of memory");
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "out of memory");
+        }
         return -1;
     }
-    if (aw_send(c, "initialize", params, 0, NULL, NULL, -1, &rep, err, errcap) != 0) {
+    if (aw_send(c, "initialize", params, 0, NULL, NULL, -1, NULL, &rep, err, errcap) != 0) {
         free(params);
         aw_reply_free(&rep);
         return -1;
     }
     free(params);
-    if (!rep.msg || aw_error_code(c->db, rep.msg) != 0) {
+    if (!rep.msg || aw_has_error(c->db, rep.msg)) {
         aw_say_refusal(c, &rep, err, errcap);
         aw_reply_free(&rep);
         return -1;
@@ -1106,6 +1230,10 @@ static int aw_initialize(pic_acp_conn *c, char *err, size_t errcap) {
     pic_acp_sanitize(aver, c->agent_version, sizeof c->agent_version, sizeof c->agent_version - 1);
     if (caps) {
         pic_strip_text(caps);
+        if (strlen(caps) > AW_CAPS_CAP) {
+            free(caps);
+            caps = NULL;
+        }
     }
     free(c->capabilities);
     c->capabilities = caps ? caps : strdup("{}");
@@ -1113,6 +1241,21 @@ static int aw_initialize(pic_acp_conn *c, char *err, size_t errcap) {
     free(aver);
     aw_reply_free(&rep);
     return 0;
+}
+
+static char *aw_norm_url(const char *url) {
+    const char *scheme = strstr(url, "://");
+    if (scheme && !strchr(scheme + 3, '/') && !strchr(scheme + 3, '?')) {
+        size_t n = strlen(url);
+        char *out = malloc(n + 2);
+        if (out) {
+            memcpy(out, url, n);
+            out[n] = '/';
+            out[n + 1] = '\0';
+        }
+        return out;
+    }
+    return strdup(url);
 }
 
 pic_acp_conn *pic_acp_open(const pic_acp_target *target, char *err, size_t errcap) {
@@ -1145,7 +1288,7 @@ pic_acp_conn *pic_acp_open(const pic_acp_target *target, char *err, size_t errca
         return NULL;
     }
     if (target->url) {
-        c->url = strdup(target->url);
+        c->url = aw_norm_url(target->url);
         c->ca_file = target->ca_file && target->ca_file[0] ? strdup(target->ca_file) : NULL;
         c->auth_header = target->auth_header && target->auth_header[0] ? strdup(target->auth_header) : NULL;
         if (!c->url || (target->ca_file && target->ca_file[0] && !c->ca_file) ||
@@ -1280,38 +1423,50 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
         }
         return -1;
     }
-    if (aw_send(c, "session/new", params, 0, NULL, NULL, -1, &rep, err, errcap) != 0) {
+    if (aw_send(c, "session/new", params, 0, NULL, NULL, -1, NULL, &rep, err, errcap) != 0) {
         free(params);
         aw_reply_free(&rep);
         return -1;
     }
     free(params);
-    if (!rep.msg || aw_error_code(c->db, rep.msg) != 0) {
+    if (!rep.msg || aw_has_error(c->db, rep.msg)) {
         aw_say_refusal(c, &rep, err, errcap);
         aw_reply_free(&rep);
         return -1;
     }
-    sid = aw_text(c->db,
-                  "SELECT json_extract(?1, '$.result.sessionId') WHERE json_type(?1, '$.result.sessionId') = 'text'",
-                  rep.msg, NULL);
-    aw_reply_free(&rep);
-    if (!sid || !*sid) {
-        free(sid);
-        if (err && errcap) {
-            (void)snprintf(err, errcap, "%s answered session/new without a sessionId", c->name);
+    {
+        int sid_nul = 0;
+        sid = aw_text_strict(
+            c->db, "SELECT json_extract(?1, '$.result.sessionId') WHERE json_type(?1, '$.result.sessionId') = 'text'",
+            rep.msg, &sid_nul);
+        aw_reply_free(&rep);
+        if (sid_nul || !sid || !*sid) {
+            free(sid);
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "%s answered session/new without a valid sessionId", c->name);
+            }
+            return -1;
         }
-        return -1;
-    }
-    if (!session_id_out || strlen(sid) >= cap) {
-        free(sid);
-        if (err && errcap) {
-            (void)snprintf(err, errcap, "sessionId does not fit output buffer");
+        for (const unsigned char *p = (const unsigned char *)sid; *p; p++) {
+            if (*p < 0x20 || *p == 0x7f || (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f)) {
+                free(sid);
+                if (err && errcap) {
+                    (void)snprintf(err, errcap, "%s returned a sessionId with control characters", c->name);
+                }
+                return -1;
+            }
         }
-        return -1;
+        if (!session_id_out || strlen(sid) >= cap) {
+            free(sid);
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "sessionId does not fit output buffer");
+            }
+            return -1;
+        }
+        memcpy(session_id_out, sid, strlen(sid) + 1);
+        free(sid);
+        return 0;
     }
-    pic_acp_sanitize(sid, session_id_out, cap, cap - 1);
-    free(sid);
-    return 0;
 }
 
 int pic_acp_cancel(pic_acp_conn *c, const char *session_id, char *err, size_t errcap) {
@@ -1331,7 +1486,7 @@ int pic_acp_cancel(pic_acp_conn *c, const char *session_id, char *err, size_t er
         }
         return -1;
     }
-    rc = aw_send(c, "session/cancel", params, 1, NULL, NULL, -1, &rep, err, errcap);
+    rc = aw_send(c, "session/cancel", params, 1, NULL, NULL, -1, NULL, &rep, err, errcap);
     free(params);
     aw_reply_free(&rep);
     return rc;
@@ -1352,7 +1507,7 @@ int pic_acp_prompt(pic_acp_conn *c, const char *session_id, const char *prompt_t
     pic_acp_prompt_result local;
     pic_acp_prompt_result *out = out_result ? out_result : &local;
     long long req_id;
-    int rc;
+    int rc, stopped = 0;
     memset(out, 0, sizeof *out);
     if (err && errcap) {
         err[0] = '\0';
@@ -1374,10 +1529,9 @@ int pic_acp_prompt(pic_acp_conn *c, const char *session_id, const char *prompt_t
         return -1;
     }
     req_id = c->next_id;
-    rc = aw_send(c, "session/prompt", params, 0, cb, out, stop_fd, &rep, err, errcap);
+    rc = aw_send(c, "session/prompt", params, 0, cb, out, stop_fd, &stopped, &rep, err, errcap);
     free(params);
     if (rc != 0) {
-        int stopped = (err && (strstr(err, "stopped") != NULL || strstr(err, "interrupted") != NULL)) || pic_interrupted;
         aw_reply_free(&rep);
         if (stopped) {
             char cerr[160] = "";
@@ -1385,8 +1539,9 @@ int pic_acp_prompt(pic_acp_conn *c, const char *session_id, const char *prompt_t
             if (c->pipe) {
                 /* Drain briefly for the agent's cancelled response so the pipe stays aligned. */
                 char *line;
+                int drain_stop = 0;
                 for (int tries = 0; tries < 8; tries++) {
-                    line = aw_pipes->recv(c->pipe, 150, -1, cerr, sizeof cerr);
+                    line = aw_pipes->recv(c->pipe, 150, -1, &drain_stop, cerr, sizeof cerr);
                     if (!line) {
                         break;
                     }
@@ -1413,7 +1568,7 @@ int pic_acp_prompt(pic_acp_conn *c, const char *session_id, const char *prompt_t
         }
         return -1;
     }
-    if (!rep.msg || aw_error_code(c->db, rep.msg) != 0) {
+    if (!rep.msg || aw_has_error(c->db, rep.msg)) {
         aw_say_refusal(c, &rep, err, errcap);
         aw_reply_free(&rep);
         if (!out_result) {

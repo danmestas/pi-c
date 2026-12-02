@@ -9,7 +9,7 @@ HTTP+SSE ACP wire contract:
     delivering session/update notifications, server-to-client JSON-RPC requests, and finally the
     matching session/prompt response as `data: <json-rpc>\n\n`.
   - POST with a client JSON-RPC reply (id without method) or notification (method without id,
-    e.g. session/cancel) writes directly to the child's stdin and returns 202 Accepted.
+    e.g. session/cancel) writes compact NDJSON to the child's stdin and returns 202 Accepted.
   - DELETE with Acp-Session-Id terminates the session's child process group and returns 204.
 """
 
@@ -33,6 +33,17 @@ import threading
 import time
 from typing import Any
 
+STREAM_QUEUE_MAX = 4096
+
+
+def is_valid_rpc_id(val: Any) -> bool:
+    """JSON-RPC 2.0 request/response id must be int (not bool) or str."""
+    return isinstance(val, (int, str)) and not isinstance(val, bool)
+
+
+def clean_route(path: str) -> str:
+    return path.split("?", 1)[0].rstrip("/")
+
 
 def read_bounded_line(stream: Any, max_bytes: int) -> bytes | None:
     """Reads one newline-terminated line up to max_bytes; returns None on EOF or overflow."""
@@ -49,8 +60,17 @@ def read_bounded_line(stream: Any, max_bytes: int) -> bytes | None:
 
 
 class AcpSession:
-    def __init__(self, sid: str, cmd: list[str], cwd: str | None, max_line_bytes: int) -> None:
+    def __init__(
+        self,
+        sid: str,
+        route: str,
+        cmd: list[str],
+        cwd: str | None,
+        child_env: dict[str, str],
+        max_line_bytes: int,
+    ) -> None:
         self.sid = sid
+        self.route = route
         self.cmd = cmd
         self.max_line_bytes = max_line_bytes
         self.last_used = time.monotonic()
@@ -66,6 +86,7 @@ class AcpSession:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             cwd=cwd,
+            env=child_env,
             start_new_session=True,
         )
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
@@ -74,17 +95,33 @@ class AcpSession:
     def touch(self) -> None:
         self.last_used = time.monotonic()
 
-    def send_json(self, payload: bytes) -> None:
+    def send_msg(self, msg: dict[str, Any]) -> None:
+        """Re-serializes a validated JSON-RPC object as a single compact NDJSON line."""
         self.touch()
-        line = payload.rstrip(b"\r\n") + b"\n"
+        line = json.dumps(msg, separators=(",", ":")).encode("utf-8") + b"\n"
         with self.write_lock:
             if self.closed or self.proc.stdin is None:
                 raise RuntimeError("session closed")
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
 
+    def _wake_waiters(self) -> None:
+        with self.lock:
+            for q in self.waiters.values():
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+            self.waiters.clear()
+            if self.stream_q is not None:
+                try:
+                    self.stream_q.put_nowait(None)
+                except queue.Full:
+                    pass
+
     def _read_loop(self) -> None:
         assert self.proc.stdout is not None
+        overflow = False
         try:
             while not self.closed:
                 raw = read_bounded_line(self.proc.stdout, self.max_line_bytes)
@@ -100,30 +137,35 @@ class AcpSession:
                 if not isinstance(msg, dict):
                     continue
                 self.touch()
+                has_valid_id = "id" in msg and is_valid_rpc_id(msg["id"])
                 is_response = "id" in msg and "method" not in msg
                 with self.lock:
-                    if is_response and msg["id"] in self.waiters:
+                    if is_response and has_valid_id and msg["id"] in self.waiters:
                         q = self.waiters.pop(msg["id"])
                         q.put(msg)
                     elif self.stream_q is not None:
-                        if not is_response or msg["id"] == self.stream_req_id:
-                            self.stream_q.put(msg)
+                        if not is_response or (has_valid_id and msg["id"] == self.stream_req_id):
+                            try:
+                                self.stream_q.put_nowait(msg)
+                            except queue.Full:
+                                overflow = True
+                                break
         finally:
             self.closed = True
-            with self.lock:
-                for q in self.waiters.values():
-                    q.put(None)
-                self.waiters.clear()
-                if self.stream_q is not None:
-                    self.stream_q.put(None)
+            self._wake_waiters()
+            if overflow:
+                self.close()
+            else:
+                self._reap_process()
 
-    def close(self) -> None:
-        self.closed = True
-        try:
-            if self.proc.stdin:
-                self.proc.stdin.close()
-        except OSError:
-            pass
+    def _reap_process(self) -> None:
+        with self.write_lock:
+            self.closed = True
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+            except OSError:
+                pass
         if self.proc.poll() is None:
             try:
                 os.killpg(self.proc.pid, signal.SIGTERM)
@@ -146,17 +188,20 @@ class AcpSession:
                     self.proc.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
                     pass
+        else:
+            try:
+                self.proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                pass
         try:
             if self.proc.stdout:
                 self.proc.stdout.close()
         except OSError:
             pass
-        with self.lock:
-            for q in self.waiters.values():
-                q.put(None)
-            self.waiters.clear()
-            if self.stream_q is not None:
-                self.stream_q.put(None)
+
+    def close(self) -> None:
+        self._reap_process()
+        self._wake_waiters()
 
 
 class SidecarState:
@@ -165,32 +210,37 @@ class SidecarState:
         default_cmd: list[str] | None,
         harnesses: dict[str, list[str]],
         cwd: str | None,
+        child_env: dict[str, str],
         expected_auth: str | None,
         auth_scheme: str | None,
         idle_timeout: float,
         max_line_bytes: int,
+        max_sessions: int,
     ) -> None:
         self.default_cmd = default_cmd
         self.harnesses = harnesses
         self.cwd = cwd
+        self.child_env = child_env
         self.expected_auth = expected_auth
         self.auth_scheme = auth_scheme
         self.idle_timeout = idle_timeout
         self.max_line_bytes = max_line_bytes
+        self.max_sessions = max_sessions
         self.lock = threading.Lock()
         self.sessions: dict[str, AcpSession] = {}
         self._stop = threading.Event()
         self._reaper = threading.Thread(target=self._reap_loop, daemon=True)
         self._reaper.start()
 
-    def resolve_cmd(self, path: str) -> list[str] | None:
-        clean = path.split("?", 1)[0].rstrip("/")
-        if clean == "/v1/acp":
-            return self.default_cmd
+    def resolve_route(self, path: str) -> tuple[str, list[str]] | None:
+        route = clean_route(path)
+        if route == "/v1/acp":
+            return (route, self.default_cmd) if self.default_cmd is not None else None
         prefix = "/v1/acp/"
-        if clean.startswith(prefix):
-            name = clean[len(prefix) :]
-            return self.harnesses.get(name)
+        if route.startswith(prefix):
+            name = route[len(prefix) :]
+            cmd = self.harnesses.get(name)
+            return (route, cmd) if cmd is not None else None
         return None
 
     def check_auth(self, header: str | None) -> bool:
@@ -200,30 +250,58 @@ class SidecarState:
             return False
         return hmac.compare_digest(header.strip(), self.expected_auth)
 
-    def create_session(self, cmd: list[str]) -> AcpSession:
-        sid = secrets.token_hex(16)
-        sess = AcpSession(sid, cmd, self.cwd, self.max_line_bytes)
+    def create_session(self, route: str, cmd: list[str]) -> AcpSession | None:
+        expired: list[AcpSession] = []
         with self.lock:
-            self.sessions[sid] = sess
+            for sid, s in list(self.sessions.items()):
+                if s.closed:
+                    expired.append(self.sessions.pop(sid))
+            if len(self.sessions) >= self.max_sessions:
+                cap_hit = True
+            else:
+                cap_hit = False
+        for s in expired:
+            s.close()
+        if cap_hit:
+            return None
+        sid = secrets.token_hex(16)
+        sess = AcpSession(sid, route, cmd, self.cwd, dict(self.child_env), self.max_line_bytes)
+        with self.lock:
+            if len(self.sessions) >= self.max_sessions:
+                too_many = True
+            else:
+                self.sessions[sid] = sess
+                too_many = False
+        if too_many:
+            sess.close()
+            return None
         return sess
 
-    def get_session(self, sid: str | None) -> AcpSession | None:
+    def get_session(self, sid: str | None, route: str) -> AcpSession | None:
         if not sid:
             return None
+        dead: AcpSession | None = None
         with self.lock:
             sess = self.sessions.get(sid)
-            if sess and sess.closed:
-                self.sessions.pop(sid, None)
+            if sess is None:
                 return None
-            return sess
+            if sess.closed:
+                dead = self.sessions.pop(sid, None)
+                sess = None
+            elif sess.route != route:
+                return None
+        if dead is not None:
+            dead.close()
+        return sess
 
-    def delete_session(self, sid: str | None) -> bool:
+    def delete_session(self, sid: str | None, route: str) -> bool:
         if not sid:
             return False
         with self.lock:
-            sess = self.sessions.pop(sid, None)
-        if sess is None:
-            return False
+            sess = self.sessions.get(sid)
+            if sess is None or sess.route != route:
+                return False
+            self.sessions.pop(sid, None)
         sess.close()
         return True
 
@@ -255,6 +333,7 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def make_handler(state: SidecarState) -> type[http.server.BaseHTTPRequestHandler]:
     class AcpHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30.0
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -292,20 +371,23 @@ def make_handler(state: SidecarState) -> type[http.server.BaseHTTPRequestHandler
         def do_DELETE(self) -> None:
             if not self._require_auth():
                 return
-            if state.resolve_cmd(self.path) is None:
+            resolved = state.resolve_route(self.path)
+            if resolved is None:
                 self._send_json(404, {"error": "unknown ACP path"})
                 return
+            route, _ = resolved
             sid = self.headers.get("Acp-Session-Id")
-            state.delete_session(sid)
+            state.delete_session(sid, route)
             self._send_empty(204)
 
         def do_POST(self) -> None:
             if not self._require_auth():
                 return
-            cmd = state.resolve_cmd(self.path)
-            if cmd is None:
+            resolved = state.resolve_route(self.path)
+            if resolved is None:
                 self._send_json(404, {"error": "unknown ACP path"})
                 return
+            route, cmd = resolved
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
             except ValueError:
@@ -314,7 +396,10 @@ def make_handler(state: SidecarState) -> type[http.server.BaseHTTPRequestHandler
             if clen <= 0 or clen > state.max_line_bytes:
                 self._send_json(413 if clen > state.max_line_bytes else 400, {"error": "invalid body size"})
                 return
-            raw = self.rfile.read(clen)
+            try:
+                raw = self.rfile.read(clen)
+            except OSError:
+                return
             try:
                 msg = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -324,18 +409,28 @@ def make_handler(state: SidecarState) -> type[http.server.BaseHTTPRequestHandler
                 self._send_json(400, {"error": "JSON-RPC object required"})
                 return
 
-            method = msg.get("method")
             has_id = "id" in msg
+            if has_id and not is_valid_rpc_id(msg["id"]):
+                self._send_json(400, {"error": "invalid JSON-RPC id"})
+                return
+            method = msg.get("method")
+            if "method" in msg and not isinstance(method, str):
+                self._send_json(400, {"error": "invalid JSON-RPC method"})
+                return
+
             sid = self.headers.get("Acp-Session-Id")
-            sess = state.get_session(sid)
+            sess = state.get_session(sid, route)
             created = False
-            if sess is None and method == "initialize":
+            if sess is None and method == "initialize" and has_id:
                 try:
-                    sess = state.create_session(cmd)
-                    created = True
+                    sess = state.create_session(route, cmd)
                 except OSError as exc:
                     self._send_json(502, {"error": f"cannot start harness: {exc}"})
                     return
+                if sess is None:
+                    self._send_json(503, {"error": "too many active sessions"})
+                    return
+                created = True
             if sess is None:
                 self._send_json(404, {"error": "unknown or expired Acp-Session-Id"})
                 return
@@ -343,22 +438,26 @@ def make_handler(state: SidecarState) -> type[http.server.BaseHTTPRequestHandler
             # Client reply to a server-to-client request (id without method) or notification (method without id).
             if (has_id and not isinstance(method, str)) or (isinstance(method, str) and not has_id):
                 try:
-                    sess.send_json(raw)
+                    sess.send_msg(msg)
                 except Exception as exc:
                     self._send_json(502, {"error": str(exc)})
                     return
                 self._send_empty(202, {"Acp-Session-Id": sess.sid})
                 return
 
+            if not (has_id and isinstance(method, str)):
+                self._send_json(400, {"error": "invalid JSON-RPC message"})
+                return
+
             # Streaming session/prompt over chunked SSE (session stays alive across turns and cancels).
-            if method == "session/prompt" and has_id:
-                stream_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+            if method == "session/prompt":
+                stream_q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=STREAM_QUEUE_MAX)
                 req_id = msg["id"]
                 with sess.lock:
                     sess.stream_q = stream_q
                     sess.stream_req_id = req_id
                 try:
-                    sess.send_json(raw)
+                    sess.send_msg(msg)
                 except Exception as exc:
                     with sess.lock:
                         if sess.stream_q is stream_q:
@@ -406,16 +505,16 @@ def make_handler(state: SidecarState) -> type[http.server.BaseHTTPRequestHandler
 
             # Unary request (initialize, session/new, etc.).
             req_id = msg["id"]
-            wait_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+            wait_q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=1)
             with sess.lock:
                 sess.waiters[req_id] = wait_q
             try:
-                sess.send_json(raw)
+                sess.send_msg(msg)
             except Exception as exc:
                 with sess.lock:
                     sess.waiters.pop(req_id, None)
                 if created:
-                    state.delete_session(sess.sid)
+                    state.delete_session(sess.sid, route)
                 self._send_json(502, {"error": str(exc)})
                 return
             try:
@@ -424,12 +523,12 @@ def make_handler(state: SidecarState) -> type[http.server.BaseHTTPRequestHandler
                 with sess.lock:
                     sess.waiters.pop(req_id, None)
                 if created:
-                    state.delete_session(sess.sid)
+                    state.delete_session(sess.sid, route)
                 self._send_json(504, {"error": "timed out waiting for harness"})
                 return
             if reply is None:
                 if created:
-                    state.delete_session(sess.sid)
+                    state.delete_session(sess.sid, route)
                 self._send_json(502, {"error": "harness exited before answering"})
                 return
             self._send_json(200, reply, {"Acp-Session-Id": sess.sid})
@@ -470,12 +569,15 @@ def main() -> int:
     ap.add_argument("--key", default=None, help="TLS private key PEM file")
     ap.add_argument("--idle-timeout", type=float, default=600.0, help="idle session timeout in seconds")
     ap.add_argument("--max-line-bytes", type=int, default=4 * 1024 * 1024, help="max NDJSON line/body size")
+    ap.add_argument("--max-sessions", type=int, default=64, help="max concurrent active sessions")
     args = ap.parse_args()
 
     if args.auth_env and args.auth_file:
         ap.error("use either --auth-env or --auth-file, not both")
     if bool(args.cert) != bool(args.key):
         ap.error("--cert and --key must be given together")
+    if args.max_sessions < 1:
+        ap.error("--max-sessions must be >= 1")
 
     default_cmd = shlex.split(args.cmd) if args.cmd else None
     harnesses: dict[str, list[str]] = {}
@@ -491,7 +593,21 @@ def main() -> int:
         ap.error("supply --cmd and/or --harness NAME=CMD")
 
     expected_auth, auth_scheme = load_auth(args.auth_env, args.auth_file)
-    state = SidecarState(default_cmd, harnesses, args.cwd, expected_auth, auth_scheme, args.idle_timeout, args.max_line_bytes)
+    if args.auth_env:
+        os.environ.pop(args.auth_env, None)
+    child_env = {k: v for k, v in os.environ.items() if k != args.auth_env}
+
+    state = SidecarState(
+        default_cmd,
+        harnesses,
+        args.cwd,
+        child_env,
+        expected_auth,
+        auth_scheme,
+        args.idle_timeout,
+        args.max_line_bytes,
+        args.max_sessions,
+    )
 
     port = args.port if args.port is not None else (0 if args.port_file else 8765)
     srv = ThreadingHTTPServer((args.host, port), make_handler(state))
