@@ -67,6 +67,11 @@ mode](../manual/rpc.md).
 | `add_harness` | pic's: `name`, and either `command` (array of strings for stdio) or `url` (optional `caFile`, `key`, or `user` and `password` for HTTP Basic): save an ACP harness, sealing any credentials |
 | `remove_harness` | pic's: `name`: forget the ACP harness and its sealed credential; `data.removed` |
 | `test_harness` | pic's: `name`: connect to the ACP harness and run `initialize`; `data.ok`, `agentName`, `agentVersion`, `capabilities`, `error` |
+| `get_subagents` | pic's: `session` (optional), `all` (optional): `data.subagents`, each subagent's `id`, `parentSession`, `harness`, `protocol`, `agentName`, `title`, `state`, `outputPreview`, `outputLen`, `outputTruncated`, `toolSummary`, `descendants`, `pendingPermission`, `pendingAskId`, `turns`, `inputTokens`, `outputTokens`, `costUsd`, `hasCost`, `createdMs`, `updatedMs`, `finishedMs` ([subagents](../manual/subagents.md)) |
+| `inspect_subagent` | pic's: `subagentId`, optional `offset` and `limit`: `data.subagent`, full subagent details with byte-paginated `output`, `offset`, `limit`, `totalBytes` and `hasMore` |
+| `steer_subagent` | pic's: `subagentId`, `message`, optional `delivery` (`interrupt` default or `queue`, or boolean `interrupt`): interrupt or queue a message for a live subagent; `data.id`, `queued`, `delivery`, `state` |
+| `stop_subagent` | pic's: `subagentId`, optional `action` (`cancel` or `terminate`, default `terminate`): cancel the current turn (keeping the session idle and steerable) or terminate it permanently; `data.id`, `action`, `state` |
+| `decide_subagent_permission` | pic's: `subagentId`, `decision` (`allow`, `allow_always` or `deny`), optional `optionId` and `by`: decide a subagent's pending permission request first-writer-wins; `data.id`, `decision`, `applied` |
 | `refresh_mcp_servers` | pic's: `name` (optional: every enabled one): connect and list the tools again; `data.servers`, each `name`, `count`, `era` and `error` |
 | `set_codemode` | pic's: `enabled`: the codemode tool on or off for this process and what it starts, and for the open conversation, whose tools change with it; `data.enabled` |
 | `set_mcp_server_enabled` | pic's: `name`, `enabled`: turn the server on or off from the next request; `data.name`, `data.enabled`; a project's server is an error |

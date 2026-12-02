@@ -157,6 +157,7 @@ static uint64_t child_procs;
 static void child_on_signal(int sig) {
     (void)sig;
     pic_interrupted = 1;
+    pic_interrupt_notify();
 }
 
 /* pic gone (its end of the socket closed): a call dies with it, whatever it
@@ -196,8 +197,10 @@ static void child_side_ready(void) {
     ssize_t r = read(child_fd, &c, 1);
     if (r == 1 && c == 'c') {
         pic_interrupted = 1;
+        pic_interrupt_notify();
     } else if (r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN)) {
         pic_interrupted = 1;
+        pic_interrupt_notify();
         pic_side_fd = -1; /* stop watching a descriptor that stays readable */
     }
 }
@@ -208,12 +211,14 @@ static char child_answer(void) {
         char c = 0;
         if (read_all(child_fd, &c, 1) != 0) {
             pic_interrupted = 1;
+            pic_interrupt_notify();
             return 0;
         }
         if (c != 'c') {
             return c;
         }
         pic_interrupted = 1;
+        pic_interrupt_notify();
     }
 }
 
@@ -705,7 +710,7 @@ void pic_par_disable(int disabled) { tp_disabled = disabled ? 1 : 0; }
 
 void pic_par_run(const char *workspace, pic_par_call *calls, size_t n) {
     par_slot *slots = tp_disabled ? NULL : calloc(n ? n : 1, sizeof *slots);
-    struct pollfd *p = tp_disabled ? NULL : calloc(n + 2, sizeof *p);
+    struct pollfd *p = tp_disabled ? NULL : calloc(n + 3, sizeof *p);
     if (tp_disabled || !slots || !p) {
         free(slots);
         free(p);
@@ -749,16 +754,21 @@ void pic_par_run(const char *workspace, pic_par_call *calls, size_t n) {
         if (!running) {
             break;
         }
-        p[np] = (struct pollfd){pic_side_ready ? pic_side_fd : -1, POLLIN, 0};
-        p[np + 1] = (struct pollfd){pic_watch_ready ? pic_watch_fd : -1, POLLIN, 0};
-        if (poll(p, (nfds_t)np + 2, 200) <= 0) {
+        int on_main = pic_is_main_thread();
+        p[np] = (struct pollfd){on_main && pic_side_ready ? pic_side_fd : -1, POLLIN, 0};
+        p[np + 1] = (struct pollfd){on_main && pic_watch_ready ? pic_watch_fd : -1, POLLIN, 0};
+        p[np + 2] = (struct pollfd){on_main && pic_push_ready ? pic_push_fd : -1, POLLIN, 0};
+        if (poll(p, (nfds_t)np + 3, 200) <= 0) {
             continue;
         }
-        if (p[np].revents && pic_side_ready) {
+        if (on_main && p[np].revents && pic_side_ready) {
             pic_side_ready();
         }
-        if (p[np + 1].revents && pic_watch_ready) {
+        if (on_main && p[np + 1].revents && pic_watch_ready) {
             pic_watch_ready();
+        }
+        if (on_main && p[np + 2].revents && pic_push_ready) {
+            pic_push_ready();
         }
         for (size_t i = 0, k = 0; i < n && k < np; i++) {
             if (slots[i].state != RUNNING || slots[i].fd != p[k].fd) {

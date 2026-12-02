@@ -100,11 +100,151 @@ void (*pic_side_ready)(void);
 int pic_watch_fd = -1;
 void (*pic_watch_ready)(void);
 
-int pic_side_any(void) { return (pic_side_fd >= 0 && pic_side_ready) || (pic_watch_fd >= 0 && pic_watch_ready); }
+int pic_push_fd = -1;
+void (*pic_push_ready)(void);
+
+#define PIC_INTR_WATCHERS_MAX 16
+static pthread_mutex_t pic_intr_mu = PTHREAD_MUTEX_INITIALIZER;
+static int pic_intr_pipe[2] = {-1, -1};
+static _Atomic int pic_intr_wfd = -1;
+static _Atomic int pic_intr_watchers[PIC_INTR_WATCHERS_MAX] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+
+int pic_interrupt_fd(void) {
+    pthread_mutex_lock(&pic_intr_mu);
+    if (pic_intr_pipe[0] < 0) {
+        if (pipe(pic_intr_pipe) == 0) {
+            for (int i = 0; i < 2; i++) {
+                int fl = fcntl(pic_intr_pipe[i], F_GETFL, 0);
+                (void)fcntl(pic_intr_pipe[i], F_SETFD, FD_CLOEXEC);
+                if (fl >= 0) {
+                    (void)fcntl(pic_intr_pipe[i], F_SETFL, fl | O_NONBLOCK);
+                }
+            }
+            atomic_store(&pic_intr_wfd, pic_intr_pipe[1]);
+            if (pic_interrupted) {
+                char b = 'i';
+                (void)!write(pic_intr_pipe[1], &b, 1);
+            }
+        } else {
+            pic_intr_pipe[0] = pic_intr_pipe[1] = -1;
+        }
+    }
+    int rfd = pic_intr_pipe[0];
+    pthread_mutex_unlock(&pic_intr_mu);
+    return rfd;
+}
+
+static pthread_mutex_t pic_main_tid_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t pic_main_tid;
+static int pic_main_tid_set;
+
+void pic_main_thread_mark(void) {
+    pthread_mutex_lock(&pic_main_tid_mu);
+    pic_main_tid = pthread_self();
+    pic_main_tid_set = 1;
+    pthread_mutex_unlock(&pic_main_tid_mu);
+}
+
+void pic_main_thread_ensure(void) {
+    pthread_mutex_lock(&pic_main_tid_mu);
+    if (!pic_main_tid_set) {
+        pic_main_tid = pthread_self();
+        pic_main_tid_set = 1;
+    }
+    pthread_mutex_unlock(&pic_main_tid_mu);
+}
+
+int pic_is_main_thread(void) {
+    int ok;
+    pthread_mutex_lock(&pic_main_tid_mu);
+    ok = !pic_main_tid_set || pthread_equal(pthread_self(), pic_main_tid);
+    pthread_mutex_unlock(&pic_main_tid_mu);
+    return ok;
+}
+
+void pic_interrupt_notify(void) {
+    int saved_errno = errno;
+    char b = 'i';
+    int wfd = atomic_load(&pic_intr_wfd);
+    if (wfd >= 0) {
+        (void)!write(wfd, &b, 1);
+    }
+    for (int i = 0; i < PIC_INTR_WATCHERS_MAX; i++) {
+        int fd = atomic_load(&pic_intr_watchers[i]);
+        if (fd >= 0) {
+            (void)!write(fd, &b, 1);
+        }
+    }
+    errno = saved_errno;
+}
+
+void pic_interrupt_reset(void) {
+    pic_interrupted = 0;
+    pthread_mutex_lock(&pic_intr_mu);
+    if (pic_intr_pipe[0] >= 0) {
+        char buf[64];
+        while (read(pic_intr_pipe[0], buf, sizeof buf) > 0) {
+        }
+    }
+    pthread_mutex_unlock(&pic_intr_mu);
+    if (pic_interrupted) {
+        pic_interrupt_notify();
+    }
+}
+
+void pic_interrupt_drain_if_clear(void) {
+    if (pic_interrupted) {
+        return;
+    }
+    pthread_mutex_lock(&pic_intr_mu);
+    if (!pic_interrupted && pic_intr_pipe[0] >= 0) {
+        char buf[64];
+        while (read(pic_intr_pipe[0], buf, sizeof buf) > 0) {
+        }
+    }
+    pthread_mutex_unlock(&pic_intr_mu);
+    if (pic_interrupted) {
+        pic_interrupt_notify();
+    }
+}
+
+void pic_interrupt_watch(int wfd) {
+    if (wfd < 0) {
+        return;
+    }
+    pthread_mutex_lock(&pic_intr_mu);
+    for (int i = 0; i < PIC_INTR_WATCHERS_MAX; i++) {
+        if (atomic_load(&pic_intr_watchers[i]) == wfd) {
+            pthread_mutex_unlock(&pic_intr_mu);
+            return;
+        }
+    }
+    for (int i = 0; i < PIC_INTR_WATCHERS_MAX; i++) {
+        if (atomic_load(&pic_intr_watchers[i]) < 0) {
+            atomic_store(&pic_intr_watchers[i], wfd);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pic_intr_mu);
+}
+
+int pic_side_any(void) {
+    if (!pic_is_main_thread()) {
+        return 0;
+    }
+    return (pic_side_fd >= 0 && pic_side_ready) || (pic_watch_fd >= 0 && pic_watch_ready) ||
+           (pic_push_fd >= 0 && pic_push_ready);
+}
 
 void pic_side_poll(int ms) {
-    struct pollfd p[2] = {{pic_side_ready ? pic_side_fd : -1, POLLIN, 0}, {pic_watch_ready ? pic_watch_fd : -1, POLLIN, 0}};
-    if (!pic_side_any() || poll(p, 2, ms) <= 0) {
+    if (!pic_is_main_thread()) {
+        return;
+    }
+    struct pollfd p[3] = {{pic_side_ready ? pic_side_fd : -1, POLLIN, 0},
+                          {pic_watch_ready ? pic_watch_fd : -1, POLLIN, 0},
+                          {pic_push_ready ? pic_push_fd : -1, POLLIN, 0}};
+    if (!pic_side_any() || poll(p, 3, ms) <= 0) {
         return;
     }
     if (p[0].revents && pic_side_ready) {
@@ -113,16 +253,20 @@ void pic_side_poll(int ms) {
     if (p[1].revents && pic_watch_ready) {
         pic_watch_ready();
     }
+    if (p[2].revents && pic_push_ready) {
+        pic_push_ready();
+    }
 }
 
 /* Waits until fd is ready for ev, within the idle limit and the deadline;
- * the side descriptor is served meanwhile without counting as progress. */
+ * the side, watch, and push descriptors are served meanwhile without counting as progress. */
 static int wait_fd(pic_net *n, int fd, short ev, const char *what) {
     uint64_t idle_end = now_ns() + (uint64_t)n->idle_ms * 1000000u;
+    int on_main = pic_is_main_thread();
     for (;;) {
         uint64_t now = now_ns(), left, idle_left;
         int ms, r;
-        struct pollfd p[4];
+        struct pollfd p[5];
         if (pic_interrupted) {
             return why(n, "%s: interrupted", what);
         }
@@ -138,24 +282,30 @@ static int wait_fd(pic_net *n, int fd, short ev, const char *what) {
         p[0].fd = fd;
         p[0].events = ev;
         p[0].revents = 0;
-        p[1].fd = pic_side_ready ? pic_side_fd : -1;
+        p[1].fd = on_main && pic_side_ready ? pic_side_fd : -1;
         p[1].events = POLLIN;
         p[1].revents = 0;
-        p[2].fd = pic_watch_ready ? pic_watch_fd : -1;
+        p[2].fd = on_main && pic_watch_ready ? pic_watch_fd : -1;
         p[2].events = POLLIN;
         p[2].revents = 0;
         p[3].fd = n->stop_fd;
         p[3].events = POLLIN;
         p[3].revents = 0;
-        r = poll(p, 4, ms);
+        p[4].fd = on_main && pic_push_ready ? pic_push_fd : -1;
+        p[4].events = POLLIN;
+        p[4].revents = 0;
+        r = poll(p, 5, ms);
         if (r > 0 && p[3].revents) {
             return why(n, "%s: stopped", what);
         }
-        if (r > 0 && p[1].revents && pic_side_ready) {
+        if (r > 0 && on_main && p[1].revents && pic_side_ready) {
             pic_side_ready();
         }
-        if (r > 0 && p[2].revents && pic_watch_ready) {
+        if (r > 0 && on_main && p[2].revents && pic_watch_ready) {
             pic_watch_ready();
+        }
+        if (r > 0 && on_main && p[4].revents && pic_push_ready) {
+            pic_push_ready();
         }
         if (r > 0 && p[0].revents) {
             return 0;

@@ -50,6 +50,7 @@ Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 | `PIC_HOOK_OWNER` | id | set by the terminal interface for its request children, so `pic hooks end` ends what it began |
 | `PIC_ORIGIN` | person, phone, agent, wake, headless | what starts this pic's conversations; unset, a person when one is at a terminal, else headless. pic sets it for what it starts, and only a person's and a phone's are listed on a phone |
 | `PIC_PARENT` | JOURNAL/ID | with `PIC_ORIGIN=agent`, the conversation that started this pic; set by pic for its tool calls and hooks |
+| `PIC_SUBAGENT_DEPTH` | integer | current subagent nesting depth (default 0); incremented by pic for child harnesses and checked against `subagents.maxDepth` |
 | `PIC_HOOK` | 1 | set by pic in a hook's environment |
 | `PIC_VERIFY` | 1 | set by pic in the verify command's environment |
 | `PI_CACHE_RETENTION` | long | as Pi's: the prompt cache retention when the `cacheRetention` setting is not set |

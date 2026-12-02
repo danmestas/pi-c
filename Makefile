@@ -8,7 +8,7 @@ unexport HTML_PUBLISHER_TOKEN HTML_PUBLISHER_URL
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-pic-run test-pic-ci test-pic-ci-run test-pic-ci-changed test-docs test-changelog test-sqlite3 test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-image test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-xfer test-prompts test-skills test-provider test-mcp-oauth test-acp fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-pic-ci test-pic-ci-run test-pic-ci-changed test-docs test-changelog test-sqlite3 test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-image test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-xfer test-prompts test-skills test-provider test-mcp-oauth test-acp test-subagent fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -86,7 +86,7 @@ help:
 PIC_SRC := src/store.c src/prune.c src/trash.c src/image.c src/image_codec.c src/platform.c src/input.c src/userdb.c src/sqlar.c src/catalog.c src/catalog_fetch.c src/loop.c src/filelog.c src/rewind.c src/listings.c src/compact.c src/events.c src/export_pi.c src/export_html.c src/import_pi.c src/import_claude.c src/tree.c src/commands.c src/rpc_core.c src/settings.c src/inbox.c src/ask.c src/perm.c src/wake.c src/monitor.c src/goal.c src/attach.c src/peer.c src/noise.c src/remote.c src/doctor.c src/folder.c src/rpc.c src/tui/app.c src/tui/width.c src/tui/term.c src/tui/render.c src/tui/editor.c src/tui/fuzzy.c src/tui/atfile.c src/tui/clipboard.c src/tui/view.c src/tui/transcript.c src/tui/viewport.c src/tui/markdown.c src/tui/highlight.c src/tui/image.c src/tui/theme.c src/tui/themes.c src/tui/keymap.c src/tui/mjson.c src/tui/remote.c src/tui/panel.c src/tui/modelpanel.c src/skills.c src/hooks.c src/procs.c src/ignore.c src/provider_fake.c src/provider_anthropic.c src/tools.c src/toolpar.c src/toolreg.c src/search.c src/htmltext.c src/webfetch.c src/websearch.c src/websearch_native.c src/share.c src/bash.c src/context.c src/prompts.c src/verify.c src/update.c \
 	src/sse.c src/anthropic.c src/openai_chat.c src/openai_responses.c src/gemini.c src/provider_http.c src/provider_chat.c \
 	src/provider_responses.c src/provider_gemini.c src/http.c src/net.c src/xfer.c src/cred.c src/keyhealth.c src/keyprobe.c src/oauth.c src/oauth_openai.c src/oauth_openrouter.c src/webpush.c \
-	src/model.c src/models.c src/endpoints.c src/endpoints_fetch.c src/mcp.c src/mcp_oauth.c src/mcp_wire.c src/mcp_stdio.c src/mcp_serve.c src/acp.c src/acp_wire.c src/acp_stdio.c src/acp_serve.c src/codemode.c src/jsengine_quickjs.c src/toolsearch.c src/transform.c src/help.c src/main.c
+	src/model.c src/models.c src/endpoints.c src/endpoints_fetch.c src/mcp.c src/mcp_oauth.c src/mcp_wire.c src/mcp_stdio.c src/mcp_serve.c src/acp.c src/acp_wire.c src/acp_stdio.c src/acp_serve.c src/subagent.c src/codemode.c src/jsengine_quickjs.c src/toolsearch.c src/transform.c src/help.c src/main.c
 # Everything the generated pic.c is made from besides the .c list: every internal header and .inc.
 # The wildcard misses the two generated .inc on a clean tree, so they are named.
 PIC_HDR := $(wildcard src/*.h src/tui/*.h src/*.inc src/tui/*.inc) src/changelog.inc src/manual.inc
@@ -448,6 +448,17 @@ test-acp: build/pic/dev/test_acp build/pic/fake_acp build/pic/dev/pic
 		"$(CURDIR)/build/pic/fake_acp" "$(CURDIR)/tools/pic-acp-sidecar.py" "$(CURDIR)/build/pic/dev/pic"
 	rm -rf build/pic/acp-home
 
+build/pic/dev/test_subagent: test/pic/test_subagent.c build/pic/dev/pic-lib.o $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_subagent.c build/pic/dev/pic-lib.o \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+test-subagent: build/pic/dev/test_subagent build/pic/fake_acp
+	rm -rf build/pic/subagent-home && mkdir -p build/pic/subagent-home
+	ASAN_OPTIONS=detect_leaks=0 HOME="$(CURDIR)/build/pic/subagent-home" build/pic/dev/test_subagent \
+		"$(CURDIR)/build/pic/fake_acp"
+	rm -rf build/pic/subagent-home
+
 build/pic/dev/test_models: test/pic/test_models.c src/model.c src/model.h src/models.c src/models.h src/endpoints.c src/endpoints.h src/userdb.c src/userdb.h src/sqlar.c src/catalog.c src/catalog.h src/model_catalog.inc src/cred.c src/cred.h $(PIC_DEV_V) \
 		build/pic/dev/vendor/libbearssl.a
 	@mkdir -p $(@D)
@@ -628,7 +639,7 @@ PIC_SCRIPTS := crash!:test/pic/crash.sh tools!:test/pic/tools.sh migrate:test/pi
 	paste:test/tui/paste.sh tui_images:test/tui/images.sh themes:test/tui/themes.sh search:test/tui/search.sh settings:test/tui/settings.sh replies:test/tui/replies.sh mouse!:test/tui/mouse.sh links!:test/tui/links.sh share:test/tui/share.sh \
 	provider!:test/pic/provider.sh bench!:test/pic/bench.sh ps:test/pic/ps.sh print:test/pic/print.sh cliflags:test/pic/cli_flags.sh modelchoice:test/pic/modelchoice.sh sessionmodel:test/pic/sessionmodel.sh authcmd!:test/pic/authcmd.sh keyexpiry!:test/pic/keyexpiry.sh endpoints!:test/pic/endpoints.sh toolset:test/pic/toolset.sh codemode!:test/pic/codemode.sh \
 	creds!:test/pic/creds.sh keysource!:test/pic/keysource.sh keys!:test/pic/keys.sh probes!:test/pic/probes.sh footerclick!:test/tui/footerclick.sh keyprompt!:test/tui/keyprompt.sh auth!:test/tui/auth.sh mcptui:test/tui/mcp.sh keyprobe:test/tui/keyprobe.sh modelpick:test/tui/modelchoice.sh lastmodel:test/tui/lastmodel.sh oauth!:test/pic/oauth.sh rpc:test/pic/rpc.sh help:test/pic/help.sh parallel!:test/pic/parallel.sh shared!:test/pic/shared.sh \
-	rewind!:test/pic/rewind.sh registry!:test/pic/registry.sh mcp!:test/pic/mcp.sh mcpreach:test/pic/mcp_reach.sh mcpmore:test/pic/mcp_more.sh mcpoauth:test/pic/mcp_oauth.sh acp!:test/pic/acp.sh acp-serve!:test/pic/acp_serve.sh toolsearch!:test/pic/toolsearch.sh grapevine!:test/pic/grapevine.sh \
+	rewind!:test/pic/rewind.sh registry!:test/pic/registry.sh mcp!:test/pic/mcp.sh mcpreach:test/pic/mcp_reach.sh mcpmore:test/pic/mcp_more.sh mcpoauth:test/pic/mcp_oauth.sh acp!:test/pic/acp.sh acp-serve!:test/pic/acp_serve.sh subagents!:test/pic/subagents.sh toolsearch!:test/pic/toolsearch.sh grapevine!:test/pic/grapevine.sh \
 	remote_pair!:test/pic/remote_pair.sh remote_session!:test/pic/remote_session.sh remote_fork!:test/pic/remote_fork.sh remote_folders!:test/pic/remote_folders.sh remote_files!:test/pic/remote_files.sh remote_notify!:test/pic/remote_notify.sh remote_ops!:test/pic/remote_ops.sh remote_stream!:test/pic/remote_stream.sh \
 	agent!:test/pic/remote-agent.sh rc!:test/tui/rc.sh wake!:test/pic/wake.sh webfetch!:test/pic/webfetch.sh websearch!:test/pic/websearch.sh websearchnative!:test/pic/websearchnative.sh monitor!:test/pic/monitor.sh goal!:test/pic/goal.sh ask!:test/pic/ask.sh perms!:test/pic/permissions.sh permtui:test/tui/permissions.sh loop!:test/tui/loop.sh update!:test/tui/update.sh ergo!:test/tui/ergo.sh autoupdate:test/pic/autoupdate.sh
 PIC_SCRIPT_NAMES := $(foreach e,$(PIC_SCRIPTS),$(subst !,,$(firstword $(subst :, ,$(e)))))
@@ -700,12 +711,12 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a build/pic/release/
 run-engines: build/pic/release/pic build/pic/inproc/pic build/pic/sqlite3
 	@$(PIC_RUN) engines $(PIC_REL_ENV) PIC_INPROC="$(CURDIR)/build/pic/inproc/pic" sh test/pic/codemode_engines.sh
 
-test-pic-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-image test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp test-mcp-oauth test-acp test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
+test-pic-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-image test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp test-mcp-oauth test-acp test-subagent test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 # Landing CI skips duplicate -rel copies of scripts that already ran under ASan/UBSan (-dev),
 # while keeping full -dev coverage plus release/amalgamation verification.
 PIC_CI_REL_TARGETS := run-grapevine-rel run-remote_pair-rel run-tui_session-rel
-test-pic-ci-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-image test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp test-mcp-oauth test-acp test-sqlite3 test-smoke-run $(PIC_DEV_TARGETS) $(PIC_CI_REL_TARGETS) run-remote-interop-dev run-remote-soak-dev
+test-pic-ci-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-image test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp test-mcp-oauth test-acp test-subagent test-sqlite3 test-smoke-run $(PIC_DEV_TARGETS) $(PIC_CI_REL_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

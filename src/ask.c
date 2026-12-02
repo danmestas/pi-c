@@ -2,12 +2,19 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "ask.h"
+#include "events.h"
 #include "net.h"
 #include "perm.h"
 #include "platform.h"
@@ -17,11 +24,73 @@ static long long ask_now_ms(void) { return pic_wake_now_ms(); }
 
 static void (*ask_open_fn)(void *ctx, const char *id, const pic_ask_new *a);
 static void *ask_open_ctx;
+static void (*ask_settle_fn)(void *ctx, const char *ask_key);
+static void *ask_settle_ctx;
 
 void pic_ask_on_open(void (*fn)(void *ctx, const char *id, const pic_ask_new *a), void *ctx) {
     ask_open_fn = fn;
     ask_open_ctx = ctx;
 }
+
+void pic_ask_on_settle(void (*fn)(void *ctx, const char *ask_key), void *ctx) {
+    ask_settle_fn = fn;
+    ask_settle_ctx = ctx;
+}
+
+/* Creates <journal>.pic-leases/NAME when missing; when RING, increments its counter in place. */
+static void ask_bell(pic_store *s, const char *name, int ring, char *path, size_t cap) {
+    char local[4096], buf[32];
+    char *dst = path ? path : local;
+    size_t dcap = path ? cap : sizeof local;
+    int fd;
+    if (path && cap) {
+        path[0] = '\0';
+    }
+    if (!s || !s->lease_dir || !s->lease_dir[0] || !name || !*name) {
+        return;
+    }
+    if (pic_platform_get() != pic_platform_host()) {
+        return;
+    }
+    if (snprintf(dst, dcap, "%s/%s", s->lease_dir, name) >= (int)dcap) {
+        dst[0] = '\0';
+        return;
+    }
+    (void)mkdir(s->lease_dir, 0700);
+    fd = open(dst, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        if (path && cap) {
+            path[0] = '\0';
+        }
+        return;
+    }
+    if (ring) {
+        ssize_t got = pread(fd, buf, sizeof buf - 1, 0);
+        long long n;
+        int len;
+        buf[got > 0 ? got : 0] = '\0';
+        n = strtoll(buf, NULL, 10) + 1;
+        len = snprintf(buf, sizeof buf, "%020lld\n", n);
+        if (pwrite(fd, buf, (size_t)len, 0) != len) {
+            if (ftruncate(fd, 0) != 0) {
+                /* counter stays readable next time */
+            }
+        }
+    }
+    close(fd);
+}
+
+static void ask_notify_settled(pic_store *s, const char *key) {
+    ask_bell(s, "asks.bell", 1, NULL, 0);
+    if (key && strncmp(key, "subperm:", 8) == 0) {
+        ask_bell(s, "subagents.ctrl.bell", 1, NULL, 0);
+    }
+    if (ask_settle_fn) {
+        ask_settle_fn(ask_settle_ctx, key ? key : "");
+    }
+}
+
+void pic_ask_ring(pic_store *s) { ask_bell(s, "asks.bell", 1, NULL, 0); }
 
 static int ask_sql_fail(pic_store *s) {
     (void)snprintf(s->err, sizeof s->err, "sql: %s", sqlite3_errmsg(s->db));
@@ -216,20 +285,94 @@ int pic_ask_state(pic_store *s, const char *id, char *state, size_t cap, char **
     return rc == SQLITE_ROW || rc == SQLITE_DONE ? 0 : ask_sql_fail(s);
 }
 
+static long long ask_expires_ms(pic_store *s, const char *id) {
+    sqlite3_stmt *q = NULL;
+    long long exp = 0;
+    if (sqlite3_prepare_v2(s->db, "SELECT expires_ms FROM pic_ask WHERE id = ?1", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            exp = sqlite3_column_int64(q, 0);
+        }
+    }
+    sqlite3_finalize(q);
+    return exp;
+}
+
 int pic_ask_wait(pic_store *s, const char *id, char *state, size_t cap, char **value) {
+    const pic_platform *p = pic_platform_get();
+    char bell[4096] = "";
+    int wfd = -1;
+    int ifd = pic_interrupt_fd();
+    long long exp = ask_expires_ms(s, id);
+    int rc = -1;
+
+    ask_bell(s, "asks.bell", 0, bell, sizeof bell);
+    if (p->watch && bell[0]) {
+        wfd = p->watch(bell);
+    }
+
     for (;;) {
+        int timeout_ms = -1;
+        int on_main = pic_is_main_thread();
         if (pic_ask_state(s, id, state, cap, value) != 0) {
-            return -1;
+            rc = -1;
+            break;
         }
         if (strcmp(state, "open") != 0) {
-            return state[0] ? 0 : ask_fail(s, -1, "no such ask");
+            rc = state[0] ? 0 : ask_fail(s, -1, "no such ask");
+            break;
         }
         if (pic_interrupted) {
-            return 1;
+            rc = 1;
+            break;
         }
-        struct timespec ts = {0, 100000000L};
-        (void)nanosleep(&ts, NULL);
+        if (exp > 0) {
+            long long rem = exp - ask_now_ms();
+            if (rem <= 0) {
+                continue;
+            }
+            timeout_ms = rem > (long long)INT_MAX ? INT_MAX : (int)rem;
+        }
+        if (wfd < 0 && (timeout_ms < 0 || timeout_ms > 100)) {
+            timeout_ms = 100;
+        }
+        {
+            struct pollfd pfds[5] = {
+                {wfd, POLLIN, 0},
+                {ifd, POLLIN, 0},
+                {on_main && pic_side_ready ? pic_side_fd : -1, POLLIN, 0},
+                {on_main && pic_watch_ready ? pic_watch_fd : -1, POLLIN, 0},
+                {on_main && pic_push_ready ? pic_push_fd : -1, POLLIN, 0},
+            };
+            int pr = poll(pfds, 5, timeout_ms);
+            if (pr > 0) {
+                if (pfds[0].revents && wfd >= 0 && p->watch_clear) {
+                    p->watch_clear(wfd);
+                }
+                if (pfds[1].revents && !pic_interrupted) {
+                    pic_interrupt_drain_if_clear();
+                }
+                if (on_main && pfds[2].revents && pic_side_ready) {
+                    pic_side_ready();
+                }
+                if (on_main && pfds[3].revents && pic_watch_ready) {
+                    pic_watch_ready();
+                }
+                if (on_main && pfds[4].revents && pic_push_ready) {
+                    pic_push_ready();
+                }
+            }
+        }
     }
+
+    if (wfd >= 0) {
+        if (p->watch_end) {
+            p->watch_end(wfd);
+        } else {
+            close(wfd);
+        }
+    }
+    return rc;
 }
 
 /* Closes KEY's open ask as TO (answered, with VALUE and BY; or withdrawn), inside a transaction. */
@@ -271,7 +414,12 @@ int pic_ask_withdraw(pic_store *s, const char *key) {
         pic_rollback(s);
         return -1;
     }
-    return pic_commit(s) == 0 ? 0 : (pic_rollback(s), -1);
+    if (pic_commit(s) != 0) {
+        pic_rollback(s);
+        return -1;
+    }
+    ask_notify_settled(s, key);
+    return 0;
 }
 
 /* {"state","value","answeredBy"} of ask ID, malloc'd. */
@@ -399,6 +547,7 @@ int pic_ask_answer(pic_store *s, const char *id, const char *value, const char *
         }
         rc = pic_wake_answer(s, strtoll(key + 5, NULL, 10), yes, by);
         if (rc == 0) {
+            ask_notify_settled(s, key);
             return PIC_ASK_ANSWERED;
         }
         if (rc < 0) {
@@ -440,6 +589,7 @@ int pic_ask_answer(pic_store *s, const char *id, const char *value, const char *
         pic_rollback(s);
         return -1;
     }
+    ask_notify_settled(s, key);
     pic_fault("ask_answer");
     return PIC_ASK_ANSWERED;
 }

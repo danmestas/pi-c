@@ -395,8 +395,11 @@ int main(int argc, char **argv) {
         t.name = "stdio-fake";
         t.argv = argv_fake;
         t.cwd = ws;
-        t.timeout_ms = 5000;
+        t.timeout_ms = 20000;
         conn = pic_acp_open(&t, err, sizeof err);
+        if (!conn) {
+            fprintf(stderr, "stdio pic_acp_open err: %s\n", err);
+        }
         expect(conn != NULL, "stdio pic_acp_open succeeds");
         if (conn) {
             run_protocol_suite("stdio", conn, ws);

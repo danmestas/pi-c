@@ -1614,7 +1614,7 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
     w.prompt_text = prompt_text;
     w.done_fd = done_pipe[1];
 
-    pic_interrupted = 0;
+    pic_interrupt_reset();
     pthread_mutex_lock(&srv->state_mu);
     srv->prompt_active = 1;
     srv->cancel_requested = 0;
@@ -1649,6 +1649,7 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
             srv->cancel_requested = 1;
             pthread_mutex_unlock(&srv->state_mu);
             pic_interrupted = 1;
+            pic_interrupt_notify();
             break;
         }
         if (bad_line) {
@@ -1676,6 +1677,7 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
                     srv->cancel_requested = 1;
                     pthread_mutex_unlock(&srv->state_mu);
                     pic_interrupted = 1;
+                    pic_interrupt_notify();
                 }
                 free(csid);
                 free(method);
@@ -1700,7 +1702,7 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
     memset(srv->perms, 0, sizeof srv->perms);
     pthread_mutex_unlock(&srv->state_mu);
 
-    pic_interrupted = 0;
+    pic_interrupt_reset();
     pic_system_prompt_literal(NULL, NULL, 0);
     free(prompt_text);
 

@@ -57,7 +57,7 @@ static void aw_wipe(void *p, size_t n) {
     }
 }
 
-void pic_acp_sanitize(const char *src, char *out, size_t cap, size_t max_bytes) {
+static void aw_sanitize_impl(const char *src, char *out, size_t cap, size_t max_bytes, int keep_nl) {
     const unsigned char *p = (const unsigned char *)(src ? src : "");
     size_t n = 0, limit;
     if (!out || !cap) {
@@ -97,6 +97,10 @@ void pic_acp_sanitize(const char *src, char *out, size_t cap, size_t max_bytes) 
             continue;
         }
         if (p[0] < 0x20 || p[0] == 0x7f) {
+            if (keep_nl && (p[0] == '\n' || p[0] == '\t')) {
+                out[n++] = (char)*p++;
+                continue;
+            }
             p++;
             continue;
         }
@@ -133,6 +137,14 @@ void pic_acp_sanitize(const char *src, char *out, size_t cap, size_t max_bytes) 
         out[n++] = (char)*p++;
     }
     out[n] = '\0';
+}
+
+void pic_acp_sanitize(const char *src, char *out, size_t cap, size_t max_bytes) {
+    aw_sanitize_impl(src, out, cap, max_bytes, 0);
+}
+
+void pic_acp_sanitize_multiline(const char *src, char *out, size_t cap, size_t max_bytes) {
+    aw_sanitize_impl(src, out, cap, max_bytes, 1);
 }
 
 /* ---- workspace path containment & bounded file read ---------------------------------------- */

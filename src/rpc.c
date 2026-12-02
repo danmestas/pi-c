@@ -14,11 +14,13 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <unistd.h>
 
 #include "ask.h"
@@ -1565,6 +1567,7 @@ static int busy(const char *line, const char *type) {
     if (strcmp(type, "abort_bash") == 0) {
         if (R.phase == BASH && !pic_interrupted) {
             pic_interrupted = 2;
+            pic_interrupt_notify();
         }
         ok(line, "abort_bash", NULL);
         return 1;
@@ -1587,6 +1590,7 @@ static int busy(const char *line, const char *type) {
     if ((replaces && R.phase != BASH) || (strcmp(type, "abort") == 0 && R.phase == COMPACT)) {
         if (!pic_interrupted) {
             pic_interrupted = 2;
+            pic_interrupt_notify();
         }
     }
     rpc_push(&R.deferred, line);
@@ -1669,7 +1673,7 @@ static void run_bash(pic_store *s, const char *line) {
     rc = pic_bash_run(s, R.h->workspace, R.sid, command_text, exclude, R.h->exec_seconds, bash_live, NULL, &m, joined,
                       sizeof joined);
     side_off();
-    pic_interrupted = 0;
+    pic_interrupt_reset();
     R.phase = IDLE;
     R.cur = NULL;
     R.bash_id = NULL;
@@ -1836,7 +1840,7 @@ static void compact(pic_store *s, const char *line) {
         ok(line, "compact", data ? data : "{}");
         free(data);
     }
-    pic_interrupted = 0;
+    pic_interrupt_reset();
     R.phase = IDLE;
     R.cur = NULL;
     provider.free(&provider);
@@ -1935,7 +1939,7 @@ static void prompt(pic_store *s, const char *line) {
     pic_commands_stop();
     R.steer_all = s->steer_all;
     R.follow_up_all = s->follow_up_all;
-    pic_interrupted = 0;
+    pic_interrupt_reset();
     R.phase = IDLE;
     R.cur = NULL;
     if (!c.admitted) {
@@ -2359,6 +2363,7 @@ static void on_signal(int sig) {
     R.term = sig;
     if (!pic_interrupted) {
         pic_interrupted = 2;
+        pic_interrupt_notify();
     }
 }
 
@@ -2386,9 +2391,11 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session) 
         return 1;
     }
     pic_events_init(&R.ev, stdout, stderr, 1, 0);
+    pic_events_set_active(&R.ev);
     (void)snprintf(R.model, sizeof R.model, "%s", model);
     if (h->level(model, R.thinking, sizeof R.thinking, err, sizeof err) != 0) {
         fprintf(stderr, "pic: %s\n", err);
+        pic_events_set_active(NULL);
         sqlite3_close(R.mem);
         return 2;
     }
@@ -2408,6 +2415,7 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session) 
         if (open_journal(&s) != 0) {
             fprintf(stderr, "pic: %s\n", s.err);
             pic_close(&s);
+            pic_events_set_active(NULL);
             sqlite3_close(R.mem);
             return 1;
         }
@@ -2415,6 +2423,7 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session) 
             if (pic_session_resolve(&s, session, R.sid, sizeof R.sid) != 0) {
                 fprintf(stderr, "pic: %s\n", s.err);
                 pic_close(&s);
+                pic_events_set_active(NULL);
                 sqlite3_close(R.mem);
                 return 1;
             }
@@ -2426,6 +2435,7 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session) 
             if (ensure_sid(&s) != 0 || pic_session_name(&s, R.sid, h->session_name) != 0) {
                 fprintf(stderr, "pic: %s\n", s.err);
                 pic_close(&s);
+                pic_events_set_active(NULL);
                 sqlite3_close(R.mem);
                 return 1;
             }
@@ -2438,6 +2448,9 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session) 
         if (R.term) {
             break;
         }
+        if (pic_push_ready && pic_push_fd >= 0) {
+            pic_push_ready();
+        }
         if ((line = pop(&R.deferred)) != NULL || (line = pop(&R.inbox)) != NULL) {
             command(line);
             free(line);
@@ -2446,8 +2459,59 @@ int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session) 
         if (R.eof) {
             break;
         }
-        (void)fill();
+        {
+            int pfd = pic_push_ready ? pic_push_fd : -1;
+            int stdin_ready = 0, push_ready = 0;
+            /* Use select() when fds fit in FD_SETSIZE: on macOS, poll() on a named FIFO
+             * fails to wake on writer EOF while select() reports readability immediately. */
+            if (STDIN_FILENO < FD_SETSIZE && (pfd < 0 || pfd < FD_SETSIZE)) {
+                fd_set rfds;
+                int nfds = STDIN_FILENO;
+                int sr;
+                FD_ZERO(&rfds);
+                FD_SET(STDIN_FILENO, &rfds);
+                if (pfd >= 0) {
+                    FD_SET(pfd, &rfds);
+                    if (pfd > nfds) {
+                        nfds = pfd;
+                    }
+                }
+                sr = select(nfds + 1, &rfds, NULL, NULL, NULL);
+                if (sr < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                push_ready = pfd >= 0 && FD_ISSET(pfd, &rfds);
+                stdin_ready = FD_ISSET(STDIN_FILENO, &rfds);
+            } else {
+                struct pollfd pfds[2] = {
+                    {STDIN_FILENO, POLLIN, 0},
+                    {pfd, POLLIN, 0},
+                };
+                int pr = poll(pfds, 2, -1);
+                if (pr < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                push_ready = pfds[1].revents != 0;
+                stdin_ready = pfds[0].revents != 0;
+            }
+            if (push_ready && pic_push_ready) {
+                pic_push_ready();
+            }
+            if (stdin_ready) {
+                (void)fill();
+            }
+        }
     }
+    if (pic_push_ready && pic_push_fd >= 0) {
+        pic_push_ready();
+    }
+    pic_events_set_active(NULL);
     if (R.term) {
         status = R.term == SIGHUP ? 129 : R.term == SIGINT ? 130 : 143;
     }

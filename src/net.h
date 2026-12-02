@@ -15,6 +15,20 @@
  * while remaining lock-free and async-signal-safe. */
 extern _Atomic sig_atomic_t pic_interrupted;
 
+/* Async-signal-safe interrupt wakeups (net.c): pic_interrupt_notify() wakes any poll() waiting on
+ * pic_interrupt_fd() or a pipe registered via pic_interrupt_watch(); pic_interrupt_reset() clears
+ * pic_interrupted and drains the shared pipe. */
+int pic_interrupt_fd(void);
+void pic_interrupt_notify(void);
+void pic_interrupt_reset(void);
+void pic_interrupt_drain_if_clear(void);
+void pic_interrupt_watch(int wfd);
+
+/* Main-thread identity (net.c): pinned once at startup in main() so background worker threads
+ * never poll or drain main-thread-only descriptors (side, watch, push) or emit to stdout. */
+void pic_main_thread_mark(void);
+void pic_main_thread_ensure(void);
+int pic_is_main_thread(void);
 
 /* A second descriptor pic watches whenever it waits (the --commands lines on
  * stdin), and what runs when it is readable; -1 when there is none. Waits
@@ -26,7 +40,11 @@ extern void (*pic_side_ready)(void);
  * same way, outside any transaction. */
 extern int pic_watch_fd;
 extern void (*pic_watch_ready)(void);
-/* Waits up to ms (0: only looks) for the side and watch descriptors and serves them. */
+/* A fourth: push events queued by background workers (such as subagent_update),
+ * drained on the main thread whenever readable; -1 when there is none. */
+extern int pic_push_fd;
+extern void (*pic_push_ready)(void);
+/* Waits up to ms (0: only looks) for the side, watch, and push descriptors and serves them. */
 void pic_side_poll(int ms);
 /* Whether pic_side_poll has a descriptor to wait on. */
 int pic_side_any(void);

@@ -18,6 +18,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/pic-registry.XXXXXX")
 export HOME="$T/home"
 mkdir -p "$HOME/.pic"
 "$PIC" settings loops.tool false > /dev/null # the wake tool: not one of these cases
+"$PIC" settings subagents.enabled false > /dev/null # subagent tools: not one of these cases
 mkdir -p "$HOME"
 trap 'rm -rf -- "$T"' EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }

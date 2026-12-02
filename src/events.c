@@ -2,12 +2,34 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "events.h"
+#include "net.h"
 #include "pic.h"
+
+static pthread_mutex_t ev_mu = PTHREAD_MUTEX_INITIALIZER;
+static pic_events *ev_active;
+
+void pic_events_set_active(pic_events *e) {
+    pic_main_thread_ensure();
+    pthread_mutex_lock(&ev_mu);
+    ev_active = e;
+    pthread_mutex_unlock(&ev_mu);
+}
+
+pic_events *pic_events_get_active(void) {
+    pic_events *e;
+    pthread_mutex_lock(&ev_mu);
+    e = ev_active;
+    pthread_mutex_unlock(&ev_mu);
+    return e;
+}
+
+int pic_events_is_main_thread(void) { return pic_is_main_thread(); }
 
 void pic_events_init(pic_events *e, FILE *out, FILE *notes, int json, int stream) {
     memset(e, 0, sizeof *e);
@@ -228,7 +250,7 @@ void pic_ev_user_message_from(pic_store *s, const char *text, const char *images
 }
 
 void pic_ev_line(pic_store *s, const char *json) {
-    pic_events *e = s->events;
+    pic_events *e = s ? s->events : NULL;
     if (!e || !e->json || !json) {
         return;
     }
@@ -239,6 +261,31 @@ void pic_ev_line(pic_store *s, const char *json) {
         fputs(json, e->out);
         fputc('\n', e->out);
         fflush(e->out);
+    }
+}
+
+void pic_ev_subagent_update(pic_store *s, const char *json_payload) {
+    pic_events *e = (s && s->events) ? s->events : ev_active;
+    if (!e || !e->json || !json_payload || !*json_payload) {
+        return;
+    }
+    if (strncmp(json_payload, "{\"type\":\"subagent_update\"", 25) == 0) {
+        pic_store tmp;
+        tmp.events = e;
+        pic_ev_line(&tmp, json_payload);
+        return;
+    }
+    {
+        ev_line_buf l;
+        FILE *f = ev_begin(e, &l);
+        if (f) {
+            fputs("{\"type\":\"subagent_update\",", f);
+            fputs(json_payload[0] == '{' ? json_payload + 1 : json_payload, f);
+            if (json_payload[0] != '{') {
+                fputc('}', f);
+            }
+            ev_end(e, &l);
+        }
     }
 }
 

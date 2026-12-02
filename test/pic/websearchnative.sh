@@ -20,6 +20,7 @@ export HOME="$T/home" PIC_PI_EXPORT=0 PIC_MODEL_CATALOG=offline
 KEY="native-test-key-$$"
 export GROQ_API_KEY=$KEY ANTHROPIC_API_KEY=$KEY OPENAI_API_KEY=$KEY XAI_API_KEY=$KEY OPENROUTER_API_KEY=$KEY GEMINI_API_KEY=$KEY
 "$PIC" settings loops.tool false > /dev/null
+"$PIC" settings subagents.enabled false > /dev/null
 
 n=0
 fresh() { n=$((n + 1)); DB="$T/$n.sqlite"; WS="$T/ws$n"; mkdir "$WS"; }

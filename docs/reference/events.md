@@ -31,3 +31,4 @@ one JSON object with a `type`.
 | `bash_execution_update` | a bash command's output so far |
 | `session_info_changed` | RPC mode: the conversation's name changed |
 | `thinking_level_changed` | RPC mode: the thinking level changed |
+| `subagent_update` | a subagent spawned, streamed output or tool activity, changed state, requested or settled a permission, or finished (`subagentId`, `parentSession`, `harness`, `title`, `state`, `running`, `pendingPerm`) |

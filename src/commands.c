@@ -166,6 +166,7 @@ static void handle(const char *line) {
          * so a Ctrl-C meanwhile is still a first one. */
         if (!pic_interrupted) {
             pic_interrupted = 2;
+            pic_interrupt_notify();
         }
         if (cmd_cmd.abort_line) { /* one abort is enough: an earlier one is answered now */
             respond(cmd_cmd.abort_line, "abort", 1, NULL, NULL);

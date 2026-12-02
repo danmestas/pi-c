@@ -23,7 +23,7 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `keyExpiryWarnDays` | number | 7 | how many days before a key's expiry pic warns of it |
 | `keyFor:PATTERN` | label | none | a rule: the models PATTERN (`provider/id`, `*` for any part) matches use that key of their provider; `pic auth use … --for`, `b` in `/auth` and `set_model_credential` set it |
 | `hideThinking` | true, false | false | show a one-line marker instead of the reply's thinking (Ctrl+T toggles it) |
-| `defaultTools` | comma list | read,bash,edit,write,send_message,wake,web_fetch,web_search | the tools a request offers; same entries as `--tools` (send_message unless `grapevine.sendMessage` is false, wake unless `loops.tool` is; `web_fetch` unless left out, `web_search` always) |
+| `defaultTools` | comma list | read,bash,edit,write,send_message,wake,web_fetch,web_search,agent,agent_inspect,agent_steer,agent_stop,agent_permission | the tools a request offers; same entries as `--tools` (send_message unless `grapevine.sendMessage` is false, wake unless `loops.tool` is, agent tools unless `subagents.enabled` is; `web_fetch` unless left out, `web_search` always) |
 | `codemode` | true, false | false | offer the codemode tool, scripts that call the other tools ([codemode](../manual/codemode.md)); `/codemode` switches it for the session, `PIC_CODEMODE` for one process |
 | `codemode.mode` | on, only | on | with `codemode` on: offer the other tools beside `codemode` (`on`), or offer `codemode` alone (`only`) |
 | `codemode.inlineBudget` | tokens | 3000 | token budget for inline tool declarations placed in `codemode`'s description |
@@ -89,3 +89,9 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `remote.phonePairing` | on, off | on | whether a paired phone may add a device (Add a device, approved on that phone); off: pairing at the computer only |
 | `remote.notify` | all, remote, off | all | which finished requests notify paired phones: every one, only those a phone started or steered, or none |
 | `remote.folders` | folders, separated by `:` | unset | the folders whose subfolders a phone may start a conversation in ([remote control](../manual/remote-control.md#what-a-phone-can-do)); unset: those holding your workspaces, except the home folder, anything under `/Volumes`, and the home folder's private folders (Desktop, Documents and the like) |
+| `subagents.enabled` | true, false | true | offer the `agent`, `agent_inspect`, `agent_steer`, `agent_stop` and `agent_permission` tools ([subagents](../manual/subagents.md)); false leaves them out |
+| `subagents.defaultHarness` | name | pic | ACP harness used when `agent` omits `harness` (`pic` runs the built-in `pic acp` server) |
+| `subagents.maxDepth` | number | 1 | maximum nesting depth for subagents spawning subagents (1 to 3; tracked via `PIC_SUBAGENT_DEPTH`) |
+| `subagents.maxConcurrent` | number | 4 | maximum active subagents running concurrently per conversation (1 to 16) |
+| `subagents.maxSpend` | USD | 0 | total USD spend cap across a conversation's subagent tree (0 is unlimited; mirrored descendants are not double-counted) |
+| `subagents.terseMode` | true, false | true | prepend a concise non-human operator prompt to every subagent |

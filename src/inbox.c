@@ -759,6 +759,7 @@ static int inbox_deliver_one(pic_store *s, const char *session) {
     pic_fault("inbox_deliver");
     if (abort_now && !pic_interrupted) { /* Ctrl-C's cancel, at the loop's next step */
         pic_interrupted = 2;
+        pic_interrupt_notify();
     }
     rc = 1;
 out:

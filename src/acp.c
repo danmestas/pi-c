@@ -395,7 +395,8 @@ static char **ah_parse_argv(sqlite3 *db, const char *json, size_t *argc_out) {
     return argv;
 }
 
-pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeout_ms, char *err, size_t errcap) {
+pic_acp_conn *pic_acp_harness_open_env(const char *name, const char *cwd, const char *const *env, const char *db_path,
+                                       int timeout_ms, char *err, size_t errcap) {
     sqlite3 *db;
     sqlite3_stmt *q = NULL;
     char kind[16] = "", url[PIC_ENDPOINT_URL_CAP] = "", ca_file[PIC_ENDPOINT_CA_CAP] = "", basic_user[128] = "";
@@ -449,11 +450,23 @@ pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeou
                 return NULL;
             }
             {
-                const char *argv_cwd[5] = {ah_self_exe, "acp", "-C", cwd, NULL};
-                const char *argv_plain[3] = {ah_self_exe, "acp", NULL};
+                const char *argv_pic[8];
+                size_t na = 0;
+                argv_pic[na++] = ah_self_exe;
+                argv_pic[na++] = "acp";
+                if (cwd && cwd[0]) {
+                    argv_pic[na++] = "-C";
+                    argv_pic[na++] = cwd;
+                }
+                if (db_path && db_path[0]) {
+                    argv_pic[na++] = "--db";
+                    argv_pic[na++] = db_path;
+                }
+                argv_pic[na] = NULL;
                 memset(&t, 0, sizeof t);
                 t.name = "pic";
-                t.argv = (cwd && cwd[0]) ? argv_cwd : argv_plain;
+                t.argv = argv_pic;
+                t.env = env;
                 t.cwd = cwd;
                 t.timeout_ms = timeout_ms;
                 return pic_acp_open(&t, err, errcap);
@@ -480,6 +493,7 @@ pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeou
             return NULL;
         }
         t.argv = (const char *const *)argv;
+        t.env = env;
         ac = pic_acp_open(&t, err, errcap);
         ah_free_argv(argv, argc);
         return ac;
@@ -522,6 +536,10 @@ pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeou
         pic_cred_wipe(auth, sizeof auth);
         return ac;
     }
+}
+
+pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeout_ms, char *err, size_t errcap) {
+    return pic_acp_harness_open_env(name, cwd, NULL, NULL, timeout_ms, err, errcap);
 }
 
 static void ah_record_test(const char *name, const char *agent_name, const char *agent_version,

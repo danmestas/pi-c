@@ -158,6 +158,14 @@ char *pic_hooks_tool_extra(struct pic_store *s, const char *tool, const char *in
 /* Claude Code's name for a pic tool, or NULL when none maps. */
 const char *pic_hooks_cc_name(const char *tool);
 
+/* SubagentStart: before a subagent starts. Returns 1 when a hook blocks it (s->err says why),
+ * 0 when allowed, -1 on a store error. Matches HARNESS (and ROLE when non-NULL). */
+int pic_hooks_subagent_start(struct pic_store *s, const char *session, const char *harness, const char *role,
+                             const char *extra);
+/* SubagentStop: after a subagent ends (done, stopped, or failed). 0, or -1 on a store error. */
+int pic_hooks_subagent_stop(struct pic_store *s, const char *session, const char *harness, const char *role,
+                            const char *extra);
+
 /* A built-in component's answer to a question core asks (policy.h): what it
  * said, as a hook run's reason and context (malloc'd), and its row (0: not
  * journaled). */

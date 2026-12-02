@@ -23,6 +23,7 @@
 #include <mach-o/dyld.h>
 #endif
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+#include <pthread.h>
 #include <sys/event.h>
 #define PLAT_KQUEUE 1
 #elif defined(__linux__)
@@ -812,10 +813,22 @@ long pic_tty_answer(const char *prompt, char *buf, size_t cap) {
 /* ---- file watches ------------------------------------------------------ */
 
 #if defined(PLAT_KQUEUE)
-/* Each kqueue's watched file, closed with it. */
+/* Each kqueue's watched file, closed with it (guarded by plat_watch_mu for multi-threaded callers). */
+#define PLAT_WATCHES_MAX 64
+static pthread_mutex_t plat_watch_mu = PTHREAD_MUTEX_INITIALIZER;
+static int plat_watches_ready;
 static struct {
     int kq, fd;
-} plat_watches[8] = {{-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}};
+} plat_watches[PLAT_WATCHES_MAX];
+
+static void plat_watches_init_locked(void) {
+    if (!plat_watches_ready) {
+        for (int i = 0; i < PLAT_WATCHES_MAX; i++) {
+            plat_watches[i].kq = plat_watches[i].fd = -1;
+        }
+        plat_watches_ready = 1;
+    }
+}
 #endif
 
 /* PIC_NO_WATCH=1 (tests) stands in for a platform with none. */
@@ -827,10 +840,7 @@ static int host_watch(const char *path) {
 #if defined(PLAT_KQUEUE)
     int kq = kqueue(), fd = open(path, O_RDONLY | O_CLOEXEC), slot = -1;
     struct kevent ev;
-    for (int i = 0; i < 8 && slot < 0; i++) {
-        slot = plat_watches[i].kq < 0 ? i : -1;
-    }
-    if (kq < 0 || fd < 0 || slot < 0) {
+    if (kq < 0 || fd < 0) {
         if (kq >= 0) {
             close(kq);
         }
@@ -846,8 +856,21 @@ static int host_watch(const char *path) {
         close(fd);
         return -1;
     }
-    plat_watches[slot].kq = kq;
-    plat_watches[slot].fd = fd;
+    pthread_mutex_lock(&plat_watch_mu);
+    plat_watches_init_locked();
+    for (int i = 0; i < PLAT_WATCHES_MAX && slot < 0; i++) {
+        slot = plat_watches[i].kq < 0 ? i : -1;
+    }
+    if (slot >= 0) {
+        plat_watches[slot].kq = kq;
+        plat_watches[slot].fd = fd;
+    }
+    pthread_mutex_unlock(&plat_watch_mu);
+    if (slot < 0) {
+        close(kq);
+        close(fd);
+        return -1;
+    }
     return kq;
 #elif defined(PLAT_INOTIFY)
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -881,11 +904,19 @@ static void host_watch_clear(int fd) {
 
 static void host_watch_end(int fd) {
 #if defined(PLAT_KQUEUE)
-    for (int i = 0; i < 8; i++) {
+    int vfd = -1;
+    pthread_mutex_lock(&plat_watch_mu);
+    plat_watches_init_locked();
+    for (int i = 0; i < PLAT_WATCHES_MAX; i++) {
         if (plat_watches[i].kq == fd) {
-            close(plat_watches[i].fd);
+            vfd = plat_watches[i].fd;
             plat_watches[i].kq = plat_watches[i].fd = -1;
+            break;
         }
+    }
+    pthread_mutex_unlock(&plat_watch_mu);
+    if (vfd >= 0) {
+        close(vfd);
     }
 #endif
     close(fd);

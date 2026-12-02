@@ -4625,7 +4625,7 @@ static int run_requests(pic_store *s, const char *workspace, pic_provider *provi
             pic_inbox_poll(s);
         }
         if (pic_interrupted) { /* Ctrl-C: cancel this request, keep the rest for later */
-            pic_interrupted = 0;
+            pic_interrupt_reset();
             pic_fault("before-cancel");
             if (submission) {
                 sqlite3_int64 before = max_entry_seq(s);

@@ -56,6 +56,7 @@
 #include "rewind.h"
 #include "rpc.h"
 #include "search.h"
+#include "subagent.h"
 #include "webfetch.h"
 #include "websearch.h"
 #include "settings.h"
@@ -249,6 +250,7 @@ static void on_interrupt(int sig) {
         (void)raise(sig);
     }
     pic_interrupted = 1;
+    pic_interrupt_notify();
 }
 
 static void catch_interrupt(void) {
@@ -1142,6 +1144,168 @@ static int harnesses_command(int argc, char **argv) {
     return usage();
 }
 
+/* ---- pic agents: list, inspect, steer, stop, allow, deny subagents (subagent.h) ------------ */
+
+static int agents_command(const char *db_path, int argc, char **argv) {
+    char err[PIC_ERR_CAP] = "";
+    int list_mode = argc == 0 || strcmp(argv[0], "list") == 0 || (argc == 1 && strcmp(argv[0], "--json") == 0);
+    if (list_mode) {
+        int as_json = 0;
+        char *arr;
+        if (argc == 1 && strcmp(argv[0], "--json") == 0) {
+            as_json = 1;
+        } else if (argc == 2 && strcmp(argv[0], "list") == 0 && strcmp(argv[1], "--json") == 0) {
+            as_json = 1;
+        } else if (argc > 1) {
+            return usage();
+        }
+        arr = pic_subagent_list_json(db_path, NULL, 1, err, sizeof err);
+        if (!arr) {
+            fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot read subagents");
+            return 1;
+        }
+        if (as_json) {
+            printf("{\"subagents\":%s}\n", arr);
+            free(arr);
+            return 0;
+        }
+        {
+            sqlite3 *mem = NULL;
+            sqlite3_stmt *q = NULL;
+            int n = 0;
+            if (sqlite3_open(":memory:", &mem) == SQLITE_OK &&
+                sqlite3_prepare_v2(
+                    mem,
+                    "SELECT json_extract(value,'$.id'), json_extract(value,'$.harness'),"
+                    " json_extract(value,'$.state'), coalesce(json_extract(value,'$.title'),''),"
+                    " coalesce(json_extract(value,'$.costUsd'), 0.0), coalesce(json_extract(value,'$.hasCost'), 0),"
+                    " coalesce(json_extract(value,'$.descendants'), '[]')"
+                    " FROM json_each(?1)",
+                    -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(q, 1, arr, -1, SQLITE_STATIC);
+                while (sqlite3_step(q) == SQLITE_ROW) {
+                    const char *id = (const char *)sqlite3_column_text(q, 0);
+                    const char *har = (const char *)sqlite3_column_text(q, 1);
+                    const char *st = (const char *)sqlite3_column_text(q, 2);
+                    const char *title = (const char *)sqlite3_column_text(q, 3);
+                    double cost = sqlite3_column_double(q, 4);
+                    int has_cost = sqlite3_column_int(q, 5);
+                    const char *desc = (const char *)sqlite3_column_text(q, 6);
+                    char c_id[64], c_har[64], c_st[32], c_title[256], cbuf[32] = "";
+                    pic_acp_sanitize(id ? id : "", c_id, sizeof c_id, sizeof c_id - 1);
+                    pic_acp_sanitize(har ? har : "", c_har, sizeof c_har, sizeof c_har - 1);
+                    pic_acp_sanitize(st ? st : "", c_st, sizeof c_st, sizeof c_st - 1);
+                    pic_acp_sanitize(title ? title : "", c_title, sizeof c_title, sizeof c_title - 1);
+                    if (has_cost) {
+                        (void)snprintf(cbuf, sizeof cbuf, "  $%.4f", cost);
+                    }
+                    printf("%-12s %-10s %-15s %s%s\n", c_id, c_har, c_st, c_title, cbuf);
+                    if (desc && *desc == '[' && strcmp(desc, "[]") != 0) {
+                        sqlite3_stmt *dq = NULL;
+                        if (sqlite3_prepare_v2(
+                                mem,
+                                "SELECT coalesce(json_extract(value,'$.childSessionId'),''),"
+                                " coalesce(json_extract(value,'$.state'),''),"
+                                " coalesce(json_extract(value,'$.title'),'') FROM json_each(?1)",
+                                -1, &dq, NULL) == SQLITE_OK) {
+                            sqlite3_bind_text(dq, 1, desc, -1, SQLITE_STATIC);
+                            while (sqlite3_step(dq) == SQLITE_ROW) {
+                                const char *cid = (const char *)sqlite3_column_text(dq, 0);
+                                const char *cst = (const char *)sqlite3_column_text(dq, 1);
+                                const char *ctitle = (const char *)sqlite3_column_text(dq, 2);
+                                char c_cid[64], c_cst[32], c_ctitle[256];
+                                pic_acp_sanitize(cid ? cid : "", c_cid, sizeof c_cid, sizeof c_cid - 1);
+                                pic_acp_sanitize(cst ? cst : "", c_cst, sizeof c_cst, sizeof c_cst - 1);
+                                pic_acp_sanitize(ctitle ? ctitle : "", c_ctitle, sizeof c_ctitle,
+                                                 sizeof c_ctitle - 1);
+                                printf("  `- %-12s %-15s %s\n", c_cid, c_cst, c_ctitle);
+                            }
+                        }
+                        sqlite3_finalize(dq);
+                    }
+                    n++;
+                }
+            }
+            sqlite3_finalize(q);
+            sqlite3_close(mem);
+            free(arr);
+            if (n == 0) {
+                puts("No subagents recorded in this workspace.");
+            }
+            return 0;
+        }
+    }
+    if (strcmp(argv[0], "inspect") == 0 && argc == 2) {
+        char *obj = pic_subagent_inspect_json(db_path, argv[1], 0, PIC_SUBAGENT_INLINE_CAP, err, sizeof err);
+        if (!obj) {
+            fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot inspect subagent");
+            return 1;
+        }
+        puts(obj);
+        free(obj);
+        return 0;
+    }
+    if (strcmp(argv[0], "steer") == 0 && argc >= 3) {
+        sqlite3_str *ms = sqlite3_str_new(NULL);
+        char *msg, st[24] = "";
+        int rc, intr = 1, first_msg = 2;
+        if (strcmp(argv[2], "--queue") == 0) {
+            intr = 0;
+            first_msg = 3;
+        } else if (strcmp(argv[2], "--interrupt") == 0) {
+            intr = 1;
+            first_msg = 3;
+        }
+        if (first_msg >= argc) {
+            sqlite3_free(sqlite3_str_finish(ms));
+            return usage();
+        }
+        for (int k = first_msg; k < argc; k++) {
+            if (k > first_msg) {
+                sqlite3_str_appendall(ms, " ");
+            }
+            sqlite3_str_appendall(ms, argv[k]);
+        }
+        msg = sqlite3_str_finish(ms);
+        rc = msg ? pic_subagent_steer(db_path, argv[1], msg, intr, 0, st, sizeof st, err, sizeof err) : -1;
+        sqlite3_free(msg);
+        if (rc != 0) {
+            fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot steer subagent");
+            return 1;
+        }
+        printf("%s subagent %s (%s).\n", intr ? "Steered" : "Queued message for", argv[1], st[0] ? st : "running");
+        return 0;
+    }
+    if (strcmp(argv[0], "stop") == 0 && (argc == 2 || (argc == 3 && strcmp(argv[2], "--cancel") == 0))) {
+        const char *act = (argc == 3) ? "cancel" : "terminate";
+        char st[24] = "";
+        if (pic_subagent_stop(db_path, argv[1], act, st, sizeof st, err, sizeof err) != 0) {
+            fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot stop subagent");
+            return 1;
+        }
+        printf("Subagent %s %s (%s).\n", argv[1], argc == 3 ? "cancelled" : "terminated", st);
+        return 0;
+    }
+    if (strcmp(argv[0], "allow") == 0 && (argc == 2 || (argc == 3 && strcmp(argv[2], "--always") == 0))) {
+        const char *dec = (argc == 3) ? "allow_always" : "allow";
+        if (pic_subagent_permission(db_path, argv[1], dec, NULL, "terminal", err, sizeof err) != 0) {
+            fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot approve subagent permission");
+            return 1;
+        }
+        printf("Approved permission for subagent %s (%s).\n", argv[1], dec);
+        return 0;
+    }
+    if (strcmp(argv[0], "deny") == 0 && argc == 2) {
+        if (pic_subagent_permission(db_path, argv[1], "deny", NULL, "terminal", err, sizeof err) != 0) {
+            fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot deny subagent permission");
+            return 1;
+        }
+        printf("Denied permission for subagent %s.\n", argv[1]);
+        return 0;
+    }
+    return usage();
+}
+
 /* This executable's path, for the TUI's child processes. */
 static void self_path(const char *argv0, char *out, size_t cap) {
     const pic_platform *p = pic_platform_get();
@@ -1176,8 +1340,7 @@ static void print_usage(FILE *out) {
           "  pic endpoints | endpoints add NAME URL [--api API] [--key|--basic] [--ca PATH] [--mgmt-key]\n"
           "  pic endpoints refresh [NAME] | endpoints remove NAME\n"
           "  pic mcp add NAME URL | mcp add NAME -- COMMAND | mcp list | mcp get NAME | mcp remove NAME\n"
-          "  pic harnesses | harnesses add NAME -- CMD | harnesses add NAME URL | harnesses test/remove NAME\n"
-          "  pic acp [-C DIR]           serve ACP v1 JSON-RPC over stdio\n"
+          "  pic harnesses [add|test|remove] | agents [inspect|steer|stop|allow|deny] | acp [-C DIR]\n"
           "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status [--check]\n"
           "  pic auth rekey SOURCE      move the store's key: keychain, file or passphrase\n"
           "  pic login PROVIDER | logout PROVIDER | keys | auth reset [--yes]\n"
@@ -1739,6 +1902,7 @@ static int key_login(const char *provider, const char *label, const pic_model *m
 static void on_cancel(int sig) {
     (void)sig;
     pic_interrupted = 1;
+    pic_interrupt_notify();
 }
 
 /* PROVIDER's subscription sign-in on this terminal (FLAGS: PIC_CRED_NO_BROWSER),
@@ -4010,11 +4174,16 @@ static void end_own(pic_store *s, const char *sid) {
         char saved[PIC_ERR_CAP];
         int interrupted = pic_interrupted;
         (void)snprintf(saved, sizeof saved, "%s", s->err);
-        pic_interrupted = 0; /* the signal that stopped the request must not stop the hook that tells of it */
+        /* Clear the flag and drain the interrupt pipe so the signal that stopped
+         * the request does not stop or busy-spin the hook that tells of it. */
+        pic_interrupt_reset();
         if (pic_hooks_session_end(s, sid, "other") != 0) {
             fprintf(stderr, "pic: warning: SessionEnd hooks: %s\n", s->err);
         }
-        pic_interrupted = interrupted;
+        if (interrupted) {
+            pic_interrupted = interrupted;
+            pic_interrupt_notify();
+        }
         (void)snprintf(s->err, sizeof s->err, "%s", saved);
     }
 }
@@ -4153,14 +4322,24 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     }
     s->provider_for = provider_for;
     s->session_only = 1; /* its own conversation's requests: another's unfinished one is left to it */
+    pic_events *prev_ev = pic_events_get_active();
     pic_events_init(&events, stdout, stderr, json_events, !json_events && (force_stream || isatty(STDOUT_FILENO)));
     s->events = &events;
+    if (json_events) {
+        pic_events_set_active(&events);
+    }
     if (context_window >= 0) {
         provider.context_window = context_window;
     }
     skills_budget_warning(workspace, provider.context_window);
     catch_interrupt();
     rc = run_with_commands(s, workspace, &provider, exec_seconds);
+    if (json_events) {
+        if (pic_push_ready && pic_push_fd >= 0) {
+            pic_push_ready();
+        }
+        pic_events_set_active(prev_ev);
+    }
     provider.free(&provider);
     if (rc != 0 && !json_events) {
         key_failure_hint(s);
@@ -4684,7 +4863,7 @@ static char *read_input(void) {
         if (!fgets(line, sizeof line, stdin)) {
             if (ferror(stdin) && errno == EINTR) {
                 clearerr(stdin);
-                pic_interrupted = 0;
+                pic_interrupt_reset();
                 fputc('\n', stdout);
                 free(all);
                 all = malloc(1);
@@ -5936,6 +6115,8 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_remove_mcp_server_rpc, &pic_refresh_mcp_servers_rpc, &pic_set_mcp_server_enabled_rpc,
     &pic_set_mcp_tool_exposure_rpc, &pic_logout_mcp_server_rpc,
     &pic_get_harnesses_rpc, &pic_add_harness_rpc, &pic_remove_harness_rpc, &pic_test_harness_rpc,
+    &pic_get_subagents_rpc, &pic_inspect_subagent_rpc, &pic_steer_subagent_rpc, &pic_stop_subagent_rpc,
+    &pic_decide_subagent_permission_rpc,
     &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
     &pic_stop_wake_rpc, &pic_pause_wakes_rpc, &pic_approve_wake_rpc, &pic_decline_wake_rpc, &pic_set_codemode_rpc,
     &pic_get_asks_rpc, &pic_answer_ask_rpc, &pic_get_permission_mode_rpc, &pic_set_permission_mode_rpc};
@@ -6287,6 +6468,8 @@ int main(int argc, char **argv) {
     }
     /* A reader that goes away (a closed pipe) does not stop a run. */
     (void)signal(SIGPIPE, SIG_IGN);
+    /* Pin main-thread identity before any worker thread can be created. */
+    pic_main_thread_mark();
     { /* the terminal's token for its children: theirs alone, not their tools' */
         const char *owner = getenv("PIC_HOOK_OWNER");
         (void)snprintf(main_hook_owner, sizeof main_hook_owner, "%s", owner ? owner : "");
@@ -6326,6 +6509,7 @@ int main(int argc, char **argv) {
     (void)pic_tool_register(&pic_webfetch_tool); /* a public page's text, on by default (webfetch.c) */
     (void)pic_tool_register(&pic_websearch_tool); /* a web search through Brave, on by default (websearch.c) */
     (void)pic_tool_register(&pic_wake_tool); /* loops, monitors and goals the model starts (goal.c) */
+    pic_subagent_register_tools(); /* agent, agent_inspect, agent_steer, agent_stop, agent_permission (subagent.c) */
     (void)pic_tool_register(&pic_codemode_tool); /* scripts that call the other tools, off by default (codemode.c) */
 #ifdef PIC_FAULTS
     main_test_tool_register();
@@ -6934,6 +7118,18 @@ int main(int argc, char **argv) {
     if (i < argc && strcmp(argv[i], "harnesses") == 0) { /* picu_harness in ~/.pic/pic.sqlite */
         return harnesses_command(argc - i - 1, argv + i + 1);
     }
+    if (i < argc && strcmp(argv[i], "agents") == 0) { /* pic_subagent in the workspace journal */
+        char path[PATH_MAX];
+        const char *use_db = db;
+        if (!use_db) {
+            if (snprintf(path, sizeof path, "%s/.pic/journal.sqlite", workspace ? workspace : ".") >= (int)sizeof path) {
+                fputs("pic: workspace path is too long\n", stderr);
+                return 1;
+            }
+            use_db = path;
+        }
+        return agents_command(use_db, argc - i - 1, argv + i + 1);
+    }
     if (i < argc && strcmp(argv[i], "projects") == 0) { /* picu_project in ~/.pic/pic.sqlite */
         if (argc - i != 1) {
             return usage();
@@ -7164,6 +7360,10 @@ int main(int argc, char **argv) {
         h.ncommands = sizeof rpc_commands / sizeof rpc_commands[0];
         pic_store_role("pic --mode rpc", 0);
         rc = pic_rpc_main(&h, model, rpc_session);
+        pic_events_init(&events, stdout, stderr, 1, 0);
+        pic_events_set_active(&events);
+        pic_subagent_shutdown();
+        pic_events_set_active(NULL);
         pic_hooks_free(hooks);
         free(verify_command);
         return rc;
@@ -7773,15 +7973,25 @@ int main(int argc, char **argv) {
             }
         }
         if (rc == 0) {
+            pic_events *prev_ev = pic_events_get_active();
             if (context_window >= 0) {
                 provider.context_window = context_window;
             }
             if (json_events || force_stream) {
                 pic_events_init(&events, stdout, stderr, json_events, !json_events);
                 s.events = &events;
+                if (json_events) {
+                    pic_events_set_active(&events);
+                }
             }
             catch_interrupt();
             rc = run_with_commands(&s, workspace, &provider, exec_seconds);
+            if (json_events) {
+                if (pic_push_ready && pic_push_fd >= 0) {
+                    pic_push_ready();
+                }
+                pic_events_set_active(prev_ev);
+            }
         }
         if (provider.free) {
             provider.free(&provider);
@@ -7827,6 +8037,13 @@ int main(int argc, char **argv) {
     }
     if (rc != 0) {
         fprintf(stderr, "pic: %s\n", s.err);
+    }
+    if (json_events && events.json && events.out) {
+        pic_events_set_active(&events);
+        pic_subagent_shutdown();
+        pic_events_set_active(NULL);
+    } else {
+        pic_subagent_shutdown();
     }
     pic_close(&s);
     pic_hooks_free(hooks);

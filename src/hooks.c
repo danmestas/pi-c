@@ -331,7 +331,8 @@ static void note(pic_store *s, const char *event, const char *text) {
 /* How one run ended, read as Claude Code reads it. */
 static void judge(pic_store *s, const char *event, const pic_spawn_result *p, int seconds, int required, pic_hook_run *r) {
     char *out = NULL, *err = trimmed(p->err);
-    int blocks = is(event, "UserPromptSubmit") || is(event, "Stop") || is(event, "PostToolUse");
+    int blocks = is(event, "UserPromptSubmit") || is(event, "Stop") || is(event, "PostToolUse") ||
+                 is(event, "SubagentStart");
     int context_events = is(event, "SessionStart") || is(event, "UserPromptSubmit") || is(event, "PostToolUse") ||
                          is(event, "PreCompact");
     r->ms = p->ms;
@@ -1667,4 +1668,54 @@ int pic_hooks_run_pending(pic_store *s) {
             return -1;
         }
     }
+}
+
+int pic_hooks_subagent_start(pic_store *s, const char *session, const char *harness, const char *role,
+                             const char *extra) {
+    pic_hook_fire f;
+    const char *names[3];
+    size_t nn = 0;
+    int rc, blocked;
+    if (!s || !s->hooks || !pic_hooks_has(s->hooks, "SubagentStart")) {
+        return 0;
+    }
+    if (harness && *harness) {
+        names[nn++] = harness;
+    }
+    if (role && *role && (!harness || strcmp(role, harness) != 0)) {
+        names[nn++] = role;
+    }
+    names[nn] = NULL;
+    (void)session;
+    fire_init(&f, "SubagentStart", "", 0, 0);
+    rc = pic_hook_fire_run(s, &f, nn ? names : NULL, extra);
+    blocked = f.blocked;
+    if (rc == 0 && blocked) {
+        (void)snprintf(s->err, sizeof s->err, "%s", f.reason ? f.reason : "blocked by a SubagentStart hook");
+    }
+    pic_hook_fire_free(&f);
+    return rc != 0 ? -1 : blocked ? 1 : 0;
+}
+
+int pic_hooks_subagent_stop(pic_store *s, const char *session, const char *harness, const char *role,
+                            const char *extra) {
+    pic_hook_fire f;
+    const char *names[3];
+    size_t nn = 0;
+    int rc;
+    if (!s || !s->hooks || !pic_hooks_has(s->hooks, "SubagentStop")) {
+        return 0;
+    }
+    if (harness && *harness) {
+        names[nn++] = harness;
+    }
+    if (role && *role && (!harness || strcmp(role, harness) != 0)) {
+        names[nn++] = role;
+    }
+    names[nn] = NULL;
+    (void)session;
+    fire_init(&f, "SubagentStop", "", 0, 0);
+    rc = pic_hook_fire_run(s, &f, nn ? names : NULL, extra);
+    pic_hook_fire_free(&f);
+    return rc;
 }
