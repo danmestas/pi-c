@@ -13,6 +13,7 @@
 #include "endpoints.h"
 #include "http.h"
 #include "image.h"
+#include "image_codec.h"
 #include "keyhealth.h"
 #include "mcp_oauth.h"
 #include "models.h"
@@ -666,6 +667,13 @@ static void image(void) {
             img.data = b;
             img.len = len;
             (void)pic_image_inspect(&img, NULL, why, 160);
+            (void)pic_image_exif_orientation(b, len);
+            {
+                pic_rgba dec;
+                if (pic_image_decode(b, len, &dec) == 0) {
+                    pic_rgba_free(&dec);
+                }
+            }
             free(why);
             free(b);
         }
@@ -712,7 +720,7 @@ static void image(void) {
         free(why);
         free(b);
     }
-    puts("ok pic_image_sniff, pic_image_inspect and pic_image_fit on exact-length buffers");
+    puts("ok pic_image_sniff, pic_image_inspect, pic_image_fit and pic_image_decode on exact-length buffers");
 }
 
 /* ---- credentials and key health ------------------------------------------------------------------ */

@@ -4829,6 +4829,7 @@ static void rmt_inbox(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c, const char *li
 static int rmt_prompt_images(const char *payload, char **json, char *why, size_t cap) {
     char *t = rmt_q("SELECT json_type(?1, '$.images')", 1, payload);
     pic_image *images = NULL;
+    pic_image_prep prep = {pic_settings_bool("images.autoResize"), pic_settings_bool("images.blockImages"), NULL, 0};
     unsigned char *bytes = NULL;
     size_t n = 0;
     const char *error = NULL;
@@ -4848,7 +4849,10 @@ static int rmt_prompt_images(const char *payload, char **json, char *why, size_t
     if (pic_images_from_json(rmt_mem(), payload, "$.images", 1, &images, &n, &bytes, &error) != 0) {
         (void)snprintf(why, cap, "%s", error ? error : "images must be an array of image content");
         rc = -1;
-    } else if (n && !(text = pic_image_prepare("", images, &n, why, cap))) {
+    } else if (n && prep.block_images) {
+        (void)snprintf(why, cap, "%s", PIC_IMAGE_BLOCKED);
+        rc = -1;
+    } else if (n && !(text = pic_image_prepare_ex("", images, &n, &prep, why, cap))) {
         rc = -1;
     } else if (n) {
         rc = (*json = rmt_q("SELECT json_extract(?1, '$.images')", 1, payload)) ? 1 : -1;
@@ -4856,6 +4860,7 @@ static int rmt_prompt_images(const char *payload, char **json, char *why, size_t
             (void)snprintf(why, cap, "out of memory");
         }
     }
+    pic_image_prep_free(&prep);
     free(text);
     free(images);
     free(bytes);

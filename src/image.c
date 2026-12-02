@@ -1,5 +1,5 @@
 /* Images as Pi takes them: mime.ts's detection, image-process.ts's inline
- * types and limit, and base64. */
+ * types, auto-resize/conversion orchestration over the codec seam, and base64. */
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
@@ -9,6 +9,28 @@
 #include <strings.h>
 
 #include "image.h"
+
+static const pic_image_codec_ops *img_codec;
+
+void pic_image_codec_register(const pic_image_codec_ops *ops) { img_codec = ops; }
+
+void pic_image_result_free(pic_image_result *r) {
+    if (r) {
+        free(r->owned);
+        memset(r, 0, sizeof *r);
+    }
+}
+
+void pic_image_prep_free(pic_image_prep *p) {
+    if (p) {
+        for (size_t i = 0; i < p->nowned; i++) {
+            free(p->owned[i]);
+        }
+        free(p->owned);
+        p->owned = NULL;
+        p->nowned = 0;
+    }
+}
 
 static int img_starts(const unsigned char *b, size_t n, size_t at, const char *text) {
     size_t k = strlen(text);
@@ -25,6 +47,8 @@ static unsigned long le32(const unsigned char *b, size_t at) {
 }
 
 static unsigned le16(const unsigned char *b, size_t at) { return (unsigned)b[at] | (unsigned)b[at + 1] << 8; }
+
+static size_t img_b64_len(size_t n) { return ((n + 2) / 3) * 4; }
 
 /* An acTL chunk before the first IDAT: an animated PNG. */
 static int animated_png(const unsigned char *b, size_t n) {
@@ -74,7 +98,10 @@ static int bmp(const unsigned char *b, size_t n) {
 
 const char *pic_image_sniff(const unsigned char *b, size_t n) {
     static const unsigned char png[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
-    if (n >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff) {
+    if (!b || n < 3) {
+        return NULL;
+    }
+    if (b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff) {
         return n > 3 && b[3] == 0xf7 ? NULL : "image/jpeg";
     }
     if (n >= 8 && memcmp(b, png, 8) == 0) {
@@ -278,12 +305,10 @@ int pic_image_inspect(pic_image *img, const char *declared, char *why, size_t ca
 }
 
 int pic_image_fit(pic_image *img, char *why, size_t cap) {
-    /* Pi shrinks an image to 2000x2000 under the limit; pic has no decoder
-     * yet, so it only refuses what providers would. */
     if (img->width > PIC_IMAGE_MAX_SIDE || img->height > PIC_IMAGE_MAX_SIDE) {
         return set_why(why, cap, PIC_IMAGE_TOO_LARGE, "%ldx%ld pixels; at most 8000 a side", img->width, img->height);
     }
-    if ((img->len + 2) / 3 * 4 >= PIC_IMAGE_MAX_BASE64) {
+    if (img_b64_len(img->len) >= PIC_IMAGE_MAX_BASE64) {
         return set_why(why, cap, PIC_IMAGE_TOO_LARGE, "over the 4.5MB inline limit", 0, 0);
     }
     return PIC_IMAGE_OK;
@@ -294,36 +319,397 @@ int pic_image_check(pic_image *img, const char *declared, char *why, size_t cap)
     return rc == PIC_IMAGE_OK ? pic_image_fit(img, why, cap) : rc;
 }
 
+static void img_format_hint(char *hint, size_t cap, const char *converted_from, const char *out_mime, long orig_w,
+                            long orig_h, long new_w, long new_h, int was_resized) {
+    size_t used = 0;
+    hint[0] = '\0';
+    if (converted_from && out_mime && strcmp(converted_from, out_mime) != 0) {
+        int n = snprintf(hint, cap, "[Image converted from %s to %s.]", converted_from, out_mime);
+        if (n > 0) {
+            used = (size_t)n < cap ? (size_t)n : cap - 1;
+        }
+    }
+    if (was_resized && new_w > 0 && new_h > 0 && (orig_w != new_w || orig_h != new_h)) {
+        double scale = (double)orig_w / (double)new_w;
+        (void)snprintf(hint + used, cap - used,
+                       "%s[Image: original %ldx%ld, displayed at %ldx%ld. Multiply coordinates by %.2f to map to original image.]",
+                       used ? "\n" : "", orig_w, orig_h, new_w, new_h, scale);
+    }
+}
+
+/* Encodes RGBA pixels (orig_w x orig_h) to fit <= PIC_IMAGE_RESIZE_MAX_DIM and < PIC_IMAGE_MAX_BASE64,
+ * matching Pi's image-resize-core.ts strategy. Takes ownership of PX (always frees it). */
+static int img_resize_rgba(unsigned char *px, int orig_w, int orig_h, const char *converted_from, pic_image_result *out,
+                           char *why, size_t cap) {
+    int cur_w = orig_w, cur_h = orig_h;
+    if (cur_w > PIC_IMAGE_RESIZE_MAX_DIM) {
+        cur_h = (int)(((double)cur_h * (double)PIC_IMAGE_RESIZE_MAX_DIM) / (double)cur_w + 0.5);
+        if (cur_h < 1) {
+            cur_h = 1;
+        }
+        cur_w = PIC_IMAGE_RESIZE_MAX_DIM;
+    }
+    if (cur_h > PIC_IMAGE_RESIZE_MAX_DIM) {
+        cur_w = (int)(((double)cur_w * (double)PIC_IMAGE_RESIZE_MAX_DIM) / (double)cur_h + 0.5);
+        if (cur_w < 1) {
+            cur_w = 1;
+        }
+        cur_h = PIC_IMAGE_RESIZE_MAX_DIM;
+    }
+
+    for (;;) {
+        unsigned char *scaled = NULL;
+        const unsigned char *work = px;
+        unsigned char *png_buf = NULL, *jpg_buf = NULL;
+        size_t png_len = 0, jpg_len = 0;
+        int ok_png, ok_jpg;
+        if (cur_w != orig_w || cur_h != orig_h) {
+            if (img_codec->scale(px, orig_w, orig_h, cur_w, cur_h, &scaled) != 0) {
+                free(px);
+                return set_why(why, cap, PIC_IMAGE_TOO_LARGE, "could not resize image", 0, 0);
+            }
+            work = scaled;
+        }
+        ok_png = img_codec->encode_png(work, cur_w, cur_h, &png_buf, &png_len) == 0;
+        ok_jpg = img_codec->encode_jpeg(work, cur_w, cur_h, PIC_IMAGE_DEFAULT_JPEG_QUALITY, &jpg_buf, &jpg_len) == 0;
+
+        /* Prefer the smaller of PNG and default-quality JPEG when it fits. */
+        {
+            unsigned char *best = NULL;
+            size_t best_len = 0;
+            const char *best_mime = NULL;
+            int png_fits = ok_png && img_b64_len(png_len) < PIC_IMAGE_MAX_BASE64;
+            int jpg_fits = ok_jpg && img_b64_len(jpg_len) < PIC_IMAGE_MAX_BASE64;
+            if (png_fits && jpg_fits) {
+                if (jpg_len < png_len) {
+                    best = jpg_buf;
+                    best_len = jpg_len;
+                    best_mime = "image/jpeg";
+                    jpg_buf = NULL;
+                } else {
+                    best = png_buf;
+                    best_len = png_len;
+                    best_mime = "image/png";
+                    png_buf = NULL;
+                }
+            } else if (jpg_fits) {
+                best = jpg_buf;
+                best_len = jpg_len;
+                best_mime = "image/jpeg";
+                jpg_buf = NULL;
+            } else if (png_fits) {
+                best = png_buf;
+                best_len = png_len;
+                best_mime = "image/png";
+                png_buf = NULL;
+            }
+            free(png_buf);
+            free(jpg_buf);
+            if (!best) {
+                static const int qualities[3] = {70, 55, 40};
+                for (size_t qi = 0; qi < 3; qi++) {
+                    unsigned char *qb = NULL;
+                    size_t ql = 0;
+                    if (img_codec->encode_jpeg(work, cur_w, cur_h, qualities[qi], &qb, &ql) == 0) {
+                        if (img_b64_len(ql) < PIC_IMAGE_MAX_BASE64) {
+                            best = qb;
+                            best_len = ql;
+                            best_mime = "image/jpeg";
+                            break;
+                        }
+                        free(qb);
+                    }
+                }
+            }
+            free(scaled);
+            if (best) {
+                free(px);
+                out->mime = best_mime;
+                out->owned = best;
+                out->data = best;
+                out->len = best_len;
+                out->width = cur_w;
+                out->height = cur_h;
+                out->orig_width = orig_w;
+                out->orig_height = orig_h;
+                out->was_resized = (cur_w != orig_w || cur_h != orig_h);
+                img_format_hint(out->hint, sizeof out->hint, converted_from, best_mime, orig_w, orig_h, cur_w, cur_h,
+                                out->was_resized);
+                return PIC_IMAGE_OK;
+            }
+        }
+
+        if (cur_w == 1 && cur_h == 1) {
+            break;
+        }
+        {
+            int next_w = cur_w == 1 ? 1 : (int)((double)cur_w * 0.75);
+            int next_h = cur_h == 1 ? 1 : (int)((double)cur_h * 0.75);
+            if (next_w < 1) {
+                next_w = 1;
+            }
+            if (next_h < 1) {
+                next_h = 1;
+            }
+            if (next_w == cur_w && next_h == cur_h) {
+                break;
+            }
+            cur_w = next_w;
+            cur_h = next_h;
+        }
+    }
+
+    free(px);
+    return set_why(why, cap, PIC_IMAGE_TOO_LARGE, "could not be resized below the 4.5MB inline limit", 0, 0);
+}
+
+int pic_image_process(const unsigned char *data, size_t len, const char *declared, int auto_resize,
+                      pic_image_result *out, char *why, size_t cap) {
+    pic_image img;
+    int rc;
+    memset(out, 0, sizeof *out);
+    if (!data || len == 0) {
+        return set_why(why, cap, PIC_IMAGE_INVALID, "not a PNG, JPEG, GIF, WebP or BMP image", 0, 0);
+    }
+    img.mime = NULL;
+    img.data = data;
+    img.len = len;
+    img.width = img.height = 0;
+
+    rc = pic_image_inspect(&img, declared, why, cap);
+    if (rc == PIC_IMAGE_UNSUPPORTED && img.mime && strcmp(img.mime, "image/bmp") == 0) {
+        unsigned char *px = NULL;
+        int bw = 0, bh = 0;
+        if (!img_codec || !img_codec->decode || !img_codec->encode_png ||
+            img_codec->decode(data, len, &px, &bw, &bh) != 0) {
+            return set_why(why, cap, PIC_IMAGE_UNSUPPORTED, "BMP could not be converted to PNG", 0, 0);
+        }
+        if (!auto_resize || (bw <= PIC_IMAGE_RESIZE_MAX_DIM && bh <= PIC_IMAGE_RESIZE_MAX_DIM)) {
+            unsigned char *png = NULL;
+            size_t png_len = 0;
+            if (img_codec->encode_png(px, bw, bh, &png, &png_len) == 0) {
+                if (!auto_resize) {
+                    free(px);
+                    if (bw > PIC_IMAGE_MAX_SIDE || bh > PIC_IMAGE_MAX_SIDE) {
+                        free(png);
+                        return set_why(why, cap, PIC_IMAGE_TOO_LARGE, "%ldx%ld pixels; at most 8000 a side", bw, bh);
+                    }
+                    if (img_b64_len(png_len) >= PIC_IMAGE_MAX_BASE64) {
+                        free(png);
+                        return set_why(why, cap, PIC_IMAGE_TOO_LARGE, "over the 4.5MB inline limit", 0, 0);
+                    }
+                    out->mime = "image/png";
+                    out->owned = png;
+                    out->data = png;
+                    out->len = png_len;
+                    out->width = out->orig_width = bw;
+                    out->height = out->orig_height = bh;
+                    img_format_hint(out->hint, sizeof out->hint, "image/bmp", "image/png", bw, bh, bw, bh, 0);
+                    return PIC_IMAGE_OK;
+                }
+                if (img_b64_len(png_len) < PIC_IMAGE_MAX_BASE64) {
+                    free(px);
+                    out->mime = "image/png";
+                    out->owned = png;
+                    out->data = png;
+                    out->len = png_len;
+                    out->width = out->orig_width = bw;
+                    out->height = out->orig_height = bh;
+                    img_format_hint(out->hint, sizeof out->hint, "image/bmp", "image/png", bw, bh, bw, bh, 0);
+                    return PIC_IMAGE_OK;
+                }
+                free(png);
+            } else if (!auto_resize) {
+                free(px);
+                return set_why(why, cap, PIC_IMAGE_UNSUPPORTED, "BMP could not be converted to PNG", 0, 0);
+            }
+        }
+        return img_resize_rgba(px, bw, bh, "image/bmp", out, why, cap);
+    }
+    if (rc != PIC_IMAGE_OK) {
+        return rc;
+    }
+
+    if (!auto_resize) {
+        rc = pic_image_fit(&img, why, cap);
+        if (rc != PIC_IMAGE_OK) {
+            return rc;
+        }
+        out->mime = img.mime;
+        out->data = data;
+        out->len = len;
+        out->width = out->orig_width = img.width;
+        out->height = out->orig_height = img.height;
+        return PIC_IMAGE_OK;
+    }
+
+    {
+        int is_exif_fmt = strcmp(img.mime, "image/jpeg") == 0 || strcmp(img.mime, "image/webp") == 0;
+        int orient = (is_exif_fmt && img_codec && img_codec->exif_orientation) ? img_codec->exif_orientation(data, len) : 1;
+        int fits_small = img.width <= PIC_IMAGE_RESIZE_MAX_DIM && img.height <= PIC_IMAGE_RESIZE_MAX_DIM &&
+                         img_b64_len(len) < PIC_IMAGE_MAX_BASE64;
+        if (fits_small && orient == 1) {
+            out->mime = img.mime;
+            out->data = data;
+            out->len = len;
+            out->width = out->orig_width = img.width;
+            out->height = out->orig_height = img.height;
+            return PIC_IMAGE_OK;
+        }
+        if (!img_codec || !img_codec->decode) {
+            rc = pic_image_fit(&img, why, cap);
+            if (rc != PIC_IMAGE_OK) {
+                return rc;
+            }
+            out->mime = img.mime;
+            out->data = data;
+            out->len = len;
+            out->width = out->orig_width = img.width;
+            out->height = out->orig_height = img.height;
+            return PIC_IMAGE_OK;
+        }
+        {
+            unsigned char *px = NULL;
+            int dw = 0, dh = 0;
+            if (img_codec->decode(data, len, &px, &dw, &dh) != 0) {
+                if (fits_small) {
+                    /* e.g. lossy VP8 WebP within inline limits: pass through untouched */
+                    out->mime = img.mime;
+                    out->data = data;
+                    out->len = len;
+                    out->width = out->orig_width = img.width;
+                    out->height = out->orig_height = img.height;
+                    return PIC_IMAGE_OK;
+                }
+                return set_why(why, cap, PIC_IMAGE_TOO_LARGE, "could not be resized below the inline image size limit", 0, 0);
+            }
+            return img_resize_rgba(px, dw, dh, NULL, out, why, cap);
+        }
+    }
+}
+
 const char *pic_image_note(int rc) {
     return rc == PIC_IMAGE_TOO_LARGE ? PIC_IMAGE_TOO_BIG : PIC_IMAGE_UNCONVERTIBLE;
 }
 
-char *pic_image_prepare(const char *text, pic_image *images, size_t *n, char *err, size_t errcap) {
-    size_t kept = 0, cap = strlen(text) + 1, i;
-    int noted = 0;
-    char *out, why[160];
-    for (i = 0; i < *n; i++) {
-        int rc = pic_image_check(&images[i], images[i].mime, why, sizeof why);
-        if (rc != PIC_IMAGE_OK && rc != PIC_IMAGE_UNSUPPORTED) {
-            (void)snprintf(err, errcap, "image %zu: %s", i + 1, why);
-            return NULL;
+static int img_append_str(char **buf, size_t *len, size_t *cap, const char *s) {
+    size_t slen = strlen(s);
+    if (*len + slen + 1 > *cap) {
+        size_t ncap = *cap ? *cap : 256;
+        char *p;
+        while (ncap < *len + slen + 1) {
+            ncap *= 2;
         }
-        cap += rc == PIC_IMAGE_UNSUPPORTED ? strlen(PIC_IMAGE_UNCONVERTIBLE) + 2 : 0;
+        p = realloc(*buf, ncap);
+        if (!p) {
+            return -1;
+        }
+        *buf = p;
+        *cap = ncap;
     }
+    memcpy(*buf + *len, s, slen + 1);
+    *len += slen;
+    return 0;
+}
+
+char *pic_image_prepare_ex(const char *text, pic_image *images, size_t *n, pic_image_prep *p, char *err,
+                           size_t errcap) {
+    size_t kept = 0, tlen = strlen(text), cap = tlen + 64, len = tlen, i;
+    int noted = 0;
+    char *out = NULL, why[160];
+
+    if (p && p->block_images) {
+        size_t had = *n;
+        *n = 0;
+        if (!had) {
+            out = malloc(tlen + 1);
+            if (!out) {
+                (void)snprintf(err, errcap, "out of memory");
+                return NULL;
+            }
+            memcpy(out, text, tlen + 1);
+            return out;
+        }
+        {
+            const char *sep = tlen ? "\n\n" : "";
+            size_t need = tlen + strlen(sep) + strlen(PIC_IMAGE_BLOCKED) + 1;
+            out = malloc(need);
+            if (!out) {
+                (void)snprintf(err, errcap, "out of memory");
+                return NULL;
+            }
+            (void)snprintf(out, need, "%s%s%s", text, sep, PIC_IMAGE_BLOCKED);
+            return out;
+        }
+    }
+
     if (!(out = malloc(cap))) {
         (void)snprintf(err, errcap, "out of memory");
         return NULL;
     }
-    memcpy(out, text, strlen(text) + 1);
+    memcpy(out, text, tlen + 1);
+
     for (i = 0; i < *n; i++) {
-        if (strcmp(images[i].mime, "image/bmp") == 0) { /* Pi converts it; pic notes it, after a blank line */
-            strcat(out, noted++ ? "\n" : "\n\n");
-            strcat(out, PIC_IMAGE_UNCONVERTIBLE);
-        } else {
-            images[kept++] = images[i];
+        pic_image_result res;
+        int rc = pic_image_process(images[i].data, images[i].len, images[i].mime, p ? p->auto_resize : 0, &res, why,
+                                   sizeof why);
+        if (rc == PIC_IMAGE_UNSUPPORTED) {
+            if (img_append_str(&out, &len, &cap, noted++ ? "\n" : "\n\n") != 0 ||
+                img_append_str(&out, &len, &cap, PIC_IMAGE_UNCONVERTIBLE) != 0) {
+                (void)snprintf(err, errcap, "out of memory");
+                goto fail;
+            }
+            continue;
+        }
+        if (rc != PIC_IMAGE_OK) {
+            (void)snprintf(err, errcap, "image %zu: %s", i + 1, why);
+            goto fail;
+        }
+        if (res.owned) {
+            if (!p) {
+                pic_image_result_free(&res);
+                (void)snprintf(err, errcap, "image %zu: cannot hold converted image", i + 1);
+                goto fail;
+            }
+            unsigned char **grown = realloc(p->owned, (p->nowned + 1) * sizeof *grown);
+            if (!grown) {
+                pic_image_result_free(&res);
+                (void)snprintf(err, errcap, "out of memory");
+                goto fail;
+            }
+            p->owned = grown;
+            p->owned[p->nowned++] = res.owned;
+            res.owned = NULL;
+        }
+        images[kept].mime = res.mime;
+        images[kept].data = res.data;
+        images[kept].len = res.len;
+        images[kept].width = res.width;
+        images[kept].height = res.height;
+        kept++;
+        if (res.hint[0]) {
+            if (img_append_str(&out, &len, &cap, noted++ ? "\n" : (len ? "\n\n" : "")) != 0 ||
+                img_append_str(&out, &len, &cap, res.hint) != 0) {
+                (void)snprintf(err, errcap, "out of memory");
+                goto fail;
+            }
         }
     }
     *n = kept;
+    return out;
+
+fail:
+    free(out);
+    if (p) {
+        pic_image_prep_free(p);
+    }
+    return NULL;
+}
+
+char *pic_image_prepare(const char *text, pic_image *images, size_t *n, char *err, size_t errcap) {
+    pic_image_prep p = {0, 0, NULL, 0};
+    char *out = pic_image_prepare_ex(text, images, n, &p, err, errcap);
+    pic_image_prep_free(&p);
     return out;
 }
 

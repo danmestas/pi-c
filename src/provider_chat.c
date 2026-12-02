@@ -11,6 +11,7 @@
 #include "anthropic.h"
 #include "openai_chat.h"
 #include "provider_http.h"
+#include "settings.h"
 #include "websearch_native.h"
 #include "models.h"
 
@@ -50,7 +51,7 @@ static char *pch_build_messages(pic_store *s, const pch_state *st, int64_t submi
             s->db,
             PIC_CONTEXT_CTE "SELECT CASE e.kind"
             " WHEN 'user' THEN json_object('role','user','content',"
-            "   coalesce(json(pic_content(e.seq," PIC_USER_TEXT_SQL("e") ",'chat-user',?6,?9))," PIC_USER_TEXT_SQL("e") "))"
+            "   coalesce(json(pic_content(e.seq," PIC_USER_TEXT_SQL("e") ",'chat-user',?6,?9,?10))," PIC_USER_TEXT_SQL("e") "))"
             " WHEN 'compaction' THEN json_object('role','user','content'," PIC_SUMMARY_SQL("e.body") ")"
             " WHEN 'branch_summary' THEN json_object('role','user','content'," PIC_BRANCH_SUMMARY_SQL("e.body") ")"
             " WHEN 'instructions' THEN json_object('role','user','content',"
@@ -59,7 +60,7 @@ static char *pch_build_messages(pic_store *s, const pch_state *st, int64_t submi
             " WHEN 'tool_result' THEN json_object('role','tool','tool_call_id',"
             "   CASE WHEN a.seq > kk.cseq AND a.provider IS ?2 AND a.api IS ?3 AND a.model IS ?4 THEN f.call_id"
             "   ELSE pic_norm_id(f.call_id,'openai-completions',?2) END,"
-            "   'content',coalesce(json(pic_content(e.seq,e.body,'chat-tool',?6,?9)),e.body))"
+            "   'content',coalesce(json(pic_content(e.seq,e.body,'chat-tool',?6,?9,?10)),e.body))"
             " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4 THEN json(e.native)"
             "   ELSE (SELECT CASE WHEN t IS NULL AND n = 0 THEN NULL ELSE json_patch("
             "       json_object('role','assistant','content',t),"
@@ -72,7 +73,7 @@ static char *pch_build_messages(pic_store *s, const pch_state *st, int64_t submi
             "               'openai-completions',?2),'type','function','function',json_object('name',"
             "               json_extract(value,'$.name'),'arguments',json_extract(value,'$.arguments') || '')))"
             "             FROM json_each(e.body) WHERE json_extract(value,'$.type')='toolCall') AS calls)) END END,"
-            " e.kind = 'tool_result', CASE e.kind WHEN 'tool_result' THEN pic_content(e.seq,e.body,'chat-tool-images',?6,?9) END"
+            " e.kind = 'tool_result', CASE e.kind WHEN 'tool_result' THEN pic_content(e.seq,e.body,'chat-tool-images',?6,?9,?10) END"
             " FROM pic_entry e JOIN v ON v.seq = e.seq CROSS JOIN kk LEFT JOIN pic_effect f ON f.id=e.effect_id"
             " LEFT JOIN pic_entry a ON a.seq=f.entry_seq ORDER BY e.kind != 'compaction', e.seq",
             -1, &q, NULL) != SQLITE_OK) {
@@ -88,6 +89,7 @@ static char *pch_build_messages(pic_store *s, const pch_state *st, int64_t submi
     sqlite3_bind_int(q, 5, c->requires_reasoning_content);
     sqlite3_bind_int(q, 6, st->model.image_input);
     sqlite3_bind_int64(q, 9, pic_image_budget(s, submission));
+    sqlite3_bind_int(q, 10, pic_settings_bool("images.blockImages"));
     {
         /* The system prompt: developer role for reasoning models where the
          * server takes it, as Pi does. */

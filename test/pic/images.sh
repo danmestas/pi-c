@@ -121,21 +121,23 @@ hasnt "$LOG/1.req" "$PNG_B64" "anthropic: image sent to a model without image in
 printf 'PASS: anthropic: a model without image input gets Pi'"'"'s placeholder\n'
 
 # Refused, nothing journaled: not an image, a broken header, over the
-# inline limit. A BMP (Pi converts it; pic cannot) becomes Pi's note.
+# inline limit (with autoResize off). An unconvertible truncated BMP becomes Pi's note.
 serve "sse:$S/text.sse"
 printf 'plain' > "$T/plain.txt"
 { head -c 16 "$T/dot.png"; printf '\177\177\177\177'; tail -c 50 "$T/dot.png"; } > "$T/broken.png"
 { cat "$T/dot.png"; head -c 3600000 /dev/zero; } > "$T/big.png"
+"$PIC" settings images.autoResize false > /dev/null
 for bad in plain.txt:'not a PNG, JPEG, GIF, WebP or BMP image' broken.png:'the image/png header is invalid' big.png:'over the 4.5MB inline limit'; do
     if pic --model va/see ask --image "$T/${bad%%:*}" 'x' > /dev/null 2> "$T/err1"; then fail "${bad%%:*} was attached"; fi
     grep -qF "image $T/${bad%%:*}: ${bad#*:}" "$T/err1" || fail "${bad%%:*}: $(cat "$T/err1")"
 done
+"$PIC" settings --unset images.autoResize > /dev/null
 [ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_submission')" = 0 ] || fail "refused: a request was journaled"
 printf 'BM\0\0\0\0\0\0\0\0\066\0\0\0\050\0\0\0\001\0\0\0\001\0\0\0\001\0\030\0' > "$T/x.bmp"
 pic --model va/see ask --image "$T/x.bmp" 'notes' > /dev/null 2>> "$T/err" || fail "notes: $(cat "$T/err")"
 has "$LOG/1.req" '"content":"notes\n\n[Image omitted: could not be converted to a supported inline image format.]"' "notes"
 [ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_attachment')" = 0 ] || fail "notes: something attached"
-printf 'PASS: ask --image refuses non-images, broken headers and oversized images; a BMP becomes Pi'"'"'s note\n'
+printf 'PASS: ask --image refuses non-images, broken headers and oversized images; an unconvertible BMP becomes Pi'"'"'s note\n'
 
 # The read tool on an image file: Pi's note and the image in the tool result.
 serve "sse:$I/read_png.sse" "sse:$S/text.sse"
@@ -298,6 +300,103 @@ pic check > /dev/null || fail "compacted: integrity"
 # Nothing is left to prune.
 [ "$(pic prune)" = 'pruned 0 images, 0 bytes' ] || fail "compacted: prune again"
 printf 'PASS: retention: images compacted away on every conversation are pruned\n'
+
+# Auto-resizing (images.autoResize) and BMP -> PNG conversion across read, --image and @file.
+PY=
+for cand in /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -c 'import struct, zlib' 2>/dev/null; then
+        PY="$cand"
+        break
+    fi
+done
+[ -n "$PY" ] || fail "fixture: no working python3 found"
+"$PY" - "$T/wide.png" "$T/valid.bmp" <<'PY'
+import struct, sys, zlib
+def chunk(tag, data):
+    return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+w, h = 2400, 1200
+row = b'\x00' + b'\x40\x80\xc0' * w
+raw = row * h
+ihdr = struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)
+with open(sys.argv[1], 'wb') as f:
+    f.write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(raw, 1)) + chunk(b'IEND', b''))
+bw, bh = 4, 3
+stride = ((bw * 24 + 31) // 32) * 4
+pix = (b'\x10\x20\x30' * bw + b'\x00' * (stride - bw * 3)) * bh
+bmp = b'BM' + struct.pack('<IHHI', 54 + len(pix), 0, 0, 54)
+bmp += struct.pack('<IiiHHIIiiII', 40, bw, bh, 1, 24, 0, len(pix), 0, 0, 0, 0) + pix
+with open(sys.argv[2], 'wb') as f:
+    f.write(bmp)
+PY
+DIM_HINT='[Image: original 2400x1200, displayed at 2000x1000. Multiply coordinates by 1.20 to map to original image.]'
+BMP_HINT='[Image converted from image/bmp to image/png.]'
+# Auto-resize ON (default): read tool resizes 2400x1200 -> 2000x1000 with exact dimension note.
+serve "sse:$I/read_png.sse" "sse:$S/text.sse"
+cp "$T/wide.png" "$WS/dot.png"
+pic --model va/see ask 'read wide' > /dev/null 2>> "$T/err" || fail "autoresize read: $(cat "$T/err")"
+[ "$(sqlite3 "$DB" 'SELECT width || "x" || height FROM pic_image')" = "2000x1000" ] ||
+    fail "autoresize read: dims $(sqlite3 "$DB" 'SELECT width, height FROM pic_image')"
+has "$LOG/2.req" "$DIM_HINT" "autoresize read: missing dimension hint"
+# Auto-resize OFF: 2400x1200 kept untouched with no dimension hint.
+"$PIC" settings images.autoResize false > /dev/null
+serve "sse:$I/read_png.sse" "sse:$S/text.sse"
+cp "$T/wide.png" "$WS/dot.png"
+pic --model va/see ask 'read wide raw' > /dev/null 2>> "$T/err" || fail "noresize read: $(cat "$T/err")"
+[ "$(sqlite3 "$DB" 'SELECT width || "x" || height FROM pic_image')" = "2400x1200" ] ||
+    fail "noresize read: dims $(sqlite3 "$DB" 'SELECT width, height FROM pic_image')"
+hasnt "$LOG/2.req" 'Multiply coordinates' "noresize read: unexpected dimension hint"
+"$PIC" settings --unset images.autoResize > /dev/null
+# --image and @file: valid BMP converts to PNG with conversion hint, wide PNG resizes with hint.
+serve "sse:$S/text.sse"
+pic --model va/see ask --image "$T/valid.bmp" --image "$T/wide.png" 'attach both' > /dev/null 2>> "$T/err" || fail "attach resize: $(cat "$T/err")"
+[ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_attachment')" = 2 ] || fail "attach resize: expected 2 attachments"
+[ "$(sqlite3 "$DB" "SELECT group_concat(mime || ':' || width || 'x' || height, ',') FROM (SELECT i.mime, i.width, i.height FROM pic_attachment a JOIN pic_image i ON i.hash = a.image ORDER BY a.ordinal)")" = "image/png:4x3,image/png:2000x1000" ] ||
+    fail "attach resize: stored $(sqlite3 "$DB" 'SELECT mime, width, height FROM pic_image')"
+has "$LOG/1.req" "$BMP_HINT" "attach resize: missing BMP hint"
+has "$LOG/1.req" "$DIM_HINT" "attach resize: missing dimension hint"
+serve "sse:$S/text.sse"
+cp "$T/wide.png" "$WS/wide.png"
+pic --model va/see -p "@$WS/wide.png" 'check @file' > /dev/null 2>> "$T/err" || fail "@file resize: $(cat "$T/err")"
+[ "$(sqlite3 "$DB" 'SELECT width || "x" || height FROM pic_image')" = "2000x1000" ] || fail "@file resize: dims"
+has "$LOG/1.req" "$DIM_HINT" "@file resize: missing dimension hint"
+printf 'PASS: images.autoResize resizes >2000px images with Pi dimension hints and converts BMP to PNG\n'
+
+# images.blockImages: blocks read, --image, @file, and mid-session outbound history across providers.
+"$PIC" settings images.blockImages true > /dev/null
+serve "sse:$I/read_png.sse" "sse:$S/text.sse"
+pic --model va/see ask 'read blocked' > /dev/null 2>> "$T/err" || fail "block read: $(cat "$T/err")"
+[ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_attachment')" = 0 ] || fail "block read: image was attached"
+has "$LOG/2.req" 'Read image file [image/png]\nImage reading is disabled.' "block read: missing disabled notice"
+hasnt "$LOG/2.req" "$PNG_B64" "block read: image bytes leaked"
+serve "sse:$S/text.sse"
+pic --model va/see ask --image "$T/dot.png" 'ask blocked' > /dev/null 2>> "$T/err" || fail "block --image: $(cat "$T/err")"
+[ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_attachment')" = 0 ] || fail "block --image: image was attached"
+has "$LOG/1.req" 'ask blocked\n\nImage reading is disabled.' "block --image: missing disabled notice"
+hasnt "$LOG/1.req" "$PNG_B64" "block --image: image bytes leaked"
+serve "sse:$S/text.sse"
+pic --model va/see -p "@$WS/dot.png" 'atfile blocked' > /dev/null 2>> "$T/err" || fail "block @file: $(cat "$T/err")"
+[ "$(sqlite3 "$DB" 'SELECT count(*) FROM pic_attachment')" = 0 ] || fail "block @file: image was attached"
+has "$LOG/1.req" 'Image reading is disabled.</file>' "block @file: missing disabled notice"
+hasnt "$LOG/1.req" "$PNG_B64" "block @file: image bytes leaked"
+# Mid-session toggle: images attached earlier are stripped when images.blockImages is turned on.
+"$PIC" settings images.blockImages false > /dev/null
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$C/text.sse" "sse:$here/responses-streams/reasoning_text.sse"
+pic --model va/see ask --image "$T/dot.png" --image "$T/dot.png" 'two earlier' > /dev/null 2>> "$T/err" || fail "mid pre: $(cat "$T/err")"
+has "$LOG/1.req" "$PNG_B64" "mid pre: expected image"
+"$PIC" settings images.blockImages true > /dev/null
+pic --model va/see ask -c 'after anthropic' > /dev/null 2>> "$T/err" || fail "mid anthropic: $(cat "$T/err")"
+hasnt "$LOG/2.req" "$PNG_B64" "mid anthropic: stored image leaked"
+has "$LOG/2.req" '{"type":"text","text":"two earlier"},{"type":"text","text":"Image reading is disabled."}' "mid anthropic: deduped notice"
+pic --model vc/see ask -c 'after chat' > /dev/null 2>> "$T/err" || fail "mid chat: $(cat "$T/err")"
+hasnt "$LOG/3.req" "$PNG_B64" "mid chat: stored image leaked"
+has "$LOG/3.req" '{"type":"text","text":"two earlier"},{"type":"text","text":"Image reading is disabled."}' "mid chat: deduped notice"
+pic --model vr/see ask -c 'after responses' > /dev/null 2>> "$T/err" || fail "mid responses: $(cat "$T/err")"
+hasnt "$LOG/4.req" "$PNG_B64" "mid responses: stored image leaked"
+has "$LOG/4.req" '{"type":"input_text","text":"two earlier"},{"type":"input_text","text":"Image reading is disabled."}' "mid responses: deduped notice"
+# Export still preserves the journaled images.
+pic export --pi - | grep -qF "$PNG_B64" || fail "mid export: stored image lost"
+"$PIC" settings --unset images.blockImages > /dev/null
+printf 'PASS: images.blockImages blocks read, --image, @file and filters stored images mid-session across providers\n'
 
 [ "$FAULTS" = yes ] || exit 0
 # A crash while the image is written leaves nothing of the request; a crash

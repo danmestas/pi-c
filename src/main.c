@@ -34,6 +34,7 @@
 #include "keyprobe.h"
 #include "help.h"
 #include "hooks.h"
+#include "image_codec.h"
 #include "inbox.h"
 #include "peer.h"
 #include "perm.h"
@@ -3485,8 +3486,9 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
         provider.free(&provider);
         return -1;
     }
-    { /* images that cannot go inline become notes after the text, as Pi's */
-        char *with_notes = pic_image_prepare(expanded ? expanded : text, images, &nimages, s->err, sizeof s->err);
+    { /* convert/resize (or block) images and attach any hints after the text, as Pi does */
+        pic_image_prep prep = {pic_settings_bool("images.autoResize"), pic_settings_bool("images.blockImages"), NULL, 0};
+        char *with_notes = pic_image_prepare_ex(expanded ? expanded : text, images, &nimages, &prep, s->err, sizeof s->err);
         s->model = built_model; /* the request keeps its model and level, to finish with them */
         s->thinking = built_thinking;
         rc = with_notes ? pic_submit_hooked(s, key, with_notes, images, nimages, fresh ? NULL : sid[0] ? sid : session,
@@ -3494,6 +3496,7 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
                                             sizeof joined)
                         : -1;
         s->model = s->thinking = NULL;
+        pic_image_prep_free(&prep);
         free(with_notes);
     }
     free(expanded);
@@ -3727,11 +3730,18 @@ static int ask_command(pic_store *s, const char *workspace, const char *model, i
             images[n].mime = NULL; /* whatever the data is */
             n++;
             {
-                char why[160];
-                int bad = pic_image_check(&images[n - 1], NULL, why, sizeof why);
-                if (bad != PIC_IMAGE_OK && bad != PIC_IMAGE_UNSUPPORTED) {
-                    (void)snprintf(s->err, sizeof s->err, "image %s: %s", path, why);
-                    goto done;
+                int blocked = pic_settings_bool("images.blockImages");
+                int auto_resize = pic_settings_bool("images.autoResize");
+                if (!blocked) {
+                    char why[160];
+                    int bad = pic_image_inspect(&images[n - 1], NULL, why, sizeof why);
+                    if (bad == PIC_IMAGE_OK && !auto_resize) {
+                        bad = pic_image_fit(&images[n - 1], why, sizeof why);
+                    }
+                    if (bad != PIC_IMAGE_OK && bad != PIC_IMAGE_UNSUPPORTED) {
+                        (void)snprintf(s->err, sizeof s->err, "image %s: %s", path, why);
+                        goto done;
+                    }
                 }
             }
         }
@@ -3879,14 +3889,47 @@ static int attach_files(const char *workspace, char **text, size_t *len, size_t 
             free(data);
             continue;
         }
-        if (pic_image_sniff((const unsigned char *)data, n)) {
-            bytes[*nimages] = data;
-            images[*nimages].data = (const unsigned char *)data;
-            images[*nimages].len = n;
-            images[*nimages].mime = NULL;
-            (*nimages)++;
-            ok = grow_text(text, len, cap, "<file name=\"", 12) == 0 && grow_text(text, len, cap, path, strlen(path)) == 0 &&
-                 grow_text(text, len, cap, "\"></file>\n", 10) == 0;
+        if (pic_image_sniff((const unsigned char *)data, n < 4100 ? n : 4100)) {
+            if (pic_settings_bool("images.blockImages")) {
+                free(data);
+                ok = grow_text(text, len, cap, "<file name=\"", 12) == 0 &&
+                     grow_text(text, len, cap, path, strlen(path)) == 0 && grow_text(text, len, cap, "\">", 2) == 0 &&
+                     grow_text(text, len, cap, PIC_IMAGE_BLOCKED, strlen(PIC_IMAGE_BLOCKED)) == 0 &&
+                     grow_text(text, len, cap, "</file>\n", 8) == 0;
+            } else {
+                pic_image_result res;
+                int prc = pic_image_process((const unsigned char *)data, n, NULL,
+                                            pic_settings_bool("images.autoResize"), &res, NULL, 0);
+                if (prc != PIC_IMAGE_OK) {
+                    const char *note = pic_image_note(prc);
+                    free(data);
+                    ok = grow_text(text, len, cap, "<file name=\"", 12) == 0 &&
+                         grow_text(text, len, cap, path, strlen(path)) == 0 &&
+                         grow_text(text, len, cap, "\">", 2) == 0 &&
+                         grow_text(text, len, cap, note, strlen(note)) == 0 &&
+                         grow_text(text, len, cap, "</file>\n", 8) == 0;
+                } else {
+                    if (res.owned) {
+                        free(data);
+                        bytes[*nimages] = (char *)res.owned;
+                        res.owned = NULL;
+                    } else {
+                        bytes[*nimages] = data;
+                    }
+                    images[*nimages].data = (const unsigned char *)bytes[*nimages];
+                    images[*nimages].len = res.len;
+                    images[*nimages].mime = res.mime;
+                    images[*nimages].width = res.width;
+                    images[*nimages].height = res.height;
+                    (*nimages)++;
+                    ok = grow_text(text, len, cap, "<file name=\"", 12) == 0 &&
+                         grow_text(text, len, cap, path, strlen(path)) == 0 &&
+                         grow_text(text, len, cap, "\">", 2) == 0 &&
+                         (!res.hint[0] || grow_text(text, len, cap, res.hint, strlen(res.hint)) == 0) &&
+                         grow_text(text, len, cap, "</file>\n", 8) == 0;
+                    pic_image_result_free(&res);
+                }
+            }
         } else {
             const char *body = n >= 3 && memcmp(data, "\xEF\xBB\xBF", 3) == 0 ? data + 3 : data;
             size_t body_len = n - (size_t)(body - data), clean_len = 0;
@@ -5593,6 +5636,7 @@ int main(int argc, char **argv) {
     pic_cred_oauth_register(pic_oauth_ops()); /* the subscription sign-ins (oauth_*.c) */
     pic_cred_health_register(&pic_keyhealth_ops); /* what a refusal means for the key (keyhealth.c) */
     pic_model_source_register(&pic_models_source); /* what a model name means, and its price (models.c) */
+    pic_image_codec_register(&pic_image_codec); /* pure-C11 image decode/scale/encode (image_codec.c) */
     /* the wire APIs (provider_*.c): request building, stream decoding, id rules, shapes, cache lifetimes */
     (void)pic_provider_register(&pic_anthropic_adapter);
     (void)pic_provider_register(&pic_chat_adapter);
@@ -6541,12 +6585,13 @@ int main(int argc, char **argv) {
             pic_close(&s);
             return 1;
         }
+        pic_image_prep prep = {pic_settings_bool("images.autoResize"), pic_settings_bool("images.blockImages"), NULL, 0};
         if (rc != 0) {
             /* preflight failed */
         } else if (images_json && pic_images_from_json(s.db, images_json, "$", 1, &images, &nimages, &bytes, &error) != 0) {
             (void)snprintf(s.err, sizeof s.err, "--images: %s", error ? error : "not an array of image content");
             rc = -1;
-        } else if (!(text = pic_image_prepare(argv[i + 2], images, &nimages, s.err, sizeof s.err))) {
+        } else if (!(text = pic_image_prepare_ex(argv[i + 2], images, &nimages, &prep, s.err, sizeof s.err))) {
             rc = -1; /* images that cannot go inline become notes after the text, as Pi's */
         } else {
             rc = s.hooks && hook_conversation(&s, session, sid, &fresh, text, &first) != 0
@@ -6558,6 +6603,7 @@ int main(int argc, char **argv) {
         if (rc == 0) {
             puts(duplicate ? "duplicate: already admitted" : "admitted");
         }
+        pic_image_prep_free(&prep);
         free(text);
         free(images);
         free(bytes);

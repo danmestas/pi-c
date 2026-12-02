@@ -487,7 +487,7 @@ r=$(send '{"id":"g2","type":"get_settings","setting":"compaction.reserveTokens"}
 r=$(send '{"id":"g3","type":"get_settings"}'; resp g3)
 [ "$(keys "$r" '$.data')" = settings,version ] || fail "get_settings: $(keys "$r" '$.data')"
 printf '%s' "$r" > "$T/all.json"
-[ "$("$SQL" :memory: "SELECT json_array_length(CAST(readfile('$T/all.json') AS TEXT), '\$.data.settings')")" = 62 ] || fail "get_settings: not 62 rows"
+[ "$("$SQL" :memory: "SELECT json_array_length(CAST(readfile('$T/all.json') AS TEXT), '\$.data.settings')")" = 64 ] || fail "get_settings: not 64 rows"
 # Every row refuses a value it does not allow, with a message naming what it does; nothing is stored.
 "$SQL" :memory: "SELECT json_extract(value, '\$.id') || ' ' || json_extract(value, '\$.kind') FROM json_each(CAST(readfile('$T/all.json') AS TEXT), '\$.data.settings')" > "$T/rows"
 k=0
@@ -504,7 +504,7 @@ while read -r sid kind; do
     case $(get "$r" '$.error') in *"$want"*) ;; *) fail "set_setting $sid: the message: $r" ;; esac
     [ "$("$PIC" settings "$sid" 2>/dev/null || :)" = "$before" ] || fail "set_setting $sid: a refused value was stored"
 done < "$T/rows"
-[ "$k" = 62 ] || fail "set_setting: tried $k rows"
+[ "$k" = 64 ] || fail "set_setting: tried $k rows"
 r=$(send '{"id":"p1","type":"set_setting","key":"compaction","path":"$.reserveTokens","json":"-5"}'; resp p1)
 [ "$(get "$r" '$.success')" = 0 ] || fail "set_setting path: took -5: $r"
 r=$(send '{"id":"p2","type":"set_setting","key":"compaction","value":"{\"enabled\":\"no\"}"}'; resp p2)

@@ -1,0 +1,1 @@
+- Auto-resize oversized images (with EXIF orientation and BMP-to-PNG conversion) via `images.autoResize`, and block image attachments and outbound image payloads with `images.blockImages`.

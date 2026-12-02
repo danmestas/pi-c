@@ -75,6 +75,8 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `defaultProjectTrust` | ask, always, never | ask | fallback trust for workspaces with no saved decision (`--approve` and `--no-approve` override) |
 | `enableSkillCommands` | true, false | true | enable `/skill:NAME` slash commands (skills stay listed in the system prompt) |
 | `imageRetentionDays` | days | 30 | `pic prune` drops image bytes older than this; 0 never |
+| `images.autoResize` | true, false | true | resize images past 2000x2000 or 4.5 MB (and apply EXIF orientation) to fit inline limits, converting BMP to PNG |
+| `images.blockImages` | true, false | false | never attach or send images to the model; replace them with `Image reading is disabled.` |
 | `piSessionFiles` | 1, 0 | 0 | also write `~/.pic/sessions` files when exporting Pi session lines |
 | `remote.relay` | URL | https://remote.zeitforge.app | the relay `pic remote` and pairing use |
 | `remote.invite` | string | unset | the invitation the relay needs to make this computer's mailbox; `pic settings remote.invite INVITE` |
