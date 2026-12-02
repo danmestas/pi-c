@@ -13,7 +13,7 @@
 #include "toolreg.h"
 
 #define PIC_SUBAGENT_INLINE_CAP 51200u /* 50 KB inline cap; full text stays in pic_subagent */
-#define PIC_SUBAGENT_ID_CAP 32
+#define PIC_SUBAGENT_ID_CAP 65
 #define PIC_SUBAGENT_MAX_DEPTH_DEF 1
 #define PIC_SUBAGENT_MAX_CONCURRENT_DEF 4
 
@@ -36,6 +36,7 @@ typedef struct {
     char *(*prepend_preamble)(const void *conn, const char *pre, const char *prompt);
     const char *(*agent_name)(const void *conn);
     const char *(*agent_version)(const void *conn);
+    const char *(*transport)(const char *harness);
 } pic_sub_driver;
 
 /* Registers DRV by name (replacing an existing driver of the same name). 0, or -1 if invalid/full. */
@@ -64,29 +65,41 @@ int pic_sub_role_name_valid(const char *name);
 int pic_sub_role_load(const char *workspace, const char *name, pic_sub_role *out, char *err, size_t errcap);
 void pic_sub_role_free(pic_sub_role *r);
 
+/* 1 when ID matches [a-z0-9][a-z0-9._/-]{0,63} with no "..", leading/trailing "/", "//", or >1 "/". */
+int pic_sub_id_valid(const char *id);
+
 /* Composes the subagent system prompt from TERSE (nonzero: include pic_subagent_terse_prompt) and
  * optional ROLE_BODY. Returns malloc'd string or NULL when both are empty. */
 char *pic_sub_compose_prompt(int terse, const char *role_body);
+/* Composes the subagent system prompt in order: (terse if append) + global_prompt + role_body +
+ * inline_prompt. When MODE is "override", skips terse preamble and returns only inline_prompt (or
+ * role_body if inline_prompt is empty). Returns malloc'd string or NULL when empty. */
+char *pic_sub_compose_prompt_ex(int terse, const char *global_prompt, const char *role_body, const char *inline_prompt,
+                                const char *mode);
 
-/* Options for spawning a subagent programmatically (used by the agent tool and unit tests). */
+/* Options for spawning a subagent programmatically (used by the agent tool, RPC, and unit tests). */
 typedef struct {
     const char *db_path;
     const char *workspace;
     const char *parent_session;
     long long parent_effect;
-    const char *task;
-    const char *as_role;         /* optional agent .md name */
-    const char *harness;         /* NULL: role's or subagents.defaultHarness ("pic") */
-    const char *protocol;        /* NULL: "acp" */
-    const char *model;           /* optional */
-    const char *thinking;        /* optional */
-    const char *context_mode;    /* "fresh" (default) or "fork" */
-    const char *permission_mode; /* "read-only" (default), "ask-parent", "ask-user", "allow" */
-    const char *deliver_mode;    /* "follow_up" (default), "steer", or "wait" */
-    const char *title;           /* optional display title */
-    long max_turns;              /* <= 0: unlimited */
-    double max_spend;            /* <= 0: use setting or unlimited */
-    int timeout_ms;              /* <= 0: default */
+    const char *task;               /* optional when portal != 0 or deliver_mode == "portal" */
+    const char *name;               /* optional short slug hint */
+    const char *as_role;            /* optional agent .md name */
+    const char *harness;            /* NULL: role's or subagents.defaultHarness ("pic") */
+    const char *protocol;           /* NULL: "acp" */
+    const char *model;              /* optional */
+    const char *thinking;           /* optional */
+    const char *context_mode;       /* "fresh" (default) or "fork" */
+    const char *permission_mode;    /* "read-only" (default; "ask-user" for portal), "ask-parent", "ask-user", "allow" */
+    const char *deliver_mode;       /* "follow_up" (default), "steer", "wait", or "portal" */
+    const char *title;              /* optional display title */
+    const char *system_prompt;      /* optional inline custom instructions */
+    const char *system_prompt_mode; /* "append" (default) or "override" */
+    int portal;                     /* nonzero: interactive human Portal Mode */
+    long max_turns;                 /* <= 0: unlimited */
+    double max_spend;               /* <= 0: use setting or unlimited */
+    int timeout_ms;                 /* <= 0: default */
 } pic_sub_spawn_opts;
 
 /* Spawns a subagent. Writes its ID into ID_OUT (ID_CAP bytes). For mode "wait", blocks until the
@@ -132,8 +145,8 @@ void pic_subagent_event_drain(pic_store *s);
  * call multiple times and registered via atexit on first spawn. */
 void pic_subagent_shutdown(void);
 
-/* The 5 RPC commands (all PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE). */
-extern const pic_rpc_command pic_get_subagents_rpc, pic_inspect_subagent_rpc, pic_steer_subagent_rpc,
-    pic_stop_subagent_rpc, pic_decide_subagent_permission_rpc;
+/* The 6 RPC commands (all PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE). */
+extern const pic_rpc_command pic_spawn_subagent_rpc, pic_get_subagents_rpc, pic_inspect_subagent_rpc,
+    pic_steer_subagent_rpc, pic_stop_subagent_rpc, pic_decide_subagent_permission_rpc;
 
 #endif

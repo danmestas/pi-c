@@ -199,8 +199,23 @@ assert res["protocolVersion"] == 1, res
 assert res["agentInfo"]["name"] == "pic", res
 caps = res["agentCapabilities"]
 assert caps["loadSession"] is True, caps
+assert isinstance(caps.get("sessionCapabilities", {}).get("systemPrompt"), dict), caps
 assert caps["_meta"]["pic"]["systemPrompt"] is True, caps
 assert caps["_meta"]["pic"]["forkFrom"] is True, caps
+
+# Spec systemPrompt validation: bad mode, empty content, non-text block, empty text, embedded NULs -> -32602.
+for idx, bad_sp in enumerate([
+    {"mode": "bogus", "content": [{"type": "text", "text": "hi"}]},
+    {"mode": "append\x00", "content": [{"type": "text", "text": "hi"}]},
+    {"mode": "append", "content": []},
+    {"mode": "append", "content": [{"type": "image", "data": "abc"}]},
+    {"mode": "append", "content": [{"type": "text\x00", "text": "hi"}]},
+    {"mode": "append", "content": [{"type": "text", "text": ""}]},
+    {"mode": "append", "content": [{"type": "text", "text": "hello\x00world"}]},
+    "plain-string-not-object",
+], start=110):
+    r, _ = call(idx, "session/new", {"cwd": ws, "mcpServers": [], "systemPrompt": bad_sp})
+    assert r["error"]["code"] == -32602, f"invalid spec systemPrompt {bad_sp!r} accepted: {r}"
 
 # String params "{}" must NOT be unquoted into an object; negative forkAt and explicit --db override rejected.
 r, _ = call(101, "session/new", "{}")
@@ -302,6 +317,47 @@ r, _ = call(10, "session/prompt", {"sessionId": child_sid, "prompt": [{"type": "
 assert r["error"]["code"] == -32602, f"closed session accepted prompt: {r}"
 r, _ = call(11, "session/load", {"sessionId": child_sid, "cwd": ws})
 assert r["result"]["sessionId"] == child_sid, r
+
+# Spec top-level systemPrompt (append and override): strictly literal text, NEVER reads local files!
+r, _ = call(12, "session/new", {
+    "cwd": ws,
+    "mcpServers": [],
+    "systemPrompt": {
+        "mode": "append",
+        "content": [{"type": "text", "text": f"SPEC_APPEND_TOKEN {secret_file}"}],
+    },
+})
+sp_append_sid = r["result"]["sessionId"]
+assert sp_append_sid, r
+r, _ = call(13, "session/prompt", {
+    "sessionId": sp_append_sid,
+    "prompt": [{"type": "text", "text": "spec append check"}],
+})
+assert r["result"]["stopReason"] == "end_turn", r
+with open(os.path.join(reqlog, "6.req"), "r") as f:
+    req6 = f.read()
+assert "SPEC_APPEND_TOKEN" in req6 and secret_file in req6, "spec append systemPrompt did not reach model"
+assert "TOP_SECRET_FILE_LEAK_TOKEN_999" not in req6, "SECURITY: spec systemPrompt read local file contents!"
+
+r, _ = call(14, "session/new", {
+    "cwd": ws,
+    "mcpServers": [],
+    "systemPrompt": {
+        "mode": "override",
+        "content": [{"type": "text", "text": f"SPEC_OVERRIDE_ONLY {secret_file}"}],
+    },
+})
+sp_override_sid = r["result"]["sessionId"]
+assert sp_override_sid, r
+r, _ = call(15, "session/prompt", {
+    "sessionId": sp_override_sid,
+    "prompt": [{"type": "text", "text": "spec override check"}],
+})
+assert r["result"]["stopReason"] == "end_turn", r
+with open(os.path.join(reqlog, "7.req"), "r") as f:
+    req7 = f.read()
+assert "SPEC_OVERRIDE_ONLY" in req7 and secret_file in req7, "spec override systemPrompt did not reach model"
+assert "TOP_SECRET_FILE_LEAK_TOKEN_999" not in req7, "SECURITY: spec override systemPrompt read local file!"
 
 proc.stdin.close()
 assert proc.wait(timeout=10) == 0, f"pic acp exited non-zero: {proc.returncode}"

@@ -47,8 +47,12 @@ pic acp -C /path/to/workspace
 (text, thinking, tool calls, updates, and token usage), and bidirectional
 `session/request_permission` mapped to `pic`'s durable ask and permission-mode gates.
 
-In `session/new`, `_meta.systemPrompt` accepts either a string (appended to the system prompt) or
-`{"replace": "...", "append": "..."}`. Under `_meta.pic`, clients may pass `forkFrom` (and optional
+In `session/new`, `pic acp` advertises and accepts ACP spec top-level `systemPrompt`
+(`{"mode": "append"|"override", "content": [{"type": "text", "text": "..."}]}`), always treated
+strictly as literal text, falling back to `_meta.systemPrompt` (a string or `{"replace", "append"}`)
+when absent. When talking to external harnesses that advertise `sessionCapabilities.systemPrompt`,
+`pic` sends the spec `systemPrompt` field directly and captures live `usage_update` notifications
+(context window usage and USD cost). Under `_meta.pic`, clients may pass `forkFrom` (and optional
 `forkAt`), `model`, `thinking`, `permissionMode`, `maxRequests`, and `db` to fork an existing `pic`
 conversation or share a journal.
 

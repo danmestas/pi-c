@@ -8,13 +8,20 @@ parent model and the person at the terminal control every subharness uniformly.
 
 When `subagents.enabled` is true (the default), conversations offer five tools:
 
-- `agent`: start a subagent with `task`, optional role definition `as`, `harness` (default
+- `agent`: start a subagent (`pic`, fresh or forked) or subharness (any saved external ACP harness)
+  with `task`, optional slug hint `name`, role definition `as`, `harness` (default
   `subagents.defaultHarness`, usually `pic`), `model`, `thinking`, `context` (`fresh` or `fork`),
   `permissionMode` (`read-only` default, `ask-parent`, `ask-user`, `allow`), `mode` (`follow_up`
-  default, `steer`, `wait`), `maxTurns`, `maxSpend`, and `title`.
-- `agent_inspect`: inspect one subagent by `id` (state, live streamed output with optional `offset`
-  and `limit` byte pagination, tool summary, mirrored descendants, pending permission request,
-  tokens, and cost), or omit `id` to list every subagent in the conversation.
+  default, `steer`, `wait`), inline `systemPrompt` and `systemPromptMode` (`append` default or
+  `override`), `maxTurns`, `maxSpend`, and `title`. Each child gets a readable slug id such as
+  `claude/acp-exports`, `pic/audit-tests`, or `pic-fork/debug-loop` (deduplicated with `-2`, `-3`,
+  and so on).
+- `agent_inspect`: inspect one subagent or subharness by `id` (exact id or unique suffix/prefix;
+  includes live state, structured `transcript` items, `activeTool`, `toolCount`, context usage,
+  streamed output with optional `offset` and `limit` byte pagination, tool summary, mirrored
+  descendants, pending permission request, tokens, and cost), or omit `id` to list every child in
+  the conversation. Do not poll `agent_inspect` to wait for completion — reports arrive
+  automatically as queued follow-ups.
 - `agent_steer`: send a new `message` to a live subagent on its existing session with `delivery`
   (`interrupt`, default, cancels any running turn and runs immediately; `queue` appends to the
   subagent's FIFO queue so the current turn finishes and reports first).
@@ -25,6 +32,14 @@ When `subagents.enabled` is true (the default), conversations offer five tools:
 
 Outputs larger than 50 KB are truncated inline when returned or delivered to the inbox; the full
 output stays available through `agent_inspect` with `offset` and `limit`.
+
+## Portal Mode over RPC
+
+Clients can open a direct interactive session with `pic` or any external ACP harness via the
+`spawn_subagent` RPC command with `portal: true` (or `mode: "portal"`, with `task` optional). Portal
+sessions start idle ready for human turns, default to `permissionMode: "ask-user"`, skip the
+non-human operator preamble, never post completion banners into the parent conversation's inbox, and
+stream live `subagent_update` deltas and durable structured `transcript` items over pure RPC.
 
 ## Event-driven delivery in both directions
 
@@ -45,10 +60,13 @@ All agent and subagent communication is purely event-driven with no polling loop
 
 ## Non-human operator prompt and roles
 
-When `subagents.terseMode` is true (the default), pic gives every subagent a concise non-human
-operator prompt so it omits pleasantries and narration and reports concrete findings and an explicit
-status line (`DONE`, `BLOCKED`, or `NEEDS_DECISION`). Harnesses that advertise native system prompt
-support receive it via session metadata; others receive it prepended to the opening prompt.
+When `subagents.terseMode` is true (the default), pic gives every non-portal subagent a concise
+non-human operator prompt so it omits pleasantries and narration and reports concrete findings and
+an explicit status line (`DONE`, `BLOCKED`, or `NEEDS_DECISION`). Custom instructions compose in
+order: terse preamble, global `subagents.systemPrompt`, role body, and inline `systemPrompt` (or
+only the caller's prompt when `systemPromptMode` is `"override"`). Harnesses advertising ACP spec
+`sessionCapabilities.systemPrompt` receive top-level `systemPrompt: {"mode", "content"}`; legacy
+harnesses receive `_meta.systemPrompt` or a prompt preamble fallback.
 
 Named agent definitions (`as`) are loaded from `.pic/agents/NAME.md` and `.claude/agents/NAME.md`
 in trusted workspaces, then `~/.pic/agents/NAME.md`. Optional YAML frontmatter sets defaults for

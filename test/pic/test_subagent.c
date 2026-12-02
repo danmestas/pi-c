@@ -39,10 +39,12 @@ typedef struct {
     int supports_sys;
     int slow_ms;
     int emit_escapes;
+    int emit_rich;
     int ask_perm;
     double turn_cost;
     double desc_cost;
     char seen_sys[1024];
+    char seen_sys_mode[32];
     char seen_prompt[2048];
     char seen_env_depth[64];
     int prompt_count;
@@ -52,10 +54,12 @@ static struct {
     int supports_sys;
     int slow_ms;
     int emit_escapes;
+    int emit_rich;
     int ask_perm;
     double turn_cost;
     double desc_cost;
     char last_sys[1024];
+    char last_sys_mode[32];
     char last_prompt[2048];
     char last_env_depth[64];
     char last_perm_opt[64];
@@ -85,6 +89,7 @@ static void *mock_open(const char *harness, const char *cwd, const char *const *
     c->supports_sys = mock_cfg.supports_sys;
     c->slow_ms = mock_cfg.slow_ms;
     c->emit_escapes = mock_cfg.emit_escapes;
+    c->emit_rich = mock_cfg.emit_rich;
     c->ask_perm = mock_cfg.ask_perm;
     c->turn_cost = mock_cfg.turn_cost;
     c->desc_cost = mock_cfg.desc_cost;
@@ -108,7 +113,10 @@ static int mock_session_new(void *conn, const pic_acp_session_opts *opts, char *
     (void)errcap;
     pthread_mutex_lock(&mock_mu);
     (void)snprintf(c->seen_sys, sizeof c->seen_sys, "%s", opts && opts->system_prompt ? opts->system_prompt : "");
+    (void)snprintf(c->seen_sys_mode, sizeof c->seen_sys_mode, "%s",
+                   opts && opts->system_prompt_mode ? opts->system_prompt_mode : "");
     (void)snprintf(mock_cfg.last_sys, sizeof mock_cfg.last_sys, "%s", c->seen_sys);
+    (void)snprintf(mock_cfg.last_sys_mode, sizeof mock_cfg.last_sys_mode, "%s", c->seen_sys_mode);
     pthread_mutex_unlock(&mock_mu);
     (void)snprintf(sid, cap, "a2a-sess-1");
     return 0;
@@ -182,6 +190,31 @@ static int mock_prompt(void *conn, const char *session_id, const char *prompt_te
         tev.kind = "execute";
         tev.status = "completed";
         cb->on_tool(cb->ctx, &tev);
+    }
+
+    if (c->emit_rich) {
+        if (cb && cb->on_thought) {
+            const char *th = "Inspecting exports...";
+            cb->on_thought(cb->ctx, th, strlen(th));
+        }
+        if (cb && cb->on_tool) {
+            pic_acp_tool_event tev;
+            memset(&tev, 0, sizeof tev);
+            tev.tool_call_id = "tc-rich-1";
+            tev.title = "read src/acp.h";
+            tev.kind = "read";
+            tev.status = "in_progress";
+            cb->on_tool(cb->ctx, &tev);
+            tev.status = "completed";
+            cb->on_tool(cb->ctx, &tev);
+        }
+        if (cb && cb->on_usage) {
+            cb->on_usage(cb->ctx, 24000, 200000, 0.015, 1);
+        }
+        out->context_used = 24000;
+        out->context_size = 200000;
+        out->cost_usd = 0.015;
+        out->has_cost = 1;
     }
 
     if (cb && cb->on_permission && c->ask_perm) {
@@ -278,7 +311,10 @@ static void mkdirs(const char *dir) { (void)mkdir(dir, 0755); }
 static void create_session(const char *db_path, const char *sid) {
     pic_store s;
     sqlite3_stmt *q = NULL;
-    assert(pic_open(&s, db_path) == 0);
+    if (pic_open(&s, db_path) != 0) {
+        fprintf(stderr, "create_session(%s, %s) pic_open failed: %s\n", db_path, sid, s.err);
+        assert(0);
+    }
     assert(pic_begin(&s) == 0);
     assert(sqlite3_prepare_v2(s.db,
                               "INSERT OR IGNORE INTO pic_session(id, created_ms, updated_ms) VALUES(?1, 1000, 1000)",
@@ -384,7 +420,8 @@ static void test_roles_and_trust(const char *tmp) {
 /* ---- test 2: driver seam, terse prompt native vs preamble, depth, concurrency, spend ------- */
 
 static void test_driver_and_guardrails(const char *tmp) {
-    char ws[PATH_MAX], db[PATH_MAX], id1[32], id2[32], id3[32], err[PIC_ERR_CAP];
+    char ws[PATH_MAX], db[PATH_MAX], id1[PIC_SUBAGENT_ID_CAP], id2[PIC_SUBAGENT_ID_CAP], id3[PIC_SUBAGENT_ID_CAP],
+        err[PIC_ERR_CAP];
     pic_sub_spawn_opts o;
     char *composed, *insp;
 
@@ -544,7 +581,7 @@ static long long create_effect_for_session(const char *db_path, const char *sid)
  *              and maxTurns on steer) --------------------------------------------------------- */
 
 static void test_security_and_lifecycle(const char *tmp) {
-    char ws[PATH_MAX], db[PATH_MAX], id[32], err[PIC_ERR_CAP];
+    char ws[PATH_MAX], db[PATH_MAX], id[PIC_SUBAGENT_ID_CAP], err[PIC_ERR_CAP];
     pic_sub_spawn_opts o;
     char *insp;
 
@@ -744,7 +781,7 @@ static void test_security_and_lifecycle(const char *tmp) {
 /* ---- test 4: pure event-driven wakeups, default follow_up queue, FIFO queue vs interrupt --- */
 
 typedef struct {
-    char lines[256][512];
+    char lines[256][1024];
     size_t n;
 } ev_capture;
 
@@ -790,7 +827,7 @@ static void *delayed_ask_answer(void *arg) {
 }
 
 static void test_event_driven_and_queue_interrupt(const char *tmp) {
-    char ws[PATH_MAX], db[PATH_MAX], id[32], err[PIC_ERR_CAP];
+    char ws[PATH_MAX], db[PATH_MAX], id[PIC_SUBAGENT_ID_CAP], err[PIC_ERR_CAP];
     pic_sub_spawn_opts o;
     ev_capture cap;
     pic_store evs;
@@ -992,7 +1029,7 @@ static void *bg_main_thread_check(void *arg) {
 }
 
 static void test_review_regressions(const char *tmp) {
-    char ws[PATH_MAX], db[PATH_MAX], id[32], err[PIC_ERR_CAP];
+    char ws[PATH_MAX], db[PATH_MAX], id[PIC_SUBAGENT_ID_CAP], err[PIC_ERR_CAP];
     pic_sub_spawn_opts o;
     ev_capture cap;
     pic_store evs;
@@ -1264,6 +1301,390 @@ static void test_review_regressions(const char *tmp) {
     printf("PASS: review regressions (main-thread guard, errno, ctrl overflow/prune, wait=1 race, watch=NULL fallback)\n");
 }
 
+/* ---- test 6: Slice A (slugs, kind/transport, suffix resolve, inline/global systemPrompt,
+ *              usage/transcript/rich deltas, Portal Mode, legacy ALTER TABLE migration) ------- */
+
+typedef struct {
+    const char *db_path;
+    const char *ws;
+    char id[PIC_SUBAGENT_ID_CAP];
+    int rc;
+} race_spawn_arg;
+
+static void *race_spawn_worker(void *arg) {
+    race_spawn_arg *a = arg;
+    pic_sub_spawn_opts o;
+    char err[PIC_ERR_CAP] = "";
+    memset(&o, 0, sizeof o);
+    o.db_path = a->db_path;
+    o.workspace = a->ws;
+    o.parent_session = "sess-race";
+    o.harness = "a2a-endpoint";
+    o.protocol = "a2a-mock";
+    o.name = "race-slug";
+    o.task = "concurrent spawn";
+    o.deliver_mode = "wait";
+    a->rc = pic_subagent_spawn(&o, a->id, sizeof a->id, err, sizeof err);
+    return NULL;
+}
+
+static void test_slice_a_ux_wire(const char *tmp) {
+    char ws[PATH_MAX], db[PATH_MAX], legacy_db[PATH_MAX], err[PIC_ERR_CAP];
+    char id1[PIC_SUBAGENT_ID_CAP], id2[PIC_SUBAGENT_ID_CAP], id3[PIC_SUBAGENT_ID_CAP];
+    pic_sub_spawn_opts o;
+    ev_capture cap;
+    pic_store evs;
+    pic_events ev;
+    int ev_fd;
+    char *s, *insp, *list;
+
+    (void)snprintf(ws, sizeof ws, "%s/ws_ux", tmp);
+    mkdirs(ws);
+    (void)snprintf(db, sizeof db, "%s/ux.sqlite", tmp);
+    create_session(db, "sess-ux");
+    assert(pic_settings_write(pic_settings_find("subagents.maxSpend"), "0", err, sizeof err) == 0);
+    assert(pic_settings_write(pic_settings_find("subagents.terseMode"), "true", err, sizeof err) == 0);
+    assert(pic_settings_write(pic_settings_find("subagents.systemPrompt"), "", err, sizeof err) == 0);
+
+    /* 1. Strict ID validation (new slugs + legacy sa-03600ffc accepted; traversal/extra slashes rejected). */
+    assert(pic_sub_id_valid("claude/acp-exports") == 1);
+    assert(pic_sub_id_valid("pic-fork/debug-tests") == 1);
+    assert(pic_sub_id_valid("sa-03600ffc") == 1);
+    assert(pic_sub_id_valid("") == 0);
+    assert(pic_sub_id_valid("../escape") == 0);
+    assert(pic_sub_id_valid("a/..b") == 0);
+    assert(pic_sub_id_valid("/leading") == 0);
+    assert(pic_sub_id_valid("trailing/") == 0);
+    assert(pic_sub_id_valid("a//b") == 0);
+    assert(pic_sub_id_valid("a/b/c") == 0);
+    assert(pic_sub_id_valid("Upper/case") == 0);
+
+    /* 2. Prompt composition (terse + global + role + inline, and override). */
+    s = pic_sub_compose_prompt_ex(1, "GLOBAL_RULE", "ROLE_RULE", "INLINE_RULE", "append");
+    assert(s && strstr(s, "not a human") && strstr(s, "GLOBAL_RULE") && strstr(s, "ROLE_RULE") &&
+           strstr(s, "INLINE_RULE"));
+    assert(strstr(s, "not a human") < strstr(s, "GLOBAL_RULE"));
+    assert(strstr(s, "GLOBAL_RULE") < strstr(s, "ROLE_RULE"));
+    assert(strstr(s, "ROLE_RULE") < strstr(s, "INLINE_RULE"));
+    free(s);
+    s = pic_sub_compose_prompt_ex(1, "GLOBAL_RULE", "ROLE_RULE", "ONLY_INLINE", "override");
+    assert(s && strcmp(s, "ONLY_INLINE") == 0);
+    free(s);
+
+    /* 3. Descriptive slug generation, dedup (-2), pic-fork prefix, kind/transport, and suffix lookup! */
+    memset(&cap, 0, sizeof cap);
+    memset(&evs, 0, sizeof evs);
+    pic_events_init(&ev, NULL, NULL, 1, 0);
+    ev.emit = capture_emit;
+    ev.emit_ctx = &cap;
+    evs.events = &ev;
+    ev_fd = pic_subagent_event_fd();
+    assert(ev_fd >= 0);
+    pic_subagent_event_drain(NULL);
+    pic_events_set_active(&ev);
+
+    assert(pic_settings_write(pic_settings_find("subagents.systemPrompt"), "Always cite line numbers.", err,
+                              sizeof err) == 0);
+    memset(&mock_cfg, 0, sizeof mock_cfg);
+    mock_cfg.supports_sys = 1;
+    mock_cfg.emit_rich = 1;
+    memset(&o, 0, sizeof o);
+    o.db_path = db;
+    o.workspace = ws;
+    o.parent_session = "sess-ux";
+    o.harness = "a2a-endpoint";
+    o.protocol = "a2a-mock";
+    o.name = "ACP Exports!";
+    o.task = "summarize acp exports";
+    o.system_prompt = "Focus on src/acp.h.";
+    o.deliver_mode = "wait";
+    assert(pic_subagent_spawn(&o, id1, sizeof id1, err, sizeof err) == 0);
+    assert(strcmp(id1, "a2a-endpoint/acp-exports") == 0);
+    assert(strstr(mock_cfg.last_sys, "not a human") != NULL);
+    assert(strstr(mock_cfg.last_sys, "Always cite line numbers.") != NULL);
+    assert(strstr(mock_cfg.last_sys, "Focus on src/acp.h.") != NULL);
+    assert(strcmp(mock_cfg.last_sys_mode, "append") == 0);
+
+    /* Drain push events and verify rich telemetry + incremental deltas! */
+    pic_subagent_event_drain(&evs);
+    pic_events_set_active(NULL);
+    assert(capture_has(&cap, "\"kind\":\"subharness\"", "\"transport\":\"stdio\""));
+    assert(capture_has(&cap, "\"deltaKind\":\"user\"", "\"delta\":\"summarize acp exports\""));
+    assert(capture_has(&cap, "\"deltaKind\":\"thought\"", "\"delta\":\"Inspecting exports...\""));
+    assert(capture_has(&cap, "\"deltaKind\":\"tool\"", "\"activeTool\":\"read src/acp.h\""));
+    assert(capture_has(&cap, "\"deltaKind\":\"text\"", "\"delta\":\"A2A_OK\""));
+    assert(capture_has(&cap, "\"contextUsed\":24000", "\"contextSize\":200000"));
+
+    /* Inspect by unique suffix ("acp-exports") -> resolves to "a2a-endpoint/acp-exports" and includes transcript! */
+    insp = pic_subagent_inspect_json(db, "acp-exports", 0, 4096, err, sizeof err);
+    assert(insp != NULL);
+    assert(strstr(insp, "\"id\":\"a2a-endpoint/acp-exports\"") != NULL);
+    assert(strstr(insp, "\"kind\":\"subharness\"") != NULL);
+    assert(strstr(insp, "\"transport\":\"stdio\"") != NULL);
+    assert(strstr(insp, "\"toolCount\":1") != NULL);
+    assert(strstr(insp, "\"contextUsed\":24000") != NULL);
+    assert(strstr(insp, "\"contextSize\":200000") != NULL);
+    assert(strstr(insp, "\"transcript\":[") != NULL);
+    assert(strstr(insp, "\"kind\":\"thought\",\"text\":\"Inspecting exports...\"") != NULL);
+    assert(strstr(insp, "\"kind\":\"tool\"") != NULL && strstr(insp, "\"title\":\"read src/acp.h\"") != NULL);
+    assert(strstr(insp, "\"kind\":\"assistant\",\"text\":\"A2A_OK\"") != NULL);
+    free(insp);
+
+    /* Second spawn with same name deduplicates to -2; override mode skips terse & global! */
+    o.system_prompt = "STRICT_OVERRIDE_ONLY";
+    o.system_prompt_mode = "override";
+    assert(pic_subagent_spawn(&o, id2, sizeof id2, err, sizeof err) == 0);
+    assert(strcmp(id2, "a2a-endpoint/acp-exports-2") == 0);
+    assert(strcmp(mock_cfg.last_sys, "STRICT_OVERRIDE_ONLY") == 0);
+    assert(strcmp(mock_cfg.last_sys_mode, "override") == 0);
+
+    /* Built-in "pic" with context="fork" produces "pic-fork/<slug>" and kind="subagent"! */
+    o.harness = "pic";
+    o.context_mode = "fork";
+    o.name = "debug-tests";
+    o.system_prompt = NULL;
+    o.system_prompt_mode = NULL;
+    assert(pic_subagent_spawn(&o, id3, sizeof id3, err, sizeof err) == 0);
+    assert(strcmp(id3, "pic-fork/debug-tests") == 0);
+    insp = pic_subagent_inspect_json(db, "debug-tests", 0, 4096, err, sizeof err);
+    assert(insp != NULL && strstr(insp, "\"kind\":\"subagent\"") != NULL &&
+           strstr(insp, "\"contextMode\":\"fork\"") != NULL);
+    free(insp);
+
+    /* Ambiguous suffix check: spawn another harness with same suffix "debug-tests" -> inspect("debug-tests") fails! */
+    o.harness = "a2a-endpoint";
+    o.context_mode = "fresh";
+    o.name = "debug-tests";
+    {
+        char id4[PIC_SUBAGENT_ID_CAP];
+        assert(pic_subagent_spawn(&o, id4, sizeof id4, err, sizeof err) == 0);
+        assert(strcmp(id4, "a2a-endpoint/debug-tests") == 0);
+    }
+    assert(pic_subagent_inspect_json(db, "debug-tests", 0, 4096, err, sizeof err) == NULL);
+    assert(strstr(err, "ambiguous") != NULL);
+
+    /* 4. Portal Mode: opens idle with no task, default permissionMode="ask-user", skips terse preamble,
+     *    steered turn returns to "idle", and inserts ZERO rows into parent pic_inbox! */
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+    create_session(db, "sess-portal");
+    assert(pic_settings_write(pic_settings_find("subagents.systemPrompt"), "", err, sizeof err) == 0);
+    memset(&mock_cfg, 0, sizeof mock_cfg);
+    mock_cfg.supports_sys = 1;
+    mock_cfg.emit_rich = 1;
+    memset(&o, 0, sizeof o);
+    o.db_path = db;
+    o.workspace = ws;
+    o.parent_session = "sess-portal";
+    o.harness = "a2a-endpoint";
+    o.protocol = "a2a-mock";
+    o.portal = 1;
+    o.task = NULL;
+    o.name = "live-portal";
+    assert(pic_subagent_spawn(&o, id1, sizeof id1, err, sizeof err) == 0);
+    assert(strcmp(id1, "a2a-endpoint/live-portal") == 0);
+    assert(strstr(mock_cfg.last_sys, "not a human") == NULL); /* portal skips terse preamble */
+    insp = pic_subagent_inspect_json(db, id1, 0, 4096, err, sizeof err);
+    assert(insp != NULL);
+    assert(strstr(insp, "\"state\":\"idle\"") != NULL);
+    assert(strstr(insp, "\"deliverMode\":\"portal\"") != NULL);
+    assert(strstr(insp, "\"permissionMode\":\"ask-user\"") != NULL);
+    free(insp);
+    {
+        char st[32] = "";
+        assert(pic_subagent_steer(db, "live-portal", "hello portal", 0, 1, st, sizeof st, err, sizeof err) == 0);
+        assert(strcmp(st, "idle") == 0); /* returns to idle, NOT done! */
+    }
+    /* Verify ZERO parent inbox rows were queued for sess-portal! */
+    {
+        pic_store sdb;
+        sqlite3_stmt *q = NULL;
+        int cnt = -1;
+        assert(pic_open_narrow(&sdb, db) == 0);
+        assert(sqlite3_prepare_v2(sdb.db, "SELECT count(*) FROM pic_inbox WHERE session_id = 'sess-portal'", -1, &q,
+                                  NULL) == SQLITE_OK);
+        assert(sqlite3_step(q) == SQLITE_ROW);
+        cnt = sqlite3_column_int(q, 0);
+        sqlite3_finalize(q);
+        pic_close(&sdb);
+        assert(cnt == 0);
+    }
+
+    /* 5. Graceful migration & read-only legacy fallback (chmod 0444) for older pic_subagent schema. */
+    (void)snprintf(legacy_db, sizeof legacy_db, "%s/legacy.sqlite", tmp);
+    create_session(legacy_db, "sess-old");
+    {
+        sqlite3 *ldb = NULL;
+        assert(sqlite3_open(legacy_db, &ldb) == SQLITE_OK);
+        assert(sqlite3_exec(
+                   ldb,
+                   "DROP TABLE IF EXISTS pic_subagent;"
+                   "CREATE TABLE pic_subagent("
+                   " id TEXT PRIMARY KEY, parent_session TEXT NOT NULL, parent_effect INTEGER NOT NULL DEFAULT 0,"
+                   " harness TEXT NOT NULL, protocol TEXT NOT NULL DEFAULT 'acp', agent_name TEXT,"
+                   " title TEXT, task TEXT NOT NULL, role_name TEXT, model TEXT,"
+                   " context_mode TEXT NOT NULL, permission_mode TEXT NOT NULL, deliver_mode TEXT NOT NULL,"
+                   " state TEXT NOT NULL CHECK(state IN ('running','requires_action','idle','done','stopped','failed')),"
+                   " child_session_id TEXT, output_text TEXT, output_truncated INTEGER NOT NULL DEFAULT 0,"
+                   " tool_summary TEXT, descendants_json TEXT, pending_perm_json TEXT, pending_ask_id TEXT,"
+                   " error TEXT, turns INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,"
+                   " output_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0,"
+                   " has_cost INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,"
+                   " finished_ms INTEGER, ctrl_seq INTEGER NOT NULL DEFAULT 0, ctrl_action TEXT,"
+                   " ctrl_message TEXT, ctrl_interrupt INTEGER NOT NULL DEFAULT 1, ctrl_ack_seq INTEGER NOT NULL DEFAULT 0);"
+                   "INSERT INTO pic_subagent(id, parent_session, harness, title, task, context_mode, permission_mode,"
+                   " deliver_mode, state, output_text, created_ms, updated_ms)"
+                   " VALUES('sa-03600ffc', 'sess-old', 'claude', 'Old run', 'old task', 'fresh', 'read-only',"
+                   " 'follow_up', 'done', 'LEGACY_OK', 1000, 2000);",
+                   NULL, NULL, NULL) == SQLITE_OK);
+        sqlite3_close(ldb);
+    }
+    /* First test read-only (0444) legacy DB: list & inspect MUST succeed without ALTER TABLE! */
+    assert(chmod(legacy_db, 0444) == 0);
+    list = pic_subagent_list_json(legacy_db, NULL, 1, err, sizeof err);
+    assert(list != NULL);
+    assert(strstr(list, "\"id\":\"sa-03600ffc\"") != NULL);
+    assert(strstr(list, "\"kind\":\"subharness\"") != NULL);
+    assert(strstr(list, "\"transport\":\"stdio\"") != NULL);
+    free(list);
+    insp = pic_subagent_inspect_json(legacy_db, "sa-03600ffc", 0, 4096, err, sizeof err);
+    assert(insp != NULL && strstr(insp, "LEGACY_OK") != NULL && strstr(insp, "\"transcript\":[]") != NULL);
+    free(insp);
+    /* Now make writable again and verify full open (pic_open) migrates columns cleanly! */
+    assert(chmod(legacy_db, 0600) == 0);
+    {
+        pic_store ms;
+        assert(pic_open(&ms, legacy_db) == 0);
+        pic_close(&ms);
+    }
+    list = pic_subagent_list_json(legacy_db, NULL, 1, err, sizeof err);
+    assert(list != NULL && strstr(list, "\"id\":\"sa-03600ffc\"") != NULL);
+    free(list);
+
+    /* 6. Review regressions: foo..bar prefix sanitization, maxConcurrent on live idle portals,
+     *    cross-session exact-id must not block another session's suffix lookup, and concurrent slug dedup. */
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+
+    /* 6a. Harness containing ".." produces valid addressable slug without "..". */
+    memset(&mock_cfg, 0, sizeof mock_cfg);
+    mock_cfg.supports_sys = 1;
+    memset(&o, 0, sizeof o);
+    o.db_path = db;
+    o.workspace = ws;
+    o.parent_session = "sess-ux";
+    o.harness = "foo..bar";
+    o.protocol = "a2a-mock";
+    o.name = "check-dots";
+    o.task = "dot test";
+    o.deliver_mode = "wait";
+    assert(pic_subagent_spawn(&o, id1, sizeof id1, err, sizeof err) == 0);
+    assert(pic_sub_id_valid(id1) == 1 && strstr(id1, "..") == NULL);
+    assert(strcmp(id1, "foo.bar/check-dots") == 0);
+
+    /* 6b. Live idle Portal Mode sessions count against subagents.maxConcurrent. */
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+    create_session(db, "sess-pconc");
+    assert(pic_settings_write(pic_settings_find("subagents.maxConcurrent"), "1", err, sizeof err) == 0);
+    memset(&mock_cfg, 0, sizeof mock_cfg);
+    mock_cfg.supports_sys = 1;
+    memset(&o, 0, sizeof o);
+    o.db_path = db;
+    o.workspace = ws;
+    o.parent_session = "sess-pconc";
+    o.harness = "a2a-endpoint";
+    o.protocol = "a2a-mock";
+    o.portal = 1;
+    o.name = "p1";
+    assert(pic_subagent_spawn(&o, id1, sizeof id1, err, sizeof err) == 0);
+    o.name = "p2";
+    assert(pic_subagent_spawn(&o, id2, sizeof id2, err, sizeof err) == -1);
+    assert(strstr(err, "concurrent") != NULL);
+    assert(pic_settings_write(pic_settings_find("subagents.maxConcurrent"), "4", err, sizeof err) == 0);
+
+    /* 6c. Cross-session exact ID ("audit" in sess-a) must NOT block sess-b's suffix lookup ("audit" -> "a2a-endpoint/audit"). */
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+    create_session(db, "sess-a");
+    {
+        pic_store sdb;
+        assert(pic_open_narrow(&sdb, db) == 0);
+        assert(sqlite3_exec(
+                   sdb.db,
+                   "INSERT INTO pic_subagent(id, parent_session, harness, task, context_mode, permission_mode,"
+                   " deliver_mode, state, created_ms, updated_ms)"
+                   " VALUES('audit', 'sess-a', 'a2a-endpoint', 'sess-a exact', 'fresh', 'read-only',"
+                   " 'follow_up', 'done', 1000, 1000)",
+                   NULL, NULL, NULL) == SQLITE_OK);
+        pic_close(&sdb);
+    }
+    {
+        long long eff_b = create_effect_for_session(db, "sess-b");
+        pic_tool_hooks hk;
+        pic_tool_args targs;
+        int is_err = 0;
+        char *tout;
+        memset(&mock_cfg, 0, sizeof mock_cfg);
+        mock_cfg.supports_sys = 1;
+        memset(&o, 0, sizeof o);
+        o.db_path = db;
+        o.workspace = ws;
+        o.parent_session = "sess-b";
+        o.harness = "a2a-endpoint";
+        o.protocol = "a2a-mock";
+        o.name = "audit";
+        o.task = "sess-b audit";
+        o.deliver_mode = "wait";
+        assert(pic_subagent_spawn(&o, id1, sizeof id1, err, sizeof err) == 0);
+        assert(strcmp(id1, "a2a-endpoint/audit") == 0);
+
+        memset(&hk, 0, sizeof hk);
+        memset(&targs, 0, sizeof targs);
+        hk.started = dummy_started;
+        hk.journal = db;
+        hk.effect = eff_b;
+        hk.input = "{\"id\":\"audit\"}";
+        tout = pic_tool_named("agent_inspect")->run(NULL, ws, "agent_inspect", &targs, &hk, &is_err);
+        assert(is_err == 0 && tout && strstr(tout, "a2a-endpoint/audit") != NULL);
+        free(tout);
+    }
+
+    /* 6d. Atomic concurrent slug generation & dedup: 4 parallel spawns with same name -> 4 unique IDs! */
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+    {
+        char race_db[PATH_MAX];
+        pthread_t th[4];
+        race_spawn_arg args[4];
+        (void)snprintf(race_db, sizeof race_db, "%s/race.sqlite", tmp);
+        create_session(race_db, "sess-race");
+        memset(&mock_cfg, 0, sizeof mock_cfg);
+        mock_cfg.supports_sys = 1;
+        for (int i = 0; i < 4; i++) {
+            memset(&args[i], 0, sizeof args[i]);
+            args[i].db_path = race_db;
+            args[i].ws = ws;
+            assert(pthread_create(&th[i], NULL, race_spawn_worker, &args[i]) == 0);
+        }
+        for (int i = 0; i < 4; i++) {
+            pthread_join(th[i], NULL);
+            assert(args[i].rc == 0);
+            assert(pic_sub_id_valid(args[i].id) == 1);
+            assert(strncmp(args[i].id, "a2a-endpoint/race-slug", 22) == 0);
+        }
+        for (int i = 0; i < 4; i++) {
+            for (int j = i + 1; j < 4; j++) {
+                assert(strcmp(args[i].id, args[j].id) != 0);
+            }
+        }
+    }
+
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+    printf("PASS: Slice A (slugs/dedup/suffix/concurrent, kind/transport, inline/global/override systemPrompt, usage/transcript/deltas, portal mode+maxConcurrent, legacy migration+ro fallback)\n");
+}
+
 int main(int argc, char **argv) {
     char tmpl[PATH_MAX];
     char *tmp;
@@ -1278,6 +1699,7 @@ int main(int argc, char **argv) {
     test_security_and_lifecycle(tmp);
     test_event_driven_and_queue_interrupt(tmp);
     test_review_regressions(tmp);
+    test_slice_a_ux_wire(tmp);
     pic_subagent_shutdown();
     pic_userdb_close();
     return 0;

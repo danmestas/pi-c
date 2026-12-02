@@ -240,7 +240,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             sc = Handler.scenario
 
         import re
-        ids = re.findall(r'sa-[0-9a-f]{8}', all_txt)
+        ids = re.findall(r'\b(?:ext|pic|pic-fork)/[a-z0-9][a-z0-9._-]*\b', all_txt)
         if ids:
             Handler.sub_id = ids[-1]
 
@@ -283,7 +283,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if "cannot be steered" in all_txt or "has terminated" in all_txt:
                     Handler.seen_term_err = True
                 # Check inbox steering message arrived from turn 3 completion!
-                if "[subagent " in all_txt and "DONE]" in all_txt:
+                if "[subharness " in all_txt and "DONE]" in all_txt:
                     Handler.seen_inbox_done = True
                 # Test >50 KB truncation + agent_inspect pagination!
                 out = self.sse_tool("agent", {"harness": "ext", "task": "big-output", "mode": "wait", "title": "Big output"}, "tu9")
@@ -295,7 +295,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 if "MARKER_END_60KB" in all_txt:
                     Handler.seen_page_marker = True
-                if "[subagent " in all_txt and "DONE]" in all_txt:
+                if "[subharness " in all_txt and "DONE]" in all_txt:
                     Handler.seen_inbox_done = True
                 out = self.sse_text("STEER_STOP_BIG_DONE")
 
@@ -454,7 +454,10 @@ printf 'PASS: SubagentStart blocking hook and SubagentStop hook work\n'
 # 4. CLI (`pic agents`) and Interactive TUI `/agents` panel
 # =============================================================================================
 pic agents list > "$T/cli_list.out" 2> "$T/cli_list.err" || fail "pic agents list: $(cat "$T/cli_list.err")"
-grep -q 'sa-' "$T/cli_list.out" || fail "pic agents list empty: $(cat "$T/cli_list.out")"
+grep -q '^NAME ' "$T/cli_list.out" || fail "pic agents list missing header: $(cat "$T/cli_list.out")"
+grep -q 'ext/' "$T/cli_list.out" || fail "pic agents list missing slug id: $(cat "$T/cli_list.out")"
+grep -q 'subagent (fork)' "$T/cli_list.out" || fail "pic agents list missing subagent (fork): $(cat "$T/cli_list.out")"
+grep -q 'subharness' "$T/cli_list.out" || fail "pic agents list missing subharness: $(cat "$T/cli_list.out")"
 grep -q 'desc-child-1' "$T/cli_list.out" || fail "pic agents list missing mirrored descendant: $(cat "$T/cli_list.out")"
 pic agents --json > "$T/cli_list.json" || fail "pic agents --json"
 grep -q '"subagents":\[' "$T/cli_list.json" || fail "pic agents --json bad: $(cat "$T/cli_list.json")"
@@ -703,7 +706,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 "title": "RPC push child"
             }, "ev1")
         else:
-            if "mode=follow_up" in raw and "Reports will queue" in raw:
+            if "mode=follow_up" in raw and "Do NOT call agent_inspect" in raw:
                 H.saw_default_followup = True
             out = self.sse_text("Spawned async child.")
         b = out.encode("utf-8")
@@ -807,15 +810,11 @@ assert all(json.loads(r[0]).get("streamingBehavior") == "followUp" for r in rows
 events.clear()
 subprocess.run([pic, "--db", db, "--workspace", ws, "agents", "steer", sub_id, "--queue", "queued-alpha"], check=True, capture_output=True, timeout=10)
 subprocess.run([pic, "--db", db, "--workspace", ws, "agents", "steer", sub_id, "--queue", "queued-beta"], check=True, capture_output=True, timeout=10)
-wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("state") == "done", timeout=10.0)
-# Wait briefly if alpha finished before beta was picked up (cross-process CLI #2 might have started right after #1)
+ev_beta = wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("deltaKind") == "text" and "Echo: queued-beta" in (e.get("delta") or ""), timeout=10.0)
+events[:] = events[events.index(ev_beta) + 1:]
+wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("state") == "done" and e.get("running") == 0, timeout=10.0)
 con = sqlite3.connect(db)
-for _ in range(40):
-    out_txt = con.execute("SELECT output_text FROM pic_subagent WHERE id = ?", (sub_id,)).fetchone()[0]
-    if "Echo: queued-alpha" in out_txt and "Echo: queued-beta" in out_txt:
-        break
-    wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("state") == "done", timeout=5.0)
-    events.clear()
+out_txt = con.execute("SELECT output_text FROM pic_subagent WHERE id = ?", (sub_id,)).fetchone()[0]
 con.close()
 assert "Echo: queued-alpha" in out_txt and "Echo: queued-beta" in out_txt, out_txt
 assert out_txt.index("Echo: queued-alpha") < out_txt.index("Echo: queued-beta"), out_txt
@@ -823,11 +822,11 @@ assert out_txt.index("Echo: queued-alpha") < out_txt.index("Echo: queued-beta"),
 # 4. Cross-process --interrupt while running slow-steer cancels mid-task and runs urgent-now!
 events.clear()
 subprocess.run([pic, "--db", db, "--workspace", ws, "agents", "steer", sub_id, "--interrupt", "slow-steer"], check=True, capture_output=True, timeout=10)
-wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("state") == "running", timeout=10.0)
-events.clear()
+ev_slow = wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("deltaKind") == "text" and "WORKING_SLOW" in (e.get("delta") or ""), timeout=10.0)
+events[:] = events[events.index(ev_slow) + 1:]
 t1 = time.monotonic()
 subprocess.run([pic, "--db", db, "--workspace", ws, "agents", "steer", sub_id, "--interrupt", "urgent-now"], check=True, capture_output=True, timeout=10)
-wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("state") == "done", timeout=10.0)
+wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("state") == "done" and e.get("running") == 0, timeout=10.0)
 dt_intr_ms = (time.monotonic() - t1) * 1000.0
 con = sqlite3.connect(db)
 out_txt = con.execute("SELECT output_text FROM pic_subagent WHERE id = ?", (sub_id,)).fetchone()[0]
@@ -842,5 +841,123 @@ print("RPC_EVENT_DRIVEN_PASS")
 PYEOF
 "$PY" "$T/rpc_event_driven.py" "$PIC" "$DB" "$WS" | grep -q 'RPC_EVENT_DRIVEN_PASS' || fail "RPC event-driven test failed"
 printf 'PASS: RPC pushes subagent_update live (active + idle, zero polling), default follow_up queues reports, and --queue/--interrupt wake via OS bell\n'
+
+# =============================================================================================
+# 8. `spawn_subagent` RPC Portal Mode: idle open, spec systemPrompt, live streaming deltas +
+#    usage_update, structured transcript, suffix resolution, and zero parent inbox spam
+# =============================================================================================
+pic harnesses add ext-spec -- "$ACP" --spec-sysprompt > /dev/null || fail "add ext-spec harness"
+cat > "$T/rpc_portal.py" <<'PYEOF'
+import json, os, select, sqlite3, subprocess, sys, time
+
+pic, db, ws = sys.argv[1], sys.argv[2], sys.argv[3]
+p = subprocess.Popen(
+    [pic, "--db", db, "--workspace", ws, "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    bufsize=0
+)
+
+def send(obj):
+    p.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+    p.stdin.flush()
+
+events = []
+raw_buf = bytearray()
+out_fd = p.stdout.fileno()
+
+def wait_for(pred, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    for ev in events:
+        if pred(ev):
+            return ev
+    while True:
+        while b"\n" in raw_buf:
+            idx = raw_buf.index(b"\n")
+            line = bytes(raw_buf[:idx]).decode("utf-8", "replace").strip()
+            del raw_buf[:idx + 1]
+            if not line:
+                continue
+            msg = json.loads(line)
+            events.append(msg)
+            if pred(msg):
+                return msg
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            p.kill()
+            raise RuntimeError(f"timeout waiting for event; seen={events}; stderr={p.stderr.read().decode('utf-8', 'replace')}")
+        rlist, _, _ = select.select([out_fd], [], [], min(rem, 0.5))
+        if not rlist:
+            continue
+        chunk = os.read(out_fd, 4096)
+        if not chunk:
+            raise RuntimeError(f"EOF waiting for event; seen={events}; stderr={p.stderr.read().decode('utf-8', 'replace')}")
+        raw_buf.extend(chunk)
+
+# Explicit portal:false or non-portal mode with empty task must NOT be coerced into Portal Mode!
+send({"id": "badp1", "type": "spawn_subagent", "harness": "ext-spec", "portal": False})
+bp1 = wait_for(lambda e: e.get("id") == "badp1")
+assert not bp1.get("success"), bp1
+send({"id": "badp2", "type": "spawn_subagent", "harness": "ext-spec", "mode": "follow_up"})
+bp2 = wait_for(lambda e: e.get("id") == "badp2")
+assert not bp2.get("success"), bp2
+
+# Spawn idle portal subharness with custom name & native spec systemPrompt.
+send({
+    "id": "sp1",
+    "type": "spawn_subagent",
+    "harness": "ext-spec",
+    "name": "portal-live",
+    "portal": True,
+    "systemPrompt": "Be helpful in portal mode."
+})
+resp = wait_for(lambda e: e.get("id") == "sp1")
+assert resp.get("success"), resp
+data = resp["data"]
+assert data["id"] == "ext-spec/portal-live", data
+sub0 = data["subagent"]
+assert sub0["id"] == "ext-spec/portal-live", sub0
+assert sub0["state"] == "idle", sub0
+assert sub0["kind"] == "subharness", sub0
+assert sub0["transport"] == "stdio", sub0
+assert sub0["permissionMode"] == "ask-user", sub0
+
+# Steer via unique suffix ("portal-live") with "stream" -> live streaming deltas + usage_update + return to idle!
+events.clear()
+send({"id": "st1", "type": "steer_subagent", "subagentId": "portal-live", "message": "stream"})
+st_resp = wait_for(lambda e: e.get("id") == "st1")
+assert st_resp.get("success"), st_resp
+wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == "ext-spec/portal-live" and e.get("deltaKind") == "thought")
+wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == "ext-spec/portal-live" and e.get("deltaKind") == "tool")
+ev_txt = wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == "ext-spec/portal-live" and e.get("deltaKind") == "text")
+events[:] = events[events.index(ev_txt) + 1:]
+idle_ev = wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == "ext-spec/portal-live" and e.get("state") == "idle" and e.get("running") == 0)
+assert idle_ev.get("contextUsed") == 12000 and idle_ev.get("contextSize") == 200000, idle_ev
+
+# Inspect via suffix -> structured transcript contains user, thought, tool, assistant.
+send({"id": "in1", "type": "inspect_subagent", "subagentId": "portal-live"})
+in_resp = wait_for(lambda e: e.get("id") == "in1")
+assert in_resp.get("success"), in_resp
+sub = in_resp["data"]["subagent"]
+assert sub["id"] == "ext-spec/portal-live" and sub["state"] == "idle", sub
+tx_kinds = [item.get("kind") for item in sub.get("transcript", [])]
+assert "user" in tx_kinds and "thought" in tx_kinds and "tool" in tx_kinds and "assistant" in tx_kinds, sub.get("transcript")
+
+# Verify zero parent inbox spam for portal mode!
+con = sqlite3.connect(db)
+rows = con.execute("SELECT command FROM pic_inbox WHERE sender = ?", ("subagent:ext-spec/portal-live",)).fetchall()
+con.close()
+assert len(rows) == 0, f"portal mode unexpectedly wrote parent inbox rows: {rows}"
+
+# Terminate cleanly via suffix.
+send({"id": "stop1", "type": "stop_subagent", "subagentId": "portal-live", "action": "terminate"})
+stop_resp = wait_for(lambda e: e.get("id") == "stop1")
+assert stop_resp.get("success") and stop_resp["data"]["state"] == "stopped", stop_resp
+
+p.stdin.close()
+p.wait(timeout=10)
+print("RPC_PORTAL_PASS")
+PYEOF
+"$PY" "$T/rpc_portal.py" "$PIC" "$DB" "$WS" | grep -q 'RPC_PORTAL_PASS' || fail "RPC portal test failed"
+printf 'PASS: spawn_subagent Portal Mode (idle open, streaming deltas, usage_update, transcript, suffix lookup, zero inbox spam)\n'
 
 printf 'ALL PASS: subagents end-to-end suite\n'
