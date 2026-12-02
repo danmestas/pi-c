@@ -41,6 +41,9 @@ enum { PIC_ASK_ANSWERED = 0, PIC_ASK_REFUSED = 1, PIC_ASK_ALREADY = 2, PIC_ASK_E
  * conversation, a journal that keeps no asks); -1. */
 int pic_ask_open(pic_store *s, const pic_ask_new *a, char id[PIC_ASK_ID_LEN + 1]);
 
+/* Registers FN (NULL: clear) to be called right after pic_ask_open commits a new open ask row. */
+void pic_ask_on_open(void (*fn)(void *ctx, const char *id, const pic_ask_new *a), void *ctx);
+
 /* The answer VALUE (JSON: true or false to a confirm, one of the labels to a select, text to an
  * input; null dismisses it) from BY ("terminal", "rpc", "attach", "remote:DEVICE").
  * PIC_ASK_ANSWERED: this call's answer stands (or BY gave the same answer before);

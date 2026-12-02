@@ -51,9 +51,14 @@ int pic_acp_harness_add_http(const char *name, const char *url, const char *ca_f
 /* Deletes NAME's row and its sealed credential: 1 removed, 0 none, -1 error. */
 int pic_acp_harness_remove(const char *name);
 
+/* Records this pic executable's path so opening built-in harness "pic" can launch
+ * [self_exe, "acp", ...] when no custom "pic" row is saved in picu_harness. */
+void pic_acp_set_self_exe(const char *path);
+
 /* Opens a live ACP connection to saved harness NAME (cwd optional, timeout_ms <= 0 defaults to
- * 30000). Unlocks and attaches any sealed credential transparently and wipes buffers immediately.
- * Returns NULL with err on failure. */
+ * 30000). When NAME is "pic" and no custom row is saved, opens this executable in `pic acp`
+ * server mode over stdio when available. Unlocks and attaches any sealed credential transparently
+ * and wipes buffers immediately. Returns NULL with err on failure. */
 pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeout_ms, char *err, size_t errcap);
 
 /* Connects to NAME, runs ACP initialize, persists agent_name/agent_version/capabilities/checked_ms

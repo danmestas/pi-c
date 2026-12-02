@@ -5,13 +5,15 @@
 #ifndef PIC_NET_H
 #define PIC_NET_H
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <signal.h>
 #include <sys/socket.h>
 
-/* Set by pic's SIGINT handler (Ctrl-C): network waits give up with
- * "interrupted" and a running command is aborted. */
-extern volatile sig_atomic_t pic_interrupted;
+/* Set by pic's SIGINT handler (Ctrl-C) or a control thread (pic acp): network waits give up with
+ * "interrupted" and a running command is aborted. Atomic for race-free cross-thread visibility
+ * while remaining lock-free and async-signal-safe. */
+extern _Atomic sig_atomic_t pic_interrupted;
 
 
 /* A second descriptor pic watches whenever it waits (the --commands lines on

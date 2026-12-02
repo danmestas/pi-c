@@ -699,10 +699,14 @@ static int serve(par_slot *sl, pic_par_call *c) {
     return 0;
 }
 
+static int tp_disabled;
+
+void pic_par_disable(int disabled) { tp_disabled = disabled ? 1 : 0; }
+
 void pic_par_run(const char *workspace, pic_par_call *calls, size_t n) {
-    par_slot *slots = calloc(n ? n : 1, sizeof *slots);
-    struct pollfd *p = calloc(n + 2, sizeof *p);
-    if (!slots || !p) {
+    par_slot *slots = tp_disabled ? NULL : calloc(n ? n : 1, sizeof *slots);
+    struct pollfd *p = tp_disabled ? NULL : calloc(n + 2, sizeof *p);
+    if (tp_disabled || !slots || !p) {
         free(slots);
         free(p);
         for (size_t i = 0; i < n && !pic_interrupted; i++) {

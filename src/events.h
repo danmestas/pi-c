@@ -18,6 +18,8 @@
 typedef struct pic_events {
     FILE *out;     /* JSON lines, or the streamed reply text */
     FILE *notes;   /* text mode: tool calls and notices (NULL: none) */
+    void (*emit)(void *ctx, const char *json); /* JSON mode: line callback (NULL: write to out) */
+    void *emit_ctx;
     int json;      /* 1: JSON lines on out */
     int stream;    /* text mode: stream reply text to out */
     int streamed;  /* text mode: reply text written for this request */

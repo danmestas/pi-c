@@ -1,0 +1,1 @@
+- Add `pic acp` ACP v1 JSON-RPC 2.0 server mode over stdio (sessions, live streaming, mid-task cancellation, bidirectional permissions, and session forking) with built-in `"pic"` harness resolution.

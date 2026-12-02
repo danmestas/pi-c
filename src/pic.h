@@ -256,6 +256,8 @@ char *pic_system_prompt(const char *workspace, long context_window);
  * must outlive the process's prompts. */
 #define PIC_SYSTEM_APPEND_MAX 32
 void pic_system_prompt_args(const char *replace, const char *const *append, size_t n);
+/* Literal-only system prompt overrides (never read as file paths), layered on top of CLI args. */
+void pic_system_prompt_literal(const char *replace, const char *const *append, size_t n);
 /* --no-context-files: skip AGENTS.md and CLAUDE.md discovery for this process. */
 void pic_context_files_disable(int disabled);
 /* Only the project instructions block (malloc'd; empty when there are none). */

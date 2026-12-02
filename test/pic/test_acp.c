@@ -95,6 +95,16 @@ static pic_acp_perm_decision cb_perm(void *ctx, const char *params_json, int sto
     return PIC_ACP_PERM_SELECT;
 }
 
+static pic_acp_perm_decision cb_perm_allow_pic(void *ctx, const char *params_json, int stop_fd, char *option_id_out,
+                                               size_t option_cap) {
+    test_cb_ctx *t = ctx;
+    (void)params_json;
+    (void)stop_fd;
+    t->perm_calls++;
+    (void)snprintf(option_id_out, option_cap, "allow_once");
+    return PIC_ACP_PERM_SELECT;
+}
+
 static int cb_fs_read(void *ctx, const char *path, int line, int limit, char **content_out, size_t *len_out, char *err,
                       size_t errcap) {
     test_cb_ctx *t = ctx;
@@ -286,6 +296,7 @@ static void shell_quote(const char *src, char *dst, size_t cap) {
 int main(int argc, char **argv) {
     const char *fake_acp = argc > 1 ? argv[1] : getenv("FAKE_ACP");
     const char *sidecar = argc > 2 ? argv[2] : getenv("ACP_SIDECAR");
+    const char *pic_bin = argc > 3 ? argv[3] : getenv("PIC");
     const char *tmp = getenv("TMPDIR");
     char dir[512], home[600], ws[600], ws2[600], fpath[700], outside[700], linkp[700], logp[700];
     char resolved[1024], err[PIC_ERR_CAP], summary[256];
@@ -397,6 +408,22 @@ int main(int argc, char **argv) {
                 expect(r2.text && strcmp(r2.text, "CLOSED_STDERR_OK") == 0, "close-stderr returned expected text");
                 pic_acp_prompt_result_free(&r2);
             }
+            /* Check _meta.pic serialization in session/new. */
+            {
+                pic_acp_session_opts popts;
+                char psid[64];
+                memset(&popts, 0, sizeof popts);
+                popts.cwd = ws;
+                popts.fork_from = "abcd1234";
+                popts.fork_at = 7;
+                popts.model = "anthropic/claude-sonnet-4-6";
+                popts.thinking = "high";
+                popts.permission_mode = "ask-all";
+                popts.max_requests = 4;
+                popts.db_path = "/tmp/shared.sqlite";
+                expect(pic_acp_session_new(conn, &popts, psid, sizeof psid, err, sizeof err) == 0,
+                       "stdio session/new with _meta.pic succeeds");
+            }
             pic_acp_close(conn);
         }
         /* Regression: on a fresh child with open stderr, a crash whose stderr contains "stopped" + ANSI
@@ -431,7 +458,125 @@ int main(int argc, char **argv) {
             expect(strstr(buf, "\"disableBuiltInTools\":true") != NULL, "stdio session/new sent disableBuiltInTools");
             expect(strstr(buf, "\"systemPrompt\":\"Caller is an automated agent. Respond concisely.\"") != NULL,
                    "stdio session/new sent _meta.systemPrompt");
+            expect(strstr(buf, "\"forkFrom\":\"abcd1234\"") != NULL, "stdio session/new sent _meta.pic.forkFrom");
+            expect(strstr(buf, "\"forkAt\":7") != NULL, "stdio session/new sent _meta.pic.forkAt");
+            expect(strstr(buf, "\"permissionMode\":\"ask-all\"") != NULL,
+                   "stdio session/new sent _meta.pic.permissionMode");
+            expect(strstr(buf, "\"maxRequests\":4") != NULL, "stdio session/new sent _meta.pic.maxRequests");
+            expect(strstr(buf, "\"db\":\"/tmp/shared.sqlite\"") != NULL, "stdio session/new sent _meta.pic.db");
             expect(strstr(buf, "\"session/cancel\"") != NULL, "stdio cancellation sent session/cancel");
+        }
+    }
+
+    /* Built-in "pic" harness resolution: noos refusal, self-exe stdio launch, _meta.pic.systemPrompt,
+     * and custom saved "pic" override. */
+    if (pic_bin && *pic_bin && access(pic_bin, X_OK) == 0) {
+        pic_acp_conn *pconn;
+        char *np;
+        pic_acp_set_self_exe(pic_bin);
+        /* In noos mode (stdio pipes unregistered) without a saved "pic" row, opening "pic" gives actionable error. */
+        pic_acp_pipe_register(NULL);
+        err[0] = '\0';
+        expect(pic_acp_harness_open("pic", ws, 5000, err, sizeof err) == NULL,
+               "noos built-in pic harness fails without saved row");
+        expect(strstr(err, "pic harnesses add pic") != NULL,
+               "noos built-in pic error instructs user to register remote pic harness");
+
+        /* In hosted mode, built-in "pic" launches [self_exe, "acp", "-C", cwd] transparently. */
+        pic_acp_pipe_register(&pic_acp_host_pipes);
+        expect(pic_acp_harness_test("pic", summary, sizeof summary, err, sizeof err) == 0,
+               "built-in pic harness test succeeds");
+        expect(strstr(summary, "pic ") != NULL && strstr(summary, "(ACP v1)") != NULL,
+               "built-in pic harness test summary has pic and ACP v1");
+        pconn = pic_acp_harness_open("pic", ws, 10000, err, sizeof err);
+        expect(pconn != NULL, "built-in pic harness open succeeds");
+        if (pconn) {
+            expect(strcmp(pic_acp_agent_name(pconn), "pic") == 0, "built-in pic agent_name == pic");
+            expect(pic_acp_protocol_version(pconn) == 1, "built-in pic protocol_version == 1");
+            expect(pic_acp_supports_system_prompt(pconn) == 1,
+                   "built-in pic advertises _meta.pic.systemPrompt support");
+            np = pic_acp_prepend_preamble(pconn, "TERSE", "hello");
+            expect(np && strcmp(np, "hello") == 0, "prepend_preamble skips prefix when agent supports systemPrompt");
+            free(np);
+            pic_acp_close(pconn);
+        }
+
+        /* End-to-end Slice 1 C client -> Slice 2 `pic acp --provider-script`:
+         * session/new (ask-all) + bidirectional session/request_permission + forkFrom. */
+        {
+            char scriptp[700], dbp[700], outp[700], psid[64], fsid[64];
+            const char *argv_pic[] = {pic_bin, "acp", "-C", ws, "--db", dbp, "--provider-script", scriptp, NULL};
+            pic_acp_target pt;
+            pic_acp_session_opts sopts;
+            pic_acp_callbacks pcb;
+            test_cb_ctx ptctx;
+            pic_acp_prompt_result pres;
+            (void)snprintf(scriptp, sizeof scriptp, "%s/pic_acp.script", dir);
+            (void)snprintf(dbp, sizeof dbp, "%s/pic_acp.sqlite", dir);
+            (void)snprintf(outp, sizeof outp, "%s/from_c_client.txt", ws);
+            f = fopen(scriptp, "w");
+            expect(f != NULL, "create pic_acp.script");
+            if (f) {
+                fputs("tool write from_c_client.txt c-client-ok\ntext client-server-done\n", f);
+                fclose(f);
+            }
+            memset(&pt, 0, sizeof pt);
+            pt.name = "pic-live";
+            pt.argv = argv_pic;
+            pt.cwd = ws;
+            pt.timeout_ms = 10000;
+            pconn = pic_acp_open(&pt, err, sizeof err);
+            expect(pconn != NULL, "C client pic_acp_open against pic acp --provider-script");
+            if (pconn) {
+                memset(&sopts, 0, sizeof sopts);
+                sopts.cwd = ws;
+                sopts.permission_mode = "ask-all";
+                sopts.system_prompt = "Concise agent caller.";
+                expect(pic_acp_session_new(pconn, &sopts, psid, sizeof psid, err, sizeof err) == 0,
+                       "C client session/new against pic acp");
+                memset(&ptctx, 0, sizeof ptctx);
+                ptctx.ws = ws;
+                ptctx.stop_write_fd = -1;
+                memset(&pcb, 0, sizeof pcb);
+                pcb.ctx = &ptctx;
+                pcb.read_only = 0;
+                pcb.workspace = ws;
+                pcb.on_text = cb_text;
+                pcb.on_permission = cb_perm_allow_pic;
+                expect(pic_acp_prompt(pconn, psid, "create file", &pcb, -1, &pres, err, sizeof err) == 0,
+                       "C client session/prompt + permission against pic acp");
+                expect(ptctx.perm_calls == 1, "C client answered 1 session/request_permission from pic acp");
+                expect(pres.text && strcmp(pres.text, "client-server-done") == 0,
+                       "C client received final streamed text from pic acp");
+                expect(strcmp(pres.stop_reason, "end_turn") == 0, "C client got end_turn from pic acp");
+                expect(access(outp, R_OK) == 0, "pic acp wrote file after C client allowed permission");
+                pic_acp_prompt_result_free(&pres);
+
+                /* Fork the completed session through _meta.pic.forkFrom. */
+                memset(&sopts, 0, sizeof sopts);
+                sopts.cwd = ws;
+                sopts.fork_from = psid;
+                sopts.db_path = dbp;
+                expect(pic_acp_session_new(pconn, &sopts, fsid, sizeof fsid, err, sizeof err) == 0,
+                       "C client session/new with _meta.pic.forkFrom against pic acp");
+                expect(fsid[0] != '\0' && strcmp(fsid, psid) != 0, "forked session has distinct sessionId");
+                pic_acp_close(pconn);
+            }
+        }
+
+        /* A custom saved "pic" row overrides built-in "pic". */
+        {
+            const char *argv_custom[] = {fake_acp, NULL};
+            expect(pic_acp_harness_add_stdio("pic", argv_custom, 1, err, sizeof err) == 0,
+                   "save custom pic harness override");
+            pconn = pic_acp_harness_open("pic", ws, 5000, err, sizeof err);
+            expect(pconn != NULL, "custom pic harness override opens");
+            if (pconn) {
+                expect(strcmp(pic_acp_agent_name(pconn), "fake-acp") == 0,
+                       "custom saved pic row wins over built-in pic");
+                pic_acp_close(pconn);
+            }
+            expect(pic_acp_harness_remove("pic") == 1, "remove custom pic override");
         }
     }
 

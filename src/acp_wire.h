@@ -65,6 +65,14 @@ typedef struct {
     const char *mcp_servers_json; /* optional JSON array string (NULL: []) */
     const char *system_prompt;    /* optional _meta.systemPrompt for non-human operator */
     int disable_builtin_tools;    /* nonzero: _meta.disableBuiltInTools = true */
+    /* Optional pic-specific session/new parameters emitted under _meta.pic when set. */
+    const char *fork_from;        /* parent conversation ID to fork */
+    long long fork_at;            /* optional entry ID (0: head) */
+    const char *model;            /* optional "provider/id" */
+    const char *thinking;         /* optional thinking level */
+    const char *permission_mode;  /* optional "allow", "ask-edits", "ask-all", "read-only" */
+    long max_requests;            /* optional per-turn/session request cap (<= 0: unset) */
+    const char *db_path;          /* optional shared journal path for forkable pic sessions */
 } pic_acp_session_opts;
 
 typedef struct {

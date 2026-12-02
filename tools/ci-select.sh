@@ -148,7 +148,7 @@ analyze() {
         case "$p" in
             src/acp*|test/pic/acp*|test/pic/fake_acp*|test/pic/test_acp*|tools/pic-acp-sidecar.py)
                 matched=1
-                add_targets run-acp-dev
+                add_targets run-acp-dev run-acp-serve-dev
                 ;;
         esac
         case "$p" in

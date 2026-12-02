@@ -41,7 +41,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--lapse-seconds` | N | any command | the cache lifetime lapse compaction assumes (`PIC_LAPSE_SECONDS`) |
 | `--lapse-floor` | TOKENS | any command | the context below which lapse compaction waits (`PIC_LAPSE_FLOOR`) |
 | `--now` | | `compact` | summarize the conversation now instead of before its next request (Pi's `/compact`) |
-| `--permission-mode` | MODE | `tui`, `-p`, `ask`, `--mode rpc` | the conversation's [permission mode](../manual/permissions.md) from its next message: `allow`, `ask-edits`, `ask-all` or `read-only` |
+| `--permission-mode` | MODE | `tui`, `-p`, `ask`, `--mode rpc`, `acp` | the conversation's [permission mode](../manual/permissions.md) from its next message: `allow`, `ask-edits`, `ask-all` or `read-only` |
 | `--trial` | LABEL | any command | a benchmark arm kept on each request admitted (`PIC_TRIAL`) |
 | `--max-requests` | N | any command | stop a request before its (N+1)th reply request (`PIC_MAX_REQUESTS`) |
 | `--print`, `-p` | [TEXT] | | Pi's print mode: one prompt, the answer on stdout |
@@ -82,7 +82,9 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--force-partial` | | `rewind` | restore the files that can be, past the ones refused |
 | `--undo` | | `rewind` | put back the files the latest rewind changed |
 | `--script` | FILE | `run`, `fork --summarize` | a scripted provider, for tests |
+| `--provider-script` | FILE | `acp` | a scripted provider for `pic acp`, for tests |
 | `--api-url` | URL | `run`, `fork --summarize` | the provider's endpoint |
+| `--provider-url` | URL | `acp` | override the provider's endpoint URL for `pic acp` |
 | `--provider` | NAME | any command (with `--model` or `--list-models`), `run` | provider name for `--model ID` (`NAME/ID`), provider filter for `--list-models`, or the provider `run` uses |
 | `--html` | ID | `export` | a conversation as one self-contained HTML page |
 | `--pi` | [DIR or -] | `export` | conversations as Pi session lines |
@@ -314,7 +316,15 @@ See [remote control](../manual/remote-control.md) for the relay.
   NAME`: saved local stdio and remote HTTP+SSE ACP harnesses ([ACP harnesses](../manual/harnesses.md)).
   Remote `--key` (Bearer) and `--basic` (HTTP Basic) read secrets with echo off or from stdin and
   seal them internally under `~/.pic/pic.sqlite`; `--ca PATH` pins TLS trust for that harness alone
-  (`--ca none` clears it); `test` runs ACP `initialize` and records the agent metadata.
+  (`--ca none` clears it); `test` runs ACP `initialize` and records the agent metadata. `test pic`
+  probes the built-in `pic acp` server when no custom `pic` row is saved.
+- `pic acp [-C DIR] [--db PATH] [--model MODEL] [--thinking LEVEL] [--permission-mode MODE]
+  [--provider-script FILE] [--provider-url URL] [--tools LIST] [--exclude-tools LIST] [--no-tools]
+  [--no-builtin-tools] [--exec-timeout SECONDS]`: serve ACP v1 JSON-RPC 2.0 over stdio
+  ([ACP harnesses](../manual/harnesses.md#serving-pic-over-acp)). `-C DIR` sets the default
+  workspace directory. Supports `initialize`, `session/new` (including `_meta.systemPrompt` and
+  `_meta.pic` fork/model/permission/db options), `session/load`, `session/resume`, `session/list`,
+  `session/close`, `session/prompt`, `session/cancel`, and bidirectional `session/request_permission`.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser] [--json]`: sign in with
   PROVIDER's subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with
   `--api-key` (and for a provider with no sign-in). `--as LABEL` stores another API key beside the provider's

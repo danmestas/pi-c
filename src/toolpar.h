@@ -41,6 +41,10 @@ typedef struct {
     long long deadline_ms;
 } pic_par_call;
 
+/* When DISABLED is nonzero, pic_par_run executes calls sequentially in-process without fork(),
+ * for multithreaded callers (such as pic acp) where fork() without exec() is unsafe. */
+void pic_par_disable(int disabled);
+
 /* Runs the calls at once, each as soon as no earlier call on its file is
  * unfinished; serves the side channel meanwhile. Once pic_interrupted is
  * set, every running call is told to abort (a command is killed and
