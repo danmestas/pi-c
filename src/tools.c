@@ -466,19 +466,35 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
          * sends it; Pi sniffs the first 4100 bytes. */
         const char *mime = pic_image_sniff((const unsigned char *)data, len < 4100 ? len : 4100);
         if (mime) {
-            pic_image img = {NULL, (const unsigned char *)data, len, 0, 0};
-            int rc = pic_image_check(&img, NULL, NULL, 0);
-            if (rc != PIC_IMAGE_OK) { /* broken, BMP or too large: Pi's note, no image */
-                out = format("Read image file [%s]\n%s", mime, pic_image_note(rc));
-            } else if (!h->image) { /* a caller that keeps no images */
-                out = format("Read image file [%s]", mime);
-            } else if ((out = format("Read image file [%s]", mime))) {
-                h->image->mime = img.mime;
-                h->image->data = (unsigned char *)data;
-                h->image->len = len;
-                h->image->width = img.width;
-                h->image->height = img.height;
-                data = NULL;
+            if (pic_settings_bool("images.blockImages")) {
+                out = format("Read image file [%s]\n%s", mime, PIC_IMAGE_BLOCKED);
+            } else {
+                pic_image_result res;
+                int rc = pic_image_process((const unsigned char *)data, len, NULL,
+                                           pic_settings_bool("images.autoResize"), &res, NULL, 0);
+                if (rc != PIC_IMAGE_OK) {
+                    out = format("Read image file [%s]\n%s", mime, pic_image_note(rc));
+                } else if (!h->image) { /* a caller that keeps no images */
+                    out = res.hint[0] ? format("Read image file [%s]\n%s", res.mime, res.hint)
+                                      : format("Read image file [%s]", res.mime);
+                    pic_image_result_free(&res);
+                } else if ((out = res.hint[0] ? format("Read image file [%s]\n%s", res.mime, res.hint)
+                                              : format("Read image file [%s]", res.mime))) {
+                    h->image->mime = res.mime;
+                    if (res.owned) {
+                        h->image->data = res.owned;
+                        res.owned = NULL;
+                    } else {
+                        h->image->data = (unsigned char *)data;
+                        data = NULL;
+                    }
+                    h->image->len = res.len;
+                    h->image->width = res.width;
+                    h->image->height = res.height;
+                    pic_image_result_free(&res);
+                } else {
+                    pic_image_result_free(&res);
+                }
             }
             goto done;
         }

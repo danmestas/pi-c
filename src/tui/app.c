@@ -12669,14 +12669,28 @@ static void clipboard_paste(app *a) {
         break;
     }
     case TUI_CLIP_IMAGE: {
+        char *blk = cl_effective("images.blockImages");
+        char *ar = cl_effective("images.autoResize");
+        int blocked = blk && strcmp(blk, "true") == 0;
+        int auto_resize = !ar || strcmp(ar, "false") != 0;
         pic_image im = {.mime = NULL, .data = c.image, .len = c.image_len};
         char why[160];
-        if (tui_editor_attached(a->ed) >= PIC_REQUEST_IMAGES) {
+        free(blk);
+        free(ar);
+        if (blocked) {
+            notice(a, RED, "Failed to paste from clipboard: %s", PIC_IMAGE_BLOCKED);
+        } else if (tui_editor_attached(a->ed) >= PIC_REQUEST_IMAGES) {
             notice(a, RED, "Failed to paste from clipboard: at most %d images go with a message", PIC_REQUEST_IMAGES);
-        } else if (pic_image_check(&im, NULL, why, sizeof why) != PIC_IMAGE_OK) {
-            notice(a, RED, "Failed to paste from clipboard: %s", why);
-        } else if (tui_editor_attach(a->ed, c.image, c.image_len) > 0) {
-            c.image = NULL; /* the editor has it */
+        } else {
+            int rc = pic_image_inspect(&im, NULL, why, sizeof why);
+            if (rc == PIC_IMAGE_OK && !auto_resize) {
+                rc = pic_image_fit(&im, why, sizeof why);
+            }
+            if (rc != PIC_IMAGE_OK && rc != PIC_IMAGE_UNSUPPORTED) {
+                notice(a, RED, "Failed to paste from clipboard: %s", why);
+            } else if (tui_editor_attach(a->ed, c.image, c.image_len) > 0) {
+                c.image = NULL; /* the editor has it */
+            }
         }
         break;
     }

@@ -260,6 +260,14 @@ static const pic_setting_def pst_rows[] = {
     /* prune.c pic_prune: from 0 up; 0 never */
     {"imageRetentionDays", "30", "imageRetentionDays", NULL, G_FILES, "Image retention", PIC_SET_NUMBER, {NULL}, {NULL}, 0,
      100000, "days", NULL, "pic prune drops the bytes of images older than this. 0 keeps them.", PIC_APPLY_NEXT_USE},
+    /* tools.c, main.c, commands.c, mcp.c, codemode.c: only false turns it off */
+    {"images.autoResize", "true", "images", "autoResize", G_FILES, "Auto-resize images", PIC_SET_CHOICE, TRUE_FALSE, {NULL},
+     0, 0, NULL, NULL, "Resize large images to fit inline provider limits and convert BMP to PNG.",
+     PIC_APPLY_NEXT_USE},
+    /* tools.c, main.c, commands.c, transform.c, mcp.c, codemode.c: only true blocks */
+    {"images.blockImages", "false", "images", "blockImages", G_FILES, "Block images", PIC_SET_CHOICE, FALSE_TRUE, {NULL},
+     0, 0, NULL, NULL, "Never attach or send images to the model; replace them with a disabled notice.",
+     PIC_APPLY_NEXT_USE},
     /* export_pi.c: only 1 writes them */
     {"piSessionFiles", "0", "piSessionFiles", NULL, G_FILES, "Pi session files", PIC_SET_CHOICE, {"0", "1"},
      {"false", "true"}, 0, 0, NULL, NULL, "Also write ~/.pic/sessions files when exporting Pi session lines.",

@@ -166,3 +166,17 @@ was running the request, after this conversation last read, edited or wrote the 
 Changes made by commands (`bash`) are not tracked, nor are changes made while this conversation
 was idle. With one pic at a time none of this happens, forks included, and the tools behave as
 Pi's.
+
+## Images
+
+When `read`, `@file`, `--image`, Ctrl+V paste, MCP resources or codemode read an image, pic
+converts BMP to PNG (`[Image converted from image/bmp to image/png.]`) and, with `images.autoResize`
+on (the default), scales images past 2000x2000 pixels or 4.5 MB of base64 (and normalizes JPEG/WebP
+EXIF orientation) to fit inline provider limits. A resized image carries a coordinate mapping note
+(`[Image: original WxH, displayed at NWxNH. Multiply coordinates by S to map to original image.]`).
+Turn auto-resizing off with `pic settings images.autoResize false`; oversized images past 8000 px
+a side or 4.5 MB are then refused or omitted instead of scaled.
+
+Setting `images.blockImages` to `true` (`pic settings images.blockImages true`) prevents images
+from being attached by tools or user inputs and strips any images already stored in the
+conversation before sending requests to the model, replacing them with `Image reading is disabled.`.

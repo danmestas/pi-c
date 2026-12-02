@@ -10,6 +10,7 @@
 #include "commands.h"
 #include "hooks.h"
 #include "net.h"
+#include "settings.h"
 #include "userdb.h"
 
 #define LINE_CAP (16u << 20) /* a longer line is answered with an error and dropped */
@@ -78,12 +79,13 @@ static int enqueue(const char *line, const char *command, const char *type, cons
     char why[PIC_ERR_CAP];
     int rc = -1;
     pic_image *images = NULL;
+    pic_image_prep prep = {pic_settings_bool("images.autoResize"), pic_settings_bool("images.blockImages"), NULL, 0};
     unsigned char *bytes = NULL;
     size_t n = 0;
     s->err[0] = '\0';
     if (pic_images_from_json(s->db, line, "$.images", 1, &images, &n, &bytes, &error) != 0) {
         respond(line, command, 0, NULL, error);
-    } else if (!(text = pic_image_prepare(expanded ? expanded : message, images, &n, why, sizeof why))) {
+    } else if (!(text = pic_image_prepare_ex(expanded ? expanded : message, images, &n, &prep, why, sizeof why))) {
         respond(line, command, 0, NULL, why);
     } else if (pic_queue_add_images(s, type, text, images, n) != 0) {
         respond(line, command, 0, NULL, s->err);
@@ -92,6 +94,7 @@ static int enqueue(const char *line, const char *command, const char *type, cons
         pic_queue_event(s);
         rc = 0;
     }
+    pic_image_prep_free(&prep);
     free(text);
     free(images);
     free(bytes);

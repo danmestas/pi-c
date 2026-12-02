@@ -837,6 +837,9 @@ static char *cm_finish(sqlite3 *db, const char *done, long long started_ms, long
         sqlite3_stmt *q = NULL;
         struct pic_tool_image *list = NULL;
         size_t count = 0, total_b64 = 0, max_count = h->images ? PIC_REQUEST_IMAGES : 1;
+        int block_images = pic_settings_bool("images.blockImages");
+        int auto_resize = pic_settings_bool("images.autoResize");
+        int blocked_any = 0;
         if (sqlite3_prepare_v2(db,
                                "SELECT json_extract(value, '$.data'), json_extract(value, '$.mimeType')"
                                " FROM json_each(?1, '$.images')"
@@ -847,10 +850,14 @@ static char *cm_finish(sqlite3 *db, const char *done, long long started_ms, long
                 const char *data = (const char *)sqlite3_column_text(q, 0);
                 const char *mime = (const char *)sqlite3_column_text(q, 1);
                 size_t dlen = data ? strlen(data) : 0, cap, got, b64_len;
-                unsigned char *bytes;
-                pic_image img;
+                unsigned char *bytes, *out_bytes;
+                pic_image_result res;
                 char why[128];
                 if (!data || !mime || dlen == 0) {
+                    continue;
+                }
+                if (block_images) {
+                    blocked_any = 1;
                     continue;
                 }
                 cap = dlen / 4 * 3 + 3;
@@ -858,35 +865,68 @@ static char *cm_finish(sqlite3 *db, const char *done, long long started_ms, long
                     break;
                 }
                 got = pic_base64_decode(data, dlen, bytes);
-                memset(&img, 0, sizeof img);
-                img.data = bytes;
-                img.len = got;
-                b64_len = got != (size_t)-1 ? ((got + 2) / 3) * 4 : 0;
-                if (got == (size_t)-1 || pic_image_check(&img, NULL, why, sizeof why) != PIC_IMAGE_OK ||
-                    b64_len > PIC_REQUEST_IMAGE_BYTES - total_b64) {
+                if (got == (size_t)-1 ||
+                    pic_image_process(bytes, got, NULL, auto_resize, &res, why, sizeof why) != PIC_IMAGE_OK) {
                     free(bytes);
                     continue;
+                }
+                b64_len = ((res.len + 2) / 3) * 4;
+                if (b64_len > PIC_REQUEST_IMAGE_BYTES - total_b64) {
+                    pic_image_result_free(&res);
+                    free(bytes);
+                    continue;
+                }
+                if (res.owned) {
+                    out_bytes = res.owned;
+                    res.owned = NULL;
+                    free(bytes);
+                } else {
+                    out_bytes = bytes;
                 }
                 if (h->images) {
                     struct pic_tool_image *grown = realloc(list, (count + 1) * sizeof *grown);
                     if (!grown) {
-                        free(bytes);
+                        free(out_bytes);
+                        pic_image_result_free(&res);
                         break;
                     }
                     list = grown;
-                    list[count++] = (struct pic_tool_image){img.mime, bytes, got, img.width, img.height};
+                    list[count++] = (struct pic_tool_image){res.mime, out_bytes, res.len, res.width, res.height};
                 } else {
-                    h->image->mime = img.mime;
-                    h->image->data = bytes;
-                    h->image->len = got;
-                    h->image->width = img.width;
-                    h->image->height = img.height;
+                    h->image->mime = res.mime;
+                    h->image->data = out_bytes;
+                    h->image->len = res.len;
+                    h->image->width = res.width;
+                    h->image->height = res.height;
                     count++;
                 }
+                if (res.hint[0]) {
+                    size_t bl = body ? strlen(body) : 0, hl = strlen(res.hint);
+                    char *nb = realloc(body, bl + hl + 2);
+                    if (nb) {
+                        if (bl) {
+                            nb[bl++] = '\n';
+                        }
+                        memcpy(nb + bl, res.hint, hl + 1);
+                        body = nb;
+                    }
+                }
+                pic_image_result_free(&res);
                 total_b64 += b64_len;
             }
         }
         sqlite3_finalize(q);
+        if (blocked_any) {
+            size_t bl = body ? strlen(body) : 0, ml = strlen(PIC_IMAGE_BLOCKED);
+            char *nb = realloc(body, bl + ml + 2);
+            if (nb) {
+                if (bl) {
+                    nb[bl++] = '\n';
+                }
+                memcpy(nb + bl, PIC_IMAGE_BLOCKED, ml + 1);
+                body = nb;
+            }
+        }
         if (h->images && count > 0) {
             h->images->items = list;
             h->images->count = count;

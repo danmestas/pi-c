@@ -14,6 +14,7 @@
 #include "openai_responses.h"
 #include "provider_http.h"
 #include "models.h"
+#include "settings.h"
 #include "websearch_native.h"
 
 
@@ -57,7 +58,7 @@ static char *build_input(pic_store *s, const pre_state *st, int64_t submission, 
             " WHEN 'instructions' THEN json_object('role',?5,'content',"
             "   '<project_instructions_update>' || char(10) || e.body || char(10) || '</project_instructions_update>')"
             " WHEN 'hook' THEN json_object('role','user','content',json_array(json_object('type','input_text','text',e.body)))"
-            " WHEN 'user' THEN json_object('role','user','content',coalesce(json(pic_content(e.seq," PIC_USER_TEXT_SQL("e") ",'responses-user',?6,?9)),"
+            " WHEN 'user' THEN json_object('role','user','content',coalesce(json(pic_content(e.seq," PIC_USER_TEXT_SQL("e") ",'responses-user',?6,?9,?10)),"
             "   json_array(json_object('type','input_text','text'," PIC_USER_TEXT_SQL("e") "))))"
             " WHEN 'compaction' THEN json_object('role','user','content',json_array(json_object('type','input_text','text',"
             PIC_SUMMARY_SQL("e.body") ")))"
@@ -68,7 +69,7 @@ static char *build_input(pic_store *s, const pre_state *st, int64_t submission, 
             "   AND (:wsd OR instr(a.native,'\"web_search_call\"') = 0)"
             "   THEN CASE WHEN instr(f.call_id,'|') > 0 THEN substr(f.call_id,1,instr(f.call_id,'|')-1) ELSE f.call_id END"
             "   ELSE pic_norm_id(f.call_id,'openai-responses',?2) END,"
-            "   'output',coalesce(json(pic_content(e.seq,e.body,'responses-tool',?6,?9)),e.body))"
+            "   'output',coalesce(json(pic_content(e.seq,e.body,'responses-tool',?6,?9,?10)),e.body))"
             " ELSE CASE WHEN v.fresh AND e.provider IS ?2 AND e.api IS ?3 AND e.model IS ?4"
             "   AND (:wsd OR instr(e.native,'\"web_search_call\"') = 0) THEN e.native"
             "   ELSE (SELECT coalesce(json_group_array(json(y)),'[]') FROM (SELECT 0 AS o, json_object('role','assistant',"
@@ -95,6 +96,7 @@ static char *build_input(pic_store *s, const pre_state *st, int64_t submission, 
                       SQLITE_STATIC);
     sqlite3_bind_int(q, 6, st->model.image_input);
     sqlite3_bind_int64(q, 9, pic_image_budget(s, submission));
+    sqlite3_bind_int(q, 10, pic_settings_bool("images.blockImages"));
     sqlite3_bind_int(q, sqlite3_bind_parameter_index(q, ":wsd"), search_declared);
     sqlite3_str_appendall(out, "[");
     {

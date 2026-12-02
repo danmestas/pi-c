@@ -2658,17 +2658,35 @@ static char *mcp_res_read(const char *workspace, const char *input, const pic_to
             if (len == (size_t)-1) {
                 sqlite3_str_appendf(t, "[resource %s: not base64]", at);
             } else {
-                pic_image img = {NULL, bytes, len, 0, 0};
+                const char *sniffed = pic_image_sniff(bytes, len < 4100 ? len : 4100);
                 const char *inline_mime = pic_image_inline_mime(mime ? mime : "");
-                if (inline_mime && h->image && !attached && pic_image_check(&img, NULL, NULL, 0) == PIC_IMAGE_OK) {
-                    sqlite3_str_appendf(t, "[image: %s]", img.mime);
-                    h->image->mime = img.mime;
-                    h->image->data = bytes;
-                    h->image->len = len;
-                    h->image->width = img.width;
-                    h->image->height = img.height;
-                    bytes = NULL;
-                    attached = 1;
+                if (sniffed && pic_settings_bool("images.blockImages")) {
+                    sqlite3_str_appendall(t, PIC_IMAGE_BLOCKED);
+                } else if ((inline_mime || (sniffed && strcmp(sniffed, "image/bmp") == 0)) && h->image && !attached) {
+                    pic_image_result ires;
+                    int rc = pic_image_process(bytes, len, NULL, pic_settings_bool("images.autoResize"), &ires, NULL, 0);
+                    if (rc == PIC_IMAGE_OK) {
+                        sqlite3_str_appendf(t, "[image: %s]", ires.mime);
+                        if (ires.hint[0]) {
+                            sqlite3_str_appendf(t, "\n%s", ires.hint);
+                        }
+                        h->image->mime = ires.mime;
+                        if (ires.owned) {
+                            h->image->data = ires.owned;
+                            ires.owned = NULL;
+                        } else {
+                            h->image->data = bytes;
+                            bytes = NULL;
+                        }
+                        h->image->len = ires.len;
+                        h->image->width = ires.width;
+                        h->image->height = ires.height;
+                        pic_image_result_free(&ires);
+                        attached = 1;
+                    } else {
+                        sqlite3_str_appendf(t, "[resource %s: %s, %llu bytes, not shown]", at, mime ? mime : "binary",
+                                            (unsigned long long)len);
+                    }
                 } else {
                     sqlite3_str_appendf(t, "[resource %s: %s, %llu bytes, not shown]", at, mime ? mime : "binary",
                                         (unsigned long long)len);

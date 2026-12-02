@@ -125,28 +125,30 @@ static void joined_text(sqlite3_str *t, const block *v, int n) {
     }
 }
 
-/* pic_content(seq, body, shape, vision, first): the content of user or
+/* pic_content(seq, body, shape, vision, first [, block_images]): the content of user or
  * tool_result entry SEQ, whose text is BODY, with its images, as JSON text
  * in SHAPE (wrap it in json()); NULL when it has no images, so callers send
- * BODY as they always have. Each image goes out as itself, or as text: Pi's
- * placeholder when the model takes no images (VISION 0) or the image is
- * older than attachment FIRST (the request's image budget, provider_http.c),
- * consecutive ones as one, as Pi's transformMessages does; "[image removed]"
- * once its bytes are pruned. SHAPE names a pic_content_shape (provider_http.h):
- * core's pi (every block in Pi's own form, for sessions and export) and
- * pi-images (the blocks after the text, which events add to it), or one a
- * registered adapter declares for its requests. */
+ * BODY as they always have. Each image goes out as itself, or as text:
+ * "Image reading is disabled." when BLOCK_IMAGES is non-zero (unless SHAPE
+ * has every_image), Pi's placeholder when the model takes no images
+ * (VISION 0) or the image is older than attachment FIRST (the request's
+ * image budget, provider_http.c), consecutive ones as one, as Pi's
+ * transformMessages does; "[image removed]" once its bytes are pruned. SHAPE
+ * names a pic_content_shape (provider_http.h): core's pi (every block in
+ * Pi's own form, for sessions and export) and pi-images (the blocks after
+ * the text, which events add to it), or one a registered adapter declares
+ * for its requests. */
 static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     sqlite3 *db = sqlite3_context_db_handle(ctx);
     sqlite3_int64 seq = sqlite3_value_int64(argv[0]), first = sqlite3_value_int64(argv[4]);
     const char *body = (const char *)sqlite3_value_text(argv[1]);
     const pic_content_shape *shape = pic_content_shape_named((const char *)sqlite3_value_text(argv[2]));
-    int vision = sqlite3_value_int(argv[3]), n = 0, cap = 0, images = 0, step, oom = 0, failed = 0;
+    int vision = sqlite3_value_int(argv[3]), blocked = argc >= 6 && sqlite3_value_int(argv[5]) != 0;
+    int n = 0, cap = 0, images = 0, step, oom = 0, failed = 0;
     const char *ttype, *placeholder;
     block *v = NULL;
     sqlite3_stmt *q = NULL;
     sqlite3_str *out;
-    (void)argc;
     if (!shape) {
         sqlite3_result_error(ctx, "pic_content: no such shape", -1);
         return;
@@ -156,6 +158,7 @@ static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     if (shape->every_image) {
         vision = 1;
         first = 0;
+        blocked = 0;
     }
     if (sqlite3_prepare_v2(db,
                            "SELECT r.id, i.mime, pic_base64(sqlar_uncompress(i.data, i.sz)) FROM pic_attachment r"
@@ -178,6 +181,11 @@ static void content(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
         block b = {NULL, NULL, NULL};
         if (sqlite3_column_type(q, 2) == SQLITE_NULL) {
             b.text = tf_dup_text(PIC_IMAGE_REMOVED);
+        } else if (blocked) {
+            if (v[n - 1].text && n > 1 && strcmp(v[n - 1].text, PIC_IMAGE_BLOCKED) == 0) {
+                continue; /* dedupe consecutive disabled notices */
+            }
+            b.text = tf_dup_text(PIC_IMAGE_BLOCKED);
         } else if (!vision || sqlite3_column_int64(q, 0) < first) {
             if (v[n - 1].text && n > 1 && strcmp(v[n - 1].text, placeholder) == 0) {
                 continue; /* one placeholder for a run of images */
@@ -391,6 +399,8 @@ int pic_transform_register(sqlite3 *db) {
                    sqlite3_create_function(db, "pic_base64", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, base64, NULL,
                                            NULL) == SQLITE_OK &&
                    sqlite3_create_function(db, "pic_content", 5, SQLITE_UTF8, NULL, content, NULL,
+                                           NULL) == SQLITE_OK &&
+                   sqlite3_create_function(db, "pic_content", 6, SQLITE_UTF8, NULL, content, NULL,
                                            NULL) == SQLITE_OK
                ? 0
                : -1;

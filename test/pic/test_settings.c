@@ -88,6 +88,8 @@ static const struct {
     {"skillBudget", PIC_APPLY_NEXT_REQUEST},
     {"rewindMaxBytes", PIC_APPLY_NEXT_REQUEST},
     {"imageRetentionDays", PIC_APPLY_NEXT_USE},
+    {"images.autoResize", PIC_APPLY_NEXT_USE},
+    {"images.blockImages", PIC_APPLY_NEXT_USE},
     {"piSessionFiles", PIC_APPLY_NEXT_USE},
     {"remote.relay", PIC_APPLY_NEXT_USE},
     {"remote.invite", PIC_APPLY_NEXT_USE},

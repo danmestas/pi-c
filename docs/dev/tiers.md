@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 61 |
-| bundled | 97 |
+| bundled | 99 |
 | client | 40 |
 | root | 1 |
 | data | 6 |
@@ -127,6 +127,8 @@ Generated; do not edit between the markers.
 | `src/ignore.h` | bundled | - | taste | ignore interface |
 | `src/image.c` | core | - | durability | content-addressed image storage |
 | `src/image.h` | core | - | durability | image storage interface |
+| `src/image_codec.c` | bundled | image | pi | pure-C11 image decoder, premultiplied-alpha scaler and PNG/JPEG encoder |
+| `src/image_codec.h` | bundled | image | pi | image codec interface; registered by the root |
 | `src/import_claude.c` | bundled | - | vendor | reads another product's private transcript format; should move out |
 | `src/import_pi.c` | bundled | - | pi | reads Pi sessions into conversations |
 | `src/inbox.c` | core | - | durability | the inbox: accepting a message from another process, delivering it under the lease, its watch and retention |

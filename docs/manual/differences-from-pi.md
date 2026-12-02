@@ -62,6 +62,10 @@ here.
   cannot happen with one conversation at a time.
 - `edit`'s fuzzy fallback strips trailing horizontal whitespace and normalizes curly quotes,
   Unicode dashes and Unicode spaces to ASCII, without full Unicode NFKC folding.
+- Image auto-resizing and BMP conversion use pic's own pure-C11 codec (PNG, JPEG with EXIF
+  orientation, GIF, BMP and lossless VP8L WebP) with no external library or worker process. Lossy
+  WebP images within inline limits pass through unchanged; oversized lossy WebP images cannot be
+  re-encoded and are omitted.
 - `grep` and `find` return files that ignore files list. Pi's run rg and fd, which honour
   `.gitignore`, `.ignore` and `.fdignore`; pic's also read what `.zitignore`, `.fslignore` and the
   ignore-glob settings list, because those files keep files out of commits, not out of a search.
