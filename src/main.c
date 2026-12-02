@@ -2670,11 +2670,18 @@ static int provider_for(pic_store *s, pic_provider *p, const char *model, const 
     memset(&next, 0, sizeof next);
     { /* a model whose credential is unavailable here is not this run's to finish (nor to fail) */
         pic_model m;
+        char why[PIC_ERR_CAP];
         if (pic_model_resolve(model, &m, s->err, sizeof s->err) != 0) {
             return -1;
         }
         pic_cred_model(model);
-        if (pic_cred_ready(m.provider, m.key_env, m.key_literal, s->err, sizeof s->err) != 0) {
+        if (pic_cred_ready(m.provider, m.key_env, m.key_literal, why, sizeof why) != 0) {
+            if (!pic_model_available(m.provider)) {
+                (void)snprintf(s->err, sizeof s->err, "its model %s needs a key: set %s or run `pic login %s`", model,
+                               m.key_env[0] ? m.key_env : "the provider's key variable", m.provider);
+            } else {
+                (void)snprintf(s->err, sizeof s->err, "its model %s needs a key: %s", model, why);
+            }
             pic_cred_model(prev_model);
             return -1;
         }
@@ -3404,6 +3411,18 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     (void)snprintf(key, sizeof key, "ask-%lld-%09ld-%ld", (long long)(now / 1000000000), (long)(now % 1000000000),
                    (long)getpid());
     memset(&provider, 0, sizeof provider);
+    /* If the target conversation is already held by another pic process, refuse before credential preflight. */
+    if (session && *session) {
+        char held_sid[64];
+        if (pic_session_resolve(s, session, held_sid, sizeof held_sid) == 0) {
+            long holder = pic_lease_holder(s, held_sid);
+            if (holder != 0) {
+                (void)snprintf(s->err, sizeof s->err, "conversation %s is in use by another pic process (pid %ld)",
+                               held_sid, holder);
+                return -1;
+            }
+        }
+    }
     /* The provider first: a model that cannot be had leaves nothing admitted. */
     if (model_provider(&provider, model, url, workspace, s->err, sizeof s->err) != 0) {
         if (provider.free) {
@@ -6868,19 +6887,11 @@ int main(int argc, char **argv) {
                 sqlite3_finalize(q);
                 q = NULL;
             }
-            if (rc == 0 && !script) { /* preflight the model's credential before waking or running */
+            if (rc == 0 && !script && !s.running) { /* preflight before waking a pending inbox message */
                 char own[200] = "", level[16] = "", label[PIC_CRED_LABEL_CAP] = "";
                 pic_model m;
-                if (s.running && sqlite3_prepare_v2(s.db, "SELECT coalesce(model, '') FROM pic_submission WHERE id = ?",
-                                                    -1, &q, NULL) == SQLITE_OK) {
-                    sqlite3_bind_int64(q, 1, s.running);
-                    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-                        (void)snprintf(target, sizeof target, "%s", (const char *)sqlite3_column_text(q, 0));
-                    }
-                    sqlite3_finalize(q);
-                    q = NULL;
-                } else if (!s.running && !run_model_given &&
-                           pic_session_choice(&s, sid, own, sizeof own, level, sizeof level, label, sizeof label) == 1) {
+                if (!run_model_given &&
+                    pic_session_choice(&s, sid, own, sizeof own, level, sizeof level, label, sizeof label) == 1) {
                     (void)snprintf(target, sizeof target, "%s", own);
                 }
                 if (!target[0]) {
@@ -6914,19 +6925,16 @@ int main(int argc, char **argv) {
                 }
             }
         } else if (rc == 0 && !script) {
-            int needs_default = run_model_given;
-            if (!needs_default) {
-                sqlite3_stmt *q = NULL;
-                if (sqlite3_prepare_v2(s.db, "SELECT EXISTS (SELECT 1 FROM pic_submission WHERE status = 'admitted'"
-                                             " AND (coalesce(model, '') = '' OR model = ?1))",
-                                       -1, &q, NULL) == SQLITE_OK) {
-                    sqlite3_bind_text(q, 1, built_model, -1, SQLITE_STATIC);
-                    if (sqlite3_step(q) == SQLITE_ROW) {
-                        needs_default = sqlite3_column_int(q, 0);
-                    }
+            int needs_default = 0;
+            sqlite3_stmt *q = NULL;
+            if (sqlite3_prepare_v2(s.db, "SELECT EXISTS (SELECT 1 FROM pic_submission WHERE status = 'admitted'"
+                                         " AND coalesce(model, '') = '')",
+                                   -1, &q, NULL) == SQLITE_OK) {
+                if (sqlite3_step(q) == SQLITE_ROW) {
+                    needs_default = sqlite3_column_int(q, 0);
                 }
-                sqlite3_finalize(q);
             }
+            sqlite3_finalize(q);
             if (needs_default) {
                 pic_model m;
                 if (pic_model_resolve(built_model, &m, s.err, sizeof s.err) != 0 ||
