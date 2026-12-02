@@ -16,7 +16,10 @@
 #include <unistd.h>
 
 #include "monitor.h"
+#include "platform.h"
 #include "procs.h"
+
+extern char **environ;
 
 /* PATH's directory made (0700) when missing. */
 static void mon_dir(const char *path) {
@@ -35,14 +38,33 @@ static int mon_start(const char *command, const char *cwd, const char *spool, lo
     int fds[2];
     pid_t mid;
     long got = 0;
+    char fb[4096], pathenv[4112];
+    char **env = NULL;
     *pid = 0;
     *token = 0;
     mon_dir(spool);
+    if (pic_host_path(0, fb, sizeof fb) && snprintf(pathenv, sizeof pathenv, "PATH=%s", fb) < (int)sizeof pathenv) {
+        size_t ne = 0, k = 0;
+        while (environ[ne]) {
+            ne++;
+        }
+        if ((env = calloc(ne + 2, sizeof *env)) != NULL) {
+            for (size_t i = 0; i < ne; i++) {
+                if (strncmp(environ[i], "PATH=", 5) != 0) {
+                    env[k++] = environ[i];
+                }
+            }
+            env[k++] = pathenv;
+            env[k] = NULL;
+        }
+    }
     if (pipe(fds) != 0) {
+        free(env);
         return -1;
     }
     mid = fork();
     if (mid < 0) {
+        free(env);
         close(fds[0]);
         close(fds[1]);
         return -1;
@@ -65,10 +87,11 @@ static int mon_start(const char *command, const char *cwd, const char *spool, lo
             for (int fd = 3; fd < 1024; fd++) { /* none of the starter's pipes or locks */
                 (void)close(fd);
             }
-            execv("/bin/sh", (char *const *)(void *)argv);
+            execve("/bin/sh", (char *const *)(void *)argv, env ? env : environ);
             _exit(127);
         }
     }
+    free(env);
     close(fds[1]);
     {
         pid_t run = 0;

@@ -1728,17 +1728,19 @@ int pic_cred_rule_set(const char *provider, const char *pattern, const char *lab
     return changed;
 }
 
-/* The rule's label for PROVIDER's requests: the model given to pic_cred_model, when it is PROVIDER's. */
-static int cred_rule_of(const char *provider, char *label, size_t lcap, char *pattern, size_t pcap) {
+/* The rule's label for PROVIDER's requests: MODEL (or cred_model when NULL), when it is PROVIDER's. */
+static int cred_rule_of_model(const char *model, const char *provider, char *label, size_t lcap, char *pattern,
+                              size_t pcap) {
+    const char *m = model && *model ? model : cred_model;
     size_t pn = strlen(provider);
     pic_cred_rule *rules = NULL;
     const pic_cred_rule *r;
     int n, found = 0;
-    if (!cred_model[0] || strncmp(cred_model, provider, pn) != 0 || cred_model[pn] != '/' || (n = pic_cred_rules(&rules)) <= 0) {
+    if (!m[0] || strncmp(m, provider, pn) != 0 || m[pn] != '/' || (n = pic_cred_rules(&rules)) <= 0) {
         free(rules);
         return 0;
     }
-    if ((r = pic_cred_rule_for(rules, n, cred_model)) != NULL) {
+    if ((r = pic_cred_rule_for(rules, n, m)) != NULL) {
         (void)snprintf(label, lcap, "%s", r->label);
         (void)snprintf(pattern, pcap, "%s", r->pattern);
         found = 1;
@@ -2022,7 +2024,8 @@ typedef struct {
     char rule[PIC_CRED_RULE_CAP];  /* the rule that chose label, or "" */
 } cred_choice;
 
-static void cred_choose(const char *provider, const char *env, const char *literal, cred_choice *c) {
+static void cred_choose_for(const char *provider, const char *env, const char *literal, const char *model,
+                            const char *label_override, cred_choice *c) {
     const char *v = env && *env ? getenv(env) : NULL, *kind;
     char setting[160], *chosen = NULL, ruled[PIC_CRED_LABEL_CAP];
     const char *label = NULL;
@@ -2030,9 +2033,11 @@ static void cred_choose(const char *provider, const char *env, const char *liter
     v = v && *v ? v : NULL;
     if (!provider || !*provider) {
         provider = "";
-    } else if (cred_override_of(provider)) {
+    } else if (label_override && *label_override) {
+        label = label_override;
+    } else if (!label_override && cred_override_of(provider)) {
         label = cred_override_of(provider);
-    } else if (cred_rule_of(provider, ruled, sizeof ruled, c->rule, sizeof c->rule)) {
+    } else if (cred_rule_of_model(model, provider, ruled, sizeof ruled, c->rule, sizeof c->rule)) {
         label = ruled;
     } else {
         (void)snprintf(setting, sizeof setting, "activeKey:%s", provider);
@@ -2085,6 +2090,10 @@ static void cred_choose(const char *provider, const char *env, const char *liter
         c->source = PIC_CRED_ENV;
         c->value = v;
     }
+}
+
+static void cred_choose(const char *provider, const char *env, const char *literal, cred_choice *c) {
+    cred_choose_for(provider, env, literal, NULL, NULL, c);
 }
 
 /* The health name of choice C. */
@@ -2238,7 +2247,11 @@ int pic_cred_use(const char *provider, const char *label, const char *env, const
         has = cred_row_name(provider, label, row, sizeof row) == 0 && stored_kind(row) != NULL;
     }
     if (!has) {
-        (void)snprintf(err, errcap, "%s has no key named \"%.40s\": pic auth status lists its keys", provider, label);
+        if (strcmp(label, "env") == 0 && env && *env) {
+            (void)snprintf(err, errcap, "%s has no key named \"env\": %s is not set", provider, env);
+        } else {
+            (void)snprintf(err, errcap, "%s has no key named \"%.40s\": pic auth status lists its keys", provider, label);
+        }
         return -1;
     }
     (void)snprintf(setting, sizeof setting, "activeKey:%s", provider);
@@ -2531,6 +2544,43 @@ static void locked_sentence(const char *provider, const char *env, int oauth, ch
     }
 }
 
+/* Error message when no credential is stored or set for PROVIDER (which expects ENV). */
+static void cred_missing_none(const char *provider, const char *env, char *err, size_t errcap) {
+    if (pic_cred_oauth_label(provider)) {
+        (void)snprintf(err, errcap,
+                       "%s is not set and nothing is stored for %s: run `pic auth login %s` (%s), or `pic login %s`"
+                       " for an API key",
+                       env, provider, provider, pic_cred_oauth_label(provider), provider);
+        return;
+    }
+    (void)snprintf(err, errcap, "%s is not set and no key is stored for %s: run `pic login %s`", env,
+                   provider && *provider ? provider : "this provider", provider && *provider ? provider : "PROVIDER");
+}
+
+/* Preflight check for an already-chosen credential C without unlocking the store: 0 when a key
+ * is available (or none is needed), -1 with err naming the missing variable or label. */
+static int cred_preflight_choice(const cred_choice *c, const char *provider, const char *env, char *err,
+                                 size_t errcap) {
+    if (c->missing[0]) {
+        (void)snprintf(err, errcap, "%s", c->missing);
+        return -1;
+    }
+    if (c->source == PIC_CRED_NONE) {
+        if (!env || !*env) {
+            return 0; /* a server that needs no key */
+        }
+        cred_missing_none(provider, env, err, errcap);
+        return -1;
+    }
+    if (c->source == PIC_CRED_ENV || c->source == PIC_CRED_LITERAL) {
+        const char *what = c->source == PIC_CRED_LITERAL ? "the models file's apiKey" : env;
+        if (pic_cred_check(what, c->value, err, errcap) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int pic_cred_get_as(const char *provider, const char *env, const char *literal, char *buf, size_t cap, pic_cred_used *used,
                     char *err, size_t errcap) {
     cred_choice c;
@@ -2560,15 +2610,7 @@ int pic_cred_get_as(const char *provider, const char *env, const char *literal, 
         if (!env || !*env) {
             return 1; /* nothing configured and nothing stored: a server that needs no key */
         }
-        if (pic_cred_oauth_label(provider)) {
-            (void)snprintf(err, errcap,
-                           "%s is not set and nothing is stored for %s: run `pic auth login %s` (%s), or `pic login %s`"
-                           " for an API key",
-                           env, provider, provider, pic_cred_oauth_label(provider), provider);
-            return -1;
-        }
-        (void)snprintf(err, errcap, "%s is not set and no key is stored for %s: run `pic login %s`", env,
-                       provider && *provider ? provider : "this provider", provider && *provider ? provider : "PROVIDER");
+        cred_missing_none(provider, env, err, errcap);
         return -1;
     } else {
         what = c.source == PIC_CRED_LITERAL ? "the models file's apiKey" : env;
@@ -2594,12 +2636,22 @@ int pic_cred_get(const char *provider, const char *env, const char *literal, cha
     return pic_cred_get_as(provider, env, literal, buf, cap, NULL, err, errcap);
 }
 
+int pic_cred_preflight(const char *provider, const char *env, const char *literal, const char *model,
+                       const char *label, char *err, size_t errcap) {
+    cred_choice c;
+    cred_choose_for(provider, env, literal, model, label, &c);
+    return cred_preflight_choice(&c, provider, env, err, errcap);
+}
+
 int pic_cred_ready(const char *provider, const char *env, const char *literal, char *err, size_t errcap) {
-    int oauth;
-    if (!pic_cred_needs_unlock(provider, env, literal)) {
+    cred_choice c;
+    cred_choose(provider, env, literal, &c);
+    if (cred_preflight_choice(&c, provider, env, err, errcap) != 0) {
+        return -1;
+    }
+    if (unlocked || (c.source != PIC_CRED_STORED_KEY && c.source != PIC_CRED_STORED_OAUTH)) {
         return 0;
     }
-    oauth = pic_cred_source_of(provider, env, literal) == PIC_CRED_STORED_OAUTH;
     switch (unlock(0, err, errcap)) {
     case 0:
     case 1: /* rows but no master key record: the request's own read names the way out */
@@ -2608,7 +2660,7 @@ int pic_cred_ready(const char *provider, const char *env, const char *literal, c
         if (!no_terminal) {
             return -1;
         }
-        locked_sentence(provider, env, oauth, err, errcap);
+        locked_sentence(provider, env, c.source == PIC_CRED_STORED_OAUTH, err, errcap);
         return PIC_CRED_NO_TTY;
     }
 }

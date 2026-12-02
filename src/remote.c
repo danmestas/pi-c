@@ -4984,13 +4984,22 @@ static void rmt_start(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c, const char *co
             (void)snprintf(c->keylabel, sizeof c->keylabel, "%s", c->fk);
         }
     }
-    if (c->model[0] && c->thinking[0]) { /* a level the model thinks at: one carried from another model may not be */
+    if (c->model[0]) { /* preflight the model's credential before opening images or starting a detached run */
         pic_model m;
         char err[PIC_ERR_CAP];
         if (pic_model_resolve(c->model, &m, err, sizeof err) == 0) {
-            const char *at = pic_model_thinking_clamp(&m, c->thinking);
-            if (at && strcmp(at, c->thinking) != 0) {
-                (void)snprintf(c->thinking, sizeof c->thinking, "%s", at);
+            if (c->thinking[0]) { /* a level the model thinks at: one carried from another model may not be */
+                const char *at = pic_model_thinking_clamp(&m, c->thinking);
+                if (at && strcmp(at, c->thinking) != 0) {
+                    (void)snprintf(c->thinking, sizeof c->thinking, "%s", at);
+                }
+            }
+            if (pic_cred_preflight(m.provider, m.key_env, m.key_literal, c->model, c->keylabel[0] ? c->keylabel : NULL,
+                                   err, sizeof err) != 0) {
+                char *line = rmt_pi_response(c->e.payload, "prompt", 0, NULL, err);
+                rmt_out_response(jb, c->e.key, line);
+                free(line);
+                return;
             }
         }
     }
@@ -5144,6 +5153,17 @@ static void rmt_compact(rmt_job *jb, rmt_journal *j, rmt_cmdjob *c) {
         return;
     }
     rmt_next_model(&j->s, c->conv, 0, rmt_cmd_choice(c), c->model, sizeof c->model, c->thinking, sizeof c->thinking);
+    if (c->model[0]) {
+        pic_model m;
+        char err[PIC_ERR_CAP];
+        if (pic_model_resolve(c->model, &m, err, sizeof err) == 0 &&
+            pic_cred_preflight(m.provider, m.key_env, m.key_literal, c->model, NULL, err, sizeof err) != 0) {
+            char *line = rmt_pi_response(e->payload, "compact", 0, NULL, err);
+            rmt_out_response(jb, e->key, line);
+            free(line);
+            return;
+        }
+    }
     c->focus = rmt_q("SELECT CASE json_type(?1, '$.customInstructions') WHEN 'text' THEN json_extract(?1, '$.customInstructions')"
                      " END", 1, e->payload);
     (void)snprintf(c->row, sizeof c->row, "rc:%s:%s", jb->idb, e->key);
@@ -6103,8 +6123,8 @@ static void rmt_prompt_start(rmt_state *st, rmt_dev *d, int jx, rmt_cmdjob *c) {
             sub[a++] = run[b++] = c->thinking;
         }
         if (c->keylabel[0]) {
-            run[b++] = "--key";
-            run[b++] = c->keylabel;
+            sub[a++] = run[b++] = "--key";
+            sub[a++] = run[b++] = c->keylabel;
         }
         sub[a++] = "submit";
         sub[a++] = c->row;
@@ -10109,6 +10129,9 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
     memset(&st, 0, sizeof st);
     st.o = o;
     st.lockfd = -1;
+    /* Login agents (launchd, systemd, cron) start with a bare PATH; augment it before spawning
+     * workers or detached runs so child tools and key commands inherit standard directories. */
+    pic_host_ensure_path(mode == RMT_LOGIN ? 1 : 0);
 #ifdef PIC_FAULTS
     if (getenv("PIC_TEST_RC_DEADLINE_S")) { /* the tests' seam: a pic remote a killed test left ends by itself */
         (void)alarm((unsigned)atoi(getenv("PIC_TEST_RC_DEADLINE_S"))); /* kept across a restart's exec */

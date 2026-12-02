@@ -776,6 +776,69 @@ static void test_reset(void) {
     puts("ok reset: the master key and every sealed row forgotten, settings and trust kept; unlock with a given passphrase");
 }
 
+static void test_preflight(void) {
+    pic_platform p = *pic_platform_host();
+    char err[256] = "", path[4096] = "", *saved_path;
+    p.secret_key = test_secret;
+    p.secret_keep = NULL;
+    pic_platform_set(&p);
+    pic_cred_lock();
+    assert(pic_cred_reset(err, sizeof err) == 0);
+    passphrase = "preflight-pass";
+    assert(pic_cred_login("acme", "sk-acme-stored-1", err, sizeof err) == 0);
+    assert(unsetenv("PIC_TEST_PREFLIGHT_KEY") == 0);
+
+    /* Provider needing no key (empty env and literal): always ready. */
+    assert(pic_cred_preflight("local", "", "", "local/llama", NULL, err, sizeof err) == 0);
+    assert(pic_cred_ready("local", "", "", err, sizeof err) == 0);
+
+    /* Route pinned to env via activeKey when env var is unset: fails fast naming the var. */
+    assert(pic_setting_set("activeKey:acme", "env") == 0);
+    err[0] = '\0';
+    assert(pic_cred_preflight("acme", "PIC_TEST_PREFLIGHT_KEY", "", "acme/m", NULL, err, sizeof err) == -1);
+    assert(strstr(err, "PIC_TEST_PREFLIGHT_KEY") != NULL && strstr(err, "sk-acme") == NULL);
+    err[0] = '\0';
+    assert(pic_cred_ready("acme", "PIC_TEST_PREFLIGHT_KEY", "", err, sizeof err) == -1);
+    assert(strstr(err, "PIC_TEST_PREFLIGHT_KEY") != NULL);
+
+    /* Setting the env var makes preflight and ready succeed without revealing its value. */
+    assert(setenv("PIC_TEST_PREFLIGHT_KEY", "sk-preflight-secret-val", 1) == 0);
+    assert(pic_cred_preflight("acme", "PIC_TEST_PREFLIGHT_KEY", "", "acme/m", NULL, err, sizeof err) == 0);
+    assert(pic_cred_ready("acme", "PIC_TEST_PREFLIGHT_KEY", "", err, sizeof err) == 0);
+
+    /* Rule-pinned env route: acme/env-* fails when var unset, acme/other still uses stored key. */
+    assert(pic_setting_set("activeKey:acme", NULL) == 0);
+    assert(pic_cred_rule_set("acme", "acme/env-*", "env", "PIC_TEST_PREFLIGHT_KEY", "", err, sizeof err) == 1);
+    assert(unsetenv("PIC_TEST_PREFLIGHT_KEY") == 0);
+    err[0] = '\0';
+    assert(pic_cred_preflight("acme", "PIC_TEST_PREFLIGHT_KEY", "", "acme/env-1", NULL, err, sizeof err) == -1);
+    assert(strstr(err, "PIC_TEST_PREFLIGHT_KEY") != NULL);
+    assert(pic_cred_preflight("acme", "PIC_TEST_PREFLIGHT_KEY", "", "acme/other", NULL, err, sizeof err) == 0);
+
+    /* Explicit label override "env" fails naming the var even if stored key exists. */
+    err[0] = '\0';
+    assert(pic_cred_preflight("acme", "PIC_TEST_PREFLIGHT_KEY", "", "acme/other", "env", err, sizeof err) == -1);
+    assert(strstr(err, "PIC_TEST_PREFLIGHT_KEY") != NULL);
+    assert(pic_cred_rule_set("acme", "acme/env-*", NULL, "PIC_TEST_PREFLIGHT_KEY", "", err, sizeof err) == 1);
+
+    /* PATH helper: preserves non-empty PATH (augment=0), fills fallback when empty/unset, augments on augment=1. */
+    saved_path = getenv("PATH") ? strdup(getenv("PATH")) : NULL;
+    assert(setenv("PATH", "/custom/only", 1) == 0);
+    assert(pic_host_path(0, path, sizeof path) == 0 && strcmp(path, "/custom/only") == 0);
+    assert(pic_host_path(1, path, sizeof path) == 1 && strncmp(path, "/custom/only:", 13) == 0 &&
+           strstr(path, "/usr/bin") != NULL && strstr(path, "/bin") != NULL);
+    assert(unsetenv("PATH") == 0);
+    assert(pic_host_path(0, path, sizeof path) == 1 && strstr(path, "/usr/bin") != NULL && strstr(path, "/bin") != NULL);
+    if (saved_path) {
+        assert(setenv("PATH", saved_path, 1) == 0);
+        free(saved_path);
+    }
+
+    assert(pic_cred_reset(err, sizeof err) == 0);
+    pic_platform_set(NULL);
+    puts("ok preflight: env-pinned, rule-pinned and missing keys fail fast naming the variable; PATH fallback");
+}
+
 int main(void) {
     test_round_trip();
     test_tamper();
@@ -786,6 +849,7 @@ int main(void) {
     test_scrub();
     test_sources();
     test_reset();
+    test_preflight();
     pic_userdb_close();
     return 0;
 }
