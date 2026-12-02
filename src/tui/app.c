@@ -3252,7 +3252,7 @@ static void on_event(app *a, const char *ev) {
         if (!a->conversation[0] || !psess || !*psess || strcmp(psess, a->conversation) == 0) {
             a->ag.running = (int)jnum(a, ev, "$.running");
             a->ag.perm = (int)jnum(a, ev, "$.pendingPerm");
-            if (a->ag.on) {
+            if (a->ag.on && !a->ag.steer_id[0]) {
                 ag_build(a);
             }
         }
@@ -3590,6 +3590,10 @@ static void app_pump(app *a) {
         a->run.in = a->run.out = a->run.err = -1;
         a->working = 0;
         sync_progress(a);
+        ag_fetch_counts(a);
+        if (a->ag.on && !a->ag.steer_id[0]) {
+            ag_build(a);
+        }
         restore_held(a, 1); /* sent or queued, and never run: back to the editor */
         blocks_flush(a, 1);
         a->status[0] = '\0';
@@ -7545,6 +7549,10 @@ static void fw_event(app *a, const char *ev) {
             free(a->ext_sent[i]);
             a->ext_sent[i] = NULL;
         }
+        ag_fetch_counts(a);
+        if (a->ag.on && !a->ag.steer_id[0]) {
+            ag_build(a);
+        }
         free(req);
         free(model);
     } else {
@@ -7554,6 +7562,10 @@ static void fw_event(app *a, const char *ev) {
             for (int i = 0; i < 8; i++) {
                 free(a->ext_sent[i]);
                 a->ext_sent[i] = NULL;
+            }
+            ag_fetch_counts(a);
+            if (a->ag.on && !a->ag.steer_id[0]) {
+                ag_build(a);
             }
         }
     }

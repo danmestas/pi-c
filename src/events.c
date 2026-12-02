@@ -8,25 +8,28 @@
 #include <string.h>
 
 #include "events.h"
+#include "net.h"
 #include "pic.h"
 
+static pthread_mutex_t ev_mu = PTHREAD_MUTEX_INITIALIZER;
 static pic_events *ev_active;
-static pthread_t ev_main_tid;
-static int ev_main_set;
 
 void pic_events_set_active(pic_events *e) {
+    pic_main_thread_ensure();
+    pthread_mutex_lock(&ev_mu);
     ev_active = e;
-    if (e) {
-        ev_main_tid = pthread_self();
-        ev_main_set = 1;
-    } else {
-        ev_main_set = 0;
-    }
+    pthread_mutex_unlock(&ev_mu);
 }
 
-pic_events *pic_events_get_active(void) { return ev_active; }
+pic_events *pic_events_get_active(void) {
+    pic_events *e;
+    pthread_mutex_lock(&ev_mu);
+    e = ev_active;
+    pthread_mutex_unlock(&ev_mu);
+    return e;
+}
 
-int pic_events_is_main_thread(void) { return ev_active != NULL && ev_main_set && pthread_equal(pthread_self(), ev_main_tid); }
+int pic_events_is_main_thread(void) { return pic_is_main_thread(); }
 
 void pic_events_init(pic_events *e, FILE *out, FILE *notes, int json, int stream) {
     memset(e, 0, sizeof *e);

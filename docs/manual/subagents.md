@@ -60,8 +60,8 @@ is appended to the subagent's system prompt. Untrusted project directories are i
 Subagents default to `read-only`, which blocks file writes and permission prompts at the protocol
 layer. Under `ask-parent` or `ask-user`, a permission prompt moves the subagent to
 `requires_action`, opens a question in `/asks`, and (under `ask-parent`) notifies the parent
-conversation via its inbox. Whichever side answers first — the parent LLM via `agent_permission`, a
-person in `/agents` or `/asks`, `pic agents allow|deny`, or a phone — unblocks the subharness.
+conversation via its inbox. Whichever side answers first — the parent LLM via `agent_permission`,
+a person in `/agents` or `/asks`, `pic agents allow|deny`, or a phone — unblocks the subharness.
 
 Under `mode: "steer"` or `"follow_up"`, `agent` returns immediately while the subharness runs in
 the background. When a turn finishes, pic posts a structured summary back to the parent

@@ -312,6 +312,8 @@ int pic_ask_wait(pic_store *s, const char *id, char *state, size_t cap, char **v
     }
 
     for (;;) {
+        int timeout_ms = -1;
+        int on_main = pic_is_main_thread();
         if (pic_ask_state(s, id, state, cap, value) != 0) {
             rc = -1;
             break;
@@ -324,16 +326,17 @@ int pic_ask_wait(pic_store *s, const char *id, char *state, size_t cap, char **v
             rc = 1;
             break;
         }
-        if (wfd >= 0) {
-            int timeout_ms = -1;
-            int on_main = pic_events_is_main_thread();
-            if (exp > 0) {
-                long long rem = exp - ask_now_ms();
-                if (rem <= 0) {
-                    continue;
-                }
-                timeout_ms = rem > (long long)INT_MAX ? INT_MAX : (int)rem;
+        if (exp > 0) {
+            long long rem = exp - ask_now_ms();
+            if (rem <= 0) {
+                continue;
             }
+            timeout_ms = rem > (long long)INT_MAX ? INT_MAX : (int)rem;
+        }
+        if (wfd < 0 && (timeout_ms < 0 || timeout_ms > 100)) {
+            timeout_ms = 100;
+        }
+        {
             struct pollfd pfds[5] = {
                 {wfd, POLLIN, 0},
                 {ifd, POLLIN, 0},
@@ -343,22 +346,22 @@ int pic_ask_wait(pic_store *s, const char *id, char *state, size_t cap, char **v
             };
             int pr = poll(pfds, 5, timeout_ms);
             if (pr > 0) {
-                if (pfds[0].revents && p->watch_clear) {
+                if (pfds[0].revents && wfd >= 0 && p->watch_clear) {
                     p->watch_clear(wfd);
                 }
-                if (pfds[2].revents && pic_side_ready) {
+                if (pfds[1].revents && !pic_interrupted) {
+                    pic_interrupt_drain_if_clear();
+                }
+                if (on_main && pfds[2].revents && pic_side_ready) {
                     pic_side_ready();
                 }
-                if (pfds[3].revents && pic_watch_ready) {
+                if (on_main && pfds[3].revents && pic_watch_ready) {
                     pic_watch_ready();
                 }
-                if (pfds[4].revents && pic_push_ready) {
+                if (on_main && pfds[4].revents && pic_push_ready) {
                     pic_push_ready();
                 }
             }
-        } else {
-            struct timespec ts = {0, 100000000L};
-            (void)nanosleep(&ts, NULL);
         }
     }
 

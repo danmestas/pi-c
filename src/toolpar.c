@@ -754,19 +754,20 @@ void pic_par_run(const char *workspace, pic_par_call *calls, size_t n) {
         if (!running) {
             break;
         }
-        p[np] = (struct pollfd){pic_side_ready ? pic_side_fd : -1, POLLIN, 0};
-        p[np + 1] = (struct pollfd){pic_watch_ready ? pic_watch_fd : -1, POLLIN, 0};
-        p[np + 2] = (struct pollfd){pic_push_ready ? pic_push_fd : -1, POLLIN, 0};
+        int on_main = pic_is_main_thread();
+        p[np] = (struct pollfd){on_main && pic_side_ready ? pic_side_fd : -1, POLLIN, 0};
+        p[np + 1] = (struct pollfd){on_main && pic_watch_ready ? pic_watch_fd : -1, POLLIN, 0};
+        p[np + 2] = (struct pollfd){on_main && pic_push_ready ? pic_push_fd : -1, POLLIN, 0};
         if (poll(p, (nfds_t)np + 3, 200) <= 0) {
             continue;
         }
-        if (p[np].revents && pic_side_ready) {
+        if (on_main && p[np].revents && pic_side_ready) {
             pic_side_ready();
         }
-        if (p[np + 1].revents && pic_watch_ready) {
+        if (on_main && p[np + 1].revents && pic_watch_ready) {
             pic_watch_ready();
         }
-        if (p[np + 2].revents && pic_push_ready) {
+        if (on_main && p[np + 2].revents && pic_push_ready) {
             pic_push_ready();
         }
         for (size_t i = 0, k = 0; i < n && k < np; i++) {

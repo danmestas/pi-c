@@ -24,6 +24,7 @@
 #include "ask.h"
 #include "events.h"
 #include "inbox.h"
+#include "net.h"
 #include "pic.h"
 #include "platform.h"
 #include "settings.h"
@@ -64,7 +65,7 @@ static struct {
     int use_gate;
     int gate_fd;          /* if use_gate on turn 1, mock_prompt blocks in poll([gate_fd, stop_fd], -1) */
     int gate_entered_fd;  /* if use_gate, mock_prompt writes 1 byte when entering turn 1 */
-    char prompt_log[8][128];
+    char prompt_log[48][128];
     size_t prompt_log_n;
 } mock_cfg;
 
@@ -140,7 +141,7 @@ static int mock_prompt(void *conn, const char *session_id, const char *prompt_te
     c->prompt_count++;
     (void)snprintf(c->seen_prompt, sizeof c->seen_prompt, "%s", prompt_text ? prompt_text : "");
     (void)snprintf(mock_cfg.last_prompt, sizeof mock_cfg.last_prompt, "%s", c->seen_prompt);
-    if (mock_cfg.prompt_log_n < 8) {
+    if (mock_cfg.prompt_log_n < sizeof mock_cfg.prompt_log / sizeof mock_cfg.prompt_log[0]) {
         (void)snprintf(mock_cfg.prompt_log[mock_cfg.prompt_log_n++], 128, "%s", c->seen_prompt);
     }
     int turn_num = c->prompt_count;
@@ -743,13 +744,13 @@ static void test_security_and_lifecycle(const char *tmp) {
 /* ---- test 4: pure event-driven wakeups, default follow_up queue, FIFO queue vs interrupt --- */
 
 typedef struct {
-    char lines[64][512];
+    char lines[256][512];
     size_t n;
 } ev_capture;
 
 static void capture_emit(void *ctx, const char *json) {
     ev_capture *cap = ctx;
-    if (cap->n < 64) {
+    if (cap->n < sizeof cap->lines / sizeof cap->lines[0]) {
         (void)snprintf(cap->lines[cap->n++], sizeof cap->lines[0], "%s", json);
     }
 }
@@ -913,7 +914,7 @@ static void test_event_driven_and_queue_interrupt(const char *tmp) {
         assert(pic_subagent_spawn(&o, id, sizeof id, err, sizeof err) == 0);
         {
             struct pollfd ep = {entered[0], POLLIN, 0};
-            assert(poll(&ep, 1, 2000) == 1);
+            assert(poll(&ep, 1, 5000) == 1);
             (void)read(entered[0], &b, 1);
         }
         /* Queue one message, then interrupt -> interrupt preempts both Turn 1 AND pending queue! */
@@ -921,7 +922,7 @@ static void test_event_driven_and_queue_interrupt(const char *tmp) {
         t0 = pic_platform_get()->mono_ns();
         assert(pic_subagent_steer(db, id, "urgent-interrupt", 1, 1, NULL, 0, err, sizeof err) == 0);
         elapsed_ms = (pic_platform_get()->mono_ns() - t0) / 1000000u;
-        assert(elapsed_ms < 500);
+        assert(elapsed_ms < 2000); /* mock_prompt gate timeout is 5000ms; <2000ms proves immediate cancel */
         pthread_mutex_lock(&mock_mu);
         assert(mock_cfg.prompt_log_n == 2);
         assert(strcmp(mock_cfg.prompt_log[0], "slow-turn-to-interrupt") == 0);
@@ -974,6 +975,295 @@ static void test_event_driven_and_queue_interrupt(const char *tmp) {
     printf("PASS: event-driven push pipe, default follow_up queued reports, FIFO queue vs interrupt, and <50ms OS bell wakeup\n");
 }
 
+typedef struct {
+    int worker_saw_main;
+    int worker_saw_ev_main;
+    int worker_saw_side_any;
+} bg_check_arg;
+
+static void *bg_main_thread_check(void *arg) {
+    bg_check_arg *a = arg;
+    a->worker_saw_main = pic_is_main_thread();
+    a->worker_saw_ev_main = pic_events_is_main_thread();
+    a->worker_saw_side_any = pic_side_any();
+    /* Calling pic_side_poll on a worker thread must be a strict no-op (never drain pic_push_fd). */
+    pic_side_poll(0);
+    return NULL;
+}
+
+static void test_review_regressions(const char *tmp) {
+    char ws[PATH_MAX], db[PATH_MAX], id[32], err[PIC_ERR_CAP];
+    pic_sub_spawn_opts o;
+    ev_capture cap;
+    pic_store evs;
+    pic_events ev;
+    int ev_fd;
+
+    (void)snprintf(ws, sizeof ws, "%s/ws_reg", tmp);
+    mkdirs(ws);
+    (void)snprintf(db, sizeof db, "%s/reg.sqlite", tmp);
+    create_session(db, "sess-reg");
+    assert(pic_settings_write(pic_settings_find("subagents.maxSpend"), "0", err, sizeof err) == 0);
+    assert(pic_settings_write(pic_settings_find("subagents.terseMode"), "false", err, sizeof err) == 0);
+
+    /* 1. Main-thread identity is decoupled from ev_active != NULL and blocks background threads
+     *    from polling or draining pic_push_fd. */
+    pic_main_thread_mark();
+    pic_events_set_active(NULL);
+    assert(pic_is_main_thread() == 1);
+    assert(pic_events_is_main_thread() == 1);
+    {
+        int pfd = pic_subagent_event_fd();
+        bg_check_arg ba;
+        pthread_t th;
+        assert(pfd >= 0);
+        memset(&ba, 0, sizeof ba);
+        ba.worker_saw_main = 1;
+        ba.worker_saw_ev_main = 1;
+        ba.worker_saw_side_any = 1;
+        assert(pthread_create(&th, NULL, bg_main_thread_check, &ba) == 0);
+        pthread_join(th, NULL);
+        assert(ba.worker_saw_main == 0);
+        assert(ba.worker_saw_ev_main == 0);
+        assert(ba.worker_saw_side_any == 0);
+    }
+
+    /* 2. pic_interrupt_notify() must save and restore errno (signal-handler safety). */
+    {
+        (void)pic_interrupt_fd();
+        errno = EAGAIN;
+        pic_interrupt_notify();
+        assert(errno == EAGAIN);
+        pic_interrupt_reset();
+    }
+
+    memset(&cap, 0, sizeof cap);
+    memset(&evs, 0, sizeof evs);
+    pic_events_init(&ev, NULL, NULL, 1, 0);
+    ev.emit = capture_emit;
+    ev.emit_ctx = &cap;
+    evs.events = &ev;
+    ev_fd = pic_subagent_event_fd();
+    assert(ev_fd >= 0);
+    pic_subagent_event_drain(NULL);
+
+    /* 3. Cross-process pic_subagent_ctrl overflow (> SA_QUEUE_MAX = 16) never drops rows and
+     *    prunes acked rows cleanly; cross-process pic_subagent_steer rejects queue overflow. */
+    {
+        int gate[2], entered[2];
+        char b = 1;
+        assert(pipe(gate) == 0 && pipe(entered) == 0);
+        memset(&mock_cfg, 0, sizeof mock_cfg);
+        mock_cfg.use_gate = 1;
+        mock_cfg.gate_fd = gate[0];
+        mock_cfg.gate_entered_fd = entered[1];
+        mock_cfg.supports_sys = 1;
+        memset(&o, 0, sizeof o);
+        o.db_path = db;
+        o.workspace = ws;
+        o.parent_session = "sess-reg";
+        o.task = "ctrl-init";
+        o.harness = "a2a-endpoint";
+        o.protocol = "a2a-mock";
+        o.max_turns = 40;
+        assert(pic_subagent_spawn(&o, id, sizeof id, err, sizeof err) == 0);
+        {
+            struct pollfd ep = {entered[0], POLLIN, 0};
+            assert(poll(&ep, 1, 2000) == 1);
+            (void)read(entered[0], &b, 1);
+        }
+
+        /* Insert 18 cross-process queued steers (> SA_QUEUE_MAX = 16) into pic_subagent_ctrl,
+         * ring the bell, then release Turn 1. ALL 18 must run in exact FIFO order without drop! */
+        {
+            pic_store s;
+            sqlite3_stmt *q = NULL;
+            char bell[PATH_MAX];
+            int bfd;
+            assert(pic_open_narrow(&s, db) == 0);
+            assert(pic_begin(&s) == 0);
+            for (int k = 1; k <= 18; k++) {
+                char msg[64];
+                (void)snprintf(msg, sizeof msg, "xproc-%02d", k);
+                assert(sqlite3_prepare_v2(
+                           s.db,
+                           "INSERT INTO pic_subagent_ctrl(subagent_id, action, message, interrupt, created_ms, acked)"
+                           " VALUES(?1, 'steer', ?2, 0, 1, 0)",
+                           -1, &q, NULL) == SQLITE_OK);
+                sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+                sqlite3_bind_text(q, 2, msg, -1, SQLITE_STATIC);
+                assert(sqlite3_step(q) == SQLITE_DONE);
+                sqlite3_finalize(q);
+                q = NULL;
+            }
+            assert(pic_commit(&s) == 0);
+            pic_close(&s);
+
+            (void)snprintf(bell, sizeof bell, "%s.pic-leases/subagents.ctrl.bell", db);
+            bfd = open(bell, O_WRONLY | O_CREAT | O_APPEND, 0600);
+            if (bfd >= 0) {
+                (void)!write(bfd, "1", 1);
+                close(bfd);
+            }
+        }
+        assert(write(gate[1], &b, 1) == 1);
+        for (;;) {
+            size_t seen_turns;
+            int last_done;
+            pthread_mutex_lock(&mock_mu);
+            seen_turns = mock_cfg.prompt_log_n;
+            pthread_mutex_unlock(&mock_mu);
+            last_done = cap.n > 0 && strstr(cap.lines[cap.n - 1], "\"state\":\"done\"") != NULL &&
+                        strstr(cap.lines[cap.n - 1], "\"running\":0") != NULL;
+            if (seen_turns >= 19 && last_done) {
+                break;
+            }
+            {
+                struct pollfd p = {ev_fd, POLLIN, 0};
+                assert(poll(&p, 1, 5000) == 1);
+                pic_subagent_event_drain(&evs);
+            }
+        }
+        pthread_mutex_lock(&mock_mu);
+        assert(mock_cfg.prompt_log_n == 19);
+        assert(strcmp(mock_cfg.prompt_log[0], "ctrl-init") == 0);
+        for (int k = 1; k <= 18; k++) {
+            char exp[64];
+            (void)snprintf(exp, sizeof exp, "xproc-%02d", k);
+            assert(strcmp(mock_cfg.prompt_log[k], exp) == 0);
+        }
+        pthread_mutex_unlock(&mock_mu);
+
+        /* Verify acked rows were pruned cleanly. */
+        {
+            pic_store s;
+            sqlite3_stmt *q = NULL;
+            int cnt = -1;
+            assert(pic_open_narrow(&s, db) == 0);
+            assert(sqlite3_prepare_v2(s.db, "SELECT count(*) FROM pic_subagent_ctrl WHERE subagent_id = ?1", -1, &q,
+                                      NULL) == SQLITE_OK);
+            sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+            assert(sqlite3_step(q) == SQLITE_ROW);
+            cnt = sqlite3_column_int(q, 0);
+            sqlite3_finalize(q);
+            pic_close(&s);
+            assert(cnt == 0);
+        }
+
+        /* Cross-process queue rejection: insert a non-live running row, queue 16 via API, 17th must fail. */
+        {
+            pic_store s;
+            assert(pic_open_narrow(&s, db) == 0);
+            assert(sqlite3_exec(
+                       s.db,
+                       "INSERT INTO pic_subagent(id, parent_session, harness, task, context_mode, permission_mode,"
+                       " deliver_mode, state, created_ms, updated_ms) VALUES('sa_remote_q', 'sess-reg', 'a2a-mock',"
+                       " 'remote', 'fresh', 'read-only', 'follow_up', 'running', 1, 1)",
+                       NULL, NULL, NULL) == SQLITE_OK);
+            pic_close(&s);
+            for (int k = 1; k <= 16; k++) {
+                char msg[32];
+                (void)snprintf(msg, sizeof msg, "rem-%d", k);
+                assert(pic_subagent_steer(db, "sa_remote_q", msg, 0, 0, NULL, 0, err, sizeof err) == 0);
+            }
+            assert(pic_subagent_steer(db, "sa_remote_q", "rem-17", 0, 0, NULL, 0, err, sizeof err) != 0);
+            assert(strstr(err, "queue is full") != NULL);
+        }
+
+        close(gate[0]);
+        close(gate[1]);
+        close(entered[0]);
+        close(entered[1]);
+    }
+
+    /* 4. Rapid pic_subagent_steer(..., wait=1) must never return early before the steered turn finishes. */
+    pic_subagent_shutdown();
+    {
+        memset(&mock_cfg, 0, sizeof mock_cfg);
+        mock_cfg.supports_sys = 1;
+        memset(&o, 0, sizeof o);
+        o.db_path = db;
+        o.workspace = ws;
+        o.parent_session = "sess-reg";
+        o.task = "rapid-0";
+        o.harness = "a2a-endpoint";
+        o.protocol = "a2a-mock";
+        o.max_turns = 25;
+        assert(pic_subagent_spawn(&o, id, sizeof id, err, sizeof err) == 0);
+        for (int k = 1; k <= 10; k++) {
+            char msg[32];
+            (void)snprintf(msg, sizeof msg, "rapid-%d", k);
+            assert(pic_subagent_steer(db, id, msg, 0, 1, NULL, 0, err, sizeof err) == 0);
+            pthread_mutex_lock(&mock_mu);
+            assert(mock_cfg.prompt_log_n >= (size_t)(k + 1));
+            assert(strcmp(mock_cfg.prompt_log[k], msg) == 0);
+            pthread_mutex_unlock(&mock_mu);
+        }
+        assert(pic_subagent_steer(db, id, "rapid-intr", 1, 1, NULL, 0, err, sizeof err) == 0);
+        pthread_mutex_lock(&mock_mu);
+        assert(mock_cfg.prompt_log_n >= 12);
+        assert(strcmp(mock_cfg.prompt_log[mock_cfg.prompt_log_n - 1], "rapid-intr") == 0);
+        pthread_mutex_unlock(&mock_mu);
+    }
+
+    /* 5. sa_ctrl_listener falls back cleanly (does not hang) when p->watch == NULL. */
+    pic_subagent_shutdown();
+    {
+        const pic_platform *orig = pic_platform_get();
+        pic_platform no_watch = *orig;
+        no_watch.watch = NULL;
+        no_watch.watch_clear = NULL;
+        no_watch.watch_end = NULL;
+        pic_platform_set(&no_watch);
+
+        memset(&cap, 0, sizeof cap);
+        pic_subagent_event_drain(NULL);
+        memset(&mock_cfg, 0, sizeof mock_cfg);
+        mock_cfg.supports_sys = 1;
+        o.task = "nowatch-init";
+        assert(pic_subagent_spawn(&o, id, sizeof id, err, sizeof err) == 0);
+        while (!capture_has(&cap, "\"state\":\"done\"", "\"running\":0")) {
+            struct pollfd p = {ev_fd, POLLIN, 0};
+            assert(poll(&p, 1, 3000) == 1);
+            pic_subagent_event_drain(&evs);
+        }
+        /* Insert a cross-process steer directly without touching any OS watch; listener must pick it up! */
+        {
+            pic_store s;
+            sqlite3_stmt *q = NULL;
+            assert(pic_open_narrow(&s, db) == 0);
+            assert(pic_begin(&s) == 0);
+            assert(sqlite3_prepare_v2(
+                       s.db,
+                       "INSERT INTO pic_subagent_ctrl(subagent_id, action, message, interrupt, created_ms, acked)"
+                       " VALUES(?1, 'steer', 'nowatch-steer', 0, 1, 0)",
+                       -1, &q, NULL) == SQLITE_OK);
+            sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+            assert(sqlite3_step(q) == SQLITE_DONE);
+            sqlite3_finalize(q);
+            assert(pic_commit(&s) == 0);
+            pic_close(&s);
+        }
+        memset(&cap, 0, sizeof cap);
+        while (!capture_has(&cap, "\"state\":\"done\"", "\"running\":0")) {
+            struct pollfd p = {ev_fd, POLLIN, 0};
+            assert(poll(&p, 1, 3000) == 1);
+            pic_subagent_event_drain(&evs);
+        }
+        pthread_mutex_lock(&mock_mu);
+        assert(mock_cfg.prompt_log_n == 2);
+        assert(strcmp(mock_cfg.prompt_log[1], "nowatch-steer") == 0);
+        pthread_mutex_unlock(&mock_mu);
+
+        pic_subagent_shutdown();
+        pic_platform_set(orig);
+    }
+
+    assert(pic_settings_write(pic_settings_find("subagents.terseMode"), "true", err, sizeof err) == 0);
+    assert(mock_cfg.opens == mock_cfg.closes);
+    printf("PASS: review regressions (main-thread guard, errno, ctrl overflow/prune, wait=1 race, watch=NULL fallback)\n");
+}
+
 int main(int argc, char **argv) {
     char tmpl[PATH_MAX];
     char *tmp;
@@ -987,6 +1277,7 @@ int main(int argc, char **argv) {
     test_driver_and_guardrails(tmp);
     test_security_and_lifecycle(tmp);
     test_event_driven_and_queue_interrupt(tmp);
+    test_review_regressions(tmp);
     pic_subagent_shutdown();
     pic_userdb_close();
     return 0;

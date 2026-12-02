@@ -705,6 +705,8 @@ typedef struct {
     char stop_reason[PIC_ERR_CAP];
     int terminated;
     int busy;
+    int turn_finishing;
+    int ctrl_backlog;
     int completed_turns;
     int total_turns;
 
@@ -717,6 +719,7 @@ typedef struct {
     char perm_option_id[128];
     char perm_by[24];
     char pending_ask_id[PIC_ASK_ID_LEN + 1];
+    long long pending_ask_expires_ms;
     long long perm_seq;
 
     /* Streaming accumulators (protected by mu) */
@@ -871,7 +874,11 @@ void pic_subagent_event_drain(pic_store *s) {
 }
 
 static void sa_push_ready_cb(void) {
-    pic_events *e = pic_events_get_active();
+    pic_events *e;
+    if (!pic_events_is_main_thread()) {
+        return;
+    }
+    e = pic_events_get_active();
     if (e) {
         pic_store tmp;
         memset(&tmp, 0, sizeof tmp);
@@ -883,7 +890,9 @@ static void sa_push_ready_cb(void) {
 }
 
 static void sa_wire_push_event(void) {
-    int fd = pic_subagent_event_fd();
+    int fd;
+    pic_main_thread_ensure();
+    fd = pic_subagent_event_fd();
     if (fd >= 0) {
         pic_push_fd = fd;
         pic_push_ready = sa_push_ready_cb;
@@ -1746,6 +1755,7 @@ static pic_acp_perm_decision sa_on_permission(void *ctx, const char *params_json
 
     /* Open durable pic_ask in parent journal BEFORE exposing perm_waiting so in-process callers
      * always settle pic_ask_answer() first (strict first-writer-wins with human /asks). */
+    long long ask_exp_ms = 0;
     {
         pic_store s;
         if (sa_open_db(h->db_path, &s, NULL, 0) == 0) {
@@ -1761,15 +1771,29 @@ static pic_acp_perm_decision sa_on_permission(void *ctx, const char *params_json
             an.title = ask_title;
             an.body = ask_body;
             an.options = "[\"Allow\",\"Allow for this conversation\",\"Deny\"]";
-            (void)pic_ask_open(&s, &an, ask_id);
+            if (pic_ask_open(&s, &an, ask_id) == 0 && ask_id[0]) {
+                sqlite3_stmt *eq = NULL;
+                if (sqlite3_prepare_v2(s.db, "SELECT expires_ms FROM pic_ask WHERE id = ?1", -1, &eq, NULL) ==
+                    SQLITE_OK) {
+                    sqlite3_bind_text(eq, 1, ask_id, -1, SQLITE_STATIC);
+                    if (sqlite3_step(eq) == SQLITE_ROW) {
+                        ask_exp_ms = sqlite3_column_int64(eq, 0);
+                    }
+                }
+                sqlite3_finalize(eq);
+            }
             pic_close(&s);
         }
     }
 
     pthread_mutex_lock(&h->mu);
     (void)snprintf(h->pending_ask_id, sizeof h->pending_ask_id, "%s", ask_id);
+    h->pending_ask_expires_ms = ask_exp_ms;
     h->perm_waiting = 1;
     pthread_mutex_unlock(&h->mu);
+    if (ask_exp_ms > 0) {
+        sa_pipe_signal(sa_ctrl_wake[1]);
+    }
 
     sa_db_set_pending_perm(h, perm_json, ask_id, "requires_action");
 
@@ -1868,6 +1892,7 @@ static pic_acp_perm_decision sa_on_permission(void *ctx, const char *params_json
     h->perm_decided = 0;
     h->perm_ask_settled = 0;
     h->pending_ask_id[0] = '\0';
+    h->pending_ask_expires_ms = 0;
     pthread_mutex_unlock(&h->mu);
 
     sa_db_set_pending_perm(h, NULL, NULL, "running");
@@ -2064,18 +2089,25 @@ static void *sa_worker(void *arg) {
             pthread_mutex_unlock(&h->mu);
             break;
         }
+        int had_backlog = 0;
         prompt_raw = sa_q_pop_front_locked(h);
         if (!prompt_raw) {
             pthread_mutex_unlock(&h->mu);
             continue;
         }
+        had_backlog = h->ctrl_backlog;
+        h->ctrl_backlog = 0;
         h->cancel_requested = 0;
         h->cancel_for_steer = 0;
         h->busy = 1;
+        h->turn_finishing = 0;
         (void)snprintf(h->state, sizeof h->state, "running");
         /* Drain stale stop wakeups while holding h->mu so signals arriving after unlock are never lost. */
         sa_pipe_drain(h->stop_pipe[0]);
         pthread_mutex_unlock(&h->mu);
+        if (had_backlog) {
+            sa_pipe_signal(sa_ctrl_wake[1]);
+        }
 
         if (!first_turn) {
             int need_nl = 0;
@@ -2087,7 +2119,9 @@ static void *sa_worker(void *arg) {
             }
         }
 
-        sa_db_update_live(h, "running", NULL, 0);
+        if (!first_turn) {
+            sa_db_update_live(h, "running", NULL, 0);
+        }
 
         if (first_turn && h->system_prompt && h->system_prompt[0] && h->drv->prepend_preamble) {
             prompt_send = h->drv->prepend_preamble(ac, h->system_prompt, prompt_raw);
@@ -2101,6 +2135,13 @@ static void *sa_worker(void *arg) {
             sa_db_update_live(h, "failed", "out of memory", 1);
             sa_fire_stop_hook(h, "failed", "out of memory");
             sa_notify_parent_done(h, "failed", "out of memory", h->total_turns + 1);
+            pthread_mutex_lock(&h->mu);
+            h->busy = 0;
+            h->turn_finishing = 0;
+            h->completed_turns++;
+            pthread_cond_broadcast(&h->turn_cond);
+            sa_pipe_signal(h->turn_pipe[1]);
+            pthread_mutex_unlock(&h->mu);
             break;
         }
 
@@ -2126,7 +2167,6 @@ static void *sa_worker(void *arg) {
             int res_cancelled = res.cancelled;
             char sreason[PIC_ERR_CAP] = "";
             pthread_mutex_lock(&h->mu);
-            h->busy = 0;
             h->total_turns++;
             turn_num = h->total_turns;
             if (res.input_tokens > 0) {
@@ -2149,6 +2189,15 @@ static void *sa_worker(void *arg) {
             if (h->max_turns > 0 && h->total_turns >= h->max_turns) {
                 hit_turns = 1;
             }
+            /* Keep busy=1 (with turn_finishing=1) until the exact critical section that increments
+             * completed_turns, so concurrent wait=1 steers never observe busy==0 before completed_turns++.
+             * An interrupting steer that will continue to the next turn does not increment completed_turns. */
+            if (was_steer_interrupt && !hit_turns && !was_term) {
+                h->busy = 0;
+                h->turn_finishing = 0;
+            } else {
+                h->turn_finishing = 1;
+            }
             pthread_mutex_unlock(&h->mu);
             pic_acp_prompt_result_free(&res);
 
@@ -2165,6 +2214,8 @@ static void *sa_worker(void *arg) {
                 }
                 sa_fire_stop_hook(h, "failed", clean_err);
                 pthread_mutex_lock(&h->mu);
+                h->busy = 0;
+                h->turn_finishing = 0;
                 h->completed_turns++;
                 pthread_cond_broadcast(&h->turn_cond);
                 sa_pipe_signal(h->turn_pipe[1]);
@@ -2196,6 +2247,8 @@ static void *sa_worker(void *arg) {
                 sa_stop_tree_for_spend(h->parent_session, "subagent spend cap exceeded");
                 sa_fire_stop_hook(h, "stopped", "subagent spend cap exceeded");
                 pthread_mutex_lock(&h->mu);
+                h->busy = 0;
+                h->turn_finishing = 0;
                 h->completed_turns++;
                 pthread_cond_broadcast(&h->turn_cond);
                 sa_pipe_signal(h->turn_pipe[1]);
@@ -2211,6 +2264,8 @@ static void *sa_worker(void *arg) {
                 }
                 sa_fire_stop_hook(h, "stopped", sreason[0] ? sreason : NULL);
                 pthread_mutex_lock(&h->mu);
+                h->busy = 0;
+                h->turn_finishing = 0;
                 h->completed_turns++;
                 pthread_cond_broadcast(&h->turn_cond);
                 sa_pipe_signal(h->turn_pipe[1]);
@@ -2231,6 +2286,8 @@ static void *sa_worker(void *arg) {
                     }
                     sa_fire_stop_hook(h, "stopped", "subagent maxTurns reached");
                     pthread_mutex_lock(&h->mu);
+                    h->busy = 0;
+                    h->turn_finishing = 0;
                     h->completed_turns++;
                     pthread_cond_broadcast(&h->turn_cond);
                     sa_pipe_signal(h->turn_pipe[1]);
@@ -2245,6 +2302,8 @@ static void *sa_worker(void *arg) {
             if (was_cancel || res_cancelled) {
                 sa_db_update_live(h, "idle", NULL, 0);
                 pthread_mutex_lock(&h->mu);
+                h->busy = 0;
+                h->turn_finishing = 0;
                 h->completed_turns++;
                 pthread_cond_broadcast(&h->turn_cond);
                 sa_pipe_signal(h->turn_pipe[1]);
@@ -2264,6 +2323,8 @@ static void *sa_worker(void *arg) {
                     sa_ring_parent_inbox(h->db_path, h->parent_session);
                 }
                 pthread_mutex_lock(&h->mu);
+                h->busy = 0;
+                h->turn_finishing = 0;
                 h->completed_turns++;
                 pthread_cond_broadcast(&h->turn_cond);
                 sa_pipe_signal(h->turn_pipe[1]);
@@ -2285,6 +2346,8 @@ static void *sa_worker(void *arg) {
             }
             sa_fire_stop_hook(h, "done", NULL);
             pthread_mutex_lock(&h->mu);
+            h->busy = 0;
+            h->turn_finishing = 0;
             h->completed_turns++;
             pthread_cond_broadcast(&h->turn_cond);
             sa_pipe_signal(h->turn_pipe[1]);
@@ -2316,6 +2379,7 @@ static void *sa_worker(void *arg) {
         turns_done = h->total_turns;
         h->terminated = 1;
         h->busy = 0;
+        h->turn_finishing = 0;
         sa_q_clear_locked(h);
         pthread_cond_broadcast(&h->turn_cond);
         sa_pipe_signal(h->turn_pipe[1]);
@@ -2335,46 +2399,52 @@ static void *sa_worker(void *arg) {
 
 /* ---- cross-process event-driven control listener (OS file watch, ZERO polling) ------------- */
 
-static void sa_apply_ctrl(sa_live *h, const char *action, const char *msg, int interrupt) {
+/* Returns 1 if the control was consumed (or is permanently inapplicable), 0 if a queued steer
+ * could not be enqueued right now because prompt_q is full (row stays unacked until space opens). */
+static int sa_apply_ctrl(sa_live *h, const char *action, const char *msg, int interrupt) {
     if (!h || !action || !*action) {
-        return;
+        return 1;
     }
     pthread_mutex_lock(&h->mu);
     if (h->terminated) {
         pthread_mutex_unlock(&h->mu);
-        return;
+        return 1;
     }
     if (strcmp(action, "steer") == 0 && msg && *msg) {
         if (h->max_turns > 0 && h->total_turns >= h->max_turns) {
             pthread_mutex_unlock(&h->mu);
-            return;
+            return 1;
         }
         if (interrupt) {
             if (sa_q_push_interrupt_locked(h, msg) != 0) {
                 pthread_mutex_unlock(&h->mu);
-                return;
+                return 0;
             }
-            if (h->busy) {
+            h->ctrl_backlog = 0;
+            if (h->busy && !h->turn_finishing) {
                 h->cancel_for_steer = 1;
                 sa_pipe_signal(h->stop_pipe[1]);
                 h->perm_wake_gen++;
                 pthread_cond_broadcast(&h->perm_cond);
             }
         } else {
-            if (sa_q_push_back_locked(h, msg) != 0) {
+            if (h->prompt_q_count >= SA_QUEUE_MAX || sa_q_push_back_locked(h, msg) != 0) {
+                h->ctrl_backlog = 1;
                 pthread_mutex_unlock(&h->mu);
-                return;
+                return 0;
             }
         }
         pthread_cond_broadcast(&h->cmd_cond);
     } else if (strcmp(action, "cancel") == 0) {
         h->cancel_requested = 1;
+        h->ctrl_backlog = 0;
         sa_q_clear_locked(h);
         sa_pipe_signal(h->stop_pipe[1]);
         h->perm_wake_gen++;
         pthread_cond_broadcast(&h->perm_cond);
     } else if (strcmp(action, "terminate") == 0) {
         h->terminate_requested = 1;
+        h->ctrl_backlog = 0;
         sa_q_clear_locked(h);
         sa_pipe_signal(h->stop_pipe[1]);
         h->perm_wake_gen++;
@@ -2382,6 +2452,7 @@ static void sa_apply_ctrl(sa_live *h, const char *action, const char *msg, int i
         pthread_cond_broadcast(&h->cmd_cond);
     }
     pthread_mutex_unlock(&h->mu);
+    return 1;
 }
 
 typedef struct {
@@ -2390,9 +2461,10 @@ typedef struct {
     int wfd;
 } sa_db_watch;
 
-static void sa_sync_watches(sa_db_watch *watches, size_t *nw, const pic_platform *p) {
+static void sa_sync_watches(sa_db_watch *watches, size_t *nw, const pic_platform *p, int *has_unwatched) {
     char want[SA_LIVE_MAX][PATH_MAX];
     size_t nwant = 0;
+    int unwatched = 0;
 
     pthread_mutex_lock(&sa_reg_mu);
     for (size_t i = 0; i < SA_LIVE_MAX; i++) {
@@ -2443,27 +2515,69 @@ static void sa_sync_watches(sa_db_watch *watches, size_t *nw, const pic_platform
         }
     }
 
-    /* Open OS watches for any newly active journals. */
+    /* Open OS watches for newly active journals, and retry any entry whose watch previously failed. */
     for (size_t j = 0; j < nwant; j++) {
-        int have = 0;
+        size_t found = *nw;
         for (size_t i = 0; i < *nw; i++) {
             if (strcmp(watches[i].db_path, want[j]) == 0) {
-                have = 1;
+                found = i;
                 break;
             }
         }
-        if (!have && *nw < SA_LIVE_MAX) {
+        if (found < *nw) {
+            if (watches[found].wfd < 0 && p->watch) {
+                sa_ctrl_bell_touch_or_ring(watches[found].db_path, 0, watches[found].bell_path,
+                                           sizeof watches[found].bell_path);
+                if (watches[found].bell_path[0]) {
+                    watches[found].wfd = p->watch(watches[found].bell_path);
+                }
+            }
+        } else if (*nw < SA_LIVE_MAX) {
             sa_db_watch *w = &watches[*nw];
             memset(w, 0, sizeof *w);
             (void)snprintf(w->db_path, sizeof w->db_path, "%s", want[j]);
             w->wfd = -1;
-            sa_ctrl_bell_touch_or_ring(w->db_path, 0, w->bell_path, sizeof w->bell_path);
-            if (w->bell_path[0] && p->watch) {
-                w->wfd = p->watch(w->bell_path);
+            if (p->watch) {
+                sa_ctrl_bell_touch_or_ring(w->db_path, 0, w->bell_path, sizeof w->bell_path);
+                if (w->bell_path[0]) {
+                    w->wfd = p->watch(w->bell_path);
+                }
             }
             (*nw)++;
+        } else {
+            unwatched = 1;
         }
     }
+
+    for (size_t i = 0; i < *nw; i++) {
+        if (watches[i].wfd < 0) {
+            unwatched = 1;
+            break;
+        }
+    }
+    if (has_unwatched) {
+        *has_unwatched = unwatched;
+    }
+}
+
+static long long sa_next_perm_expiry_ms(void) {
+    long long earliest = 0;
+    pthread_mutex_lock(&sa_reg_mu);
+    for (size_t i = 0; i < SA_LIVE_MAX; i++) {
+        sa_live *h = sa_slots[i];
+        if (!h) {
+            continue;
+        }
+        pthread_mutex_lock(&h->mu);
+        if (!h->terminated && h->perm_waiting && !h->perm_decided && h->pending_ask_expires_ms > 0) {
+            if (earliest == 0 || h->pending_ask_expires_ms < earliest) {
+                earliest = h->pending_ask_expires_ms;
+            }
+        }
+        pthread_mutex_unlock(&h->mu);
+    }
+    pthread_mutex_unlock(&sa_reg_mu);
+    return earliest;
 }
 
 static void sa_wake_all_for_interrupt(void) {
@@ -2523,7 +2637,8 @@ static void sa_scan_and_dispatch(void) {
             continue;
         }
 
-        /* 1. Drain FIFO cross-process control queue rows (pic_subagent_ctrl) in exact seq order. */
+        /* 1. Drain ALL consumable FIFO cross-process control rows in exact seq order,
+         * keeping overflowed queued steers unacked until prompt_q space opens, and pruning acked rows. */
         {
             typedef struct {
                 long long seq;
@@ -2531,49 +2646,72 @@ static void sa_scan_and_dispatch(void) {
                 char *msg;
                 int interrupt;
             } sa_ctrl_item;
-            sa_ctrl_item items[SA_QUEUE_MAX * 2];
-            size_t nitems = 0;
-            long long max_seq = 0;
-            if (sqlite3_prepare_v2(
-                    s.db,
-                    "SELECT seq, action, message, interrupt FROM pic_subagent_ctrl"
-                    " WHERE subagent_id = ?1 AND acked = 0 ORDER BY seq ASC LIMIT 32",
-                    -1, &q, NULL) == SQLITE_OK) {
-                sqlite3_bind_text(q, 1, h->id, -1, SQLITE_STATIC);
-                while (sqlite3_step(q) == SQLITE_ROW && nitems < sizeof items / sizeof items[0]) {
-                    items[nitems].seq = sqlite3_column_int64(q, 0);
-                    (void)snprintf(items[nitems].action, sizeof items[nitems].action, "%s",
-                                   sqlite3_column_text(q, 1) ? (const char *)sqlite3_column_text(q, 1) : "");
-                    items[nitems].msg = sqlite3_column_type(q, 2) != SQLITE_NULL
-                                            ? strdup((const char *)sqlite3_column_text(q, 2))
-                                            : NULL;
-                    items[nitems].interrupt = sqlite3_column_int(q, 3);
-                    if (items[nitems].seq > max_seq) {
-                        max_seq = items[nitems].seq;
+            long long cursor = 0;
+            long long acked_up_to = 0;
+            int queue_blocked = 0;
+            for (;;) {
+                sa_ctrl_item items[SA_QUEUE_MAX * 2];
+                size_t nitems = 0;
+                if (sqlite3_prepare_v2(
+                        s.db,
+                        "SELECT seq, action, message, interrupt FROM pic_subagent_ctrl"
+                        " WHERE subagent_id = ?1 AND acked = 0 AND seq > ?2 ORDER BY seq ASC LIMIT 32",
+                        -1, &q, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(q, 1, h->id, -1, SQLITE_STATIC);
+                    sqlite3_bind_int64(q, 2, cursor);
+                    while (sqlite3_step(q) == SQLITE_ROW && nitems < sizeof items / sizeof items[0]) {
+                        items[nitems].seq = sqlite3_column_int64(q, 0);
+                        (void)snprintf(items[nitems].action, sizeof items[nitems].action, "%s",
+                                       sqlite3_column_text(q, 1) ? (const char *)sqlite3_column_text(q, 1) : "");
+                        items[nitems].msg = sqlite3_column_type(q, 2) != SQLITE_NULL
+                                                ? strdup((const char *)sqlite3_column_text(q, 2))
+                                                : NULL;
+                        items[nitems].interrupt = sqlite3_column_int(q, 3);
+                        nitems++;
                     }
-                    nitems++;
+                }
+                sqlite3_finalize(q);
+                q = NULL;
+                if (nitems == 0) {
+                    break;
+                }
+                cursor = items[nitems - 1].seq;
+                for (size_t k = 0; k < nitems; k++) {
+                    if (!queue_blocked) {
+                        if (sa_apply_ctrl(h, items[k].action, items[k].msg, items[k].interrupt)) {
+                            acked_up_to = items[k].seq;
+                        } else {
+                            queue_blocked = 1;
+                        }
+                    } else if (strcmp(items[k].action, "steer") != 0 || items[k].interrupt) {
+                        /* A later cancel, terminate, or interrupting steer supersedes earlier
+                         * overflowed queued steers in FIFO order. */
+                        if (sa_apply_ctrl(h, items[k].action, items[k].msg, items[k].interrupt)) {
+                            acked_up_to = items[k].seq;
+                            queue_blocked = 0;
+                        }
+                    }
+                    free(items[k].msg);
+                }
+                if (nitems < sizeof items / sizeof items[0]) {
+                    break;
                 }
             }
-            sqlite3_finalize(q);
-            q = NULL;
-            if (nitems > 0) {
+            if (acked_up_to > 0) {
                 if (pic_begin(&s) == 0) {
                     if (sqlite3_prepare_v2(
                             s.db, "UPDATE pic_subagent_ctrl SET acked = 1 WHERE subagent_id = ?1 AND seq <= ?2", -1, &q,
                             NULL) == SQLITE_OK) {
                         sqlite3_bind_text(q, 1, h->id, -1, SQLITE_STATIC);
-                        sqlite3_bind_int64(q, 2, max_seq);
+                        sqlite3_bind_int64(q, 2, acked_up_to);
                         (void)sqlite3_step(q);
                     }
                     sqlite3_finalize(q);
                     q = NULL;
+                    (void)sqlite3_exec(s.db, "DELETE FROM pic_subagent_ctrl WHERE acked = 1", NULL, NULL, NULL);
                     if (pic_commit(&s) != 0) {
                         pic_rollback(&s);
                     }
-                }
-                for (size_t k = 0; k < nitems; k++) {
-                    sa_apply_ctrl(h, items[k].action, items[k].msg, items[k].interrupt);
-                    free(items[k].msg);
                 }
             }
         }
@@ -2637,13 +2775,16 @@ static void sa_scan_and_dispatch(void) {
 }
 
 static void *sa_ctrl_listener(void *arg) {
-    const pic_platform *p = pic_platform_get();
     sa_db_watch watches[SA_LIVE_MAX];
     size_t nw = 0;
     (void)arg;
 
     for (;;) {
+        const pic_platform *p = pic_platform_get();
         int stopping;
+        int has_unwatched = 0;
+        long long next_exp_ms = 0;
+        int timeout_ms = -1;
         struct pollfd pfds[SA_LIVE_MAX + 1];
         nfds_t np = 0;
         int r;
@@ -2655,14 +2796,13 @@ static void *sa_ctrl_listener(void *arg) {
             break;
         }
 
-        if (p->watch) {
-            sa_sync_watches(watches, &nw, p);
-        }
-        /* Scan pending controls/asks BEFORE entering infinite poll so no early event is missed. */
+        sa_sync_watches(watches, &nw, p, &has_unwatched);
+        /* Scan pending controls/asks BEFORE entering poll so no early event is missed. */
         sa_scan_and_dispatch();
         if (pic_interrupted) {
             sa_wake_all_for_interrupt();
         }
+        next_exp_ms = sa_next_perm_expiry_ms();
 
         pfds[np++] = (struct pollfd){sa_ctrl_wake[0], POLLIN, 0};
         for (size_t i = 0; i < nw; i++) {
@@ -2671,33 +2811,45 @@ static void *sa_ctrl_listener(void *arg) {
             }
         }
 
-        /* Pure OS-event wait (timeout = -1): ZERO nanosleep, ZERO polling, ZERO CPU wakeups! */
-        r = poll(pfds, np, -1);
+        /* Pure OS-event wait (timeout = -1) whenever all active journals are OS-watched.
+         * If a pending permission ask has an explicit expiry deadline, wake at that exact deadline.
+         * Fall back to a bounded 100 ms poll ONLY when p->watch is NULL or failed for an active journal. */
+        if (has_unwatched) {
+            timeout_ms = 100;
+        } else if (next_exp_ms > 0) {
+            long long rem = next_exp_ms - sa_now_ms();
+            timeout_ms = rem <= 0 ? 0 : (rem > (long long)INT_MAX ? INT_MAX : (int)rem);
+        }
+
+        r = poll(pfds, np, timeout_ms);
         if (r < 0) {
             if (errno == EINTR) {
                 continue;
             }
             break;
         }
-        if (pfds[0].revents) {
+        if (r > 0 && pfds[0].revents) {
             sa_pipe_drain(sa_ctrl_wake[0]);
             if (pic_interrupted) {
                 sa_wake_all_for_interrupt();
             }
         }
-        for (nfds_t k = 1; k < np; k++) {
+        for (nfds_t k = 1; r > 0 && k < np; k++) {
             if (pfds[k].revents && p->watch_clear) {
                 p->watch_clear(pfds[k].fd);
             }
         }
     }
 
-    for (size_t i = 0; i < nw; i++) {
-        if (watches[i].wfd >= 0) {
-            if (p->watch_end) {
-                p->watch_end(watches[i].wfd);
-            } else {
-                close(watches[i].wfd);
+    {
+        const pic_platform *p = pic_platform_get();
+        for (size_t i = 0; i < nw; i++) {
+            if (watches[i].wfd >= 0) {
+                if (p->watch_end) {
+                    p->watch_end(watches[i].wfd);
+                } else {
+                    close(watches[i].wfd);
+                }
             }
         }
     }
@@ -2856,6 +3008,9 @@ static void sa_wait_for_turn(sa_live *h, int target_turn) {
                 }
                 if (pfds[3].revents && pic_watch_ready) {
                     pic_watch_ready();
+                }
+                if (pfds[4].revents && !pic_interrupted) {
+                    pic_interrupt_drain_if_clear();
                 }
             }
         }
@@ -3611,12 +3766,17 @@ int pic_subagent_steer(const char *db_path, const char *id, const char *message,
                 sa_errf(err, errcap, "out of memory");
                 return -1;
             }
-            if (h->busy) {
+            h->ctrl_backlog = 0;
+            if (h->busy && !h->turn_finishing) {
                 target_turn = h->completed_turns + 1;
                 h->cancel_for_steer = 1;
                 sa_pipe_signal(h->stop_pipe[1]);
                 h->perm_wake_gen++;
                 pthread_cond_broadcast(&h->perm_cond);
+            } else if (h->busy && h->turn_finishing) {
+                /* Turn N already returned from drv->prompt and will increment completed_turns,
+                 * then this interrupting message will run as Turn N+1. */
+                target_turn = h->completed_turns + 2;
             } else {
                 target_turn = h->completed_turns + 1;
             }
@@ -3687,7 +3847,28 @@ int pic_subagent_steer(const char *db_path, const char *id, const char *message,
             return -1;
         }
         if (pic_begin(&s) == 0) {
-            if (sqlite3_prepare_v2(
+            int rejected = 0;
+            if (!interrupt) {
+                long queued = 0;
+                if (sqlite3_prepare_v2(
+                        s.db,
+                        "SELECT count(*) FROM pic_subagent_ctrl"
+                        " WHERE subagent_id = ?1 AND acked = 0 AND action = 'steer' AND interrupt = 0",
+                        -1, &q, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+                    if (sqlite3_step(q) == SQLITE_ROW) {
+                        queued = (long)sqlite3_column_int64(q, 0);
+                    }
+                }
+                sqlite3_finalize(q);
+                q = NULL;
+                if (queued >= SA_QUEUE_MAX) {
+                    sa_errf(err, errcap, "subagent %s message queue is full (%d messages waiting)", id, SA_QUEUE_MAX);
+                    rejected = 1;
+                }
+            }
+            if (!rejected &&
+                sqlite3_prepare_v2(
                     s.db,
                     "INSERT INTO pic_subagent_ctrl(subagent_id, action, message, interrupt, created_ms, acked)"
                     " VALUES(?1, 'steer', ?2, ?3, ?4, 0)",
@@ -3711,7 +3892,9 @@ int pic_subagent_steer(const char *db_path, const char *id, const char *message,
             if (ok && pic_commit(&s) == 0) {
                 ok = 1;
             } else {
-                sa_errf(err, errcap, "cannot queue steer: %s", sqlite3_errmsg(s.db));
+                if (!rejected) {
+                    sa_errf(err, errcap, "cannot queue steer: %s", sqlite3_errmsg(s.db));
+                }
                 pic_rollback(&s);
                 ok = 0;
             }

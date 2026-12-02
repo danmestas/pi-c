@@ -4174,11 +4174,16 @@ static void end_own(pic_store *s, const char *sid) {
         char saved[PIC_ERR_CAP];
         int interrupted = pic_interrupted;
         (void)snprintf(saved, sizeof saved, "%s", s->err);
-        pic_interrupted = 0; /* the signal that stopped the request must not stop the hook that tells of it */
+        /* Clear the flag and drain the interrupt pipe so the signal that stopped
+         * the request does not stop or busy-spin the hook that tells of it. */
+        pic_interrupt_reset();
         if (pic_hooks_session_end(s, sid, "other") != 0) {
             fprintf(stderr, "pic: warning: SessionEnd hooks: %s\n", s->err);
         }
-        pic_interrupted = interrupted;
+        if (interrupted) {
+            pic_interrupted = interrupted;
+            pic_interrupt_notify();
+        }
         (void)snprintf(s->err, sizeof s->err, "%s", saved);
     }
 }
@@ -6463,6 +6468,8 @@ int main(int argc, char **argv) {
     }
     /* A reader that goes away (a closed pipe) does not stop a run. */
     (void)signal(SIGPIPE, SIG_IGN);
+    /* Pin main-thread identity before any worker thread can be created. */
+    pic_main_thread_mark();
     { /* the terminal's token for its children: theirs alone, not their tools' */
         const char *owner = getenv("PIC_HOOK_OWNER");
         (void)snprintf(main_hook_owner, sizeof main_hook_owner, "%s", owner ? owner : "");
@@ -7353,6 +7360,10 @@ int main(int argc, char **argv) {
         h.ncommands = sizeof rpc_commands / sizeof rpc_commands[0];
         pic_store_role("pic --mode rpc", 0);
         rc = pic_rpc_main(&h, model, rpc_session);
+        pic_events_init(&events, stdout, stderr, 1, 0);
+        pic_events_set_active(&events);
+        pic_subagent_shutdown();
+        pic_events_set_active(NULL);
         pic_hooks_free(hooks);
         free(verify_command);
         return rc;
@@ -7962,15 +7973,25 @@ int main(int argc, char **argv) {
             }
         }
         if (rc == 0) {
+            pic_events *prev_ev = pic_events_get_active();
             if (context_window >= 0) {
                 provider.context_window = context_window;
             }
             if (json_events || force_stream) {
                 pic_events_init(&events, stdout, stderr, json_events, !json_events);
                 s.events = &events;
+                if (json_events) {
+                    pic_events_set_active(&events);
+                }
             }
             catch_interrupt();
             rc = run_with_commands(&s, workspace, &provider, exec_seconds);
+            if (json_events) {
+                if (pic_push_ready && pic_push_fd >= 0) {
+                    pic_push_ready();
+                }
+                pic_events_set_active(prev_ev);
+            }
         }
         if (provider.free) {
             provider.free(&provider);
@@ -8016,6 +8037,13 @@ int main(int argc, char **argv) {
     }
     if (rc != 0) {
         fprintf(stderr, "pic: %s\n", s.err);
+    }
+    if (json_events && events.json && events.out) {
+        pic_events_set_active(&events);
+        pic_subagent_shutdown();
+        pic_events_set_active(NULL);
+    } else {
+        pic_subagent_shutdown();
     }
     pic_close(&s);
     pic_hooks_free(hooks);

@@ -21,8 +21,14 @@ extern _Atomic sig_atomic_t pic_interrupted;
 int pic_interrupt_fd(void);
 void pic_interrupt_notify(void);
 void pic_interrupt_reset(void);
+void pic_interrupt_drain_if_clear(void);
 void pic_interrupt_watch(int wfd);
-void pic_interrupt_unwatch(int wfd);
+
+/* Main-thread identity (net.c): pinned once at startup in main() so background worker threads
+ * never poll or drain main-thread-only descriptors (side, watch, push) or emit to stdout. */
+void pic_main_thread_mark(void);
+void pic_main_thread_ensure(void);
+int pic_is_main_thread(void);
 
 /* A second descriptor pic watches whenever it waits (the --commands lines on
  * stdin), and what runs when it is readable; -1 when there is none. Waits
