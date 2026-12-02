@@ -6733,24 +6733,41 @@ int main(int argc, char **argv) {
     if (!print_mode && !rpc_mode && i < argc && strcmp(argv[i], "acp") == 0) {
         acp_mode = 1;
         for (int k = i + 1; k < argc; k++) {
-            if (tool_switch(argv[k])) {
-                *(tool_switch(argv[k]) == 1   ? &no_tools_opt
-                  : tool_switch(argv[k]) == 2 ? &no_builtin_opt
-                  : tool_switch(argv[k]) == 3 ? &no_mcp_opt
-                                              : &strict_mcp_opt) = 1;
+            const char *opt = argv[k];
+            if (strcmp(opt, "--help") == 0 || strcmp(opt, "-h") == 0) {
+                print_usage(stdout);
+                return 0;
+            }
+            if (tool_switch(opt)) {
+                *(tool_switch(opt) == 1   ? &no_tools_opt
+                  : tool_switch(opt) == 2 ? &no_builtin_opt
+                  : tool_switch(opt) == 3 ? &no_mcp_opt
+                                          : &strict_mcp_opt) = 1;
                 continue;
             }
-            if (k + 1 >= argc) {
-                fprintf(stderr, "pic: pic acp: missing value for %s\n", argv[k]);
-                return usage();
+            {
+                int known_val = strcmp(opt, "-C") == 0 || strcmp(opt, "--workspace") == 0 ||
+                                strcmp(opt, "--db") == 0 || strcmp(opt, "--model") == 0 ||
+                                strcmp(opt, "--thinking") == 0 || strcmp(opt, "--permission-mode") == 0 ||
+                                strcmp(opt, "--provider-script") == 0 || strcmp(opt, "--provider-url") == 0 ||
+                                strcmp(opt, "--max-requests") == 0 || strcmp(opt, "--exec-timeout") == 0 ||
+                                tool_option(opt) != 0;
+                if (!known_val) {
+                    fprintf(stderr, "pic: pic acp: unknown option %s\n", opt);
+                    return usage();
+                }
+                if (k + 1 >= argc) {
+                    fprintf(stderr, "pic: pic acp: missing value for %s\n", opt);
+                    return usage();
+                }
             }
-            if (strcmp(argv[k], "-C") == 0 || strcmp(argv[k], "--workspace") == 0) {
+            if (strcmp(opt, "-C") == 0 || strcmp(opt, "--workspace") == 0) {
                 workspace = argv[++k];
-            } else if (strcmp(argv[k], "--db") == 0) {
+            } else if (strcmp(opt, "--db") == 0) {
                 db = argv[++k];
-            } else if (strcmp(argv[k], "--model") == 0) {
+            } else if (strcmp(opt, "--model") == 0) {
                 model = model_flag = argv[++k];
-            } else if (strcmp(argv[k], "--thinking") == 0) {
+            } else if (strcmp(opt, "--thinking") == 0) {
                 const char *tv = argv[++k];
                 if (pic_thinking_index(tv) < 0) {
                     char list[128];
@@ -6759,33 +6776,30 @@ int main(int argc, char **argv) {
                     return 2;
                 }
                 thinking_opt = tv;
-            } else if (strcmp(argv[k], "--permission-mode") == 0) {
+            } else if (strcmp(opt, "--permission-mode") == 0) {
                 const char *pv = argv[++k];
                 if (!pic_perm_valid(pv)) {
                     fprintf(stderr, "pic: --permission-mode is %s, not %s\n", PIC_PERM_MODES, pv);
                     return 2;
                 }
                 permission_opt = pv;
-            } else if (strcmp(argv[k], "--provider-script") == 0) {
+            } else if (strcmp(opt, "--provider-script") == 0) {
                 acp_provider_script = argv[++k];
-            } else if (strcmp(argv[k], "--provider-url") == 0) {
+            } else if (strcmp(opt, "--provider-url") == 0) {
                 acp_provider_url = argv[++k];
-            } else if (strcmp(argv[k], "--max-requests") == 0) {
+            } else if (strcmp(opt, "--max-requests") == 0) {
                 max_requests_opt = argv[++k];
-            } else if (strcmp(argv[k], "--exec-timeout") == 0) {
+            } else if (strcmp(opt, "--exec-timeout") == 0) {
                 char *end = NULL;
                 long v = strtol(argv[++k], &end, 10);
                 if (!end || *end || v < 1 || v > 86400) {
                     return usage();
                 }
                 exec_seconds = (int)v;
-            } else if (tool_option(argv[k]) == 1) {
+            } else if (tool_option(opt) == 1) {
                 tools_opt = argv[++k];
-            } else if (tool_option(argv[k]) == 2) {
+            } else if (tool_option(opt) == 2) {
                 exclude_opt = argv[++k];
-            } else {
-                fprintf(stderr, "pic: pic acp: unknown option %s\n", argv[k]);
-                return usage();
             }
         }
     }
@@ -7024,7 +7038,7 @@ int main(int argc, char **argv) {
         (void)setenv("PIC_PI_EXPORT", "0", 1); /* nothing of it reaches ctx either */
     }
     acp_db_explicit = db != NULL && !no_session;
-    if (!db) {
+    if (!db && !acp_mode) {
         if (default_db(workspace, db_path, sizeof db_path) != 0) {
             fprintf(stderr, "pic: cannot create %s/.pic\n", workspace);
             return 1;
@@ -7033,7 +7047,7 @@ int main(int argc, char **argv) {
     }
     /* Opened as a journal, the user database would gain a journal's tables and be registered as
      * the workspace's journal. */
-    if (pic_userdb_is(db)) {
+    if (db && pic_userdb_is(db)) {
         fprintf(stderr, "pic: %s is pic's user database, not a journal; --db names a workspace's journal "
                         "(WORKSPACE/.pic/journal.sqlite)\n", db);
         return 1;

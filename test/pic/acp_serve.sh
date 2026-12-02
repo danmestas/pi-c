@@ -27,23 +27,32 @@ stop_bg() {
     [ -n "$fpid" ] && kill "$fpid" 2>/dev/null && wait "$fpid" 2>/dev/null || :; fpid=
     [ -n "$spid" ] && kill "$spid" 2>/dev/null && wait "$spid" 2>/dev/null || :; spid=
 }
-cleanup() { stop_bg; rm -rf -- "$T"; }
+cleanup() { stop_bg; [ -d "$T/ro_dir" ] && chmod 700 "$T/ro_dir" 2>/dev/null || :; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 unset PIC_TEST_PASSPHRASE SSL_CERT_FILE
-mkdir -p "$T/home" "$T/ws" "$T/ws_cancel" "$T/ws_perm" "$T/ws_http" "$T/reqlog"
+mkdir -p "$T/home" "$T/ws" "$T/ws_cancel" "$T/ws_perm" "$T/ws_http" "$T/ws_guard" "$T/ro_dir" "$T/reqlog"
 export HOME="$T/home" PIC_MODEL_CATALOG=offline PIC_PI_EXPORT=0 PIC_NO_KEY_CHECKS=1
 
-# 1. Built-in "pic" harness works out of the box via CLI and RPC without saving a row.
-"$PIC" --db "$T/cli.sqlite" --workspace "$T/ws" harnesses test pic > "$T/tpic.out" 2> "$T/tpic.err" ||
-    fail "built-in pic harnesses test failed: $(cat "$T/tpic.err")"
+# 1. Built-in "pic" harness works out of the box via CLI and RPC without saving a row,
+#    and works in a read-only directory without creating .pic/.
+chmod 555 "$T/ro_dir"
+(cd "$T/ro_dir" && "$PIC" harnesses test pic) > "$T/tpic.out" 2> "$T/tpic.err" ||
+    fail "built-in pic harnesses test in read-only dir failed: $(cat "$T/tpic.err")"
 grep -q '^pic: pic .* (ACP v1)$' "$T/tpic.out" || fail "unexpected pic test summary: $(cat "$T/tpic.out")"
+[ ! -e "$T/ro_dir/.pic" ] || fail "pic harnesses test pic created .pic/ in read-only dir"
+chmod 700 "$T/ro_dir"
+"$PIC" acp --help > "$T/acp_help.out" 2> "$T/acp_help.err" || fail "pic acp --help failed"
+grep -q 'usage: pic' "$T/acp_help.out" || fail "pic acp --help missing usage"
+"$PIC" acp --bogus > /dev/null 2> "$T/acp_bogus.err" && fail "pic acp --bogus succeeded"
+grep -q 'unknown option --bogus' "$T/acp_bogus.err" || fail "pic acp --bogus wrong error: $(cat "$T/acp_bogus.err")"
 printf '{"id":"r1","type":"test_harness","name":"pic"}\n' | \
     "$PIC" --db "$T/cli.sqlite" --workspace "$T/ws" --mode rpc > "$T/rpc.out" 2> "$T/rpc.err" ||
     fail "rpc test_harness pic failed: $(cat "$T/rpc.err")"
 grep -q '"id":"r1".*"success":true.*"ok":true,"agentName":"pic"' "$T/rpc.out" ||
     fail "rpc test_harness pic unexpected: $(cat "$T/rpc.out")"
-printf 'PASS: built-in pic harness resolves and tests cleanly via CLI and RPC\n'
+printf 'PASS: built-in pic harness resolves cleanly (including read-only dir without creating .pic/) and CLI flags validate\n'
 
 # 2. Full stdio streaming, _meta.systemPrompt, multi-turn context, _meta.pic.forkFrom,
 #    session/list + close + load, and JSON-RPC error codes against real Anthropic SSE fake_server.
@@ -168,13 +177,18 @@ def call(req_id, method, params=None):
             return m, updates
         updates.append(m)
 
-# JSON-RPC error checks: parse error, invalid request, unknown method.
+# JSON-RPC error checks: parse error, invalid request, raw NUL byte, session before initialize, unknown method.
 send("{not-json")
 r = recv()
 assert r["error"]["code"] == -32700, f"expected -32700: {r}"
+send('{"jsonrpc":"2.0","id":99,"method":"ping"}\x00extra')
+r = recv()
+assert r["error"]["code"] == -32700, f"expected -32700 for raw NUL: {r}"
 send("[1,2,3]")
 r = recv()
 assert r["error"]["code"] == -32600, f"expected -32600: {r}"
+r, _ = call(98, "session/new", {"cwd": ws, "mcpServers": []})
+assert r["error"]["code"] == -32002, f"expected -32002 before initialize: {r}"
 r, _ = call(100, "no/suchMethod", {})
 assert r["error"]["code"] == -32601, f"expected -32601: {r}"
 
@@ -188,11 +202,24 @@ assert caps["loadSession"] is True, caps
 assert caps["_meta"]["pic"]["systemPrompt"] is True, caps
 assert caps["_meta"]["pic"]["forkFrom"] is True, caps
 
-# Fresh session with _meta.systemPrompt.
+# String params "{}" must NOT be unquoted into an object; negative forkAt and explicit --db override rejected.
+r, _ = call(101, "session/new", "{}")
+assert r["error"]["code"] == -32602, f"string params accepted on session/new: {r}"
+r, _ = call(102, "session/list", "{}")
+assert r["error"]["code"] == -32602, f"string params accepted on session/list: {r}"
+r, _ = call(103, "session/new", {"cwd": ws, "mcpServers": [], "_meta": {"pic": {"forkAt": -5}}})
+assert r["error"]["code"] == -32602, f"negative forkAt accepted: {r}"
+r, _ = call(104, "session/new", {"cwd": ws, "mcpServers": [], "_meta": {"pic": {"db": os.path.join(ws, "other.sqlite")}}})
+assert r["error"]["code"] == -32602, f"_meta.pic.db overrode explicit --db: {r}"
+
+# Fresh session with _meta.systemPrompt containing a real local file path: must be literal text, NEVER read file!
+secret_file = os.path.join(os.path.dirname(ws), "secret_sysprompt.txt")
+with open(secret_file, "w") as sf:
+    sf.write("TOP_SECRET_FILE_LEAK_TOKEN_999")
 r, _ = call(2, "session/new", {
     "cwd": ws,
     "mcpServers": [],
-    "_meta": {"systemPrompt": "AUTOMATED_OPERATOR_MARKER_XYZ"},
+    "_meta": {"systemPrompt": {"append": secret_file}},
 })
 parent_sid = r["result"]["sessionId"]
 assert parent_sid, r
@@ -221,7 +248,8 @@ with open(os.path.join(ws, "note.txt"), "r") as f:
     assert f.read() == "hello from pic acp"
 with open(os.path.join(reqlog, "1.req"), "r") as f:
     req1 = f.read()
-assert "AUTOMATED_OPERATOR_MARKER_XYZ" in req1, "systemPrompt did not reach model"
+assert secret_file in req1, "literal systemPrompt path did not reach model"
+assert "TOP_SECRET_FILE_LEAK_TOKEN_999" not in req1, "SECURITY: _meta.systemPrompt read local file contents!"
 
 # Turn 2 on same session: verify turn 2 sees turn 1's context.
 r, _ = call(4, "session/prompt", {
@@ -279,7 +307,77 @@ proc.stdin.close()
 assert proc.wait(timeout=10) == 0, f"pic acp exited non-zero: {proc.returncode}"
 PY
 stop_bg
-printf 'PASS: stdio streaming (thought/text/tool/usage), _meta.systemPrompt, multi-turn, forkFrom, and session lifecycle work\n'
+printf 'PASS: stdio streaming (thought/text/tool/usage), literal _meta.systemPrompt, multi-turn, forkFrom, and session lifecycle work\n'
+
+# 2b. Security & polish regressions without explicit --db:
+#     _meta.pic.db traversal/userdb rejection, read-only session/list & load never create .pic/,
+#     _meta.pic.maxRequests -> stopReason "max_turn_requests", and omitted costUsd when unreported.
+cat > "$T/cap.script" <<'EOF'
+tool write cap_file.txt one
+text second-turn-blocked
+EOF
+
+"$PY" - "$PIC" "$T/ws_guard" "$T/home" "$T/cap.script" <<'PY' || fail "security/maxRequests regression failed"
+import json, os, subprocess, sys
+
+pic_bin, ws, home_dir, cap_script = sys.argv[1:5]
+proc = subprocess.Popen(
+    [pic_bin, "acp", "-C", ws, "--provider-script", cap_script],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+assert proc.stdin and proc.stdout
+
+def call(req_id, method, params=None):
+    msg = {"jsonrpc": "2.0", "id": req_id, "method": method}
+    if params is not None:
+        msg["params"] = params
+    proc.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
+    proc.stdin.flush()
+    while True:
+        line = proc.stdout.readline()
+        assert line, f"unexpected EOF; stderr={proc.stderr.read() if proc.stderr else ''}"
+        m = json.loads(line)
+        if "id" in m and "method" not in m and m["id"] == req_id:
+            return m
+
+assert "result" in call(1, "initialize", {"protocolVersion": 1})
+
+# session/list and session/load on fresh workspace must NOT create .pic/.
+r = call(2, "session/list", {"cwd": ws})
+assert r["result"]["sessions"] == [], r
+r = call(3, "session/load", {"sessionId": "deadbeef", "cwd": ws})
+assert r["error"]["code"] == -32602, r
+assert not os.path.exists(os.path.join(ws, ".pic")), "read-only session/list or load created .pic/!"
+
+# _meta.pic.db path traversal, :memory:, and ~/.pic/./pic.sqlite must all be rejected!
+for idx, bad_db in enumerate([
+    "../escape.sqlite",
+    ":memory:",
+    "file:foo.db",
+    os.path.join(home_dir, ".pic", ".", "pic.sqlite"),
+], start=10):
+    r = call(idx, "session/new", {"cwd": ws, "mcpServers": [], "_meta": {"pic": {"db": bad_db}}})
+    assert r["error"]["code"] == -32602, f"bad _meta.pic.db {bad_db!r} accepted: {r}"
+
+# Also check ~/.pic/./pic.sqlite when cwd == HOME.
+r = call(20, "session/new", {"cwd": home_dir, "mcpServers": [], "_meta": {"pic": {"db": os.path.join(home_dir, ".pic", ".", "pic.sqlite")}}})
+assert r["error"]["code"] == -32602, f"userdb accepted when cwd==HOME: {r}"
+
+# _meta.pic.maxRequests = 1 stops after 1 provider turn with stopReason "max_turn_requests"
+# and omits costUsd when provider reported no cost.
+r = call(30, "session/new", {"cwd": ws, "mcpServers": [], "_meta": {"pic": {"maxRequests": 1}}})
+sid = r["result"]["sessionId"]
+r = call(31, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "hit cap"}]})
+assert r["result"]["stopReason"] == "max_turn_requests", r
+assert "costUsd" not in r["result"]["usage"], f"unexpected costUsd when no cost reported: {r['result']['usage']}"
+
+proc.stdin.close()
+assert proc.wait(timeout=10) == 0
+PY
+printf 'PASS: _meta.pic.db confinement/userdb guard, read-only session/list+load, max_turn_requests, and costUsd omission work\n'
 
 # 3. Mid-task session/cancel -> immediate follow-up steer on the SAME live session.
 cat > "$T/cancel.script" <<EOF
@@ -431,7 +529,7 @@ if command -v openssl > /dev/null 2>&1 && [ -f "$SIDECAR" ]; then
         -days 2 -extfile "$T/ext.cnf" -out "$T/srv.pem" 2>/dev/null || fail "sign srv cert"
 
     "$PY" "$SIDECAR" --host 127.0.0.1 --port-file "$T/sc.port" \
-        --harness "pic=$PIC acp -C $T/ws_http --db $T/http.sqlite --provider-script $T/perm.script" \
+        --harness "pic=$(sq "$PIC") acp -C $(sq "$T/ws_http") --db $(sq "$T/http.sqlite") --provider-script $(sq "$T/perm.script")" \
         --cert "$T/srv.pem" --key "$T/srv.key" &
     spid=$!
     i=0

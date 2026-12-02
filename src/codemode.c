@@ -557,7 +557,7 @@ typedef struct {
     void (*options)(void *ctx, long long timeout_ms, long long max_tokens);
     void (*finish)(void *ctx, const char *result_json);
     void *ctx;
-    volatile sig_atomic_t *stop; /* Ctrl-C */
+    _Atomic sig_atomic_t *stop; /* Ctrl-C */
     long long deadline, timeout;
     int quiet, done, lost;
 } cm_script;
@@ -1117,7 +1117,7 @@ static char *cm_run(void *state, const char *workspace, const char *tool, const 
 }
 
 /* The worker's side of a script: its calls, options and end go to the call over descriptor 3. */
-static volatile sig_atomic_t cm_stop;
+static _Atomic sig_atomic_t cm_stop;
 static const int cm_fd = 3;
 
 static void cm_on_signal(int sig) {

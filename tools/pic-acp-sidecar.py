@@ -579,13 +579,18 @@ def main() -> int:
     if args.max_sessions < 1:
         ap.error("--max-sessions must be >= 1")
 
-    default_cmd = shlex.split(args.cmd) if args.cmd else None
+    def parse_cmd(raw: str) -> list[str]:
+        if os.path.isfile(raw) and os.access(raw, os.X_OK):
+            return [raw]
+        return shlex.split(raw)
+
+    default_cmd = parse_cmd(args.cmd) if args.cmd else None
     harnesses: dict[str, list[str]] = {}
     for entry in args.harness:
         if "=" not in entry:
             ap.error(f"invalid --harness {entry!r}; expected NAME=CMD")
         hname, hcmd = entry.split("=", 1)
-        parsed = shlex.split(hcmd)
+        parsed = parse_cmd(hcmd)
         if not hname or not parsed:
             ap.error(f"invalid --harness {entry!r}")
         harnesses[hname] = parsed

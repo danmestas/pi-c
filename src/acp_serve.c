@@ -28,6 +28,7 @@
 #include "perm.h"
 #include "platform.h"
 #include "sqlite3.h"
+#include "toolpar.h"
 #include "userdb.h"
 
 #define ASV_LINE_CAP (4u << 20)
@@ -45,6 +46,7 @@ typedef struct {
     size_t llen;
     size_t lcap;
     int oversized;
+    int has_nul;
     int eof;
 } asv_reader;
 
@@ -61,6 +63,10 @@ static void asv_reader_free(asv_reader *r) {
 }
 
 static int asv_reader_push(asv_reader *r, char c) {
+    if (c == '\0') {
+        r->has_nul = 1;
+        return 0;
+    }
     if (r->oversized) {
         return 0;
     }
@@ -86,26 +92,29 @@ static int asv_reader_push(asv_reader *r, char c) {
 }
 
 /* Reads one line up to ASV_LINE_CAP bytes. Returns:
- *   1: complete line in *line_out (malloc'd, NUL-terminated, CR/LF stripped) or *too_big = 1
+ *   1: complete line in *line_out (malloc'd, NUL-terminated, CR/LF stripped) or *bad_line != 0
+ *      (*bad_line == 1: exceeds cap; *bad_line == 2: contained raw NUL byte)
  *   0: wake_fd became readable (*woke_out = 1)
  *  -1: EOF or fatal read/OOM error */
-static int asv_read_line(asv_reader *r, int wake_fd, char **line_out, int *woke_out, int *too_big) {
+static int asv_read_line(asv_reader *r, int wake_fd, char **line_out, int *woke_out, int *bad_line) {
     *line_out = NULL;
     if (woke_out) {
         *woke_out = 0;
     }
-    if (too_big) {
-        *too_big = 0;
+    if (bad_line) {
+        *bad_line = 0;
     }
     for (;;) {
         while (r->rpos < r->rlen) {
             char c = r->rbuf[r->rpos++];
             if (c == '\n') {
-                if (r->oversized) {
+                if (r->oversized || r->has_nul) {
+                    int why = r->oversized ? 1 : 2;
                     r->oversized = 0;
+                    r->has_nul = 0;
                     r->llen = 0;
-                    if (too_big) {
-                        *too_big = 1;
+                    if (bad_line) {
+                        *bad_line = why;
                     }
                     return 1;
                 }
@@ -129,11 +138,13 @@ static int asv_read_line(asv_reader *r, int wake_fd, char **line_out, int *woke_
             }
         }
         if (r->eof) {
-            if (r->oversized) {
+            if (r->oversized || r->has_nul) {
+                int why = r->oversized ? 1 : 2;
                 r->oversized = 0;
+                r->has_nul = 0;
                 r->llen = 0;
-                if (too_big) {
-                    *too_big = 1;
+                if (bad_line) {
+                    *bad_line = why;
                 }
                 return 1;
             }
@@ -173,11 +184,15 @@ static int asv_read_line(asv_reader *r, int wake_fd, char **line_out, int *woke_
                 }
                 return -1;
             }
-            if (wake_fd >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (wake_fd >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
                 if (woke_out) {
                     *woke_out = 1;
                 }
                 return 0;
+            }
+            if (pfds[0].revents & POLLNVAL) {
+                r->eof = 1;
+                continue;
             }
             if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
                 ssize_t n = read(r->fd, r->rbuf, sizeof r->rbuf);
@@ -300,6 +315,7 @@ typedef struct {
     asv_pending_perm perms[ASV_PERMS_MAX];
     long long next_perm_id;
     long long next_req_seq;
+    int initialized;
     int prompt_active;
     char active_session[64];
     int cancel_requested;
@@ -323,6 +339,15 @@ static asv_session *asv_session_find(asv_server *srv, const char *sid) {
         }
     }
     return NULL;
+}
+
+static int asv_session_has_free(const asv_server *srv) {
+    for (size_t i = 0; i < ASV_SESSIONS_MAX; i++) {
+        if (!srv->sessions[i].used) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static asv_session *asv_session_alloc(asv_server *srv) {
@@ -426,8 +451,96 @@ static int asv_open_store(const pic_acp_serve_opts *opts, pic_store *s, const ch
     return rc;
 }
 
-static int asv_resolve_db(const pic_acp_serve_opts *opts, const char *cwd, const char *meta_db, char *out, size_t cap,
-                          char *err, size_t errcap) {
+/* Canonicalizes an existing file or a not-yet-created file whose parent directory exists. */
+static int asv_canonical_file(const char *path, char *out, size_t cap) {
+    char tmp[PATH_MAX], parent_real[PATH_MAX];
+    char *slash;
+    const char *leaf;
+    struct stat st;
+    int n;
+    if (!path || !*path || strlen(path) >= sizeof tmp) {
+        return -1;
+    }
+    if (realpath(path, tmp)) {
+        if (strlen(tmp) >= cap) {
+            return -1;
+        }
+        (void)snprintf(out, cap, "%s", tmp);
+        return 0;
+    }
+    (void)snprintf(tmp, sizeof tmp, "%s", path);
+    slash = strrchr(tmp, '/');
+    if (!slash) {
+        if (!realpath(".", parent_real)) {
+            return -1;
+        }
+        leaf = tmp;
+    } else {
+        leaf = slash + 1;
+        if (slash == tmp) {
+            (void)snprintf(parent_real, sizeof parent_real, "/");
+        } else {
+            *slash = '\0';
+            if (!realpath(tmp, parent_real)) {
+                return -1;
+            }
+        }
+    }
+    if (!*leaf || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+        return -1;
+    }
+    n = snprintf(out, cap, "%s/%s", strcmp(parent_real, "/") == 0 ? "" : parent_real, leaf);
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+    if (lstat(out, &st) == 0 && S_ISLNK(st.st_mode)) {
+        return -1;
+    }
+    return 0;
+}
+
+/* 1 when PATH names pic's user database (~/.pic/pic.sqlite), even via ./ or before creation. */
+static int asv_is_userdb_path(const char *path) {
+    char udb[PATH_MAX], cand_c[PATH_MAX], udb_c[PATH_MAX];
+    if (!path || !*path) {
+        return 0;
+    }
+    if (pic_userdb_is(path)) {
+        return 1;
+    }
+    if (pic_userdb_path(udb, sizeof udb) != 0) {
+        return 0;
+    }
+    if (asv_canonical_file(path, cand_c, sizeof cand_c) != 0) {
+        return 0;
+    }
+    if (asv_canonical_file(udb, udb_c, sizeof udb_c) == 0) {
+        return strcmp(cand_c, udb_c) == 0;
+    }
+    /* ~/.pic does not exist yet: canonicalize $HOME and compare against HOME/.pic/pic.sqlite. */
+    {
+        char home_dir[PATH_MAX], home_real[PATH_MAX], expect_u[PATH_MAX];
+        char *slash = strrchr(udb, '/');
+        if (slash && slash > udb) {
+            size_t plen = (size_t)(slash - udb);
+            if (plen >= 5 && strncmp(udb + plen - 5, "/.pic", 5) == 0) {
+                size_t hlen = plen - 5;
+                if (hlen > 0 && hlen < sizeof home_dir) {
+                    memcpy(home_dir, udb, hlen);
+                    home_dir[hlen] = '\0';
+                    if (realpath(home_dir, home_real) &&
+                        snprintf(expect_u, sizeof expect_u, "%s/.pic/pic.sqlite", home_real) < (int)sizeof expect_u) {
+                        return strcmp(cand_c, expect_u) == 0;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int asv_resolve_db(const pic_acp_serve_opts *opts, const char *cwd, const char *meta_db, int create_dir,
+                          char *out, size_t cap, char *err, size_t errcap) {
     if (meta_db && *meta_db) {
         for (const unsigned char *p = (const unsigned char *)meta_db; *p; p++) {
             if (*p < 0x20 || *p == 0x7f) {
@@ -435,22 +548,51 @@ static int asv_resolve_db(const pic_acp_serve_opts *opts, const char *cwd, const
                 return -1;
             }
         }
-        if (pic_userdb_is(meta_db)) {
-            (void)snprintf(err, errcap, "_meta.pic.db cannot name pic's user database");
+        if (strcmp(meta_db, ":memory:") == 0 || strncmp(meta_db, "file:", 5) == 0) {
+            (void)snprintf(err, errcap, "_meta.pic.db must be a filesystem path");
             return -1;
         }
-        if (strlen(meta_db) >= cap) {
-            (void)snprintf(err, errcap, "_meta.pic.db path is too long");
-            return -1;
+        if (opts->db_explicit && opts->db_path && opts->db_path[0]) {
+            char pin_c[PATH_MAX], req_c[PATH_MAX];
+            if (asv_canonical_file(opts->db_path, pin_c, sizeof pin_c) != 0 ||
+                asv_canonical_file(meta_db, req_c, sizeof req_c) != 0 || strcmp(pin_c, req_c) != 0) {
+                (void)snprintf(err, errcap, "_meta.pic.db cannot override explicit --db");
+                return -1;
+            }
+            (void)snprintf(out, cap, "%s", opts->db_path);
+            return 0;
         }
-        (void)snprintf(out, cap, "%s", meta_db);
-        return 0;
+        {
+            char cand[PATH_MAX];
+            const char *root = cwd && *cwd ? cwd : opts->workspace;
+            if (pic_acp_path_in_workspace(root, meta_db, 1, cand, sizeof cand, err, errcap) != 0) {
+                return -1;
+            }
+            if (asv_is_userdb_path(cand)) {
+                (void)snprintf(err, errcap, "_meta.pic.db cannot name pic's user database");
+                return -1;
+            }
+            if (strlen(cand) >= cap) {
+                (void)snprintf(err, errcap, "_meta.pic.db path is too long");
+                return -1;
+            }
+            (void)snprintf(out, cap, "%s", cand);
+            return 0;
+        }
     }
     if (opts->db_explicit && opts->db_path && opts->db_path[0]) {
         (void)snprintf(out, cap, "%s", opts->db_path);
         return 0;
     }
-    if (cwd && *cwd && opts->workspace && strcmp(cwd, opts->workspace) != 0 && opts->default_db) {
+    if (!create_dir) {
+        const char *dir = cwd && *cwd ? cwd : opts->workspace;
+        if (!dir || !*dir || snprintf(out, cap, "%s/.pic/journal.sqlite", dir) >= (int)cap) {
+            (void)snprintf(err, errcap, "no journal path available");
+            return -1;
+        }
+        return 0;
+    }
+    if (cwd && *cwd && opts->default_db) {
         if (opts->default_db(cwd, out, cap) != 0) {
             (void)snprintf(err, errcap, "cannot prepare journal directory under %s", cwd);
             return -1;
@@ -459,9 +601,6 @@ static int asv_resolve_db(const pic_acp_serve_opts *opts, const char *cwd, const
     }
     if (opts->db_path && opts->db_path[0]) {
         (void)snprintf(out, cap, "%s", opts->db_path);
-        return 0;
-    }
-    if (cwd && *cwd && opts->default_db && opts->default_db(cwd, out, cap) == 0) {
         return 0;
     }
     (void)snprintf(err, errcap, "no journal path available");
@@ -735,6 +874,16 @@ static void asv_on_ask_open(void *ctx, const char *ask_id, const pic_ask_new *a)
     }
 
     pthread_mutex_lock(&srv->state_mu);
+    if (srv->cancel_requested) {
+        pthread_mutex_unlock(&srv->state_mu);
+        if (w->store) {
+            (void)pic_ask_withdraw(w->store, a->key);
+        }
+        free(call_id);
+        free(tool);
+        free(input);
+        return;
+    }
     (void)snprintf(rpc_id, sizeof rpc_id, "perm-%lld", ++srv->next_perm_id);
     for (size_t i = 0; i < ASV_PERMS_MAX; i++) {
         if (!srv->perms[i].used) {
@@ -747,6 +896,16 @@ static void asv_on_ask_open(void *ctx, const char *ask_id, const pic_ask_new *a)
         }
     }
     pthread_mutex_unlock(&srv->state_mu);
+
+    if (!stored) {
+        if (w->store) {
+            (void)pic_ask_answer(w->store, ask_id, "\"Deny\"", "rpc", NULL);
+        }
+        free(call_id);
+        free(tool);
+        free(input);
+        return;
+    }
 
     if (stored &&
         sqlite3_prepare_v2(
@@ -892,6 +1051,7 @@ done:
     }
     sqlite3_close(w->json_db);
     w->json_db = NULL;
+    pic_userdb_close();
     if (w->done_fd >= 0) {
         char b = 1;
         (void)!write(w->done_fd, &b, 1);
@@ -976,6 +1136,7 @@ static void asv_handle_initialize(asv_server *srv, const char *id_json, const ch
         "     'permissionModes', json_array('allow', 'ask-edits', 'ask-all', 'read-only')))))",
         ver, NULL, NULL);
     if (res) {
+        srv->initialized = 1;
         asv_send_result(srv, srv->db, id_json, res);
         free(res);
     } else {
@@ -1024,9 +1185,23 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
     fork_from = asv_text(
         srv->db, "SELECT json_extract(?1, '$._meta.pic.forkFrom') WHERE json_type(?1, '$._meta.pic.forkFrom') = 'text'",
         params, NULL, NULL);
-    fork_at = asv_int(srv->db,
-                      "SELECT json_extract(?1, '$._meta.pic.forkAt') WHERE json_type(?1, '$._meta.pic.forkAt') = 'integer'",
-                      params, 0);
+    {
+        char *fty = asv_text(srv->db, "SELECT json_type(?1, '$._meta.pic.forkAt')", params, NULL, NULL);
+        if (fty && strcmp(fty, "null") != 0) {
+            if (strcmp(fty, "integer") != 0) {
+                free(fty);
+                asv_send_error(srv, srv->db, id_json, -32602, "invalid _meta.pic.forkAt");
+                goto cleanup;
+            }
+            fork_at = asv_int(srv->db, "SELECT json_extract(?1, '$._meta.pic.forkAt')", params, -1);
+            if (fork_at < 0) {
+                free(fty);
+                asv_send_error(srv, srv->db, id_json, -32602, "_meta.pic.forkAt must be non-negative");
+                goto cleanup;
+            }
+        }
+        free(fty);
+    }
     model = asv_text(srv->db,
                      "SELECT json_extract(?1, '$._meta.pic.model') WHERE json_type(?1, '$._meta.pic.model') = 'text'",
                      params, NULL, NULL);
@@ -1037,10 +1212,23 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
         srv->db,
         "SELECT json_extract(?1, '$._meta.pic.permissionMode') WHERE json_type(?1, '$._meta.pic.permissionMode') = 'text'",
         params, NULL, NULL);
-    max_req = asv_int(
-        srv->db,
-        "SELECT json_extract(?1, '$._meta.pic.maxRequests') WHERE json_type(?1, '$._meta.pic.maxRequests') = 'integer'",
-        params, 0);
+    {
+        char *mty = asv_text(srv->db, "SELECT json_type(?1, '$._meta.pic.maxRequests')", params, NULL, NULL);
+        if (mty && strcmp(mty, "null") != 0) {
+            if (strcmp(mty, "integer") != 0) {
+                free(mty);
+                asv_send_error(srv, srv->db, id_json, -32602, "invalid _meta.pic.maxRequests");
+                goto cleanup;
+            }
+            max_req = asv_int(srv->db, "SELECT json_extract(?1, '$._meta.pic.maxRequests')", params, 0);
+            if (max_req < 1) {
+                free(mty);
+                asv_send_error(srv, srv->db, id_json, -32602, "_meta.pic.maxRequests must be >= 1");
+                goto cleanup;
+            }
+        }
+        free(mty);
+    }
     meta_db = asv_text(srv->db, "SELECT json_extract(?1, '$._meta.pic.db') WHERE json_type(?1, '$._meta.pic.db') = 'text'",
                        params, NULL, NULL);
 
@@ -1052,7 +1240,11 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
         asv_send_error(srv, srv->db, id_json, -32602, "invalid _meta.pic.thinking");
         goto cleanup;
     }
-    if (asv_resolve_db(srv->opts, use_cwd, meta_db, db_path, sizeof db_path, err, sizeof err) != 0) {
+    if (!asv_session_has_free(srv)) {
+        asv_send_error(srv, srv->db, id_json, -32000, "too many open ACP sessions");
+        goto cleanup;
+    }
+    if (asv_resolve_db(srv->opts, use_cwd, meta_db, 1, db_path, sizeof db_path, err, sizeof err) != 0) {
         asv_send_error(srv, srv->db, id_json, -32602, err);
         goto cleanup;
     }
@@ -1212,14 +1404,14 @@ static void asv_handle_session_load(asv_server *srv, const char *id_json, const 
         asv_send_error(srv, srv->db, id_json, -32602, "cwd must be an existing directory");
         goto cleanup;
     }
-    if (asv_resolve_db(srv->opts, use_cwd, meta_db, db_path, sizeof db_path, err, sizeof err) != 0) {
+    if (asv_resolve_db(srv->opts, use_cwd, meta_db, 0, db_path, sizeof db_path, err, sizeof err) != 0) {
         asv_send_error(srv, srv->db, id_json, -32602, err);
         goto cleanup;
     }
-    if (asv_open_store(srv->opts, &s, db_path) != 0) {
-        (void)snprintf(err, sizeof err, "%s", s.err[0] ? s.err : "cannot open journal");
+    if (pic_open_narrow(&s, db_path) != 0) {
+        (void)snprintf(err, sizeof err, "%s", s.err[0] ? s.err : "no journal for session");
         pic_close(&s);
-        asv_send_error(srv, srv->db, id_json, -32000, err);
+        asv_send_error(srv, srv->db, id_json, -32602, err);
         goto cleanup;
     }
     if (pic_session_resolve(&s, req_sid, resolved, sizeof resolved) != 0) {
@@ -1231,7 +1423,11 @@ static void asv_handle_session_load(asv_server *srv, const char *id_json, const 
     pic_close(&s);
 
     slot = asv_session_find(srv, resolved);
-    if (!slot) {
+    if (slot) {
+        asv_session_clear(slot);
+        slot->used = 1;
+        (void)snprintf(slot->id, sizeof slot->id, "%s", resolved);
+    } else {
         slot = asv_session_alloc(srv);
         if (!slot) {
             asv_send_error(srv, srv->db, id_json, -32000, "too many open ACP sessions");
@@ -1286,21 +1482,23 @@ static void asv_handle_session_list(asv_server *srv, const char *id_json, const 
     sqlite3_stmt *q = NULL;
     char *arr = NULL;
 
-    if (params && asv_int(srv->db, "SELECT 1 WHERE json_valid(?1) AND json_type(?1) = 'object'", params, 0) == 1) {
-        cwd = asv_text(srv->db, "SELECT json_extract(?1, '$.cwd') WHERE json_type(?1, '$.cwd') = 'text'", params, NULL,
-                       NULL);
-        meta_db = asv_text(
-            srv->db, "SELECT json_extract(?1, '$._meta.pic.db') WHERE json_type(?1, '$._meta.pic.db') = 'text'", params,
-            NULL, NULL);
+    if (!params || asv_int(srv->db, "SELECT 1 WHERE json_valid(?1) AND json_type(?1) = 'object'", params, 0) != 1) {
+        asv_send_error(srv, srv->db, id_json, -32602, "params must be an object");
+        return;
     }
+    cwd = asv_text(srv->db, "SELECT json_extract(?1, '$.cwd') WHERE json_type(?1, '$.cwd') = 'text'", params, NULL,
+                   NULL);
+    meta_db = asv_text(
+        srv->db, "SELECT json_extract(?1, '$._meta.pic.db') WHERE json_type(?1, '$._meta.pic.db') = 'text'", params,
+        NULL, NULL);
     use_cwd = cwd && *cwd ? cwd : srv->opts->workspace;
-    if (asv_resolve_db(srv->opts, use_cwd, meta_db, db_path, sizeof db_path, err, sizeof err) != 0) {
+    if (asv_resolve_db(srv->opts, use_cwd, meta_db, 0, db_path, sizeof db_path, err, sizeof err) != 0) {
         free(cwd);
         free(meta_db);
         asv_send_error(srv, srv->db, id_json, -32602, err);
         return;
     }
-    if (asv_open_store(srv->opts, &s, db_path) != 0) {
+    if (pic_open_narrow(&s, db_path) != 0) {
         pic_close(&s);
         free(cwd);
         free(meta_db);
@@ -1404,15 +1602,11 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
     (void)fcntl(done_pipe[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(done_pipe[1], F_SETFD, FD_CLOEXEC);
 
-    /* Apply per-session system prompt override/append while preserving CLI defaults. */
-    for (size_t i = 0; i < srv->opts->system_nappend && nappend < PIC_SYSTEM_APPEND_MAX; i++) {
-        appends[nappend++] = srv->opts->system_append[i];
-    }
-    if (sess->sys_append && *sess->sys_append && nappend < PIC_SYSTEM_APPEND_MAX) {
+    /* Apply per-session system prompt override/append strictly as literal text (never read as paths). */
+    if (sess->sys_append && *sess->sys_append) {
         appends[nappend++] = sess->sys_append;
     }
-    pic_system_prompt_args(sess->sys_replace && *sess->sys_replace ? sess->sys_replace : srv->opts->system_replace,
-                           appends, nappend);
+    pic_system_prompt_literal(sess->sys_replace && *sess->sys_replace ? sess->sys_replace : NULL, appends, nappend);
 
     memset(&w, 0, sizeof w);
     w.srv = srv;
@@ -1433,7 +1627,7 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
         srv->prompt_active = 0;
         srv->active_session[0] = '\0';
         pthread_mutex_unlock(&srv->state_mu);
-        pic_system_prompt_args(srv->opts->system_replace, srv->opts->system_append, srv->opts->system_nappend);
+        pic_system_prompt_literal(NULL, NULL, 0);
         close(done_pipe[0]);
         close(done_pipe[1]);
         free(prompt_text);
@@ -1444,8 +1638,8 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
     /* Main thread stays live on stdin to service session/cancel, permission replies, and EOF. */
     for (;;) {
         char *line = NULL;
-        int woke = 0, too_big = 0;
-        int rrc = asv_read_line(reader, done_pipe[0], &line, &woke, &too_big);
+        int woke = 0, bad_line = 0;
+        int rrc = asv_read_line(reader, done_pipe[0], &line, &woke, &bad_line);
         if (rrc == 0 && woke) {
             break;
         }
@@ -1457,8 +1651,10 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
             pic_interrupted = 1;
             break;
         }
-        if (too_big) {
-            asv_send_error(srv, srv->db, NULL, -32700, "Parse error: message exceeds 4 MB limit");
+        if (bad_line) {
+            asv_send_error(srv, srv->db, NULL, -32700,
+                           bad_line == 2 ? "Parse error: NUL byte in message"
+                                         : "Parse error: message exceeds 4 MB limit");
             continue;
         }
         if (!line || !*line) {
@@ -1505,7 +1701,7 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
     pthread_mutex_unlock(&srv->state_mu);
 
     pic_interrupted = 0;
-    pic_system_prompt_args(srv->opts->system_replace, srv->opts->system_append, srv->opts->system_nappend);
+    pic_system_prompt_literal(NULL, NULL, 0);
     free(prompt_text);
 
     if (*eof_out) {
@@ -1515,24 +1711,29 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
     {
         int is_cancelled = w.agent_cancelled || strcmp(w.err, "cancelled") == 0 || (w.run_rc != 0 && cancel_seen);
         int is_refusal = strcmp(w.last_msg_stop, "refusal") == 0;
-        if (!is_cancelled && !is_refusal && w.run_rc != 0) {
+        int is_req_cap = strcmp(w.agent_stop_reason, "request_cap") == 0;
+        if (!is_cancelled && !is_refusal && !is_req_cap && w.run_rc != 0) {
             asv_send_error(srv, srv->db, id_json, -32000, w.err[0] ? w.err : "prompt execution failed");
         } else {
-            const char *stop_reason = is_cancelled                                   ? "cancelled"
-                                      : is_refusal                                   ? "refusal"
-                                      : strcmp(w.last_msg_stop, "length") == 0       ? "max_tokens"
-                                                                                     : "end_turn";
+            const char *stop_reason = is_cancelled                             ? "cancelled"
+                                      : is_refusal                             ? "refusal"
+                                      : is_req_cap                             ? "max_turn_requests"
+                                      : strcmp(w.last_msg_stop, "length") == 0 ? "max_tokens"
+                                                                               : "end_turn";
             sqlite3_stmt *q = NULL;
             char *res = NULL;
-            if (sqlite3_prepare_v2(
-                    srv->db,
-                    "SELECT json_object('stopReason', ?1, 'usage',"
-                    " json_object('inputTokens', ?2, 'outputTokens', ?3, 'costUsd', ?4))",
-                    -1, &q, NULL) == SQLITE_OK) {
+            const char *sql = w.has_cost
+                                  ? "SELECT json_object('stopReason', ?1, 'usage',"
+                                    " json_object('inputTokens', ?2, 'outputTokens', ?3, 'costUsd', ?4))"
+                                  : "SELECT json_object('stopReason', ?1, 'usage',"
+                                    " json_object('inputTokens', ?2, 'outputTokens', ?3))";
+            if (sqlite3_prepare_v2(srv->db, sql, -1, &q, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(q, 1, stop_reason, -1, SQLITE_STATIC);
                 sqlite3_bind_int64(q, 2, w.input_tokens);
                 sqlite3_bind_int64(q, 3, w.output_tokens);
-                sqlite3_bind_double(q, 4, w.has_cost ? w.cost_usd : 0.0);
+                if (w.has_cost) {
+                    sqlite3_bind_double(q, 4, w.cost_usd);
+                }
                 if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
                     res = strdup((const char *)sqlite3_column_text(q, 0));
                 }
@@ -1587,7 +1788,9 @@ static void asv_dispatch_line(asv_server *srv, asv_reader *reader, const char *l
         free(method);
         return;
     }
-    params = asv_text(srv->db, "SELECT json(coalesce(json_extract(?1, '$.params'), '{}'))", line, NULL, NULL);
+    params = asv_text(srv->db,
+                      "SELECT CASE WHEN json_type(?1, '$.params') IS NULL THEN '{}' ELSE ?1 -> '$.params' END",
+                      line, NULL, NULL);
     if (!id_json) {
         /* Notification: session/cancel outside an active prompt or initialized -> no response. */
         free(params);
@@ -1596,6 +1799,10 @@ static void asv_dispatch_line(asv_server *srv, asv_reader *reader, const char *l
     }
     if (strcmp(method, "initialize") == 0) {
         asv_handle_initialize(srv, id_json, params);
+    } else if (strcmp(method, "ping") == 0) {
+        asv_send_result(srv, srv->db, id_json, "{}");
+    } else if (strncmp(method, "session/", 8) == 0 && !srv->initialized) {
+        asv_send_error(srv, srv->db, id_json, -32002, "Server not initialized: call initialize first");
     } else if (strcmp(method, "session/new") == 0) {
         asv_handle_session_new(srv, id_json, params);
     } else if (strcmp(method, "session/load") == 0 || strcmp(method, "session/resume") == 0) {
@@ -1606,8 +1813,6 @@ static void asv_dispatch_line(asv_server *srv, asv_reader *reader, const char *l
         asv_handle_session_list(srv, id_json, params);
     } else if (strcmp(method, "session/prompt") == 0) {
         (void)asv_handle_session_prompt(srv, reader, id_json, params, eof_out);
-    } else if (strcmp(method, "ping") == 0) {
-        asv_send_result(srv, srv->db, id_json, "{}");
     } else {
         char why[192];
         (void)snprintf(why, sizeof why, "Method not found: %.120s", method);
@@ -1647,6 +1852,7 @@ int pic_acp_serve(const pic_acp_serve_opts *opts) {
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     pthread_mutex_init(&srv.out_mu, NULL);
     pthread_mutex_init(&srv.state_mu, NULL);
+    pic_par_disable(1); /* multithreaded server: avoid fork()-without-exec() in toolpar */
     pic_store_role("pic acp", 0);
     pic_store_origin("agent", pic_store_parent_get());
 
@@ -1654,13 +1860,15 @@ int pic_acp_serve(const pic_acp_serve_opts *opts) {
     while (!eof) {
         char *line = asv_queue_pop(&srv);
         if (!line) {
-            int too_big = 0;
-            int rrc = asv_read_line(&reader, -1, &line, NULL, &too_big);
+            int bad_line = 0;
+            int rrc = asv_read_line(&reader, -1, &line, NULL, &bad_line);
             if (rrc < 0) {
                 break;
             }
-            if (too_big) {
-                asv_send_error(&srv, srv.db, NULL, -32700, "Parse error: message exceeds 4 MB limit");
+            if (bad_line) {
+                asv_send_error(&srv, srv.db, NULL, -32700,
+                               bad_line == 2 ? "Parse error: NUL byte in message"
+                                             : "Parse error: message exceeds 4 MB limit");
                 continue;
             }
         }
@@ -1677,6 +1885,7 @@ int pic_acp_serve(const pic_acp_serve_opts *opts) {
         }
     }
     asv_reader_free(&reader);
+    pic_par_disable(0);
     pthread_mutex_destroy(&srv.state_mu);
     pthread_mutex_destroy(&srv.out_mu);
     fclose(srv.out);

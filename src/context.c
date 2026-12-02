@@ -200,6 +200,9 @@ static void project_context(context_text *t, char *real) {
 static const char *replace_arg;
 static const char *append_arg[PIC_SYSTEM_APPEND_MAX];
 static size_t append_n;
+static const char *lit_replace_arg;
+static const char *lit_append_arg[PIC_SYSTEM_APPEND_MAX];
+static size_t lit_append_n;
 static int ctx_no_context_files;
 
 void pic_system_prompt_args(const char *replace, const char *const *append, size_t n) {
@@ -207,6 +210,14 @@ void pic_system_prompt_args(const char *replace, const char *const *append, size
     append_n = n < PIC_SYSTEM_APPEND_MAX ? n : PIC_SYSTEM_APPEND_MAX;
     for (size_t i = 0; i < append_n; i++) {
         append_arg[i] = append[i];
+    }
+}
+
+void pic_system_prompt_literal(const char *replace, const char *const *append, size_t n) {
+    lit_replace_arg = replace;
+    lit_append_n = n < PIC_SYSTEM_APPEND_MAX ? n : PIC_SYSTEM_APPEND_MAX;
+    for (size_t i = 0; i < lit_append_n; i++) {
+        lit_append_arg[i] = append[i];
     }
 }
 
@@ -282,7 +293,9 @@ char *pic_system_prompt(const char *workspace, long context_window) {
         (void)snprintf(real, sizeof real, "%s", workspace);
     }
     {
-        char *custom = replace_arg ? prompt_input(replace_arg) : discovered(real, "SYSTEM.md");
+        char *custom = lit_replace_arg && *lit_replace_arg ? strdup(lit_replace_arg)
+                       : replace_arg                       ? prompt_input(replace_arg)
+                                                           : discovered(real, "SYSTEM.md");
         if (custom) { /* Pi's custom prompt replaces the preamble, the tools and the rules */
             adds(&t, custom);
             free(custom);
@@ -294,7 +307,7 @@ char *pic_system_prompt(const char *workspace, long context_window) {
     }
     {
         context_text extra = {NULL, 0, 0, 0};
-        if (append_n == 0) {
+        if (append_n == 0 && lit_append_n == 0) {
             char *found = discovered(real, "APPEND_SYSTEM.md");
             if (found) {
                 adds(&extra, found);
@@ -307,6 +320,12 @@ char *pic_system_prompt(const char *workspace, long context_window) {
                 adds(&extra, extra.len ? "\n\n" : "");
                 adds(&extra, one);
                 free(one);
+            }
+        }
+        for (size_t i = 0; i < lit_append_n; i++) {
+            if (lit_append_arg[i] && *lit_append_arg[i]) {
+                adds(&extra, extra.len ? "\n\n" : "");
+                adds(&extra, lit_append_arg[i]);
             }
         }
         if (extra.len) {

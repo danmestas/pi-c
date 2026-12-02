@@ -93,7 +93,7 @@ static int why(pic_net *n, const char *fmt, ...) {
 
 static uint64_t now_ns(void) { return pic_platform_get()->mono_ns(); }
 
-volatile sig_atomic_t pic_interrupted;
+_Atomic sig_atomic_t pic_interrupted;
 int pic_side_fd = -1;
 void (*pic_side_ready)(void);
 
