@@ -1190,24 +1190,34 @@ static int agents_command(const char *db_path, int argc, char **argv) {
                     double cost = sqlite3_column_double(q, 4);
                     int has_cost = sqlite3_column_int(q, 5);
                     const char *desc = (const char *)sqlite3_column_text(q, 6);
-                    char cbuf[32] = "";
+                    char c_id[64], c_har[64], c_st[32], c_title[256], cbuf[32] = "";
+                    pic_acp_sanitize(id ? id : "", c_id, sizeof c_id, sizeof c_id - 1);
+                    pic_acp_sanitize(har ? har : "", c_har, sizeof c_har, sizeof c_har - 1);
+                    pic_acp_sanitize(st ? st : "", c_st, sizeof c_st, sizeof c_st - 1);
+                    pic_acp_sanitize(title ? title : "", c_title, sizeof c_title, sizeof c_title - 1);
                     if (has_cost) {
                         (void)snprintf(cbuf, sizeof cbuf, "  $%.4f", cost);
                     }
-                    printf("%-12s %-10s %-15s %s%s\n", id ? id : "", har ? har : "", st ? st : "", title ? title : "",
-                           cbuf);
+                    printf("%-12s %-10s %-15s %s%s\n", c_id, c_har, c_st, c_title, cbuf);
                     if (desc && *desc == '[' && strcmp(desc, "[]") != 0) {
                         sqlite3_stmt *dq = NULL;
                         if (sqlite3_prepare_v2(
                                 mem,
-                                "SELECT json_extract(value,'$.childSessionId'), coalesce(json_extract(value,'$.state'),''),"
+                                "SELECT coalesce(json_extract(value,'$.childSessionId'),''),"
+                                " coalesce(json_extract(value,'$.state'),''),"
                                 " coalesce(json_extract(value,'$.title'),'') FROM json_each(?1)",
                                 -1, &dq, NULL) == SQLITE_OK) {
                             sqlite3_bind_text(dq, 1, desc, -1, SQLITE_STATIC);
                             while (sqlite3_step(dq) == SQLITE_ROW) {
-                                printf("  `- %-12s %-15s %s\n", (const char *)sqlite3_column_text(dq, 0),
-                                       (const char *)sqlite3_column_text(dq, 1),
-                                       (const char *)sqlite3_column_text(dq, 2));
+                                const char *cid = (const char *)sqlite3_column_text(dq, 0);
+                                const char *cst = (const char *)sqlite3_column_text(dq, 1);
+                                const char *ctitle = (const char *)sqlite3_column_text(dq, 2);
+                                char c_cid[64], c_cst[32], c_ctitle[256];
+                                pic_acp_sanitize(cid ? cid : "", c_cid, sizeof c_cid, sizeof c_cid - 1);
+                                pic_acp_sanitize(cst ? cst : "", c_cst, sizeof c_cst, sizeof c_cst - 1);
+                                pic_acp_sanitize(ctitle ? ctitle : "", c_ctitle, sizeof c_ctitle,
+                                                 sizeof c_ctitle - 1);
+                                printf("  `- %-12s %-15s %s\n", c_cid, c_cst, c_ctitle);
                             }
                         }
                         sqlite3_finalize(dq);

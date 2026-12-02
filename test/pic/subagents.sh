@@ -143,6 +143,10 @@ sid0 = r["data"]["subagents"][0]["id"]
 send({"id": "i1", "type": "inspect_subagent", "subagentId": sid0})
 r = recv_id("i1")
 assert r["success"] and r["data"]["subagent"]["id"] == sid0, r
+# Verify JSON-RPC correlation id is NEVER conflated with subagentId.
+send({"id": sid0, "type": "inspect_subagent"})
+r = recv_id(sid0)
+assert (not r["success"]) and "missing subagent id" in r.get("error", ""), r
 
 p.stdin.close()
 p.wait(timeout=10)
@@ -459,10 +463,25 @@ pic agents inspect "$ONE_ID" > "$T/cli_insp.json" || fail "pic agents inspect"
 grep -q "\"id\":\"$ONE_ID\"" "$T/cli_insp.json" || fail "pic agents inspect mismatch"
 pic agents stop "$ONE_ID" > "$T/cli_stop.out" || fail "pic agents stop"
 grep -q 'terminated' "$T/cli_stop.out" || fail "pic agents stop out: $(cat "$T/cli_stop.out")"
-printf 'PASS: CLI pic agents list/--json/inspect/stop works\n'
+# Verify pic agents list strips ANSI CSI/OSC and bidi controls from stored title/descendants.
+"$PY" - "$DB" "$ONE_ID" <<'PYEOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("UPDATE pic_subagent SET title = ? WHERE id = ?", ("\x1b[31mSAFE_T\x1b[0m\x1b]0;bad\x07\u202eEND", sys.argv[2]))
+c.commit()
+c.close()
+PYEOF
+pic agents list > "$T/cli_esc.out" || fail "pic agents list esc"
+"$PY" - "$T/cli_esc.out" <<'PYEOF' || fail "pic agents list leaked escape sequences"
+import sys
+raw = open(sys.argv[1], "rb").read()
+assert b"SAFE_TEND" in raw, raw
+assert b"\x1b" not in raw and b"\xe2\x80\xae" not in raw and b"bad" not in raw, raw
+PYEOF
+printf 'PASS: CLI pic agents list/--json/inspect/stop and escape sanitization work\n'
 
 if [ -n "$DRIVE" ] && [ -x "$DRIVE" ]; then
-    "$DRIVE" "$T/tui_agents.tx" 110 44 "$PIC" --tui-mode fullscreen --db "$DB" --workspace "$WS" <<'EOF' || fail "TUI /agents failed"
+    if ! "$DRIVE" "$T/tui_agents.tx" 110 60 "$PIC" --tui-mode fullscreen --db "$DB" --workspace "$WS" <<'EOF'
 expect pic
 send /agents\r
 expect Subagents
@@ -472,6 +491,11 @@ expect Inspected
 send \e
 send /quit\r
 EOF
+    then
+        "$PY" -c 'import re,sys; s=open(sys.argv[1],"rb").read().decode("utf-8","replace"); print(re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]"," ",s)[-2500:])' "$T/tui_agents.tx" >&2
+        "$SQLITE3" "$DB" "SELECT id,state,updated_ms,descendants_json FROM pic_subagent ORDER BY updated_ms DESC" >&2
+        fail "TUI /agents failed"
+    fi
     printf 'PASS: interactive TUI /agents panel displays subagents, mirrored descendants, and inspect\n'
 fi
 

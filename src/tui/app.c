@@ -11641,7 +11641,7 @@ static void mc_tick(app *a) {
 
 /* ---- /agents panel & slash commands --------------------------------------------------------- */
 
-static const char ag_hint[] = "enter: inspect \xc2\xb7 s: steer \xc2\xb7 x/X: cancel/kill \xc2\xb7 a/A/d: perm \xc2\xb7 r: refresh \xc2\xb7 esc: close";
+static const char ag_hint[] = "enter: inspect \xc2\xb7 s: steer \xc2\xb7 x/X: stop \xc2\xb7 a/A/d: perm \xc2\xb7 r: reload";
 
 static void ag_note(app *a, int err, const char *fmt, const char *x, const char *y) {
     (void)snprintf(a->ag.p.note, sizeof a->ag.p.note, fmt, x ? x : "", y ? y : "");
@@ -11711,6 +11711,106 @@ static int ag_append_row(app *a, size_t *cap, tui_setting **out) {
     return 0;
 }
 
+static int ag_cp_steers(unsigned long cp) {
+    return (cp < 0x20 && cp != 0x0a && cp != 0x09) || (cp >= 0x7f && cp <= 0x9f) || cp == 0x061c || cp == 0x200e ||
+           cp == 0x200f || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069);
+}
+
+static void ag_sanitize_impl(const char *src, char *out, size_t cap, size_t max_bytes, int keep_nl) {
+    const unsigned char *p = (const unsigned char *)(src ? src : "");
+    size_t n = 0, limit;
+    if (!out || !cap) {
+        return;
+    }
+    limit = cap - 1;
+    if (max_bytes > 0 && max_bytes < limit) {
+        limit = max_bytes;
+    }
+    while (*p && n < limit) {
+        if ((p[0] == 0x1b && p[1] == '[') || (p[0] == 0xc2 && p[1] == 0x9b)) {
+            p += 2;
+            while (*p >= 0x20 && *p <= 0x3f) {
+                p++;
+            }
+            if (*p >= 0x40 && *p <= 0x7e) {
+                p++;
+            }
+            continue;
+        }
+        if ((p[0] == 0x1b && p[1] == ']') || (p[0] == 0xc2 && p[1] == 0x9d)) {
+            p += 2;
+            while (*p && *p != 0x07) {
+                if ((p[0] == 0x1b && p[1] == '\\') || (p[0] == 0xc2 && p[1] == 0x9c)) {
+                    p += 2;
+                    break;
+                }
+                p++;
+            }
+            if (*p == 0x07) {
+                p++;
+            }
+            continue;
+        }
+        if (p[0] == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) {
+            p += 2;
+            continue;
+        }
+        if (p[0] < 0x20 || p[0] == 0x7f) {
+            if (keep_nl && (p[0] == '\n' || p[0] == '\t')) {
+                out[n++] = (char)*p++;
+                continue;
+            }
+            p++;
+            continue;
+        }
+        if (p[0] >= 0x80) {
+            size_t clen = (p[0] >= 0xc2 && p[0] <= 0xdf && (p[1] & 0xc0) == 0x80) ? 2
+                          : (p[0] >= 0xe0 && p[0] <= 0xef && (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80) ? 3
+                          : (p[0] >= 0xf0 && p[0] <= 0xf4 && (p[1] & 0xc0) == 0x80 && (p[2] & 0xc0) == 0x80 &&
+                             (p[3] & 0xc0) == 0x80) ? 4 : 0;
+            unsigned long cp = 0;
+            if (clen == 0) {
+                p++;
+                continue;
+            }
+            cp = clen == 2 ? (unsigned long)(p[0] & 0x1fu)
+                 : clen == 3 ? (unsigned long)(p[0] & 0x0fu)
+                             : (unsigned long)(p[0] & 0x07u);
+            for (size_t k = 1; k < clen; k++) {
+                cp = (cp << 6) | (unsigned long)(p[k] & 0x3fu);
+            }
+            if (ag_cp_steers(cp)) {
+                p += clen;
+                continue;
+            }
+            if (n + clen > limit) {
+                break;
+            }
+            memcpy(out + n, p, clen);
+            n += clen;
+            p += clen;
+            continue;
+        }
+        out[n++] = (char)*p++;
+    }
+    out[n] = '\0';
+}
+
+static char *ag_sanitize_ml_alloc(const char *src) {
+    size_t n;
+    char *out;
+    if (!src) {
+        return NULL;
+    }
+    n = strlen(src);
+    out = malloc(n + 1);
+    if (!out) {
+        return NULL;
+    }
+    ag_sanitize_impl(src, out, n + 1, n, 1);
+    return out;
+}
+
 static void ag_build(app *a) {
     char *data = cl_ask("get_subagents", a->conversation[0] ? "" : "\"all\":true", NULL, 0);
     sqlite3_stmt *q = NULL;
@@ -11752,37 +11852,45 @@ static void ag_build(app *a) {
             int is_fail = st && strcmp(st, "failed") == 0;
             tui_setting *row = NULL;
             char buf[700];
+            char c_har[64], c_title[128], c_st[32], c_prev[280], c_tools[260], c_ptitle[260], c_emsg[260];
             if (!id || !*id) {
                 continue;
             }
             if (ag_append_row(a, &cap, &row) != 0) {
                 break;
             }
+            ag_sanitize_impl(har ? har : "pic", c_har, sizeof c_har, sizeof c_har - 1, 0);
+            ag_sanitize_impl(title ? title : "", c_title, sizeof c_title, sizeof c_title - 1, 0);
+            ag_sanitize_impl(st ? st : "", c_st, sizeof c_st, sizeof c_st - 1, 0);
+            ag_sanitize_impl(prev ? prev : "", c_prev, sizeof c_prev, sizeof c_prev - 1, 0);
+            ag_sanitize_impl(tools ? tools : "", c_tools, sizeof c_tools, sizeof c_tools - 1, 0);
+            ag_sanitize_impl(ptitle ? ptitle : "", c_ptitle, sizeof c_ptitle, sizeof c_ptitle - 1, 0);
+            ag_sanitize_impl(emsg ? emsg : "", c_emsg, sizeof c_emsg, sizeof c_emsg - 1, 0);
             row->id = strdup(id);
-            row->key = strdup(st ? st : "");
+            row->key = strdup(c_st);
             row->kind = strdup("info");
             row->def = strdup("");
             row->def_label = strdup("subagent");
             row->group = strdup(is_perm ? "Needs permission" : is_run ? "Running" : is_idle ? "Idle" : "Completed");
-            (void)snprintf(buf, sizeof buf, "%s [%s] %.48s", id, har ? har : "pic", title ? title : "");
+            (void)snprintf(buf, sizeof buf, "%s [%s] %.48s", id, c_har[0] ? c_har : "pic", c_title);
             row->name = strdup(buf);
             if (has_cost) {
-                (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 $%.4f", is_perm ? "PERM!" : (st ? st : ""), cost);
+                (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 $%.4f", is_perm ? "PERM!" : c_st, cost);
             } else {
-                (void)snprintf(buf, sizeof buf, "%s", is_perm ? "PERM!" : (st ? st : ""));
+                (void)snprintf(buf, sizeof buf, "%s", is_perm ? "PERM!" : c_st);
             }
             row->value = strdup(buf);
             row->valid = !(is_perm || is_fail);
-            if (is_perm && ptitle && *ptitle) {
-                (void)snprintf(buf, sizeof buf, "Permission needed: %.240s", ptitle);
-            } else if (is_fail && emsg && *emsg) {
-                (void)snprintf(buf, sizeof buf, "Error: %.240s", emsg);
-            } else if (prev && *prev && tools && *tools) {
-                (void)snprintf(buf, sizeof buf, "%.180s | tools: %.120s", prev, tools);
-            } else if (prev && *prev) {
-                (void)snprintf(buf, sizeof buf, "%.260s", prev);
-            } else if (tools && *tools) {
-                (void)snprintf(buf, sizeof buf, "tools: %.240s", tools);
+            if (is_perm && c_ptitle[0]) {
+                (void)snprintf(buf, sizeof buf, "Permission needed: %.240s", c_ptitle);
+            } else if (is_fail && c_emsg[0]) {
+                (void)snprintf(buf, sizeof buf, "Error: %.240s", c_emsg);
+            } else if (c_prev[0] && c_tools[0]) {
+                (void)snprintf(buf, sizeof buf, "%.180s | tools: %.120s", c_prev, c_tools);
+            } else if (c_prev[0]) {
+                (void)snprintf(buf, sizeof buf, "%.260s", c_prev);
+            } else if (c_tools[0]) {
+                (void)snprintf(buf, sizeof buf, "tools: %.240s", c_tools);
             } else {
                 (void)snprintf(buf, sizeof buf, "(waiting for output)");
             }
@@ -11796,6 +11904,7 @@ static void ag_build(app *a) {
             /* Indented rows for mirrored ACP subagent_update descendants. */
             if (desc && *desc == '[' && strcmp(desc, "[]") != 0) {
                 sqlite3_stmt *dq = NULL;
+                size_t di = 0;
                 if (sqlite3_prepare_v2(
                         cl_db,
                         "SELECT coalesce(json_extract(value,'$.childSessionId'),''),"
@@ -11810,27 +11919,31 @@ static void ag_build(app *a) {
                         const char *ctitle = (const char *)sqlite3_column_text(dq, 2);
                         double ccost = sqlite3_column_double(dq, 3);
                         int chas = sqlite3_column_int(dq, 4);
+                        char c_cid[64], c_cst[32], c_ctitle[128];
                         tui_setting *drow = NULL;
                         if (!cid || !*cid || ag_append_row(a, &cap, &drow) != 0) {
                             break;
                         }
-                        (void)snprintf(buf, sizeof buf, "desc:%s:%s", id, cid);
+                        ag_sanitize_impl(cid, c_cid, sizeof c_cid, sizeof c_cid - 1, 0);
+                        ag_sanitize_impl(cst ? cst : "", c_cst, sizeof c_cst, sizeof c_cst - 1, 0);
+                        ag_sanitize_impl(ctitle ? ctitle : "", c_ctitle, sizeof c_ctitle, sizeof c_ctitle - 1, 0);
+                        (void)snprintf(buf, sizeof buf, "d:%.24s:%zu", id, di++);
                         drow->id = strdup(buf);
-                        drow->key = strdup(cst ? cst : "");
+                        drow->key = strdup(c_cst);
                         drow->kind = strdup("info");
                         drow->def = strdup("");
                         drow->def_label = strdup("desc");
                         drow->group = strdup(is_perm ? "Needs permission" : is_run ? "Running" : is_idle ? "Idle" : "Completed");
-                        (void)snprintf(buf, sizeof buf, "  `- %.24s %.36s", cid, ctitle ? ctitle : "");
+                        (void)snprintf(buf, sizeof buf, "  `- %.24s %.36s", c_cid, c_ctitle);
                         drow->name = strdup(buf);
                         if (chas) {
-                            (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 $%.4f", cst ? cst : "", ccost);
+                            (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 $%.4f", c_cst, ccost);
                         } else {
-                            (void)snprintf(buf, sizeof buf, "%s", cst ? cst : "");
+                            (void)snprintf(buf, sizeof buf, "%s", c_cst);
                         }
                         drow->value = strdup(buf);
                         drow->valid = 1;
-                        (void)snprintf(buf, sizeof buf, "Mirrored descendant of %s (%s)", id, cid);
+                        (void)snprintf(buf, sizeof buf, "Mirrored descendant of %s (%s)", id, c_cid);
                         drow->description = strdup(buf);
                         drow->applies = strdup("mirrored ACP descendant (select parent row to steer or stop)");
                     }
@@ -11885,7 +11998,7 @@ static void ag_open(app *a) {
 
 static void ag_inspect_one(app *a, const char *id, int in_panel) {
     char err[PIC_ERR_CAP] = "";
-    char *m = cl_member("id", id);
+    char *m = cl_member("subagentId", id);
     char *data = m ? cl_ask("inspect_subagent", m, err, sizeof err) : NULL;
     free(m);
     if (!data) {
@@ -11902,13 +12015,19 @@ static void ag_inspect_one(app *a, const char *id, int in_panel) {
         char *out = cl_get(data, "$.subagent.output");
         char *tools = cl_get(data, "$.subagent.toolSummary");
         char *ptitle = cl_get(data, "$.subagent.pendingPermission.title");
-        notice(a, DIM, "subagent %s [%s] (%s)%s%s%s%s\n%s", id, har ? har : "pic", st ? st : "",
-               ptitle && *ptitle ? " | PERM: " : "", ptitle && *ptitle ? ptitle : "",
-               tools && *tools ? " | tools: " : "", tools && *tools ? tools : "",
-               out && *out ? out : "(no output yet)");
+        char c_har[64], c_st[32], c_tools[512], c_ptitle[256];
+        char *c_out = out ? ag_sanitize_ml_alloc(out) : NULL;
+        ag_sanitize_impl(har ? har : "pic", c_har, sizeof c_har, sizeof c_har - 1, 0);
+        ag_sanitize_impl(st ? st : "", c_st, sizeof c_st, sizeof c_st - 1, 0);
+        ag_sanitize_impl(tools ? tools : "", c_tools, sizeof c_tools, sizeof c_tools - 1, 0);
+        ag_sanitize_impl(ptitle ? ptitle : "", c_ptitle, sizeof c_ptitle, sizeof c_ptitle - 1, 0);
+        notice(a, DIM, "subagent %s [%s] (%s)%s%s%s%s\n%s", id, c_har[0] ? c_har : "pic", c_st,
+               c_ptitle[0] ? " | PERM: " : "", c_ptitle, c_tools[0] ? " | tools: " : "", c_tools,
+               c_out && *c_out ? c_out : "(no output yet)");
         if (in_panel) {
-            ag_note(a, 0, "Inspected %s (%s) — details shown in transcript.", id, st ? st : "");
+            ag_note(a, 0, "Inspected %s (%s) — details shown in transcript.", id, c_st);
         }
+        free(c_out);
         free(har);
         free(st);
         free(out);
@@ -11922,7 +12041,7 @@ static void ag_send_steer(app *a, const char *id, const char *msg, int in_panel)
     char err[PIC_ERR_CAP] = "";
     sqlite3_str *t = sqlite3_str_new(NULL);
     char *m, *data;
-    sqlite3_str_appendall(t, "\"id\":");
+    sqlite3_str_appendall(t, "\"subagentId\":");
     cl_quote_to(t, id);
     sqlite3_str_appendall(t, ",\"message\":");
     cl_quote_to(t, msg);
@@ -11950,7 +12069,7 @@ static void ag_send_stop(app *a, const char *id, const char *action, int in_pane
     char err[PIC_ERR_CAP] = "";
     sqlite3_str *t = sqlite3_str_new(NULL);
     char *m, *data;
-    sqlite3_str_appendall(t, "\"id\":");
+    sqlite3_str_appendall(t, "\"subagentId\":");
     cl_quote_to(t, id);
     sqlite3_str_appendall(t, ",\"action\":");
     cl_quote_to(t, action);
@@ -11977,7 +12096,7 @@ static void ag_send_perm(app *a, const char *id, const char *decision, int in_pa
     char err[PIC_ERR_CAP] = "";
     sqlite3_str *t = sqlite3_str_new(NULL);
     char *m, *data;
-    sqlite3_str_appendall(t, "\"id\":");
+    sqlite3_str_appendall(t, "\"subagentId\":");
     cl_quote_to(t, id);
     sqlite3_str_appendall(t, ",\"decision\":");
     cl_quote_to(t, decision);
@@ -12001,8 +12120,31 @@ static void ag_send_perm(app *a, const char *id, const char *decision, int in_pa
     free(data);
 }
 
+static size_t ag_scan_tok(const char **pp, char *out, size_t cap) {
+    const char *p = *pp;
+    size_t n = 0;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    while (*p && *p != ' ' && *p != '\t') {
+        if (n + 1 < cap) {
+            out[n++] = *p;
+        }
+        p++;
+    }
+    if (cap) {
+        out[n] = '\0';
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    *pp = p;
+    return n;
+}
+
 static void ag_command(app *a, const char *arg) {
     const char *p = arg ? arg : "";
+    char sub[24] = "", id[64] = "", flag[64] = "";
     while (*p == ' ' || *p == '\t') {
         p++;
     }
@@ -12010,93 +12152,60 @@ static void ag_command(app *a, const char *arg) {
         ag_open(a);
         return;
     }
-    if (strncmp(p, "inspect ", 8) == 0) {
-        p += 8;
-        while (*p == ' ') {
-            p++;
-        }
-        if (*p) {
-            ag_inspect_one(a, p, 0);
+    ag_scan_tok(&p, sub, sizeof sub);
+    if (strcmp(sub, "inspect") == 0) {
+        if (ag_scan_tok(&p, id, sizeof id) > 0 && !*p) {
+            ag_inspect_one(a, id, 0);
             return;
         }
-    } else if (strncmp(p, "steer ", 6) == 0) {
-        char id[64] = "";
-        const char *sp;
-        p += 6;
-        while (*p == ' ') {
-            p++;
-        }
-        sp = strchr(p, ' ');
-        if (sp && sp > p && (size_t)(sp - p) < sizeof id) {
-            memcpy(id, p, (size_t)(sp - p));
-            id[sp - p] = '\0';
-            while (*sp == ' ') {
-                sp++;
+    } else if (strcmp(sub, "steer") == 0) {
+        if (ag_scan_tok(&p, id, sizeof id) > 0 && *p) {
+            size_t mlen = strlen(p);
+            while (mlen > 0 && (p[mlen - 1] == ' ' || p[mlen - 1] == '\t')) {
+                mlen--;
             }
-            if (*sp) {
-                ag_send_steer(a, id, sp, 0);
-                return;
+            if (mlen > 0) {
+                char *msg = malloc(mlen + 1);
+                if (msg) {
+                    memcpy(msg, p, mlen);
+                    msg[mlen] = '\0';
+                    ag_send_steer(a, id, msg, 0);
+                    free(msg);
+                    return;
+                }
             }
         }
-    } else if (strncmp(p, "stop ", 5) == 0) {
-        char id[64] = "";
-        const char *sp;
-        int cancel = 0;
-        p += 5;
-        while (*p == ' ') {
-            p++;
-        }
-        sp = strchr(p, ' ');
-        if (sp) {
-            size_t n = (size_t)(sp - p);
-            if (n < sizeof id) {
-                memcpy(id, p, n);
-                id[n] = '\0';
+    } else if (strcmp(sub, "stop") == 0) {
+        if (ag_scan_tok(&p, id, sizeof id) > 0) {
+            int cancel = 0;
+            if (*p) {
+                ag_scan_tok(&p, flag, sizeof flag);
+                if (strcmp(flag, "--cancel") != 0 || *p) {
+                    notice(a, RED, "unknown argument '%s' — usage: /agents stop ID [--cancel]", flag);
+                    return;
+                }
+                cancel = 1;
             }
-            while (*sp == ' ') {
-                sp++;
-            }
-            cancel = strcmp(sp, "--cancel") == 0;
-        } else {
-            (void)snprintf(id, sizeof id, "%s", p);
-        }
-        if (id[0]) {
             ag_send_stop(a, id, cancel ? "cancel" : "terminate", 0);
             return;
         }
-    } else if (strncmp(p, "allow ", 6) == 0) {
-        char id[64] = "";
-        const char *sp;
-        int always = 0;
-        p += 6;
-        while (*p == ' ') {
-            p++;
-        }
-        sp = strchr(p, ' ');
-        if (sp) {
-            size_t n = (size_t)(sp - p);
-            if (n < sizeof id) {
-                memcpy(id, p, n);
-                id[n] = '\0';
+    } else if (strcmp(sub, "allow") == 0) {
+        if (ag_scan_tok(&p, id, sizeof id) > 0) {
+            int always = 0;
+            if (*p) {
+                ag_scan_tok(&p, flag, sizeof flag);
+                if (strcmp(flag, "--always") != 0 || *p) {
+                    notice(a, RED, "unknown argument '%s' — usage: /agents allow ID [--always]", flag);
+                    return;
+                }
+                always = 1;
             }
-            while (*sp == ' ') {
-                sp++;
-            }
-            always = strcmp(sp, "--always") == 0;
-        } else {
-            (void)snprintf(id, sizeof id, "%s", p);
-        }
-        if (id[0]) {
             ag_send_perm(a, id, always ? "allow_always" : "allow", 0);
             return;
         }
-    } else if (strncmp(p, "deny ", 5) == 0) {
-        p += 5;
-        while (*p == ' ') {
-            p++;
-        }
-        if (*p) {
-            ag_send_perm(a, p, "deny", 0);
+    } else if (strcmp(sub, "deny") == 0) {
+        if (ag_scan_tok(&p, id, sizeof id) > 0 && !*p) {
+            ag_send_perm(a, id, "deny", 0);
             return;
         }
     }
@@ -12134,9 +12243,13 @@ static void ag_key(app *a, const tui_key *k) {
             return;
         }
         if (k->kind == TUI_KEY_BACKSPACE) {
-            if (a->ag.steer_len > 0) {
-                a->ag.steer_buf[--a->ag.steer_len] = '\0';
+            while (a->ag.steer_len > 0) {
+                unsigned char b = (unsigned char)a->ag.steer_buf[--a->ag.steer_len];
+                if ((b & 0xc0) != 0x80) {
+                    break;
+                }
             }
+            a->ag.steer_buf[a->ag.steer_len] = '\0';
         } else if (k->kind == TUI_KEY_CHAR && k->text[0]) {
             size_t n = strlen(k->text);
             if (a->ag.steer_len + n + 1 < sizeof a->ag.steer_buf) {

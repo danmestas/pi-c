@@ -149,7 +149,10 @@ int pic_acp_path_in_workspace(const char *workspace, const char *req_path, int f
 int pic_acp_fs_read_file(const char *workspace, const char *req_path, int line, int limit, char **content_out,
                          size_t *len_out, char *err, size_t errcap);
 
-/* Strips ANSI CSI/OSC, C0, DEL, and UTF-8 C1 controls without splitting UTF-8 sequences. */
+/* Strips ANSI CSI/OSC, C0, DEL, UTF-8 C1, and bidi controls without splitting UTF-8 sequences. */
 void pic_acp_sanitize(const char *src, char *out, size_t cap, size_t max_bytes);
+
+/* Like pic_acp_sanitize, preserving newline ('\n') and tab ('\t') for multi-line output. */
+void pic_acp_sanitize_multiline(const char *src, char *out, size_t cap, size_t max_bytes);
 
 #endif
