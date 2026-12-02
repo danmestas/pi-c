@@ -379,11 +379,18 @@ int pic_cred_needs_unlock(const char *provider, const char *env, const char *lit
 /* Unlocks the store now (asking for the passphrase if need be). 0, or -1
  * with err; a wrong passphrase is an error, never a garbage key. */
 int pic_cred_unlock(char *err, size_t errcap);
-/* Before a request: when the credential PROVIDER uses is sealed and the store is locked, opens it
- * (asking for the passphrase if need be), so a request that cannot have its key fails before
- * anything is journaled. 0 when it is ready (or needs nothing); PIC_CRED_NO_TTY when there
- * is no terminal to ask on, with err one sentence naming the ways out; -1 with err otherwise (a
- * wrong passphrase). */
+/* Before admitting a request or starting a detached run: checks whether PROVIDER's chosen
+ * credential (using MODEL for keyFor rules and LABEL as an explicit override when non-NULL,
+ * else the process's own) is available, without unlocking the store or mutating process-global
+ * state. 0 when ready (or needs no key); -1 with err naming the missing variable or label
+ * (never a secret value). */
+int pic_cred_preflight(const char *provider, const char *env, const char *literal, const char *model,
+                       const char *label, char *err, size_t errcap);
+/* Before a request: verifies PROVIDER's chosen credential is available (env-pinned or missing
+ * credentials fail immediately, naming the variable), and when it is sealed and the store is
+ * locked, opens it (asking for the passphrase if need be), so a request that cannot have its key
+ * fails before anything is journaled. 0 when ready (or needs no key); PIC_CRED_NO_TTY when there
+ * is no terminal to ask on, with err one sentence naming the ways out; -1 with err otherwise. */
 #define PIC_CRED_NO_TTY (-2)
 int pic_cred_ready(const char *provider, const char *env, const char *literal, char *err, size_t errcap);
 /* Unlocks the store with PASS (N bytes) given by the caller instead of asked (RPC's unlock); a

@@ -147,6 +147,14 @@ const char *pic_host_where(const char *source);
 int pic_host_open(const char *target);
 /* Host only: 1 when HOME is the account's own home directory (the password database's), else 0. */
 int pic_host_own_home(void);
+/* Host only: builds a usable PATH into OUT (CAP bytes). When AUGMENT is 0, preserves a non-empty
+ * PATH and fills standard host directories (/opt/homebrew/bin, /usr/local/bin, /usr/bin, /bin,
+ * $HOME/.local/bin) only when PATH is unset or empty; when AUGMENT is nonzero, appends any
+ * missing standard directories after the current PATH (for login agents started with a bare PATH).
+ * Returns 1 when OUT should replace PATH, 0 when PATH is already sufficient. */
+int pic_host_path(int augment, char *out, size_t cap);
+/* Host only: ensures PATH is set in this process's environment using pic_host_path(AUGMENT, ...). */
+void pic_host_ensure_path(int augment);
 /* The err pic_tty_secret gives when there is no terminal to ask on. */
 #define PIC_NO_TERMINAL "no terminal to ask on"
 /* From now on this process never asks on the terminal (RPC mode, whose client owns the terminal

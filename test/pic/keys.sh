@@ -295,6 +295,67 @@ grep '"id":"4"' "$T/out/rpc.out" | grep -q '"label":"default","kind":"api_key","
     fail "rpc: set_credential changed the saved choice, not only this process's"
 printf 'PASS: RPC get_credentials and set_credential\n'
 
+# Preflight: an env-pinned route (auth use env, --key env, or submit --model) fails fast before
+# admitting any submission or sending any HTTP request when its variable is unset, naming the
+# variable and leaking no secret; once supplied, it succeeds cleanly. Detached wake and child tool
+# runs inherit PATH (and fall back cleanly when PATH is unset) and surface missing env keys early.
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+(FAKE_API_KEY="$E2" && export FAKE_API_KEY && pic pre-use auth use fake env) || fail "pre-use: $(cat "$T/out/pre-use.err")"
+"$PIC" --db "$T/j-pre" --workspace "$T/ws" --model fake/m -p 'no admit' > "$T/out/pre1.out" 2> "$T/out/pre1.err" < /dev/null &&
+    fail "pre1: env-pinned ask succeeded with FAKE_API_KEY unset"
+grep -q 'FAKE_API_KEY' "$T/out/pre1.err" || fail "pre1: missing var name: $(cat "$T/out/pre1.err")"
+[ "$(requests)" = 0 ] || fail "pre1: $(requests) HTTP requests sent"
+[ "$("$SQLITE3" "$T/j-pre" "SELECT count(*) FROM pic_submission")" = 0 ] || fail "pre1: admitted a submission"
+"$PIC" --db "$T/j-pre" --workspace "$T/ws" --model fake/m submit pre-k1 'no submit' > "$T/out/pre2.out" 2> "$T/out/pre2.err" < /dev/null &&
+    fail "pre2: env-pinned submit succeeded with FAKE_API_KEY unset"
+grep -q 'FAKE_API_KEY' "$T/out/pre2.err" || fail "pre2: missing var name: $(cat "$T/out/pre2.err")"
+[ "$("$SQLITE3" "$T/j-pre" "SELECT count(*) FROM pic_submission")" = 0 ] || fail "pre2: admitted a submission"
+pic pre-back auth use fake second || fail "pre-back: $(cat "$T/out/pre-back.err")"
+"$PIC" --db "$T/j-pre" --workspace "$T/ws" --model fake/m --key env -p 'flag env' > "$T/out/pre3.out" 2> "$T/out/pre3.err" < /dev/null &&
+    fail "pre3: --key env succeeded with FAKE_API_KEY unset"
+grep -q 'FAKE_API_KEY' "$T/out/pre3.err" || fail "pre3: missing var name: $(cat "$T/out/pre3.err")"
+[ "$(requests)" = 0 ] || fail "pre3: $(requests) HTTP requests sent"
+[ "$("$SQLITE3" "$T/j-pre" "SELECT count(*) FROM pic_submission")" = 0 ] || fail "pre3: admitted a submission"
+(FAKE_API_KEY="$E2" && export FAKE_API_KEY && pic pre-use2 auth use fake env) || fail "pre-use2: $(cat "$T/out/pre-use2.err")"
+(FAKE_API_KEY="$E2" && export FAKE_API_KEY &&
+    "$PIC" --db "$T/j-pre" --workspace "$T/ws" --model fake/m -p 'env works' > "$T/out/pre4.out" 2> "$T/out/pre4.err" < /dev/null) ||
+    fail "pre4: $(cat "$T/out/pre4.err")"
+[ "$(requests)" = 1 ] && [ "$(sent_key 1)" = "$E2" ] || fail "pre4: request not sent with env key"
+PSID=$("$SQLITE3" "$T/j-pre" "SELECT session_id FROM pic_submission ORDER BY id DESC LIMIT 1")
+# Detached wake with env-pinned key unset fails fast naming FAKE_API_KEY, refuses the inbox row, and admits nothing.
+"$PIC" --db "$T/j-pre" --workspace "$T/ws" send --session "$PSID" prompt 'wake unset' > "$T/out/pre5.out" 2> "$T/out/pre5.err" < /dev/null ||
+    fail "pre5: send: $(cat "$T/out/pre5.err")"
+grep -q 'FAKE_API_KEY' "$T/out/pre5.err" || fail "pre5: detached wake did not name FAKE_API_KEY: $(cat "$T/out/pre5.err")"
+[ "$(requests)" = 1 ] || fail "pre5: detached wake sent an HTTP request"
+[ "$("$SQLITE3" "$T/j-pre" "SELECT count(*) FROM pic_submission")" = 1 ] || fail "pre5: detached wake admitted a submission"
+[ "$("$SQLITE3" "$T/j-pre" "SELECT count(*) FROM pic_inbox WHERE state = 'pending'")" = 0 ] ||
+    fail "pre5: left pending inbox row behind"
+# Detached wake with env key and custom PATH succeeds cleanly and delivers the new message (not the refused one).
+(FAKE_API_KEY="$E2" && export FAKE_API_KEY &&
+    "$PIC" --db "$T/j-pre" --workspace "$T/ws" send --session "$PSID" prompt 'wake ok' > "$T/out/pre6.out" 2> "$T/out/pre6.err" < /dev/null) ||
+    fail "pre6: $(cat "$T/out/pre6.err")"
+i=0
+while [ "$(requests)" -lt 2 ]; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "pre6: detached wake did not run: $(cat "$T/out/pre6.err")"; sleep 0.05; done
+[ "$(sent_key 2)" = "$E2" ] || fail "pre6: detached wake sent wrong key"
+grep -q 'wake ok' "$T/log/2.req" && ! grep -q 'wake unset' "$T/log/2.req" || fail "pre6: delivered refused message instead of wake ok"
+# Wait for detached run to settle before finishing.
+i=0
+while [ "$("$SQLITE3" "$T/j-pre" "SELECT count(*) FROM pic_submission WHERE status = 'admitted'")" != 0 ]; do
+    i=$((i + 1)); [ "$i" -lt 200 ] || fail "pre6: detached wake did not settle"; sleep 0.05
+done
+# Child tool execution with unset PATH gets standard host PATH fallback; custom PATH is preserved.
+env -u PATH "$PIC" --db "$T/j-pre" --workspace "$T/ws" bash 'printf "P=%s\n" "$PATH"; command -v sh' > "$T/out/pre-path1.out" 2> "$T/out/pre-path1.err" < /dev/null ||
+    fail "pre-path1: $(cat "$T/out/pre-path1.err")"
+grep -q '/usr/bin' "$T/out/pre-path1.out" && grep -q '/bin' "$T/out/pre-path1.out" || fail "pre-path1: $(cat "$T/out/pre-path1.out")"
+mkdir -p "$T/cbin"
+printf '#!/bin/sh\necho custom-bin-ok\n' > "$T/cbin/pic-test-tool"
+chmod +x "$T/cbin/pic-test-tool"
+PATH="$T/cbin:$PATH" "$PIC" --db "$T/j-pre" --workspace "$T/ws" bash 'pic-test-tool' > "$T/out/pre-path2.out" 2> "$T/out/pre-path2.err" < /dev/null ||
+    fail "pre-path2: $(cat "$T/out/pre-path2.err")"
+grep -q 'custom-bin-ok' "$T/out/pre-path2.out" || fail "pre-path2: $(cat "$T/out/pre-path2.out")"
+pic pre-restore auth use fake second || fail "pre-restore: $(cat "$T/out/pre-restore.err")"
+printf 'PASS: env-pinned preflight fails fast naming the variable before admission; detached runs and child tools inherit PATH\n'
+
 # No key text anywhere but the requests: the user database, the journal, outputs, an export.
 pic export export || fail "export: $(cat "$T/out/export.err")"
 pic dump dump || fail "dump"

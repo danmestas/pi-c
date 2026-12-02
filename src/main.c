@@ -1150,7 +1150,12 @@ static int apply_key_opt(const char *model) {
         return -1;
     }
     if (!pic_cred_has(km.provider, key_opt, km.key_env, km.key_literal)) {
-        fprintf(stderr, "pic: no key \"%s\" for %s (pic auth status lists its keys)\n", key_opt, km.provider);
+        if (strcmp(key_opt, "env") == 0) {
+            fprintf(stderr, "pic: the key \"env\" is chosen for %s but %s is not set\n", km.provider,
+                    km.key_env[0] ? km.key_env : "its variable");
+        } else {
+            fprintf(stderr, "pic: no key \"%s\" for %s (pic auth status lists its keys)\n", key_opt, km.provider);
+        }
         return -1;
     }
     if (pic_cred_override(km.provider, key_opt) != 0) {
@@ -2660,28 +2665,36 @@ static int model_provider(pic_provider *p, const char *name, const char *url, co
  * its own, whoever runs it); the endpoint (--api-url) stays. */
 static int provider_for(pic_store *s, pic_provider *p, const char *model, const char *thinking) {
     pic_provider next;
-    const char *saved = thinking_opt;
+    const char *saved = thinking_opt, *prev_model = p->model[0] ? p->model : built_model;
     int rc;
-    if (strcmp(p->model, built_model) == 0 && strcmp(model, built_model) == 0 &&
-        strcmp(thinking ? thinking : "", built_thinking) == 0) {
-        return 0;
-    }
     memset(&next, 0, sizeof next);
-    { /* a model with no key here is not this run's to finish (nor to fail) */
+    { /* a model whose credential is unavailable here is not this run's to finish (nor to fail) */
         pic_model m;
+        char why[PIC_ERR_CAP];
         if (pic_model_resolve(model, &m, s->err, sizeof s->err) != 0) {
             return -1;
         }
-        if (!pic_model_available(m.provider)) {
-            (void)snprintf(s->err, sizeof s->err, "its model %s needs a key: set %s or run `pic login %s`", model,
-                           m.key_env[0] ? m.key_env : "the provider's key variable", m.provider);
+        pic_cred_model(model);
+        if (pic_cred_ready(m.provider, m.key_env, m.key_literal, why, sizeof why) != 0) {
+            if (!pic_model_available(m.provider)) {
+                (void)snprintf(s->err, sizeof s->err, "its model %s needs a key: set %s or run `pic login %s`", model,
+                               m.key_env[0] ? m.key_env : "the provider's key variable", m.provider);
+            } else {
+                (void)snprintf(s->err, sizeof s->err, "its model %s needs a key: %s", model, why);
+            }
+            pic_cred_model(prev_model);
             return -1;
         }
+    }
+    if (strcmp(p->model, built_model) == 0 && strcmp(model, built_model) == 0 &&
+        strcmp(thinking ? thinking : "", built_thinking) == 0) {
+        return 0;
     }
     thinking_opt = thinking && *thinking ? thinking : NULL;
     rc = model_provider(&next, model, built_url, built_workspace, s->err, sizeof s->err);
     thinking_opt = saved;
     if (rc != 0) {
+        pic_cred_model(prev_model);
         if (next.free) {
             next.free(&next);
         }
@@ -3398,6 +3411,18 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     (void)snprintf(key, sizeof key, "ask-%lld-%09ld-%ld", (long long)(now / 1000000000), (long)(now % 1000000000),
                    (long)getpid());
     memset(&provider, 0, sizeof provider);
+    /* If the target conversation is already held by another pic process, refuse before credential preflight. */
+    if (session && *session) {
+        char held_sid[64];
+        if (pic_session_resolve(s, session, held_sid, sizeof held_sid) == 0) {
+            long holder = pic_lease_holder(s, held_sid);
+            if (holder != 0) {
+                (void)snprintf(s->err, sizeof s->err, "conversation %s is in use by another pic process (pid %ld)",
+                               held_sid, holder);
+                return -1;
+            }
+        }
+    }
     /* The provider first: a model that cannot be had leaves nothing admitted. */
     if (model_provider(&provider, model, url, workspace, s->err, sizeof s->err) != 0) {
         if (provider.free) {
@@ -3592,6 +3617,7 @@ static int rpc_key_ready(const char *model, char *provider, size_t pcap, char *e
     if (pic_model_resolve(model, &m, err, errcap) != 0) {
         return 0; /* the prompt reports it */
     }
+    pic_cred_model(model);
     rc = pic_cred_ready(m.provider, m.key_env, m.key_literal, err, errcap);
     (void)snprintf(provider, pcap, "%s", m.provider);
     return rc == PIC_CRED_NO_TTY ? 1 : rc;
@@ -5562,6 +5588,7 @@ int main(int argc, char **argv) {
         (void)unsetenv("PIC_PARENT");
     }
     pic_cred_adopt(); /* the master key a parent pic handed over, before anything can spawn */
+    pic_host_ensure_path(0); /* detached/daemon callers may pass an unset or empty PATH */
     pic_cred_offer_register(offer_keeper); /* after a typed passphrase: offer to stop asking for it */
     pic_cred_oauth_register(pic_oauth_ops()); /* the subscription sign-ins (oauth_*.c) */
     pic_cred_health_register(&pic_keyhealth_ops); /* what a refusal means for the key (keyhealth.c) */
@@ -6495,17 +6522,28 @@ int main(int argc, char **argv) {
             }
             ask_new_id = argv[i + 4];
         }
-        /* with --model, the request records its model and level, as ask's does (pic remote's prompts) */
+        /* with --model, the request records its model and level, as ask's does (pic remote's prompts);
+         * preflight its credential before admitting anything into the journal */
+        rc = 0;
+        if (model_flag) {
+            pic_model m;
+            if (pic_model_resolve(model_flag, &m, s.err, sizeof s.err) != 0 ||
+                pic_cred_preflight(m.provider, m.key_env, m.key_literal, model_flag, key_opt, s.err, sizeof s.err) != 0) {
+                rc = -1;
+            }
+        }
         s.model = model_flag;
         s.thinking = model_flag ? thinking_opt : NULL;
         /* --images: Pi's image content as a JSON array, from FILE or stdin (pic remote's) */
-        if (images_from && !(images_json = strcmp(images_from, "-") == 0 ? read_piped_stdin()
-                                                                         : pic_input_read(images_from, 64u << 20, 0, &ilen, NULL))) {
+        if (rc == 0 && images_from && !(images_json = strcmp(images_from, "-") == 0 ? read_piped_stdin()
+                                                                                    : pic_input_read(images_from, 64u << 20, 0, &ilen, NULL))) {
             fprintf(stderr, "pic: --images: cannot read %s\n", images_from);
             pic_close(&s);
             return 1;
         }
-        if (images_json && pic_images_from_json(s.db, images_json, "$", 1, &images, &nimages, &bytes, &error) != 0) {
+        if (rc != 0) {
+            /* preflight failed */
+        } else if (images_json && pic_images_from_json(s.db, images_json, "$", 1, &images, &nimages, &bytes, &error) != 0) {
             (void)snprintf(s.err, sizeof s.err, "--images: %s", error ? error : "not an array of image content");
             rc = -1;
         } else if (!(text = pic_image_prepare(argv[i + 2], images, &nimages, s.err, sizeof s.err))) {
@@ -6531,6 +6569,13 @@ int main(int argc, char **argv) {
         sqlite3_int64 seq = 0;
         memset(&provider, 0, sizeof provider);
         rc = model_provider(&provider, model, NULL, workspace, s.err, sizeof s.err);
+        if (rc == 0) {
+            pic_model m;
+            if (pic_model_resolve(built_model, &m, s.err, sizeof s.err) != 0 ||
+                pic_cred_ready(m.provider, m.key_env, m.key_literal, s.err, sizeof s.err) != 0) {
+                rc = -1;
+            }
+        }
         if (rc == 0) {
             if (context_window >= 0) {
                 provider.context_window = context_window;
@@ -6793,6 +6838,7 @@ int main(int argc, char **argv) {
         }
     } else if (strcmp(argv[i], "run") == 0) {
         const char *provider_name = NULL, *script = NULL, *url = NULL, *only = NULL;
+        int run_model_given = model_flag != NULL;
         pic_provider provider;
         memset(&provider, 0, sizeof provider);
         for (int j = i + 1; j < argc; j += 2) {
@@ -6808,6 +6854,7 @@ int main(int argc, char **argv) {
                 provider_name = argv[j + 1];
             } else if (strcmp(argv[j], "--model") == 0) {
                 model = argv[j + 1];
+                run_model_given = 1;
             } else if (strcmp(argv[j], "--api-url") == 0) {
                 url = argv[j + 1];
             } else {
@@ -6828,7 +6875,7 @@ int main(int argc, char **argv) {
             return usage();
         }
         if (rc == 0 && only) { /* only that conversation's requests, its unfinished one first */
-            char sid[64];
+            char sid[64], target[200] = "";
             sqlite3_stmt *q = NULL;
             rc = pic_session_resolve(&s, only, sid, sizeof sid);
             if (rc == 0 && sqlite3_prepare_v2(s.db, "SELECT coalesce(min(id), 0) FROM pic_submission WHERE session_id = ?"
@@ -6838,6 +6885,32 @@ int main(int argc, char **argv) {
                     s.running = sqlite3_column_int64(q, 0);
                 }
                 sqlite3_finalize(q);
+                q = NULL;
+            }
+            if (rc == 0 && !script && !s.running) { /* preflight before waking a pending inbox message */
+                char own[200] = "", level[16] = "", label[PIC_CRED_LABEL_CAP] = "";
+                pic_model m;
+                if (!run_model_given &&
+                    pic_session_choice(&s, sid, own, sizeof own, level, sizeof level, label, sizeof label) == 1) {
+                    (void)snprintf(target, sizeof target, "%s", own);
+                }
+                if (!target[0]) {
+                    (void)snprintf(target, sizeof target, "%s", built_model);
+                }
+                if (pic_model_resolve(target, &m, s.err, sizeof s.err) != 0) {
+                    rc = -1;
+                } else {
+                    if (!key_opt && label[0]) {
+                        (void)pic_cred_override(m.provider, label);
+                    }
+                    pic_cred_model(target);
+                    if (pic_cred_ready(m.provider, m.key_env, m.key_literal, s.err, sizeof s.err) != 0) {
+                        if (!key_opt && label[0]) {
+                            (void)pic_cred_override(m.provider, NULL);
+                        }
+                        rc = -1;
+                    }
+                }
             }
             s.session_only = 1;
             if (rc == 0 && !s.running) { /* a prompt waiting in its inbox: a wake (docs/design/grapevine.md) */
@@ -6848,6 +6921,24 @@ int main(int argc, char **argv) {
                     rc = -1;
                 } else if (woke == 0) {
                     (void)snprintf(s.err, sizeof s.err, "conversation %s has no unfinished request", sid);
+                    rc = -1;
+                }
+            }
+        } else if (rc == 0 && !script) {
+            int needs_default = 0;
+            sqlite3_stmt *q = NULL;
+            if (sqlite3_prepare_v2(s.db, "SELECT EXISTS (SELECT 1 FROM pic_submission WHERE status = 'admitted'"
+                                         " AND coalesce(model, '') = '')",
+                                   -1, &q, NULL) == SQLITE_OK) {
+                if (sqlite3_step(q) == SQLITE_ROW) {
+                    needs_default = sqlite3_column_int(q, 0);
+                }
+            }
+            sqlite3_finalize(q);
+            if (needs_default) {
+                pic_model m;
+                if (pic_model_resolve(built_model, &m, s.err, sizeof s.err) != 0 ||
+                    pic_cred_ready(m.provider, m.key_env, m.key_literal, s.err, sizeof s.err) != 0) {
                     rc = -1;
                 }
             }

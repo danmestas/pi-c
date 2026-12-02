@@ -752,12 +752,14 @@ static int att_spawn(att_state *a, const char *text) {
     argv[n++] = a->sid;
     argv[n++] = text;
     argv[n] = NULL;
-    if (o->key_model) { /* a sealed key: asked for once, on this terminal; the child has none */
+    if (o->key_model) { /* a sealed or env-pinned key: checked before starting a detached child */
         pic_model m;
         char err[PIC_ERR_CAP];
-        if (pic_model_resolve(o->key_model, &m, err, sizeof err) == 0 &&
-            pic_cred_ready(m.provider, m.key_env, m.key_literal, err, sizeof err) != 0) {
-            return att_note(a, "       (cannot start a request: %s)%s", err, NULL);
+        if (pic_model_resolve(o->key_model, &m, err, sizeof err) == 0) {
+            pic_cred_model(o->key_model);
+            if (pic_cred_ready(m.provider, m.key_env, m.key_literal, err, sizeof err) != 0) {
+                return att_note(a, "       (cannot start a request: %s)%s", err, NULL);
+            }
         }
     }
     if (pipe(errp) != 0) {
@@ -787,6 +789,7 @@ static int att_spawn(att_state *a, const char *text) {
             _exit(127);
         }
         close(errp[0]);
+        pic_host_ensure_path(0);
         execv(o->self, (char *const *)(void *)argv);
         _exit(127);
     }

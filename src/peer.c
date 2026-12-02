@@ -13,9 +13,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "cred.h"
 #include "inbox.h"
+#include "model.h"
 #include "peer.h"
+#include "platform.h"
 #include "userdb.h"
+
+extern char **environ;
 
 const char pic_peer_schema[] =
     "{\"name\":\"send_message\",\"description\":\"Send a message to another pic conversation of this user, in this "
@@ -136,17 +141,69 @@ static int peer_resolve(pic_store *s, const char *to, char *out, size_t cap) {
     return 0;
 }
 
+/* Builds the child environment before fork (async-signal-safe across multithreaded callers):
+ * inherits environ (including provider keys and PATH), replaces any stale PIC_KEY_FD with KEYFD
+ * when unlocked, and supplies a fallback PATH if PATH is unset or empty. */
+static char **peer_child_env(int keyfd, char *keyenv, size_t kcap, char *pathenv, size_t pcap) {
+    size_t ne = 0, k = 0;
+    int need_path = 0;
+    char **env;
+    char fb[4096];
+    if (pic_host_path(0, fb, sizeof fb)) {
+        if (snprintf(pathenv, pcap, "PATH=%s", fb) < (int)pcap) {
+            need_path = 1;
+        }
+    }
+    while (environ[ne]) {
+        ne++;
+    }
+    if (!(env = calloc(ne + 3, sizeof *env))) {
+        return NULL;
+    }
+    for (size_t i = 0; i < ne; i++) {
+        if (strncmp(environ[i], "PIC_KEY_FD=", 11) == 0) {
+            continue;
+        }
+        if (need_path && strncmp(environ[i], "PATH=", 5) == 0) {
+            continue;
+        }
+        env[k++] = environ[i];
+    }
+    if (need_path) {
+        env[k++] = pathenv;
+    }
+    if (keyfd >= 0) {
+        (void)snprintf(keyenv, kcap, "PIC_KEY_FD=%d", keyfd);
+        env[k++] = keyenv;
+    }
+    env[k] = NULL;
+    return env;
+}
+
 /* The wake component: a pic run for the conversation, in a session of its own, outliving this
  * process, its output discarded. The run takes the lease and admits the waiting prompt (or finds
  * it gone, or refused). */
 int pic_peer_start(const char *db, const char *ws, const char *conv) {
     pid_t pid;
-    int status = 0;
+    int status = 0, keyfd;
+    char keyenv[32], pathenv[4112];
+    char **env;
     if (!peer_exe[0]) {
+        return -1;
+    }
+    keyfd = pic_cred_handoff();
+    if (!(env = peer_child_env(keyfd, keyenv, sizeof keyenv, pathenv, sizeof pathenv))) {
+        if (keyfd >= 0) {
+            close(keyfd);
+        }
         return -1;
     }
     pid = fork();
     if (pid < 0) {
+        free(env);
+        if (keyfd >= 0) {
+            close(keyfd);
+        }
         return -1;
     }
     if (pid == 0) {
@@ -160,10 +217,19 @@ int pic_peer_start(const char *db, const char *ws, const char *conv) {
             _exit(127);
         }
         for (int fd = 3; fd < 1024; fd++) { /* none of the starter's pipes or locks: a lease is the run's own */
-            (void)close(fd);
+            if (fd != keyfd) {
+                (void)close(fd);
+            }
         }
-        execv(peer_exe, (char *const *)(void *)argv);
+        if (keyfd >= 0) {
+            (void)fcntl(keyfd, F_SETFD, 0);
+        }
+        execve(peer_exe, (char *const *)(void *)argv, env);
         _exit(127);
+    }
+    free(env);
+    if (keyfd >= 0) {
+        close(keyfd);
     }
     while (waitpid(pid, &status, 0) < 0) {
     }
@@ -466,8 +532,27 @@ char *pic_peer_standing(pic_store *s, const char *db, const char *ws, const char
                         " comes later as a message from that conversation.",
                         conv);
     }
-    if (wake && pic_peer_start(db, ws, conv) == 0) {
-        return peer_woken(s, key, conv, is_error);
+    if (wake) { /* preflight the conversation's credential before starting a detached run */
+        char own[200] = "", level[16] = "", label[PIC_CRED_LABEL_CAP] = "", err[PIC_ERR_CAP];
+        char *def = NULL;
+        const char *target = NULL;
+        pic_model m;
+        if (pic_session_choice(s, conv, own, sizeof own, level, sizeof level, label, sizeof label) == 1 && own[0]) {
+            target = own;
+        } else if ((def = pic_setting("defaultModel")) && *def) {
+            target = def;
+        }
+        if (target && pic_model_resolve(target, &m, err, sizeof err) == 0 &&
+            pic_cred_preflight(m.provider, m.key_env, m.key_literal, target, label[0] ? label : NULL, err,
+                               sizeof err) != 0) {
+            free(def);
+            (void)pic_inbox_withdraw(s, key, err);
+            return peer_fmt(is_error, 1, "Not delivered to conversation %s: %s. Do not expect an answer.", conv, err);
+        }
+        free(def);
+        if (pic_peer_start(db, ws, conv) == 0) {
+            return peer_woken(s, key, conv, is_error);
+        }
     }
     why = !prompt ? "as only a prompt starts one" : wake ? "as pic could not start one" : "as grapevine.wake is off";
     return pic_watched(s, conv)

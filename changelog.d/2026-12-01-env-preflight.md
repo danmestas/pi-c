@@ -1,0 +1,1 @@
+- Preflight `env`-pinned and missing credentials before admitting turns or starting detached runs (naming the unset variable without revealing secrets), and preserve/fallback `PATH` and unlocked credentials across detached runners and child tools.

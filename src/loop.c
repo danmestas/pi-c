@@ -5161,8 +5161,13 @@ int pic_model_usable(const char *model, const char *label, char *why, size_t cap
         return PIC_MODEL_NO_KEY;
     }
     if (label && *label && !pic_cred_has(m.provider, label, m.key_env, m.key_literal)) {
-        (void)snprintf(why, cap, "this conversation ran on %s with the key \"%s\", which %s no longer has", model, label,
-                       m.provider);
+        if (strcmp(label, "env") == 0 && m.key_env[0]) {
+            (void)snprintf(why, cap, "this conversation ran on %s with the key \"env\", which %s no longer has (%s is not set)",
+                           model, m.provider, m.key_env);
+        } else {
+            (void)snprintf(why, cap, "this conversation ran on %s with the key \"%s\", which %s no longer has", model,
+                           label, m.provider);
+        }
         return PIC_MODEL_KEY_GONE;
     }
     return PIC_MODEL_USABLE;

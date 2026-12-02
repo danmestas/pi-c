@@ -1271,6 +1271,7 @@ static void supervise(const char *workspace, const char *shell, const char *comm
         (void)signal(SIGINT, SIG_DFL);
         (void)signal(SIGTERM, SIG_DFL);
         (void)signal(SIGHUP, SIG_DFL);
+        pic_host_ensure_path(0);
         {
             char flag[] = "-c";
             char *sh_arg = strdup(shell), *cmd_arg = strdup(command);
@@ -1717,6 +1718,7 @@ static void sp_watchdog(const pic_spawn_req *q, int life, int report) {
                 (void)setenv(name, eq + 1, 1);
             }
         }
+        pic_host_ensure_path(0);
         execl("/bin/sh", "sh", "-c", q->command, (char *)NULL);
         _exit(127);
     }

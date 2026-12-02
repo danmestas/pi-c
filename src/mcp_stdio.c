@@ -21,6 +21,7 @@
 #include "mcp_stdio.h"
 #include "net.h"
 #include "pic.h"
+#include "platform.h"
 
 #define MS_LINE_CAP (32u << 20)
 #define MS_STDERR_KEEP 1024
@@ -174,6 +175,7 @@ static pic_mcp_pipe *ms_start(const pic_mcp_target *t, char *err, size_t errcap)
             (void)!write(ready[1], why, (size_t)n);
             _exit(127);
         }
+        pic_host_ensure_path(0);
         execvp(argv[0], argv);
         n = snprintf(why, sizeof why, "cannot run %s: %s", argv[0], strerror(errno));
         (void)!write(ready[1], why, (size_t)n);
@@ -380,6 +382,7 @@ static char *ms_run(const char *command, const char *const *env, int timeout, ch
                 (void)setenv(name, eq + 1, 1);
             }
         }
+        pic_host_ensure_path(0);
         execl("/bin/sh", "sh", "-c", command, (char *)NULL);
         _exit(127);
     }

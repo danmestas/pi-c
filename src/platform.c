@@ -1286,13 +1286,80 @@ static int host_file_users(const char *path, long *pids, char (*names)[32], int 
 
 /* platform.h key_command: /bin/sh -c COMMAND, stdout and stderr read until it exits or ten seconds
  * pass (then it is killed). */
+int pic_host_path(int augment, char *out, size_t cap) {
+    static const char *const more[] = {"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"};
+    const char *path = getenv("PATH"), *home = getenv("HOME");
+    char hb[1100];
+    size_t n = 0;
+    int changed = 0;
+    if (!out || cap == 0) {
+        return 0;
+    }
+    if (!augment && path && *path) {
+        (void)snprintf(out, cap, "%s", path);
+        return 0;
+    }
+    if (path && *path) {
+        int w = snprintf(out, cap, "%s", path);
+        if (w < 0 || (size_t)w >= cap) {
+            return 0;
+        }
+        n = (size_t)w;
+    } else {
+        out[0] = '\0';
+        changed = 1;
+    }
+    if (home && home[0] == '/' && !strchr(home, ':') && snprintf(hb, sizeof hb, "%s/.local/bin", home) < (int)sizeof hb) {
+        /* ok */
+    } else {
+        hb[0] = '\0';
+    }
+    for (int i = 0; i < 5 && n < cap; i++) {
+        const char *d = i == 4 ? hb : more[i];
+        size_t dl;
+        const char *f;
+        int have = 0;
+        if (!d || !*d) {
+            continue;
+        }
+        dl = strlen(d);
+        f = out;
+        while ((f = strstr(f, d)) != NULL) {
+            if ((f == out || f[-1] == ':') && (f[dl] == ':' || f[dl] == '\0')) {
+                have = 1;
+                break;
+            }
+            f += dl;
+        }
+        if (!have) {
+            int w = snprintf(out + n, cap - n, "%s%s", n ? ":" : "", d);
+            if (w < 0 || (size_t)w >= cap - n) {
+                return 0;
+            }
+            n += (size_t)w;
+            changed = 1;
+        }
+    }
+    return changed;
+}
+
+void pic_host_ensure_path(int augment) {
+    char np[4096];
+    if (pic_host_path(augment, np, sizeof np)) {
+        (void)setenv("PATH", np, 1);
+    }
+}
+
 static int host_key_command(const char *command, char *out, size_t cap, char *err, size_t errcap) {
     int op[2] = {-1, -1}, ep[2] = {-1, -1}, status = 0, done = 0;
-    char ebuf[512];
+    char ebuf[512], np[4096];
+    int have_path;
     size_t got = 0, egot = 0;
     pid_t pid;
     uint64_t deadline = host_mono_ns() + 10ull * 1000000000ull;
     out[0] = '\0';
+    /* Compute augmented PATH before fork so the child avoids non-async-signal-safe setenv(). */
+    have_path = pic_host_path(1, np, sizeof np);
     if (pipe(op) != 0 || pipe(ep) != 0) {
         (void)snprintf(err, errcap, "cannot start the key command: %s", strerror(errno));
         goto fail;
@@ -1310,41 +1377,14 @@ static int host_key_command(const char *command, char *out, size_t cap, char *er
         (void)dup2(ep[1], 2);
         close(op[0]);
         close(ep[0]);
-        { /* started at login (launchd, systemd), PATH is the system's bare one: a secret manager
-           * installed in the usual places is still found, after anything PATH already names */
-            const char *path = getenv("PATH"), *home = getenv("HOME");
-            const char *more[] = {"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", NULL};
-            char np[4096], hb[1100];
-            size_t n = (size_t)snprintf(np, sizeof np, "%s", path && *path ? path : "");
-            if (home && *home) {
-                (void)snprintf(hb, sizeof hb, "%s/.local/bin", home);
-            } else {
-                hb[0] = '\0';
-            }
-            for (int i = 0; i < 5 && n < sizeof np; i++) {
-                const char *d = i == 4 ? hb : more[i];
-                if (!d || !*d) {
-                    continue;
-                }
-                size_t dl = strlen(d);
-                const char *f = np;
-                int have = 0;
-                while ((f = strstr(f, d)) != NULL) {
-                    if ((f == np || f[-1] == ':') && (f[dl] == ':' || f[dl] == '\0')) {
-                        have = 1;
-                        break;
-                    }
-                    f += dl;
-                }
-                if (!have) {
-                    n += (size_t)snprintf(np + n, sizeof np - n, "%s%s", n ? ":" : "", d);
-                }
-            }
-            if (n < sizeof np) {
-                (void)setenv("PATH", np, 1);
-            }
+        /* started at login (launchd, systemd), PATH is the system's bare one: a secret manager
+         * installed in the usual places is still found, after anything PATH already names */
+        if (have_path) {
+            execl("/bin/sh", "sh", "-c", "PATH=\"$1\"; export PATH; exec /bin/sh -c \"$2\"", "_", np, command,
+                  (char *)NULL);
+        } else {
+            execl("/bin/sh", "sh", "-c", command, (char *)NULL);
         }
-        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
         _exit(127);
     }
     close(op[1]);
