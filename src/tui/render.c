@@ -9,6 +9,7 @@
 #endif
 #include "tui/render.h"
 
+#include "tui/image.h"
 #include "tui/term.h"
 #include "tui/theme.h"
 #include "tui/viewport.h"
@@ -79,6 +80,13 @@ struct tui_render {
     tui_lines box;
     size_t box_w;
     int box_crow, box_ccol;
+    /* image graphics state (Kitty & iTerm2 placement cleanup & redraw tracking) */
+    int kitty_ever;
+    int kitty_on_screen;
+    size_t prev_top, prev_vh;
+    int prev_box, prev_sr, prev_bar;
+    tui_scrollbar prev_g;
+    unsigned char *prev_iterm2; /* per-row: 1 when row y was covered by a visible iTerm2 image */
 };
 
 static void out_raw(tui_render *r, const char *s, size_t n)
@@ -100,25 +108,40 @@ static void out_raw(tui_render *r, const char *s, size_t n)
     r->out_n += n;
 }
 
-/* s[0..n) to the output, without its OSC 8 sequences when links are hidden.
- * Lines hold whole sequences, so one never spans two calls. */
+/* s[0..n) to the output, stripping internal image metadata markers and
+ * (when hide_links is set) OSC 8 hyperlink sequences. Also records whether
+ * any Kitty graphics transmit sequence was emitted so teardown can clean up. */
 static void out_add(tui_render *r, const char *s, size_t n)
 {
     const char *e = s + n, *p = s, *q;
-    if (!r->hide_links) {
+    if (!memchr(s, 0x1b, n)) {
         out_raw(r, s, n);
         return;
     }
     while ((q = memchr(p, 0x1b, (size_t)(e - p))) != NULL) {
-        if (e - q < 4 || memcmp(q, "\x1b]8;", 4) != 0) {
-            out_raw(r, p, (size_t)(q + 1 - p));
-            p = q + 1;
+        if (e - q >= 7 && memcmp(q, "\x1b_Pimg:", 7) == 0) {
+            out_raw(r, p, (size_t)(q - p));
+            for (p = q + 7; p < e && !(*p == 0x1b && p + 1 < e && p[1] == '\\'); p++)
+                ;
+            p = p == e ? e : p + 2;
             continue;
         }
-        out_raw(r, p, (size_t)(q - p));
-        for (p = q + 4; p < e && *p != 0x07 && !(*p == 0x1b && p + 1 < e && p[1] == '\\'); p++)
-            ;
-        p = p == e ? e : p + (*p == 0x07 ? 1 : 2);
+        if (r->hide_links && e - q >= 4 && memcmp(q, "\x1b]8;", 4) == 0) {
+            out_raw(r, p, (size_t)(q - p));
+            for (p = q + 4; p < e && *p != 0x07 && !(*p == 0x1b && p + 1 < e && p[1] == '\\'); p++)
+                ;
+            p = p == e ? e : p + (*p == 0x07 ? 1 : 2);
+            continue;
+        }
+        if (e - q >= 3 && memcmp(q, "\x1b_G", 3) == 0) {
+            if (!(e - q >= 6 && memcmp(q, "\x1b_Ga=d", 6) == 0))
+                r->kitty_ever = 1;
+            out_raw(r, p, (size_t)(q + 3 - p));
+            p = q + 3;
+            continue;
+        }
+        out_raw(r, p, (size_t)(q + 1 - p));
+        p = q + 1;
     }
     out_raw(r, p, (size_t)(e - p));
 }
@@ -355,10 +378,21 @@ int tui_render_replace(tui_render *r, const char *const *lines, size_t n)
     r->sel.on = 0;
     r->selecting = 0;
     r->sr.valid = 0; /* an open search finds its matches again */
-    if (r->full)
+    if (r->full) {
+        r->repaint = 1;
+        if (r->kitty_ever) {
+            out_str(r, SYNC_ON);
+            out_str(r, tui_image_kitty_delete_all());
+            out_str(r, SYNC_OFF);
+            r->kitty_on_screen = 0;
+            return out_flush(r);
+        }
         return 0; /* the next draw lays them out */
+    }
     out_str(r, SYNC_ON);
     out_str(r, CURSOR_HIDE);
+    if (r->kitty_ever)
+        out_str(r, tui_image_kitty_delete_all());
     out_str(r, "\x1b[2J\x1b[H\x1b[3J"); /* Pi's full redraw: screen, home, scrollback */
     for (size_t i = 0; i < n; i++) {
         out_str(r, lines[i]);
@@ -387,6 +421,10 @@ int tui_render_finish(tui_render *r)
     if (r->nprev > 0) {
         move_rows(r, r->at_row, r->nprev - 1);
         out_str(r, "\r\n");
+    }
+    if (r->kitty_ever) {
+        out_str(r, tui_image_kitty_delete_all());
+        r->kitty_on_screen = 0;
     }
     out_str(r, CURSOR_SHOW);
     free_prev(r);
@@ -428,6 +466,8 @@ static void free_screen(tui_render *r)
         free(r->screen[i]);
     free(r->screen);
     r->screen = NULL;
+    free(r->prev_iterm2);
+    r->prev_iterm2 = NULL;
     r->nscreen = 0;
 }
 
@@ -505,13 +545,89 @@ static char *match_line(const tui_render *r, const char *line, size_t i)
     return cur;
 }
 
-/* Row y of the viewport as it is to be shown; malloc'd. */
-static char *viewport_row(tui_render *r, size_t y, int bar, const tui_scrollbar *g)
+/* 1 when the multi-row image block containing transcript row IDX lies wholly
+ * inside the visible viewport [r->sc.top, r->sc.top + h) (avoiding the jump
+ * button row) and does not vertically overlap an active overlay or search box. */
+static int image_block_visible(const tui_render *r, size_t idx, const tui_image_meta *m, size_t h, size_t rows,
+                               int has_jump, size_t box_top)
+{
+    size_t bstart, bend, eff_end, y0, y1;
+    if ((size_t)m->offset > idx)
+        return 0;
+    bstart = idx - (size_t)m->offset;
+    bend = bstart + (size_t)m->rows;
+    eff_end = r->sc.top + (has_jump && h > 0 ? h - 1 : h);
+    if (bstart < r->sc.top || bend > eff_end)
+        return 0;
+    y0 = bstart - r->sc.top;
+    y1 = bend - r->sc.top;
+    if (r->box.n > 0 && y0 < box_top + r->box.n && y1 > box_top)
+        return 0;
+    if (r->sr.on) {
+        size_t sr_y1 = rows < 4 ? rows : 4;
+        if (y0 < sr_y1 && y1 > 1)
+            return 0;
+    }
+    return 1;
+}
+
+static int bar_row_changed(const tui_render *r, size_t y, int bar, const tui_scrollbar *g)
+{
+    if (bar != r->prev_bar)
+        return 1;
+    if (!bar)
+        return 0;
+    {
+        int now_thumb = y >= g->thumb_top && y < g->thumb_top + g->thumb_height;
+        int was_thumb = y >= r->prev_g.thumb_top && y < r->prev_g.thumb_top + r->prev_g.thumb_height;
+        return now_thumb != was_thumb;
+    }
+}
+
+static void scrollbar_cell(size_t y, const tui_scrollbar *g, char *cell, size_t cap)
+{
+    int thumb = y >= g->thumb_top && y < g->thumb_top + g->thumb_height;
+    (void)snprintf(cell, cap, "%s%s\x1b[39m", tui_fg(thumb ? TUI_T_SCROLLBAR_THUMB : TUI_T_SCROLLBAR_TRACK),
+                   thumb ? "\xe2\x94\x83" : "\xe2\x94\x82");
+}
+
+/* Row y of the viewport as it is to be shown; malloc'd. *row_img_kind receives
+ * TUI_IMG_KITTY or TUI_IMG_ITERM2 when row y carries a live graphics sequence,
+ * and *row_img_rows receives the block's total row count. */
+static char *viewport_row(tui_render *r, size_t y, size_t h, size_t rows, int bar, const tui_scrollbar *g,
+                          int has_jump, size_t box_top, int *row_img_kind, int *row_img_rows)
 {
     size_t i = r->sc.top + y, c0, c1;
     const char *line = i < r->sc.content ? content_at(r, i) : "";
+    tui_image_meta im;
+    char fb_buf[224];
     char *s;
-    if (!r->sc.follow && r->sc.top < tui_scroll_max(&r->sc) && y + 1 == r->sc.height) {
+    *row_img_kind = TUI_IMG_NONE;
+    *row_img_rows = 0;
+
+    if (tui_image_line_meta(line, &im)) {
+        if (image_block_visible(r, i, &im, h, rows, has_jump, box_top)) {
+            if (im.role == 1) {
+                *row_img_kind = im.kind;
+                *row_img_rows = im.rows;
+                return strdup(line);
+            }
+            line = ""; /* reservation row: blank cells, scrollbar still drawn if active */
+        } else {
+            size_t bstart = i >= (size_t)im.offset ? i - (size_t)im.offset : 0;
+            int first_vis = (i == bstart) || (bstart < r->sc.top && y == 0);
+            if (first_vis && im.fallback[0]) {
+                size_t cols = content_cols(r);
+                size_t fit = tui_fit(im.fallback, strlen(im.fallback), cols);
+                (void)snprintf(fb_buf, sizeof fb_buf, "\x1b[2m%.*s\x1b[0m", (int)fit, im.fallback);
+                line = fb_buf;
+            } else {
+                line = "";
+            }
+        }
+    }
+
+    if (has_jump && y + 1 == r->sc.height) {
         /* the jump button over the right end of the last row */
         size_t cols = content_cols(r), keep = cols > JUMP_W + 2 * JUMP_MARGIN ? cols - JUMP_W - 2 * JUMP_MARGIN : 0, fit, w;
         char buf[1024];
@@ -533,10 +649,8 @@ static char *viewport_row(tui_render *r, size_t y, int bar, const tui_scrollbar 
         free(m);
     }
     if (s && bar) {
-        int thumb = y >= g->thumb_top && y < g->thumb_top + g->thumb_height;
         char cell[48], *b;
-        (void)snprintf(cell, sizeof cell, "%s%s\x1b[39m", tui_fg(thumb ? TUI_T_SCROLLBAR_THUMB : TUI_T_SCROLLBAR_TRACK),
-                       thumb ? "\xe2\x94\x83" : "\xe2\x94\x82");
+        scrollbar_cell(y, g, cell, sizeof cell);
         b = tui_line_bar(s, r->cols > 0 ? (size_t)r->cols : 1, cell);
         free(s);
         s = b;
@@ -816,9 +930,12 @@ int tui_render_hit(const tui_render *r, int x, int y, int *line, int *col)
 static int paint(tui_render *r)
 {
     size_t rows = r->rows > 0 ? (size_t)r->rows : 1, skip, nd, h;
+    size_t box_top = 0, box_left = 0;
     char **next;
+    int *img_kind, *img_rows, *row_changed;
+    unsigned char *cur_iterm2, *iterm2_dirty;
     tui_scrollbar g = {0, 0};
-    int bar;
+    int bar, has_jump, frame_has_kitty = 0, clear_kitty = 0;
     if (sync_view(r) != 0)
         return -1;
     nd = dock_rows(r, &skip);
@@ -827,38 +944,148 @@ static int paint(tui_render *r)
     r->vh = h;
     search_refresh(r);
     bar = bar_visible(r) && tui_scrollbar_geometry(&r->sc, &g);
+    has_jump = !r->sc.follow && r->sc.top < tui_scroll_max(&r->sc) && h > 0;
+    if (r->box.n)
+        box_place(r, h, &box_top, &box_left);
     next = calloc(rows, sizeof *next);
-    if (!next)
+    img_kind = calloc(rows, sizeof *img_kind);
+    img_rows = calloc(rows, sizeof *img_rows);
+    row_changed = calloc(rows, sizeof *row_changed);
+    cur_iterm2 = calloc(rows, sizeof *cur_iterm2);
+    iterm2_dirty = calloc(rows, sizeof *iterm2_dirty);
+    if (!next || !img_kind || !img_rows || !row_changed || !cur_iterm2 || !iterm2_dirty) {
+        free(next);
+        free(img_kind);
+        free(img_rows);
+        free(row_changed);
+        free(cur_iterm2);
+        free(iterm2_dirty);
         return -1;
+    }
     for (size_t y = 0; y < rows; y++) {
-        next[y] = y < h ? viewport_row(r, y, bar, &g) : strdup(r->dock.lines[skip + y - h]);
+        next[y] = y < h ? viewport_row(r, y, h, rows, bar, &g, has_jump, box_top, &img_kind[y], &img_rows[y])
+                        : strdup(r->dock.lines[skip + y - h]);
         if (!next[y]) {
             for (size_t j = 0; j < y; j++)
                 free(next[j]);
             free(next);
+            free(img_kind);
+            free(img_rows);
+            free(row_changed);
+            free(cur_iterm2);
+            free(iterm2_dirty);
             return -1;
+        }
+        if (img_kind[y] == TUI_IMG_KITTY) {
+            frame_has_kitty = 1;
+        } else if (img_kind[y] == TUI_IMG_ITERM2) {
+            size_t span = img_rows[y] > 0 ? (size_t)img_rows[y] : 1;
+            size_t y0 = y + 1 >= span ? y + 1 - span : 0;
+            int dirty = r->repaint || r->nscreen != rows || strcmp(r->screen[y], next[y]) != 0 ||
+                        bar_row_changed(r, y, bar, &g);
+            for (size_t k = y0; k <= y; k++) {
+                cur_iterm2[k] = 1;
+                if (dirty)
+                    iterm2_dirty[k] = 1;
+            }
         }
     }
     if (r->sr.on)
         search_overlay(r, next, rows);
     if (r->box.n)
         box_overlay(r, next, h);
+
+    if (r->kitty_on_screen) {
+        if (r->repaint || r->nscreen != rows || r->sc.top != r->prev_top || h != r->prev_vh ||
+            (r->box.n > 0) != r->prev_box || r->sr.on != r->prev_sr) {
+            clear_kitty = 1;
+        } else {
+            for (size_t y = 0; y < rows; y++) {
+                if (strcmp(r->screen[y], next[y]) != 0 &&
+                    (img_kind[y] == TUI_IMG_KITTY || strstr(r->screen[y], "\x1b_G") != NULL)) {
+                    clear_kitty = 1;
+                    break;
+                }
+            }
+        }
+    }
+
     out_str(r, SYNC_ON);
     out_str(r, CURSOR_HIDE);
+    if (clear_kitty)
+        out_str(r, tui_image_kitty_delete_placements());
     if (r->repaint || r->nscreen != rows)
         out_str(r, "\x1b[2J");
     for (size_t y = 0; y < rows; y++) {
         size_t e = y; /* the last row of a run that wraps (TUI_ROW_WRAPS): written as one line, autowrap on */
         int changed = r->repaint || r->nscreen != rows;
         char pos[32];
-        while (e + 1 < rows && row_wraps(next[e]))
+        if (img_kind[y] == TUI_IMG_KITTY) {
+            if (!changed)
+                changed = strcmp(r->screen[y], next[y]) != 0 || bar_row_changed(r, y, bar, &g);
+            if (!changed && r->prev_iterm2 && y < r->nscreen && r->prev_iterm2[y])
+                changed = 1;
+            row_changed[y] = changed;
+            if (changed || clear_kitty) {
+                (void)snprintf(pos, sizeof pos, "\x1b[%zu;1H", y + 1);
+                out_str(r, pos);
+                out_str(r, ROW_END ROW_CLEAR);
+                if (bar && r->cols > 0) {
+                    char cell[48];
+                    scrollbar_cell(y, &g, cell, sizeof cell);
+                    (void)snprintf(pos, sizeof pos, "\x1b[%zu;%dH", y + 1, r->cols);
+                    out_str(r, pos);
+                    out_str(r, cell);
+                    out_str(r, ROW_END);
+                }
+            }
+            continue;
+        }
+        if (img_kind[y] == TUI_IMG_ITERM2) {
+            size_t span = img_rows[y] > 0 ? (size_t)img_rows[y] : 1;
+            size_t y0 = y + 1 >= span ? y + 1 - span : 0;
+            if (!changed)
+                changed = strcmp(r->screen[y], next[y]) != 0 || bar_row_changed(r, y, bar, &g);
+            if (!changed && r->prev_iterm2 && y < r->nscreen && !r->prev_iterm2[y])
+                changed = 1;
+            for (size_t k = y0; !changed && k < y; k++) {
+                if (row_changed[k])
+                    changed = 1;
+            }
+            row_changed[y] = changed;
+            if (changed) {
+                (void)snprintf(pos, sizeof pos, "\x1b[%zu;1H", y + 1);
+                out_str(r, pos);
+                out_str(r, ROW_END ROW_CLEAR);
+                if (bar && r->cols > 0) {
+                    char cell[48];
+                    scrollbar_cell(y, &g, cell, sizeof cell);
+                    (void)snprintf(pos, sizeof pos, "\x1b[%zu;%dH", y + 1, r->cols);
+                    out_str(r, pos);
+                    out_str(r, cell);
+                    out_str(r, ROW_END);
+                    (void)snprintf(pos, sizeof pos, "\x1b[%zu;1H", y + 1);
+                    out_str(r, pos);
+                }
+                out_str(r, next[y]);
+                out_str(r, ROW_END);
+            }
+            continue;
+        }
+        while (e + 1 < rows && row_wraps(next[e]) && img_kind[e + 1] == TUI_IMG_NONE)
             e++;
-        for (size_t k = y; !changed && k <= e; k++)
+        for (size_t k = y; !changed && k <= e; k++) {
             changed = strcmp(r->screen[k], next[k]) != 0;
+            if (!changed && r->prev_iterm2 && k < r->nscreen && r->prev_iterm2[k] &&
+                (!cur_iterm2[k] || iterm2_dirty[k]))
+                changed = 1;
+        }
         if (!changed) {
             y = e;
             continue;
         }
+        for (size_t k = y; k <= e; k++)
+            row_changed[k] = 1;
         (void)snprintf(pos, sizeof pos, "\x1b[%zu;1H", y + 1);
         out_str(r, pos);
         if (e > y)
@@ -872,10 +1099,42 @@ static int paint(tui_render *r)
             out_str(r, ROW_CLEAR);
         y = e;
     }
+    if (frame_has_kitty) {
+        for (size_t y = 0; y < h; y++) {
+            if (img_kind[y] == TUI_IMG_KITTY) {
+                int redraw = row_changed[y] || clear_kitty;
+                size_t span = img_rows[y] > 0 ? (size_t)img_rows[y] : 1;
+                size_t end = y + span < h ? y + span : h;
+                for (size_t k = y + 1; !redraw && k < end; k++) {
+                    if (row_changed[k])
+                        redraw = 1;
+                }
+                if (redraw) {
+                    char pos[32];
+                    (void)snprintf(pos, sizeof pos, "\x1b[%zu;1H", y + 1);
+                    out_str(r, pos);
+                    out_str(r, next[y]);
+                    out_str(r, ROW_END);
+                }
+            }
+        }
+    }
+    free(img_kind);
+    free(img_rows);
+    free(row_changed);
+    free(iterm2_dirty);
     free_screen(r);
     r->screen = next;
+    r->prev_iterm2 = cur_iterm2;
     r->nscreen = rows;
     r->repaint = 0;
+    r->kitty_on_screen = frame_has_kitty;
+    r->prev_top = r->sc.top;
+    r->prev_vh = h;
+    r->prev_box = r->box.n > 0;
+    r->prev_sr = r->sr.on;
+    r->prev_bar = bar;
+    r->prev_g = g;
     if (r->box.n) { /* the box has the cursor, or nobody does */
         size_t top, left;
         box_place(r, h, &top, &left);
@@ -934,6 +1193,11 @@ static void print_lines(tui_render *r, const tui_lines *l)
  * screen (and the dock, with_dock). */
 static int leave(tui_render *r, int print, int with_dock)
 {
+    if (r->kitty_ever) {
+        out_str(r, tui_image_kitty_delete_all());
+        (void)out_flush(r);
+        r->kitty_on_screen = 0;
+    }
     tui_term_alt(r->fd, 0);
     r->full = 0;
     tui_render_search_close(r);
@@ -968,6 +1232,11 @@ int tui_render_fullscreen(tui_render *r, int on, int cols, int rows)
     if (on && !r->full) {
         if (r->nprev > 0 && tui_render_finish(r) != 0)
             return -1;
+        if (r->kitty_ever) {
+            out_str(r, tui_image_kitty_delete_all());
+            (void)out_flush(r);
+            r->kitty_on_screen = 0;
+        }
         tui_scroll_init(&r->sc);
         r->sel.on = 0;
         enter(r);
@@ -1104,6 +1373,11 @@ int tui_render_pause(tui_render *r)
 {
     if (!r->full)
         return tui_render_finish(r);
+    if (r->kitty_ever) {
+        out_str(r, tui_image_kitty_delete_all());
+        (void)out_flush(r);
+        r->kitty_on_screen = 0;
+    }
     tui_term_alt(r->fd, 0);
     free_screen(r);
     return 0;

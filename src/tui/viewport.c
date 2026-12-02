@@ -173,7 +173,7 @@ int tui_wheel_lines(const char *setting)
 /* ---- walking a styled line ------------------------------------------------- */
 
 /* Bytes of the escape sequence at s (s[0] is ESC): CSI up to its final byte,
- * OSC up to BEL or ESC \, else ESC and one byte. */
+ * OSC up to BEL or ESC \, APC/DCS/PM/SOS up to ESC \, else ESC and one byte. */
 static size_t esc_len(const char *s, size_t n)
 {
     size_t i;
@@ -188,6 +188,13 @@ static size_t esc_len(const char *s, size_t n)
         for (i = 2; i < n; i++) {
             if (s[i] == '\a')
                 return i + 1;
+            if (s[i] == 0x1b && i + 1 < n && s[i + 1] == '\\')
+                return i + 2;
+        }
+        return n;
+    }
+    if (s[1] == '_' || s[1] == 'P' || s[1] == '^' || s[1] == 'X') {
+        for (i = 2; i < n; i++) {
             if (s[i] == 0x1b && i + 1 < n && s[i + 1] == '\\')
                 return i + 2;
         }
@@ -360,6 +367,9 @@ int tui_line_layout(const char *line, size_t cols, tui_lines *out)
     size_t n = strlen(line), fit;
     if (cols < 1)
         cols = 1;
+    /* Image graphics and reservation lines pass through verbatim without wrapping or truncation. */
+    if (strstr(line, "\x1b_G") != NULL || strstr(line, "\x1b]1337;File=") != NULL || strstr(line, "\x1b_Pimg:") != NULL)
+        return tui_lines_add(out, line, n);
     if (tui_width(line, n) <= cols)
         return tui_lines_add(out, line, n);
     fit = tui_fit(line, n, cols);

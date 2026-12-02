@@ -132,6 +132,17 @@ Cmd-click does nothing in Terminal. It cannot open a file path, or an address pi
 lines. With the mouse on (`/mouse`) pic still knows every link, paths included: a click opens it,
 and a Cmd-double-click opens it once.
 
+## Inline image previews
+
+In terminals that support the Kitty graphics protocol (kitty, Ghostty, WezTerm, Warp, Herdr, Rex,
+Orca) or iTerm2's inline images (iTerm2), pic renders scaled image previews directly in the
+transcript for images you attach to messages and images returned by tools (such as `read` or MCP
+tools), including when resuming a conversation. Non-PNG images are transcoded to PNG automatically
+for Kitty terminals. In unsupported terminals, under `tmux` or `screen`, or when
+`terminal.showImages` is `false`, pic prints a muted text placeholder such as
+`[Image: image/png 1200x800 (42 KB)]`. Set `PI_IMAGE_PROTOCOL` (`kitty`, `iterm2`, `none`, or `0`)
+to override protocol detection, or toggle `terminal.showImages` in `/settings`.
+
 ## When a reply is ready
 
 When a reply finishes (or a request fails) and pic is waiting for you, it rings the terminal's bell

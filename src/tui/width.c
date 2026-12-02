@@ -178,8 +178,8 @@ size_t tui_cluster_at(const char *s, size_t len, int *cols)
 }
 
 /* Bytes of the escape sequence at s[0] == ESC. CSI ends at a final byte
- * 0x40..0x7E, OSC at BEL or ESC \; any other ESC x is two bytes. A
- * truncated sequence takes the rest of the text. */
+ * 0x40..0x7E, OSC at BEL or ESC \, APC/DCS/PM/SOS at ESC \; any other ESC x
+ * is two bytes. A truncated sequence takes the rest of the text. */
 static size_t wd_esc_len(const char *s, size_t len)
 {
     if (len < 2)
@@ -196,6 +196,13 @@ static size_t wd_esc_len(const char *s, size_t len)
         for (size_t i = 2; i < len; i++) {
             if (s[i] == '\a')
                 return i + 1;
+            if (s[i] == 0x1b && i + 1 < len && s[i + 1] == '\\')
+                return i + 2;
+        }
+        return len;
+    }
+    if (s[1] == '_' || s[1] == 'P' || s[1] == '^' || s[1] == 'X') {
+        for (size_t i = 2; i < len; i++) {
             if (s[i] == 0x1b && i + 1 < len && s[i + 1] == '\\')
                 return i + 2;
         }

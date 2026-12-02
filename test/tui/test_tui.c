@@ -1,8 +1,11 @@
 /* Unit tests for the terminal UI modules (width, term decoder, render, editor). */
 #include "ignore.h"
+#include "image.h"
+#include "image_codec.h"
 #include "tui/atfile.h"
 #include "tui/editor.h"
 #include "tui/fuzzy.h"
+#include "tui/image.h"
 #include "tui/markdown.h"
 #include "tui/modelpanel.h"
 #include "tui/panel.h"
@@ -5610,6 +5613,524 @@ static void test_kitty(void)
     pass("kitty: Escape, Ctrl and Alt keys sent as CSI u decode as the keys their bytes are; the probe's 2027 and flags replies are read");
 }
 
+static void img_clear_env(void)
+{
+    static const char *const vars[] = {
+        "PI_IMAGE_PROTOCOL", "TMUX", "TERM", "TERM_PROGRAM", "KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR",
+        "WEZTERM_PANE", "WARP_SESSION_ID", "WARP_TERMINAL_SESSION_UUID", "ORCA_IMAGE_PROTOCOL", "ITERM_SESSION_ID",
+    };
+    for (size_t i = 0; i < sizeof vars / sizeof vars[0]; i++)
+        unsetenv(vars[i]);
+}
+
+static void test_tui_images(void)
+{
+    /* 1. Protocol detection & overrides */
+    img_clear_env();
+    setenv("TERM", "xterm-256color", 1);
+    check_int("img detect: unknown terminal", tui_image_detect(), TUI_IMG_NONE);
+
+    setenv("TERM_PROGRAM", "kitty", 1);
+    check_int("img detect: TERM_PROGRAM=kitty", tui_image_detect(), TUI_IMG_KITTY);
+    unsetenv("TERM_PROGRAM");
+    setenv("KITTY_WINDOW_ID", "1", 1);
+    check_int("img detect: KITTY_WINDOW_ID", tui_image_detect(), TUI_IMG_KITTY);
+    setenv("TMUX", "/tmp/tmux-1000/default,123,0", 1);
+    check_int("img detect: TMUX disables kitty", tui_image_detect(), TUI_IMG_NONE);
+    setenv("PI_IMAGE_PROTOCOL", "kitty", 1);
+    check_int("img detect: PI_IMAGE_PROTOCOL=kitty overrides TMUX", tui_image_detect(), TUI_IMG_KITTY);
+    setenv("PI_IMAGE_PROTOCOL", "iterm2", 1);
+    check_int("img detect: PI_IMAGE_PROTOCOL=iterm2", tui_image_detect(), TUI_IMG_ITERM2);
+    setenv("PI_IMAGE_PROTOCOL", "none", 1);
+    check_int("img detect: PI_IMAGE_PROTOCOL=none", tui_image_detect(), TUI_IMG_NONE);
+    setenv("PI_IMAGE_PROTOCOL", "0", 1);
+    check_int("img detect: PI_IMAGE_PROTOCOL=0", tui_image_detect(), TUI_IMG_NONE);
+
+    img_clear_env();
+    setenv("TERM", "tmux-256color", 1);
+    setenv("TERM_PROGRAM", "ghostty", 1);
+    check_int("img detect: TERM=tmux disables", tui_image_detect(), TUI_IMG_NONE);
+
+    img_clear_env();
+    setenv("TERM", "screen-256color", 1);
+    setenv("TERM_PROGRAM", "ghostty", 1);
+    check_int("img detect: TERM=screen disables", tui_image_detect(), TUI_IMG_NONE);
+
+    img_clear_env();
+    setenv("TERM", "xterm-ghostty", 1);
+    check_int("img detect: TERM ghostty", tui_image_detect(), TUI_IMG_KITTY);
+    img_clear_env();
+    setenv("GHOSTTY_RESOURCES_DIR", "/Applications/Ghostty.app", 1);
+    check_int("img detect: GHOSTTY_RESOURCES_DIR", tui_image_detect(), TUI_IMG_KITTY);
+    img_clear_env();
+    setenv("WEZTERM_PANE", "0", 1);
+    check_int("img detect: WEZTERM_PANE", tui_image_detect(), TUI_IMG_KITTY);
+    img_clear_env();
+    setenv("TERM_PROGRAM", "WezTerm", 1);
+    check_int("img detect: TERM_PROGRAM=WezTerm", tui_image_detect(), TUI_IMG_KITTY);
+    img_clear_env();
+    setenv("TERM_PROGRAM", "WarpTerminal", 1);
+    check_int("img detect: TERM_PROGRAM=WarpTerminal", tui_image_detect(), TUI_IMG_KITTY);
+    img_clear_env();
+    setenv("WARP_SESSION_ID", "abc", 1);
+    check_int("img detect: WARP_SESSION_ID", tui_image_detect(), TUI_IMG_KITTY);
+    img_clear_env();
+    setenv("WARP_TERMINAL_SESSION_UUID", "uuid", 1);
+    check_int("img detect: WARP_TERMINAL_SESSION_UUID", tui_image_detect(), TUI_IMG_KITTY);
+    img_clear_env();
+    setenv("TERM_PROGRAM", "herdr", 1);
+    check_int("img detect: herdr", tui_image_detect(), TUI_IMG_KITTY);
+    img_clear_env();
+    setenv("TERM_PROGRAM", "rex", 1);
+    check_int("img detect: rex", tui_image_detect(), TUI_IMG_KITTY);
+    img_clear_env();
+    setenv("TERM_PROGRAM", "orca", 1);
+    check_int("img detect: orca without protocol var", tui_image_detect(), TUI_IMG_NONE);
+    setenv("ORCA_IMAGE_PROTOCOL", "kitty", 1);
+    check_int("img detect: orca with kitty", tui_image_detect(), TUI_IMG_KITTY);
+    img_clear_env();
+    setenv("ITERM_SESSION_ID", "w0t0p0", 1);
+    check_int("img detect: ITERM_SESSION_ID", tui_image_detect(), TUI_IMG_ITERM2);
+    img_clear_env();
+    setenv("TERM_PROGRAM", "iTerm.app", 1);
+    check_int("img detect: TERM_PROGRAM=iTerm.app", tui_image_detect(), TUI_IMG_ITERM2);
+    img_clear_env();
+
+    /* 2. Cell px fallback on non-tty fd */
+    {
+        int cw = 0, ch = 0;
+        tui_image_cell_px(-1, &cw, &ch);
+        check_int("cell px default w", cw, 9);
+        check_int("cell px default h", ch, 18);
+    }
+
+    /* 3. Aspect-ratio cell geometry */
+    {
+        int c = 0, r = 0;
+        /* landscape 1200x800 in 60x24 cells of 9x18 (540x432 px) -> 60x20 */
+        tui_image_fit_cells(1200, 800, 9, 18, 60, 24, 0, &c, &r);
+        check_int("fit landscape cols", c, 60);
+        check_int("fit landscape rows", r, 20);
+        /* portrait 600x1200 in 60x24 cells of 9x18 -> 24x24 */
+        tui_image_fit_cells(600, 1200, 9, 18, 60, 24, 0, &c, &r);
+        check_int("fit portrait cols", c, 24);
+        check_int("fit portrait rows", r, 24);
+        /* tiny 1x1 -> 1x1 (does not upscale) */
+        tui_image_fit_cells(1, 1, 9, 18, 60, 24, 1, &c, &r);
+        check_int("fit tiny 1x1 cols", c, 1);
+        check_int("fit tiny 1x1 rows", r, 1);
+        /* small square 36x36 -> 4x2 */
+        tui_image_fit_cells(36, 36, 9, 18, 60, 24, 1, &c, &r);
+        check_int("fit 36x36 cols", c, 4);
+        check_int("fit 36x36 rows", r, 2);
+        /* ultra-wide 2000x100 -> 60x2 */
+        tui_image_fit_cells(2000, 100, 9, 18, 60, 24, 0, &c, &r);
+        check_int("fit ultrawide cols", c, 60);
+        check_int("fit ultrawide rows", r, 2);
+    }
+
+    /* 4. Kitty single-chunk, 4096-byte multi-chunk, delete sequences, JPEG/BMP transcoding + cache */
+    {
+        unsigned char *big_png = NULL, *small_png = NULL, *jpeg = NULL;
+        size_t big_len = 0, small_len = 0, jpeg_len = 0;
+        pic_rgba img = {NULL, 0, 0};
+        char *seq;
+        tui_lines l = {NULL, 0, 0};
+
+        pic_image_codec_register(&pic_image_codec);
+        tui_image_cache_clear();
+
+        /* 180x90 noisy image -> PNG > 3100 bytes -> multi-chunk Kitty (>4096 base64) */
+        img.w = 180;
+        img.h = 90;
+        img.px = malloc((size_t)(img.w * img.h * 4));
+        for (int i = 0; i < img.w * img.h; i++) {
+            img.px[i * 4 + 0] = (unsigned char)((i * 73 + (i / 180) * 19) & 0xff);
+            img.px[i * 4 + 1] = (unsigned char)((i * 37 + (i % 180) * 11) & 0xff);
+            img.px[i * 4 + 2] = (unsigned char)((i * 17 ^ (i >> 3)) & 0xff);
+            img.px[i * 4 + 3] = 255;
+        }
+        check_int("encode big png", pic_image_encode_png(&img, &big_png, &big_len), 0);
+        check_int("big png > 3200 bytes", big_len > 3200, 1);
+        check_int("encode jpeg", pic_image_encode_jpeg(&img, 80, &jpeg, &jpeg_len), 0);
+        pic_rgba_free(&img);
+
+        /* small 18x18 PNG -> single chunk */
+        img.w = 18;
+        img.h = 18;
+        img.px = calloc((size_t)(img.w * img.h * 4), 1);
+        for (int i = 0; i < img.w * img.h * 4; i++)
+            img.px[i] = 200;
+        check_int("encode small png", pic_image_encode_png(&img, &small_png, &small_len), 0);
+        pic_rgba_free(&img);
+
+        seq = tui_image_encode_kitty(small_png, small_len, 2, 1, 7);
+        check_int("kitty single non-null", seq != NULL, 1);
+        fs_has("kitty single header", seq, "\x1b_Ga=T,f=100,q=2,C=1,c=2,r=1,i=7;");
+        fs_lacks("kitty single omits m=1", seq, ",m=1;");
+        free(seq);
+
+        seq = tui_image_encode_kitty(big_png, big_len, 20, 5, 42);
+        check_int("kitty multi non-null", seq != NULL, 1);
+        fs_has("kitty multi first chunk", seq, "\x1b_Ga=T,f=100,q=2,C=1,c=20,r=5,i=42,m=1;");
+        fs_has("kitty multi final chunk", seq, "\x1b_Gm=0;");
+        free(seq);
+
+        check_str("kitty delete all", tui_image_kitty_delete_all(), "\x1b_Ga=d,d=A,q=2\x1b\\");
+        check_str("kitty delete placements", tui_image_kitty_delete_placements(), "\x1b_Ga=d,d=a,q=2\x1b\\");
+
+        /* JPEG -> PNG transcoding on Kitty + LRU cache hit even with codec unregistered */
+        check_int("render jpeg kitty", tui_image_render(jpeg, jpeg_len, "image/jpeg", "pic.jpg", 80, 0, 9, 18, TUI_IMG_KITTY, 1, &l), 0);
+        check_int("render jpeg kitty rows", (long)l.n, 5);
+        fs_has("jpeg transcoded to kitty f=100", l.lines[0], "\x1b_Ga=T,f=100,q=2,C=1,c=20,r=5,i=");
+        tui_lines_clear(&l);
+
+        pic_image_codec_register(NULL);
+        check_int("render jpeg kitty cache hit", tui_image_render(jpeg, jpeg_len, "image/jpeg", "pic.jpg", 80, 0, 9, 18, TUI_IMG_KITTY, 1, &l), 0);
+        check_int("cache hit rows", (long)l.n, 5);
+        fs_has("cache hit emits kitty", l.lines[0], "\x1b_Ga=T,f=100,q=2,C=1");
+        tui_lines_clear(&l);
+
+        /* Format validation & spoofed mime="image/png" checks (Finding 5) */
+        {
+            static const unsigned char garbage[] = "not a png at all, just text";
+            /* Minimal valid 2x2 24-bit BMP (file size = 14 + 40 + 16 = 70 bytes) */
+            static const unsigned char bmp2x2[] = {
+                'B', 'M', 70, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+                40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 24, 0,
+                0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 255, 0, 255, 0, 0, 0,
+                255, 0, 0, 255, 255, 255, 0, 0,
+            };
+            check_int("spoofed png with garbage falls back (kitty)",
+                      tui_image_render(garbage, sizeof garbage - 1, "image/png", NULL, 80, 0, 9, 18, TUI_IMG_KITTY, 1, &l), 0);
+            check_int("spoofed garbage 1 line", (long)l.n, 1);
+            fs_lacks("spoofed garbage no kitty", l.lines[0], "\x1b_G");
+            fs_has("spoofed garbage fallback", l.lines[0], "[Image: image/png");
+            tui_lines_clear(&l);
+
+            check_int("spoofed png with garbage falls back (iterm2)",
+                      tui_image_render(garbage, sizeof garbage - 1, "image/png", NULL, 80, 0, 9, 18, TUI_IMG_ITERM2, 1, &l), 0);
+            fs_lacks("spoofed garbage no iterm2", l.lines[0], "\x1b]1337;");
+            tui_lines_clear(&l);
+
+            /* Spoofed mime="image/png" on real JPEG bytes -> sniffs JPEG and transcodes to PNG on Kitty */
+            tui_image_cache_clear();
+            pic_image_codec_register(&pic_image_codec);
+            check_int("spoofed png with jpeg transcodes",
+                      tui_image_render(jpeg, jpeg_len, "image/png", NULL, 80, 0, 9, 18, TUI_IMG_KITTY, 1, &l), 0);
+            fs_has("spoofed jpeg kitty emits PNG base64 (iVBOR)", l.lines[0], ";iVBOR");
+            fs_has("spoofed jpeg fallback names image/jpeg", l.lines[0], "[Image: image/jpeg 180x90");
+            tui_lines_clear(&l);
+
+            /* Valid BMP on iTerm2 -> transcodes to PNG and refreshes fallback with 2x2 dimensions */
+            check_int("bmp iterm2 transcodes & refreshes fb",
+                      tui_image_render(bmp2x2, sizeof bmp2x2, "image/bmp", "b.bmp", 80, 0, 9, 18, TUI_IMG_ITERM2, 1, &l), 0);
+            fs_has("bmp iterm2 emits osc1337", l.lines[0], "\x1b]1337;File=inline=1;");
+            fs_has("bmp iterm2 fb has 2x2", l.lines[0], "[Image: b.bmp image/bmp 2x2 (70 B)]");
+            tui_lines_clear(&l);
+
+            /* Spoofed png with BMP bytes when codec is unregistered -> falls back to text */
+            tui_image_cache_clear();
+            pic_image_codec_register(NULL);
+            check_int("spoofed png with bmp no codec falls back (kitty)",
+                      tui_image_render(bmp2x2, sizeof bmp2x2, "image/png", NULL, 80, 0, 9, 18, TUI_IMG_KITTY, 1, &l), 0);
+            fs_lacks("bmp no codec no kitty", l.lines[0], "\x1b_G");
+            tui_lines_clear(&l);
+            check_int("spoofed png with bmp no codec falls back (iterm2)",
+                      tui_image_render(bmp2x2, sizeof bmp2x2, "image/png", NULL, 80, 0, 9, 18, TUI_IMG_ITERM2, 1, &l), 0);
+            fs_lacks("bmp no codec no iterm2", l.lines[0], "\x1b]1337;");
+            tui_lines_clear(&l);
+        }
+
+        /* C1 control stripping and UTF-8 truncation boundary in fallback text (Finding 7) */
+        {
+            char fb[160];
+            /* Raw 0x9B (C1 CSI), UTF-8 C1 U+009B (\xC2\x9B), U+0080 (\xC2\x80), and valid UTF-8 é (\xC3\xA9) */
+            tui_image_fallback("image/png", 10, 10, 42, "a\x9b" "b\xc2\x9b" "c\xc2\x80" "d\xc3\xa9", fb, sizeof fb);
+            check_str("fallback strips raw and UTF-8 C1", fb, "[Image: abcd\xc3\xa9 image/png 10x10 (42 B)]");
+            /* Long 3-byte UTF-8 filename (e.g. 30 * "漢" = 90 bytes > clean_name[80]) truncates cleanly on code-point boundary */
+            {
+                char long_utf8[96];
+                size_t p = 0;
+                for (int k = 0; k < 30; k++) {
+                    memcpy(long_utf8 + p, "\xe6\xbc\xa2", 3);
+                    p += 3;
+                }
+                long_utf8[p] = '\0';
+                tui_image_fallback("image/png", 10, 10, 42, long_utf8, fb, sizeof fb);
+                /* Verify every code point in fb decodes without U+FFFD */
+                size_t flen = strlen(fb);
+                for (size_t i = 0; i < flen;) {
+                    uint32_t cp = 0;
+                    i += tui_utf8_decode(fb + i, flen - i, &cp);
+                    if (cp == 0xfffd)
+                        fail("fallback utf8 boundary", "partial/invalid UTF-8 sequence in %s", fb);
+                }
+            }
+        }
+
+        /* Viewport-aware max_rows cap (Finding 8) */
+        {
+            tui_lines capped = {NULL, 0, 0};
+            /* 180x90 image normally takes 5 rows at 80 cols; capping max_rows=3 scales to 3 rows */
+            check_int("render capped max_rows=3",
+                      tui_image_render(big_png, big_len, "image/png", NULL, 80, 3, 9, 18, TUI_IMG_KITTY, 1, &capped), 0);
+            check_int("capped rows == 3", (long)capped.n, 3);
+            fs_has("capped kitty r=3", capped.lines[0], ",r=3,");
+            tui_lines_clear(&capped);
+        }
+
+        /* uncached non-PNG with codec absent -> graceful fallback */
+        {
+            static const unsigned char fake_webp[] = {
+                'R', 'I', 'F', 'F', 24, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ',
+                12, 0, 0, 0, 0, 0, 0, 0x9d, 0x01, 0x2a, 64, 0, 32, 0, 0, 0,
+            };
+            check_int("render lossy webp kitty fallback",
+                      tui_image_render(fake_webp, sizeof fake_webp, "image/webp", NULL, 80, 0, 9, 18, TUI_IMG_KITTY, 1, &l), 0);
+            check_int("fallback is 1 line", (long)l.n, 1);
+            fs_has("fallback text", l.lines[0], "[Image: image/webp 64x32 (32 B)]");
+            fs_lacks("fallback has no kitty", l.lines[0], "\x1b_G");
+            tui_lines_clear(&l);
+        }
+
+        /* iTerm2 encoding + cursor-up prefix */
+        check_int("render jpeg iterm2", tui_image_render(jpeg, jpeg_len, "image/jpeg", "shot.jpg", 80, 0, 9, 18, TUI_IMG_ITERM2, 1, &l), 0);
+        check_int("iterm2 rows", (long)l.n, 5);
+        fs_has("iterm2 cursor-up prefix", l.lines[4], "\x1b[4A\x1b]1337;File=inline=1;");
+        fs_has("iterm2 dims", l.lines[4], ";width=20;height=5;preserveAspectRatio=1");
+        fs_has("iterm2 bel", l.lines[4], "\x07");
+
+        /* 5. Width, plain, layout, and search ignore APC/OSC image payloads */
+        {
+            char *p;
+            tui_lines laid = {NULL, 0, 0};
+            tui_lines kl = {NULL, 0, 0};
+            check_int("render big png kitty", tui_image_render(big_png, big_len, "image/png", NULL, 80, 0, 9, 18, TUI_IMG_KITTY, 1, &kl), 0);
+            check_int("kitty line width == 0", (long)tui_width(kl.lines[0], strlen(kl.lines[0])), 0);
+            check_int("kitty res line width == 0", (long)tui_width(kl.lines[1], strlen(kl.lines[1])), 0);
+            check_int("iterm2 line width == 0", (long)tui_width(l.lines[4], strlen(l.lines[4])), 0);
+
+            p = tui_line_plain(kl.lines[0], 0, 999);
+            check_str("kitty plain is empty", p, "");
+            free(p);
+            p = tui_line_plain(l.lines[4], 0, 999);
+            check_str("iterm2 plain is empty", p, "");
+            free(p);
+
+            check_int("layout kitty narrow verbatim", tui_line_layout(kl.lines[0], 10, &laid), 0);
+            check_int("layout kitty 1 line", (long)laid.n, 1);
+            check_str("layout kitty exact", laid.lines[0], kl.lines[0]);
+            tui_lines_clear(&laid);
+
+            check_int("layout iterm2 narrow verbatim", tui_line_layout(l.lines[4], 10, &laid), 0);
+            check_int("layout iterm2 1 line", (long)laid.n, 1);
+            check_str("layout iterm2 exact", laid.lines[0], l.lines[4]);
+            tui_lines_clear(&laid);
+
+            {
+                const char *slines[3] = {"hello world", kl.lines[0], l.lines[4]};
+                find_is("search finds text", slines, 3, "hello", "0:0-5");
+                find_is("search ignores kitty payload", slines, 3, "iVBOR", "");
+                find_is("search ignores iterm2 payload", slines, 3, "1337", "");
+                find_is("search ignores meta marker", slines, 3, "Pimg", "");
+            }
+
+            /* 6. Fullscreen tui_render: Kitty & iTerm2 visibility, clipping, overlays, search, dock growth, scrollbar */
+            if (pipe(rfd) != 0)
+                fail("tui_images", "pipe");
+            fcntl(rfd[0], F_SETFL, fcntl(rfd[0], F_GETFL) | O_NONBLOCK);
+            {
+                tui_render *rr = tui_render_new(rfd[1]);
+                const char *hdr[] = {"line0", "line1"};
+                const char *tail[] = {"after0", "after1", "after2", "after3"};
+                const char *dock[] = {"ed", "ft"};
+                const char *dock2[] = {"ed2", "ft"};
+                const char *dock_tall[] = {"ed1", "ed2", "ed3", "ed4", "ed5", "ft"};
+                const char *got;
+
+                tui_render_options(rr, TUI_BAR_HIDDEN, 0);
+                check_int("fs enter", tui_render_fullscreen(rr, 1, 80, 12), 0);
+                (void)tui_render_commit(rr, hdr, 2);
+                (void)tui_render_commit(rr, (const char *const *)kl.lines, kl.n); /* 5 rows: indices 2..6 */
+                (void)tui_render_commit(rr, tail, 4); /* indices 7..10; total 11 lines, viewport h=10 -> top=1 */
+                (void)fs_read();
+
+                /* Full image (rows 2..6) inside viewport [1..11) -> emits Kitty graphics, strips Pimg marker */
+                check_int("fs full visible", tui_render_draw_split(rr, dock, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_has("fs emits kitty", got, "\x1b_Ga=T,f=100,q=2,C=1");
+                fs_lacks("fs strips internal Pimg marker", got, "\x1b_Pimg:");
+
+                /* Typing in dock does not clear or re-transmit Kitty image */
+                check_int("fs dock edit only", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_lacks("dock edit does not delete placements", got, "\x1b_Ga=d,d=a,q=2\x1b\\");
+                fs_lacks("dock edit does not re-emit kitty", got, "\x1b_Ga=T");
+
+                /* Finding 3: Search overlay vertically overlapping narrow (20-col) image suppresses Kitty */
+                check_int("search open", tui_render_search_toggle(rr), 1);
+                check_int("fs with search overlay", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_has("search clears kitty placements", got, "\x1b_Ga=d,d=a,q=2\x1b\\");
+                fs_lacks("search suppresses narrow overlapping kitty", got, "\x1b_Ga=T");
+                fs_has("search shows image fallback", got, "[Image: image/png 180x90");
+                tui_render_search_close(rr);
+                check_int("fs after search close", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_has("search close restores kitty", got, "\x1b_Ga=T,f=100,q=2,C=1");
+
+                /* Finding 4: Growing the dock shrinks viewport h and clears Kitty placements that fell behind dock */
+                check_int("fs dock grows", tui_render_draw_split(rr, dock_tall, 6, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_has("dock growth clears kitty placements", got, "\x1b_Ga=d,d=a,q=2\x1b\\");
+                fs_lacks("dock growth suppresses clipped kitty", got, "\x1b_Ga=T");
+                /* Shrink dock back -> restores Kitty */
+                check_int("fs dock shrinks back", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_has("dock shrink restores kitty", got, "\x1b_Ga=T,f=100,q=2,C=1");
+
+                /* Scroll down (commit more lines so top=4, clipping rows 2..3 off top) */
+                {
+                    const char *more[] = {"m1", "m2", "m3"};
+                    (void)tui_render_commit(rr, more, 3); /* total 14 lines -> top=4, image [2..7) clipped at top! */
+                    check_int("fs top clipped", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                    got = fs_read();
+                    fs_has("top clip clears kitty placements", got, "\x1b_Ga=d,d=a,q=2\x1b\\");
+                    fs_lacks("top clip suppresses kitty graphics", got, "\x1b_Ga=T");
+                    fs_has("top clip shows fallback", got, "[Image: image/png 180x90");
+                }
+
+                /* Scroll back up to top=0: image [2..7) fully visible again (with jump button on row 9) -> re-emits */
+                check_int("fs scroll top", tui_render_edge(rr, 0), 1);
+                check_int("fs top=0 redraw", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_has("top=0 re-emits kitty", got, "\x1b_Ga=T,f=100,q=2,C=1");
+
+                /* Open overlay box obscuring middle of viewport -> deletes placements & suppresses kitty */
+                {
+                    const char *box[] = {"+----+", "| hi |", "+----+"};
+                    check_int("box open", tui_render_box(rr, box, 3, 6, -1, 0), 0);
+                    check_int("fs with box", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                    got = fs_read();
+                    fs_has("box clears kitty placements", got, "\x1b_Ga=d,d=a,q=2\x1b\\");
+                    fs_lacks("box suppresses obscured kitty", got, "\x1b_Ga=T");
+                    /* Close box -> re-emits kitty */
+                    check_int("box close", tui_render_box(rr, NULL, 0, 0, -1, 0), 0);
+                    check_int("fs after box close", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                    got = fs_read();
+                    fs_has("box close restores kitty", got, "\x1b_Ga=T,f=100,q=2,C=1");
+                }
+
+                /* Replace emits delete-all */
+                check_int("fs replace", tui_render_replace(rr, hdr, 2), 0);
+                got = fs_read();
+                fs_has("replace emits delete-all", got, "\x1b_Ga=d,d=A,q=2\x1b\\");
+
+                /* Finish emits delete-all */
+                check_int("fs finish", tui_render_finish(rr), 0);
+                got = fs_read();
+                fs_has("finish emits delete-all", got, "\x1b_Ga=d,d=A,q=2\x1b\\");
+                tui_render_free(rr);
+            }
+
+            /* Finding 2: Fullscreen iTerm2 ghost-slice clearing & scrollbar thumb updates */
+            {
+                tui_render *rr = tui_render_new(rfd[1]);
+                const char *hdr[] = {"line0", "line1"};
+                const char *tail[] = {"after0", "after1", "after2", "after3"};
+                const char *dock[] = {"ed", "ft"};
+                const char *box[] = {"+----+", "| hi |", "+----+"};
+                const char *got;
+
+                tui_render_options(rr, TUI_BAR_HIDDEN, 0);
+                check_int("iterm2 fs enter", tui_render_fullscreen(rr, 1, 80, 12), 0);
+                (void)tui_render_commit(rr, hdr, 2);
+                (void)tui_render_commit(rr, (const char *const *)l.lines, l.n); /* 5 rows: indices 2..6 (screen rows 1..5 at top=1) */
+                (void)tui_render_commit(rr, tail, 4); /* total 11 lines, h=10 -> top=1 */
+                (void)fs_read();
+
+                /* Frame 1: iTerm2 image visible at screen rows 1..5 (1-based rows 2..6) */
+                check_int("iterm2 fs visible", tui_render_draw_split(rr, dock, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_has("iterm2 fs emits osc1337", got, "\x1b[4A\x1b]1337;File=inline=1;");
+
+                /* Frame 2: open box over middle (screen rows 3..5) -> suppresses iTerm2 and MUST explicitly clear
+                 * reservation rows that stayed empty (e.g. screen row 2 -> 1-based row 3) so no ghost slice stays! */
+                check_int("iterm2 box open", tui_render_box(rr, box, 3, 6, -1, 0), 0);
+                check_int("iterm2 fs obscured", tui_render_draw_split(rr, dock, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_lacks("iterm2 box suppresses osc1337", got, "\x1b]1337;File=");
+                fs_has("iterm2 box shows fallback", got, "[Image: shot.jpg image/jpeg 180x90");
+                fs_has("iterm2 box clears reservation row 3", got, "\x1b[3;1H\x1b[0m\x1b[K");
+
+                /* Frame 3: close box -> re-emits iTerm2 */
+                check_int("iterm2 box close", tui_render_box(rr, NULL, 0, 0, -1, 0), 0);
+                check_int("iterm2 fs restored", tui_render_draw_split(rr, dock, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_has("iterm2 box close restores osc1337", got, "\x1b[4A\x1b]1337;File=inline=1;");
+
+                /* Scrollbar thumb movement across iTerm2 image rows redraws scrollbar and re-emits image */
+                tui_render_options(rr, TUI_BAR_ALWAYS, 0);
+                {
+                    const char *extra[] = {"e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9",
+                                           "e10", "e11", "e12", "e13", "e14", "e15", "e16", "e17", "e18", "e19"};
+                    (void)tui_render_commit(rr, extra, 20);
+                }
+                check_int("iterm2 bar scroll top", tui_render_edge(rr, 0), 1);
+                check_int("iterm2 bar draw top=0", tui_render_draw_split(rr, dock, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_has("iterm2 bar top=0 emits osc1337", got, "\x1b[4A\x1b]1337;File=inline=1;");
+                fs_has("iterm2 bar draws scrollbar on row 7", got, "\x1b[7;80H");
+
+                /* Scroll down 1 line (top=1): image moves up 1 row, scrollbar thumb shifts, old bottom row 7 clears */
+                check_int("iterm2 bar scroll +1", tui_render_scroll(rr, 1), 1);
+                check_int("iterm2 bar draw top=1", tui_render_draw_split(rr, dock, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_has("iterm2 scroll +1 re-emits osc1337", got, "\x1b[4A\x1b]1337;File=inline=1;");
+                fs_has("iterm2 scroll +1 clears previous row 7", got, "\x1b[7;1H");
+                fs_has("iterm2 scroll +1 updates scrollbar on row 6", got, "\x1b[6;80H");
+
+                check_int("iterm2 fs finish", tui_render_finish(rr), 0);
+                tui_render_free(rr);
+            }
+            tui_term_restore();
+            close(rfd[0]);
+            close(rfd[1]);
+            tui_lines_clear(&kl);
+        }
+
+        /* 7. Transcript item toggle show_images=1 vs 0 */
+        {
+            tui_transcript *tr = tui_transcript_new();
+            tui_lines out = {NULL, 0, 0};
+            pic_image_codec_register(&pic_image_codec);
+            check_int("tr add image", tui_transcript_image(tr, small_png, small_len, "image/png", "dot.png"), 0);
+            check_int("tr has images", tui_transcript_has_images(tr), 1);
+            tui_transcript_image_opts(tr, TUI_IMG_KITTY, 9, 18, 0, 1);
+            check_int("tr render on", tui_transcript_render(tr, 0, 0, 80, &out), 0);
+            fs_has("tr on emits kitty", out.lines[0], "\x1b_Ga=T,f=100");
+            tui_lines_clear(&out);
+            tui_transcript_image_opts(tr, TUI_IMG_KITTY, 9, 18, 0, 0);
+            check_int("tr render off", tui_transcript_render(tr, 0, 0, 80, &out), 0);
+            fs_lacks("tr off no kitty", out.lines[0], "\x1b_G");
+            fs_has("tr off fallback", out.lines[0], "[Image: dot.png image/png 18x18");
+            tui_lines_clear(&out);
+            tui_transcript_free(tr);
+        }
+
+        tui_lines_clear(&l);
+        free(big_png);
+        free(small_png);
+        free(jpeg);
+        tui_image_cache_clear();
+        pic_image_codec_register(NULL);
+    }
+    pass("tui images: detection, aspect geometry, Kitty/iTerm2 encoding, transcoding+cache, width/search safety, fullscreen clipping & cleanup");
+}
+
 int main(void)
 {
     test_width();
@@ -5656,5 +6177,6 @@ int main(void)
     test_panel_skin();
     test_mpanel();
     test_suggest();
+    test_tui_images();
     return 0;
 }

@@ -612,6 +612,33 @@ int pic_image_process(const unsigned char *data, size_t len, const char *declare
     }
 }
 
+int pic_image_to_png(const unsigned char *data, size_t len, unsigned char **out, size_t *out_len, int *w, int *h) {
+    unsigned char *px = NULL;
+    int dw = 0, dh = 0;
+    if (!data || !len || !out || !out_len || !img_codec || !img_codec->decode || !img_codec->encode_png) {
+        return -1;
+    }
+    *out = NULL;
+    *out_len = 0;
+    if (img_codec->decode(data, len, &px, &dw, &dh) != 0) {
+        return -1;
+    }
+    if (img_codec->encode_png(px, dw, dh, out, out_len) != 0) {
+        free(px);
+        *out = NULL;
+        *out_len = 0;
+        return -1;
+    }
+    free(px);
+    if (w) {
+        *w = dw;
+    }
+    if (h) {
+        *h = dh;
+    }
+    return 0;
+}
+
 const char *pic_image_note(int rc) {
     return rc == PIC_IMAGE_TOO_LARGE ? PIC_IMAGE_TOO_BIG : PIC_IMAGE_UNCONVERTIBLE;
 }

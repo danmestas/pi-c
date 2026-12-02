@@ -46,6 +46,7 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `fullscreenCopyOnSelect` | true, false | true | copy a mouse selection to the clipboard |
 | `hyperlinks` | auto, on, off | auto | links in the terminal interface; auto is on except where the terminal is known to show or drop them, and inside tmux before 3.4; in Apple's Terminal the address is printed and a mouse click still opens it |
 | `terminal.showTerminalProgress` | true, false | false | emit OSC 9;4 terminal progress sequences while a request runs in supported terminals |
+| `terminal.showImages` | true, false | true | show scaled inline image previews in terminals that support Kitty or iTerm2 graphics |
 | `fullscreenWheelScrollLines` | auto, 1, 2, 3, 5, 10 | auto | lines per mouse wheel step |
 | `autoUpdate` | true, false | true | the terminal interface starts `pic update --auto` in the background: [updates](../manual/updates.md) |
 | `autoUpdate.source` | path | pic's own clone in `~/.pic/src` | the trunk checkout `pic update` pulls and builds in |

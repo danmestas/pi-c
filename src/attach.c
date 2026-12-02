@@ -467,7 +467,7 @@ static const char att_entries_sql[] =
     "  WHEN 'user' THEN json_patch(json_object('type', 'message_end', 'seq', e.seq, 'message', json_object('role', 'user',"
     "   'content', " ATT_USER_CONTENT ")), json_object('origin', " PIC_ORIGIN_SQL "))"
     "  WHEN 'tool_result' THEN json_object('type', 'tool_execution_end', 'seq', e.seq, 'toolCallId', f.call_id,"
-    "   'toolName', f.tool, 'result', json_object('content', json_array(json_object('type', 'text', 'text', e.body))),"
+    "   'toolName', f.tool, 'result', json_object('content', " ATT_USER_CONTENT "),"
     "   'isError', json(iif(f.is_error, 'true', 'false'))) END,"
     " CASE WHEN e.kind IN ('assistant', 'answer') THEN json_object('type', 'message_end', 'seq', e.seq, 'message',"
     "   json_object('role', 'assistant', 'content', json(CASE WHEN json_valid(e.body) THEN e.body ELSE '[]' END),"
