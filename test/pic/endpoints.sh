@@ -452,14 +452,16 @@ printf 'PASS: older pic.sqlite without picu_endpoint.api migrates cleanly to ope
 if command -v openssl > /dev/null 2>&1 && [ -n "$PY" ]; then
     stop
     # Two distinct private CAs, each signing a leaf cert with IP:127.0.0.1 SAN.
+    # Use ecparam + -config so macOS LibreSSL (/usr/bin/openssl) and OpenSSL 3 both work.
     for n in 1 2; do
-        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
-            -subj "/CN=pic-test-ca-$n" -addext 'basicConstraints=critical,CA:TRUE' \
-            -keyout "$T/ca$n.key" -out "$T/ca$n.pem" 2>/dev/null || fail "gen ca$n"
-        openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-            -subj "/CN=127.0.0.1" -keyout "$T/srv$n.key" -out "$T/srv$n.csr" 2>/dev/null || fail "gen csr$n"
+        printf '[req]\ndistinguished_name=dn\nx509_extensions=v3\n[dn]\n[v3]\nbasicConstraints=critical,CA:TRUE\n' > "$T/ca$n.cnf"
+        openssl ecparam -name prime256v1 -genkey -noout -out "$T/ca$n.key" 2>/dev/null || fail "gen ca$n key"
+        openssl req -new -x509 -sha256 -key "$T/ca$n.key" -days 2 -subj "/CN=pic-test-ca-$n" \
+            -config "$T/ca$n.cnf" -extensions v3 -out "$T/ca$n.pem" 2>/dev/null || fail "gen ca$n"
+        openssl ecparam -name prime256v1 -genkey -noout -out "$T/srv$n.key" 2>/dev/null || fail "gen srv$n key"
+        openssl req -new -sha256 -key "$T/srv$n.key" -subj "/CN=127.0.0.1" -out "$T/srv$n.csr" 2>/dev/null || fail "gen csr$n"
         printf 'basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\n' > "$T/ext$n.cnf"
-        openssl x509 -req -in "$T/srv$n.csr" -CA "$T/ca$n.pem" -CAkey "$T/ca$n.key" -CAcreateserial \
+        openssl x509 -req -sha256 -in "$T/srv$n.csr" -CA "$T/ca$n.pem" -CAkey "$T/ca$n.key" -CAcreateserial \
             -days 2 -extfile "$T/ext$n.cnf" -out "$T/srv$n.pem" 2>/dev/null || fail "sign srv$n"
     done
     cat > "$T/tls_srv.py" <<'PY'

@@ -196,21 +196,24 @@ static pid_t start_tls_server(int family, const char *cert_pem, const char *key_
 }
 
 static void make_cert(const char *dir, const char *name, const char *subj, const char *san) {
-    char cmd[1024];
+    char cnf[320], cmd[1024];
+    FILE *fp;
     int rc;
+    (void)snprintf(cnf, sizeof cnf, "%s/%s.cnf", dir, name);
+    fp = fopen(cnf, "w");
+    assert(fp != NULL);
+    fprintf(fp, "[req]\ndistinguished_name = dn\nx509_extensions = v3\nprompt = no\n[dn]\nCN = test\n[v3]\n"
+                "basicConstraints = critical,CA:TRUE\n");
     if (san) {
-        (void)snprintf(cmd, sizeof cmd,
-                       "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 "
-                       "-subj '%s' -addext 'basicConstraints=critical,CA:TRUE' -addext 'subjectAltName=%s' "
-                       "-keyout '%s/%s.key' -out '%s/%s.crt' >/dev/null 2>&1",
-                       subj, san, dir, name, dir, name);
-    } else {
-        (void)snprintf(cmd, sizeof cmd,
-                       "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 "
-                       "-subj '%s' -addext 'basicConstraints=critical,CA:TRUE' "
-                       "-keyout '%s/%s.key' -out '%s/%s.crt' >/dev/null 2>&1",
-                       subj, dir, name, dir, name);
+        fprintf(fp, "subjectAltName = %s\n", san);
     }
+    assert(fclose(fp) == 0);
+    /* ecparam + -config works on both macOS LibreSSL (/usr/bin/openssl) and OpenSSL 3. */
+    (void)snprintf(cmd, sizeof cmd,
+                   "openssl ecparam -name prime256v1 -genkey -noout -out '%s/%s.key' >/dev/null 2>&1 && "
+                   "openssl req -new -x509 -sha256 -key '%s/%s.key' -days 2 -subj '%s' -config '%s' -extensions v3 "
+                   "-out '%s/%s.crt' >/dev/null 2>&1",
+                   dir, name, dir, name, subj, cnf, dir, name);
     rc = system(cmd);
     assert(rc == 0);
 }
