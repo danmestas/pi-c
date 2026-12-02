@@ -3,6 +3,8 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,8 +79,56 @@ static void ep_reason(sqlite3 *db, const char *body, char *out, size_t cap) {
     sqlite3_finalize(q);
 }
 
+int pic_endpoint_ca_check(const char *ca_file, char *out, size_t cap, char *err, size_t errcap) {
+    char resolved[PATH_MAX];
+    pic_net *net;
+    size_t n;
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    if (!ca_file) {
+        return 0;
+    }
+    if (!*ca_file) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "--ca needs a file path (or none to clear)");
+        }
+        return -1;
+    }
+    for (const char *p = ca_file; *p; p++) {
+        if ((unsigned char)*p < ' ' || *p == 0x7f) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "the CA path has a control character in it");
+            }
+            return -1;
+        }
+    }
+    if (!realpath(ca_file, resolved)) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "cannot read %s: %s", ca_file, strerror(errno));
+        }
+        return -1;
+    }
+    n = strlen(resolved);
+    if (n >= PIC_ENDPOINT_CA_CAP || (out && n >= cap)) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "the CA path is longer than %d bytes", PIC_ENDPOINT_CA_CAP - 1);
+        }
+        return -1;
+    }
+    if (!(net = pic_net_new_ca(resolved, err, errcap))) {
+        return -1;
+    }
+    pic_net_free(net);
+    if (out && cap) {
+        (void)snprintf(out, cap, "%s", resolved);
+    }
+    return 0;
+}
+
 int pic_endpoint_refresh(const char *name, int *count, char *err, size_t errcap) {
     char base[PIC_ENDPOINT_URL_CAP], api[PIC_ENDPOINT_API_CAP] = PIC_ENDPOINT_API_DEFAULT;
+    char ca_file[PIC_ENDPOINT_CA_CAP] = "";
     char url[PIC_ENDPOINT_URL_CAP + 16], key[PIC_CRED_TOKEN_CAP], auth[PIC_CRED_TOKEN_CAP + 32];
     char herr[256], reason[200];
     const char *headers[4];
@@ -96,6 +146,7 @@ int pic_endpoint_refresh(const char *name, int *count, char *err, size_t errcap)
         return -1;
     }
     (void)pic_endpoint_api(name, api, sizeof api);
+    (void)pic_endpoint_ca(name, ca_file, sizeof ca_file);
     is_anth = strcmp(api, "anthropic-messages") == 0;
     {
         size_t blen = strlen(base);
@@ -122,7 +173,7 @@ int pic_endpoint_refresh(const char *name, int *count, char *err, size_t errcap)
         headers[nh++] = auth;
     }
     (void)snprintf(url, sizeof url, "%s%s", base, is_anth && !has_v1 ? "/v1/models" : "/models");
-    if (!(net = pic_net_new(herr, sizeof herr))) {
+    if (!(net = pic_net_new_ca(ca_file[0] ? ca_file : NULL, herr, sizeof herr))) {
         (void)snprintf(err, errcap, "%s", herr);
         goto done;
     }
@@ -132,19 +183,36 @@ int pic_endpoint_refresh(const char *name, int *count, char *err, size_t errcap)
     } else if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
         (void)snprintf(err, errcap, "out of memory");
     } else if (r.status != 200) {
+        int custom_api = strcmp(api, PIC_ENDPOINT_API_DEFAULT) != 0;
         ep_reason(db, b.buf, reason, sizeof reason);
         (void)snprintf(err, errcap, "%s answered HTTP %d%s", url, r.status, reason);
-        if ((r.status == 401 || r.status == 403) && got == 0 && pic_endpoint_basic_user(name, NULL, 0)) {
+        if (r.status == 401) {
             size_t used = strlen(err);
-            if (strcmp(api, PIC_ENDPOINT_API_DEFAULT) != 0) {
+            if (got == 0 && pic_endpoint_basic_user(name, NULL, 0)) {
+                if (custom_api) {
+                    (void)snprintf(err + used, errcap - used,
+                                   " (the endpoint refused its user and password: pic endpoints add %s %s --api %s --basic sets them again)",
+                                   name, base, api);
+                } else {
+                    (void)snprintf(err + used, errcap - used,
+                                   " (the endpoint refused its user and password: pic endpoints add %s %s --basic sets them again)",
+                                   name, base);
+                }
+            } else if (custom_api) {
                 (void)snprintf(err + used, errcap - used,
-                               " (the endpoint refused its user and password: pic endpoints add %s %s --api %s --basic sets them again)",
+                               got == 0 ? " (the saved key was refused: pic endpoints add %s %s --api %s --key asks for a new one)"
+                                        : " (this endpoint has no key saved: pic endpoints add %s %s --api %s --key asks for one)",
                                name, base, api);
             } else {
                 (void)snprintf(err + used, errcap - used,
-                               " (the endpoint refused its user and password: pic endpoints add %s %s --basic sets them again)",
+                               got == 0 ? " (the saved key was refused: pic endpoints add %s %s --key asks for a new one)"
+                                        : " (this endpoint has no key saved: pic endpoints add %s %s --key asks for one)",
                                name, base);
             }
+        } else if (r.status == 403) {
+            size_t used = strlen(err);
+            (void)snprintf(err + used, errcap - used,
+                           " (the endpoint refused the model list or API route: check the endpoint's --api type or grant)");
         }
     } else if (b.too_big || !b.buf || !(list = ep_list(db, b.buf))) {
         (void)snprintf(err, errcap, "%s did not answer with a model list ({\"data\":[{\"id\":...}]})", url);
@@ -177,13 +245,15 @@ done:
     return rc;
 }
 
-int pic_endpoint_add(const char *name, const char *url, const char *api, const char *user, const char *key, int *count,
-                     char *err, size_t errcap) {
-    char norm[PIC_ENDPOINT_URL_CAP], joined[PIC_CRED_KEY_CAP + 1];
+int pic_endpoint_add(const char *name, const char *url, const char *api, const char *ca_file, const char *user,
+                     const char *key, int *count, char *err, size_t errcap) {
+    char norm[PIC_ENDPOINT_URL_CAP], ca_norm[PIC_ENDPOINT_CA_CAP] = "", joined[PIC_CRED_KEY_CAP + 1];
     const char *capi;
+    int clear_ca = ca_file && (!*ca_file || strcmp(ca_file, "none") == 0);
     *count = 0;
     if (pic_endpoint_name_check(name, err, errcap) != 0 || pic_endpoint_url_check(url, norm, sizeof norm, err, errcap) != 0 ||
-        !(capi = pic_endpoint_api_check(api, err, errcap))) {
+        !(capi = pic_endpoint_api_check(api, err, errcap)) ||
+        (!clear_ca && pic_endpoint_ca_check(ca_file, ca_norm, sizeof ca_norm, err, errcap) != 0)) {
         return -1;
     }
     if (user && (!key || pic_endpoint_basic_check(user, key, err, errcap) != 0)) {
@@ -202,6 +272,10 @@ int pic_endpoint_add(const char *name, const char *url, const char *api, const c
     }
     pic_cred_wipe(joined, sizeof joined);
     if (pic_endpoint_save(name, norm, capi, err, errcap) != 0) {
+        return -1;
+    }
+    if ((clear_ca || ca_norm[0]) && pic_endpoint_ca_set(name, clear_ca ? NULL : ca_norm) != 0) {
+        (void)snprintf(err, errcap, "cannot save the endpoint in ~/.pic/pic.sqlite");
         return -1;
     }
     if (key && pic_endpoint_basic_set(name, user) != 0) {
@@ -244,11 +318,17 @@ static int ep_row(void *ctx, const pic_endpoint *e) {
     } else {
         sqlite3_str_appendall(t, "null");
     }
+    sqlite3_str_appendall(t, ",\"caFile\":");
+    if (e->ca_file && *e->ca_file) {
+        pic_rpc_quote(t, e->ca_file);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
     sqlite3_str_appendall(t, "}");
     return 0;
 }
 
-/* get_endpoints: {"endpoints": [{name, url, api, hasKey, models: [{id, owned_by}], fetchedAt, error}]}. */
+/* get_endpoints: {"endpoints": [{name, url, api, hasKey, models: [{id, owned_by}], fetchedAt, error, caFile}]}. */
 static int ep_get_answer(pic_rpc_call *c) {
     sqlite3_str *t = sqlite3_str_new(NULL);
     sqlite3_str_appendall(t, "{\"endpoints\":[");
@@ -272,12 +352,31 @@ static int ep_counted(pic_rpc_call *c, const char *name, const char *api, int co
     return ep_done(c, t);
 }
 
-/* add_endpoint name url [api] [key]: saved, then its list fetched. A failed fetch keeps the endpoint
- * and answers {"name", "api", "count": 0, "error"}. */
+/* 1 when JSON has PATH explicitly set to JSON null (not absent), else 0. */
+static int ep_json_is_null(const char *json, const char *path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    int is_null = 0;
+    if (json && sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT json_type(?1, ?2) = 'null' WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            is_null = sqlite3_column_int(q, 0) != 0;
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    return is_null;
+}
+
+/* add_endpoint name url [api] [caFile] [key]: saved, then its list fetched. A failed fetch keeps
+ * the endpoint and answers {"name", "api", "count": 0, "error"}. */
 static int ep_add_answer(pic_rpc_call *c) {
     char *name = pic_rpc_text(c, "$.name"), *url = pic_rpc_text(c, "$.url"), *api = pic_rpc_text(c, "$.api"),
-         *key = pic_rpc_text(c, "$.key"), *user = pic_rpc_text(c, "$.user"), *pass = pic_rpc_text(c, "$.password");
-    const char *capi = NULL;
+         *ca = pic_rpc_text(c, "$.caFile"), *key = pic_rpc_text(c, "$.key"), *user = pic_rpc_text(c, "$.user"),
+         *pass = pic_rpc_text(c, "$.password");
+    const char *capi = NULL, *ca_arg = ca ? ca : (ep_json_is_null(c->line, "$.caFile") ? "" : NULL);
     int count = 0, rc = -1, got;
     if (!name || !url) {
         (void)snprintf(c->err, sizeof c->err, "add_endpoint needs name and url");
@@ -285,7 +384,7 @@ static int ep_add_answer(pic_rpc_call *c) {
         (void)snprintf(c->err, sizeof c->err, "add_endpoint with a user needs its password");
     } else if (!(capi = pic_endpoint_api_check(api, c->err, sizeof c->err))) {
         rc = -1;
-    } else if ((got = pic_endpoint_add(name, url, capi, user && *user ? user : NULL,
+    } else if ((got = pic_endpoint_add(name, url, capi, ca_arg, user && *user ? user : NULL,
                                        user && *user ? pass : key && *key ? key : NULL, &count, c->err, sizeof c->err)) == 0) {
         rc = ep_counted(c, name, capi, count);
     } else if (got == 1) {
@@ -309,6 +408,7 @@ static int ep_add_answer(pic_rpc_call *c) {
     free(name);
     free(url);
     free(api);
+    free(ca);
     free(key);
     free(user);
     free(pass);

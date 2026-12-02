@@ -1687,6 +1687,92 @@ static void utf8_and_json_sanitizers(void) {
     puts("ok utf8 and json sanitizers at exact sizes");
 }
 
+/* pic_net_cert_matches_ip: exact-sized heap buffers for valid, truncated and malformed DER. */
+static void net_cert_ip_san(void) {
+    /* Minimal valid DER Certificate -> TBSCertificate (v3) -> Extensions -> SubjectAltName
+     * containing iPAddress 100.78.32.45 (4 bytes) and iPAddress ::1 (16 bytes). */
+    static const unsigned char valid_der[] = {
+        0x30, 0x3E, /* Certificate SEQUENCE (62 bytes) */
+        0x30, 0x3C, /* TBSCertificate SEQUENCE (60 bytes) */
+        0xA0, 0x03, 0x02, 0x01, 0x02, /* [0] EXPLICIT version v3 (5) */
+        0x02, 0x01, 0x01,             /* serialNumber INTEGER 1 (3) */
+        0x30, 0x00,                   /* signature SEQUENCE (2) */
+        0x30, 0x00,                   /* issuer SEQUENCE (2) */
+        0x30, 0x00,                   /* validity SEQUENCE (2) */
+        0x30, 0x00,                   /* subject SEQUENCE (2) */
+        0x30, 0x00,                   /* subjectPublicKeyInfo SEQUENCE (2) */
+        0xA3, 0x28,                   /* [3] EXPLICIT extensions (40) */
+        0x30, 0x26,                   /* Extensions SEQUENCE (38) */
+        0x30, 0x24,                   /* Extension SEQUENCE (36) */
+        0x06, 0x03, 0x55, 0x1D, 0x11, /* OID 2.5.29.17 (5) */
+        0x01, 0x01, 0xFF,             /* critical TRUE (3) */
+        0x04, 0x1A,                   /* extnValue OCTET STRING (26) */
+        0x30, 0x18,                   /* GeneralNames SEQUENCE (24) */
+        0x87, 0x04, 100, 78, 32, 45,  /* iPAddress 100.78.32.45 (6) */
+        0x87, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, /* iPAddress ::1 (18) */
+    };
+    static const unsigned char ip4_ok[4] = {100, 78, 32, 45};
+    static const unsigned char ip4_bad[4] = {100, 78, 32, 46};
+    static const unsigned char ip6_ok[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    static const unsigned char ip6_bad[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
+    unsigned char *exact = hb(sizeof valid_der);
+    memcpy(exact, valid_der, sizeof valid_der);
+    assert(pic_net_cert_matches_ip(exact, sizeof valid_der, ip4_ok, 4) == 1);
+    assert(pic_net_cert_matches_ip(exact, sizeof valid_der, ip4_bad, 4) == 0);
+    assert(pic_net_cert_matches_ip(exact, sizeof valid_der, ip6_ok, 16) == 1);
+    assert(pic_net_cert_matches_ip(exact, sizeof valid_der, ip6_bad, 16) == 0);
+    assert(pic_net_cert_matches_ip(exact, sizeof valid_der, ip4_ok, 0) == 0);
+    assert(pic_net_cert_matches_ip(exact, sizeof valid_der, ip4_ok, 3) == 0);
+    assert(pic_net_cert_matches_ip(exact, sizeof valid_der, ip6_ok, 15) == 0);
+    assert(pic_net_cert_matches_ip(NULL, 0, ip4_ok, 4) == 0);
+    assert(pic_net_cert_matches_ip(exact, sizeof valid_der, NULL, 4) == 0);
+    free(exact);
+
+    /* Every truncated prefix in an exact-sized heap buffer fails closed without over-read. */
+    for (size_t k = 0; k < sizeof valid_der; k++) {
+        unsigned char *t = hb(k);
+        if (k > 0) {
+            memcpy(t, valid_der, k);
+        }
+        assert(pic_net_cert_matches_ip(t, k, ip4_ok, 4) == 0);
+        assert(pic_net_cert_matches_ip(t, k, ip6_ok, 16) == 0);
+        free(t);
+    }
+
+    /* Trailing byte after outer SEQUENCE fails closed. */
+    {
+        unsigned char *extra = hb(sizeof valid_der + 1);
+        memcpy(extra, valid_der, sizeof valid_der);
+        extra[sizeof valid_der] = 0x00;
+        assert(pic_net_cert_matches_ip(extra, sizeof valid_der + 1, ip4_ok, 4) == 0);
+        free(extra);
+    }
+
+    /* Malformed DER lengths and tags fail closed cleanly in exact buffers. */
+    {
+        static const unsigned char m_indef[] = {0x30, 0x80, 0x00, 0x00};
+        static const unsigned char m_nonmin[] = {0x30, 0x81, 0x02, 0x30, 0x00};
+        static const unsigned char m_leadzero[] = {0x30, 0x82, 0x00, 0x80};
+        static const unsigned char m_longlen[] = {0x30, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00};
+        static const unsigned char m_huge[] = {0x30, 0x84, 0x7F, 0xFF, 0xFF, 0xFF};
+        static const unsigned char m_hightag[] = {0x3F, 0x01, 0x00};
+        const struct {
+            const unsigned char *b;
+            size_t n;
+        } cases[] = {
+            {m_indef, sizeof m_indef},     {m_nonmin, sizeof m_nonmin}, {m_leadzero, sizeof m_leadzero},
+            {m_longlen, sizeof m_longlen}, {m_huge, sizeof m_huge},     {m_hightag, sizeof m_hightag},
+        };
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            unsigned char *b = hb(cases[i].n);
+            memcpy(b, cases[i].b, cases[i].n);
+            assert(pic_net_cert_matches_ip(b, cases[i].n, ip4_ok, 4) == 0);
+            free(b);
+        }
+    }
+    puts("ok net_cert_ip_san at exact sizes");
+}
+
 int main(void) {
     noise_ik();
     noise_prekey();
@@ -1713,6 +1799,7 @@ int main(void) {
     url_splitters();
     mcp_oauth_parsers();
     utf8_and_json_sanitizers();
+    net_cert_ip_san();
     puts("ok capacity");
     return 0;
 }

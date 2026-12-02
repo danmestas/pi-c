@@ -744,13 +744,14 @@ static int print_endpoint(void *ctx, const pic_endpoint *e) {
     }
     char user[PIC_CRED_KEY_CAP], how[PIC_CRED_KEY_CAP + 32] = ", key stored";
     const char *api = e->api && strcmp(e->api, PIC_ENDPOINT_API_DEFAULT) != 0 ? e->api : NULL;
+    const char *ca = e->ca_file && *e->ca_file ? e->ca_file : NULL;
     if (!pic_cred_stored(e->name)) {
         how[0] = '\0';
     } else if (pic_endpoint_basic_user(e->name, user, sizeof user)) {
         (void)snprintf(how, sizeof how, ", user %s, password set", user);
     }
-    printf("%-16s %s  %d model%s, %s%s%s%s\n", e->name, e->url, e->count, e->count == 1 ? "" : "s", when,
-           api ? ", " : "", api ? api : "", how);
+    printf("%-16s %s  %d model%s, %s%s%s%s%s%s\n", e->name, e->url, e->count, e->count == 1 ? "" : "s", when,
+           api ? ", " : "", api ? api : "", ca ? ", ca " : "", ca ? ca : "", how);
     if (e->error) {
         printf("%-16s the last refresh failed, so this list is older: %s\n", "", e->error);
     }
@@ -765,7 +766,7 @@ static int endpoint_name(void *ctx, const pic_endpoint *e) {
     return 0;
 }
 
-/* pic endpoints [list] | add NAME URL [--api API] [--key | --basic] | remove NAME | refresh [NAME]. */
+/* pic endpoints [list] | add NAME URL [--api API] [--key | --basic] [--ca PATH] | remove NAME | refresh [NAME]. */
 static int endpoints_command(int argc, char **argv) {
     char err[PIC_ERR_CAP];
     int count = 0;
@@ -781,14 +782,15 @@ static int endpoints_command(int argc, char **argv) {
         return 0;
     }
     if (strcmp(argv[0], "add") == 0 && argc >= 3) {
-        char key[2 * PIC_CRED_KEY_CAP], user[2 * PIC_CRED_KEY_CAP], prompt[160], norm[PIC_ENDPOINT_URL_CAP];
-        const char *api = NULL, *capi, *nondef;
+        char key[2 * PIC_CRED_KEY_CAP], user[2 * PIC_CRED_KEY_CAP], prompt[160], norm[PIC_ENDPOINT_URL_CAP],
+            ca_norm[PIC_ENDPOINT_CA_CAP] = "";
+        const char *api = NULL, *ca = NULL, *capi, *nondef;
         int rc, want_key = 0, basic = 0;
         for (int j = 3; j < argc; j++) {
             if (strcmp(argv[j], "--key") == 0 || strcmp(argv[j], "--basic") == 0) {
                 int is_basic = strcmp(argv[j], "--basic") == 0;
-                if (j + 1 < argc && strcmp(argv[j + 1], "--api") != 0 && strcmp(argv[j + 1], "--key") != 0 &&
-                    strcmp(argv[j + 1], "--basic") != 0) {
+                if (j + 1 < argc && strcmp(argv[j + 1], "--api") != 0 && strcmp(argv[j + 1], "--ca") != 0 &&
+                    strcmp(argv[j + 1], "--key") != 0 && strcmp(argv[j + 1], "--basic") != 0) {
                     fprintf(stderr,
                             "pic: %s takes no value: pic asks for it with echo off (or reads it from stdin), so it stays out of your shell history\n",
                             argv[j]);
@@ -812,13 +814,25 @@ static int endpoints_command(int argc, char **argv) {
                     return 2;
                 }
                 api = argv[++j];
+            } else if (strcmp(argv[j], "--ca") == 0) {
+                if (ca) {
+                    fputs("pic: --ca given more than once\n", stderr);
+                    return 2;
+                }
+                if (j + 1 >= argc) {
+                    fputs("pic: --ca needs a file path\n", stderr);
+                    return 2;
+                }
+                ca = argv[++j];
             } else {
                 return usage();
             }
         }
+        int clear_ca = ca && strcmp(ca, "none") == 0;
         if (pic_endpoint_name_check(argv[1], err, sizeof err) != 0 ||
             pic_endpoint_url_check(argv[2], norm, sizeof norm, err, sizeof err) != 0 ||
-            !(capi = pic_endpoint_api_check(api, err, sizeof err))) {
+            !(capi = pic_endpoint_api_check(api, err, sizeof err)) ||
+            (ca && !clear_ca && pic_endpoint_ca_check(ca, ca_norm, sizeof ca_norm, err, sizeof err) != 0)) {
             fprintf(stderr, "pic: %s\n", err);
             return 2;
         }
@@ -839,8 +853,8 @@ static int endpoints_command(int argc, char **argv) {
             fprintf(stderr, "pic: %s\n", err);
             return 1;
         }
-        rc = pic_endpoint_add(argv[1], norm, capi, basic ? user : NULL, (want_key || basic) ? key : NULL, &count, err,
-                              sizeof err);
+        rc = pic_endpoint_add(argv[1], norm, capi, clear_ca ? "" : ca ? ca_norm : NULL, basic ? user : NULL,
+                              (want_key || basic) ? key : NULL, &count, err, sizeof err);
         pic_cred_wipe(key, sizeof key);
         pic_cred_wipe(user, sizeof user);
         if (rc < 0) {
@@ -848,7 +862,8 @@ static int endpoints_command(int argc, char **argv) {
             return 1;
         }
         nondef = strcmp(capi, PIC_ENDPOINT_API_DEFAULT) != 0 ? capi : NULL;
-        printf("Saved the endpoint %s (%s%s%s)%s.\n", argv[1], norm, nondef ? ", " : "", nondef ? nondef : "",
+        printf("Saved the endpoint %s (%s%s%s%s%s)%s.\n", argv[1], norm, nondef ? ", " : "", nondef ? nondef : "",
+               ca_norm[0] ? ", ca " : "", ca_norm[0] ? ca_norm : "",
                basic ? " with its user and password, sealed in ~/.pic/pic.sqlite"
                      : want_key ? " with its key, sealed in ~/.pic/pic.sqlite" : "");
         if (rc == 1) {
@@ -928,7 +943,7 @@ static void print_usage(FILE *out) {
           "  pic sessions | log [ID] | name ID NAME | fork ID --at ENTRY | compact [ID]\n"
           "  pic export --html ID | export --pi [DIR] | import PATH | import --claude PATH\n"
           "  pic models [--all] | models --default NAME | scoped-models --set PATTERN...\n"
-          "  pic endpoints | endpoints add NAME URL [--api API] [--key|--basic]\n"
+          "  pic endpoints | endpoints add NAME URL [--api API] [--key|--basic] [--ca PATH]\n"
           "  pic endpoints refresh [NAME] | endpoints remove NAME\n"
           "  pic mcp add NAME URL | mcp add NAME -- COMMAND | mcp list | mcp get NAME | mcp remove NAME\n"
           "  pic auth login PROVIDER [--api-key] [--no-browser] | auth logout PROVIDER | auth status [--check]\n"
@@ -3316,6 +3331,18 @@ static void key_failure_hint(pic_store *s) {
     }
     (void)snprintf(probe, sizeof probe, "%s/x", s->credential_provider);
     if (pic_model_resolve(probe, &m, err, sizeof err) == 0) {
+        if (m.saved_endpoint) {
+            if (m.endpoint_custom_api) {
+                (void)snprintf(s->err, sizeof s->err,
+                               "the request failed (above); update credentials with: pic endpoints add %s %s --api %s %s",
+                               m.provider, m.base_url, m.api, m.auth_basic ? "--basic" : "--key");
+            } else {
+                (void)snprintf(s->err, sizeof s->err,
+                               "the request failed (above); update credentials with: pic endpoints add %s %s %s",
+                               m.provider, m.base_url, m.auth_basic ? "--basic" : "--key");
+            }
+            return;
+        }
         (void)pic_cred_entries(s->credential_provider, m.key_env, m.key_literal, other_key_entry, &o);
     }
     if (o.list[0]) {

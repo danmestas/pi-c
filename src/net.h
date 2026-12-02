@@ -34,7 +34,15 @@ typedef struct pic_net pic_net;
 /* Loads the trust anchors ($SSL_CERT_FILE, else the system bundle), seeds
  * the TLS random generator and reads the date. NULL with err on failure. */
 pic_net *pic_net_new(char *err, size_t cap);
+/* Like pic_net_new, except a non-NULL, non-empty ca_file pins trust anchors
+ * strictly to that PEM file (no fallback to $SSL_CERT_FILE, system or built-in
+ * bundles). NULL with err on failure. */
+pic_net *pic_net_new_ca(const char *ca_file, char *err, size_t cap);
 void pic_net_free(pic_net *n);
+
+/* 1 when the DER-encoded leaf X.509 certificate in DER[0..LEN) carries a
+ * SubjectAltName iPAddress entry matching IP[0..IP_LEN) (4 or 16 bytes), else 0. */
+int pic_net_cert_matches_ip(const unsigned char *der, size_t len, const unsigned char *ip, size_t ip_len);
 /* While FD (-1: none) is readable, every wait of N's ends at once with an error ("stopped"), so
  * another thread can end a read that would otherwise wait out its idle limit by writing to a pipe.
  * N's owner drains FD before its next connection. */

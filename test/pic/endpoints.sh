@@ -20,12 +20,20 @@ SQLITE3=${SQLITE3:-sqlite3}
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-endpoints.XXXXXX")
 T=$(cd "$T" && pwd -P)
 spid=
+tpid1=
+tpid2=
 stop() { [ -n "$spid" ] && kill "$spid" 2>/dev/null && wait "$spid" 2>/dev/null || :; spid=; }
-cleanup() { stop; rm -rf -- "$T"; }
+stop_tls() {
+    [ -n "$tpid1" ] && kill "$tpid1" 2>/dev/null && wait "$tpid1" 2>/dev/null || :; tpid1=
+    [ -n "$tpid2" ] && kill "$tpid2" 2>/dev/null && wait "$tpid2" 2>/dev/null || :; tpid2=
+}
+cleanup() { stop; stop_tls; rm -rf -- "$T"; }
 trap cleanup EXIT HUP INT TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 for v in $(env | sed -nE 's/^([A-Za-z0-9_]*_(API_KEY|TOKEN))=.*/\1/p'); do unset "$v"; done
-unset PIC_TEST_PASSPHRASE PIC_MODELS_FILE
+unset PIC_TEST_PASSPHRASE PIC_MODELS_FILE SSL_CERT_FILE
+PY=$(python3 -c 'import sys; print(sys.executable)' 2>/dev/null || :)
+[ -n "$PY" ] || [ ! -x /usr/bin/python3 ] || PY=/usr/bin/python3
 mkdir "$T/home" "$T/ws"
 export HOME="$T/home" PIC_MODEL_CATALOG=offline PIC_PI_EXPORT=0 PIC_NO_KEY_CHECKS=1
 pic() { "$PIC" --db "$T/j" --workspace "$T/ws" "$@"; }
@@ -215,6 +223,7 @@ if [ "$FAULTS" = yes ]; then
     grep -q "pic endpoints add valet http://127.0.0.1:$port/v1 --basic" "$T/b3.out" || fail "401 refresh hint: $(cat "$T/b3.out")"
     PIC_TEST_PASSPHRASE=pass pic --model valet/claude-y ask hi > /dev/null 2> "$T/b4.err" && fail "a 401 ask succeeded"
     grep -q "pic endpoints add valet http://127.0.0.1:$port/v1 --basic" "$T/b4.err" || fail "401 ask hint: $(cat "$T/b4.err")"
+    grep -q "pic auth login" "$T/b4.err" && fail "401 ask suggested pic auth login: $(cat "$T/b4.err")"
     grep -c "$PW" "$T/b.out" "$T/b.err" "$T/b.list" "$T/b.status" "$T/b2.err" "$T/b3.out" "$T/b4.err" "$HOME/.pic/models.json" 2> /dev/null |
         grep -qv ':0$' && fail "the password was printed or written to models.json"
     printf 'alice\n\n' | PIC_TEST_PASSPHRASE=pass pic endpoints add valet2 "http://127.0.0.1:$port/v1" --basic 2> /dev/null && fail "an empty password was sealed"
@@ -368,12 +377,15 @@ if [ "$FAULTS" = yes ]; then
     PIC_TEST_PASSPHRASE=pass pic --model anthk/claude-sonnet-x ask 'hi' > /dev/null 2> "$T/ak401.err" && fail "anthk 401 succeeded"
     grep -q "pic endpoints add anthk http://127.0.0.1:$port/v1 --api anthropic-messages --key" "$T/ak401.err" ||
         fail "anthk 401 hint: $(cat "$T/ak401.err")"
+    grep -q "pic auth login" "$T/ak401.err" && fail "anthk 401 suggested pic auth login: $(cat "$T/ak401.err")"
     PIC_TEST_PASSPHRASE=pass pic --model anthk/claude-sonnet-x ask 'hi' > /dev/null 2> "$T/ak403.err" && fail "anthk 403 succeeded"
-    grep -q "pic endpoints add anthk http://127.0.0.1:$port/v1 --api anthropic-messages --key" "$T/ak403.err" ||
+    grep -q "HTTP 403" "$T/ak403.err" && grep -q "refused the model or API route" "$T/ak403.err" ||
         fail "anthk 403 hint: $(cat "$T/ak403.err")"
+    grep -q "the saved key was refused" "$T/ak403.err" && fail "anthk 403 blamed saved key: $(cat "$T/ak403.err")"
+    grep -q "pic auth login" "$T/ak403.err" && fail "anthk 403 suggested pic auth login: $(cat "$T/ak403.err")"
     pic endpoints remove anthk > /dev/null
 
-    serve anth_basic "status:200:$T/anth-list.json" "sse:$A/text.sse" "status:401:-" "status:403:-"
+    serve anth_basic "status:200:$T/anth-list.json" "sse:$A/text.sse" "status:401:-" "status:403:-" "status:403:-"
     printf 'carol\n%s\n' "$APW" | PIC_TEST_PASSPHRASE=pass pic endpoints add anthb "http://127.0.0.1:$port" --api anthropic-messages --basic > "$T/ab.out" 2> "$T/ab.err" ||
         fail "add anthb: $(cat "$T/ab.err")"
     head -1 "$T/anth_basic/1.req" | grep -q '^GET /v1/models HTTP/1.1' || fail "anthb fetch path"
@@ -388,9 +400,15 @@ if [ "$FAULTS" = yes ]; then
     PIC_TEST_PASSPHRASE=pass pic --model anthb/claude-sonnet-x ask 'hi' > /dev/null 2> "$T/ab401.err" && fail "anthb 401 succeeded"
     grep -q "pic endpoints add anthb http://127.0.0.1:$port --api anthropic-messages --basic" "$T/ab401.err" ||
         fail "anthb 401 hint: $(cat "$T/ab401.err")"
+    grep -q "pic auth login" "$T/ab401.err" && fail "anthb 401 suggested pic auth login: $(cat "$T/ab401.err")"
     PIC_TEST_PASSPHRASE=pass pic --model anthb/claude-sonnet-x ask 'hi' > /dev/null 2> "$T/ab403.err" && fail "anthb 403 succeeded"
-    grep -q "pic endpoints add anthb http://127.0.0.1:$port --api anthropic-messages --basic" "$T/ab403.err" ||
+    grep -q "HTTP 403" "$T/ab403.err" && grep -q "refused the model or API route" "$T/ab403.err" ||
         fail "anthb 403 hint: $(cat "$T/ab403.err")"
+    grep -q "refused its user and password" "$T/ab403.err" && fail "anthb 403 blamed user/password: $(cat "$T/ab403.err")"
+    grep -q "pic auth login" "$T/ab403.err" && fail "anthb 403 suggested pic auth login: $(cat "$T/ab403.err")"
+    PIC_TEST_PASSPHRASE=pass pic endpoints refresh anthb > "$T/ab403r.out" 2>&1 && fail "anthb 403 refresh succeeded"
+    grep -q "refused the model list or API route" "$T/ab403r.out" || fail "anthb 403 refresh: $(cat "$T/ab403r.out")"
+    grep -q "refused its user and password" "$T/ab403r.out" && fail "anthb 403 refresh blamed user/password: $(cat "$T/ab403r.out")"
     pic endpoints remove anthb > /dev/null
 
     serve resp_auth "status:200:$T/list1.json" "sse:$R/reasoning_text.sse" "status:401:-"
@@ -429,3 +447,206 @@ HOME="$T/mig-home" "$PIC" --db "$T/mig.j" --workspace "$T/ws" --model legacy/gpt
     fail "mig ask: $(cat "$T/mig.ask.err")"
 head -1 "$T/mig/1.req" | grep -q '^POST /v1/chat/completions HTTP/1.1' || fail "mig post path: $(head -1 "$T/mig/1.req")"
 printf 'PASS: older pic.sqlite without picu_endpoint.api migrates cleanly to openai-completions\n'
+
+# Per-endpoint --ca pinning and TLS IP-SAN verification (without SSL_CERT_FILE).
+if command -v openssl > /dev/null 2>&1 && [ -n "$PY" ]; then
+    stop
+    # Two distinct private CAs, each signing a leaf cert with IP:127.0.0.1 SAN.
+    # Use ecparam + -config so macOS LibreSSL (/usr/bin/openssl) and OpenSSL 3 both work.
+    for n in 1 2; do
+        printf '[req]\ndistinguished_name=dn\nx509_extensions=v3\n[dn]\n[v3]\nbasicConstraints=critical,CA:TRUE\n' > "$T/ca$n.cnf"
+        openssl ecparam -name prime256v1 -genkey -noout -out "$T/ca$n.key" 2>/dev/null || fail "gen ca$n key"
+        openssl req -new -x509 -sha256 -key "$T/ca$n.key" -days 2 -subj "/CN=pic-test-ca-$n" \
+            -config "$T/ca$n.cnf" -extensions v3 -out "$T/ca$n.pem" 2>/dev/null || fail "gen ca$n"
+        openssl ecparam -name prime256v1 -genkey -noout -out "$T/srv$n.key" 2>/dev/null || fail "gen srv$n key"
+        openssl req -new -sha256 -key "$T/srv$n.key" -subj "/CN=127.0.0.1" -out "$T/srv$n.csr" 2>/dev/null || fail "gen csr$n"
+        printf 'basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\n' > "$T/ext$n.cnf"
+        openssl x509 -req -sha256 -in "$T/srv$n.csr" -CA "$T/ca$n.pem" -CAkey "$T/ca$n.key" -CAcreateserial \
+            -days 2 -extfile "$T/ext$n.cnf" -out "$T/srv$n.pem" 2>/dev/null || fail "sign srv$n"
+    done
+    cat > "$T/tls_srv.py" <<'PY'
+import http.server, ssl, sys
+port_file, cert, key, list_file, sse_file, log_file = sys.argv[1:7]
+list_body = open(list_file, "rb").read()
+sse_body = open(sse_file, "rb").read()
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, fmt, *args): pass
+    def _record(self):
+        with open(log_file, "a") as f:
+            f.write(f"{self.command} {self.path} {self.headers.get('Authorization', '')}\n")
+    def do_GET(self):
+        self._record()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(list_body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(list_body)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        if n: self.rfile.read(n)
+        self._record()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(sse_body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(sse_body)
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+ctx.load_cert_chain(cert, key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+    "$PY" "$T/tls_srv.py" "$T/t1.port" "$T/srv1.pem" "$T/srv1.key" "$T/list1.json" "$C/text.sse" "$T/t1.log" &
+    tpid1=$!
+    "$PY" "$T/tls_srv.py" "$T/t2.port" "$T/srv2.pem" "$T/srv2.key" "$T/list1.json" "$C/text.sse" "$T/t2.log" &
+    tpid2=$!
+    i=0
+    while [ ! -s "$T/t1.port" ] || [ ! -s "$T/t2.port" ]; do
+        i=$((i + 1)); [ "$i" -lt 600 ] || fail "tls servers did not start"; sleep 0.05
+    done
+    tport1=$(cat "$T/t1.port")
+    tport2=$(cat "$T/t2.port")
+
+    # --ca validation: missing, non-PEM, empty, duplicate all refused before saving.
+    printf 'not a cert\n' > "$T/notpem.txt"
+    pic endpoints add badca "https://127.0.0.1:$tport1/v1" --ca '' 2> /dev/null && fail "empty --ca accepted"
+    pic endpoints add badca "https://127.0.0.1:$tport1/v1" --ca "$T/no-such.pem" 2> /dev/null && fail "missing --ca accepted"
+    pic endpoints add badca "https://127.0.0.1:$tport1/v1" --ca "$T/notpem.txt" 2> /dev/null && fail "non-PEM --ca accepted"
+    pic endpoints add badca "https://127.0.0.1:$tport1/v1" --ca "$T/ca1.pem" --ca "$T/ca2.pem" 2> /dev/null && fail "duplicate --ca accepted"
+    pic endpoints add badca "https://127.0.0.1:$tport1/v1" --ca 2> /dev/null && fail "missing --ca value accepted"
+
+    # Relative --ca path is resolved to absolute and works from any cwd without SSL_CERT_FILE.
+    if [ "$FAULTS" = yes ]; then
+        VPW="pic-tls-valet-$$"
+        VWANT=$(printf '%s' "valetuser:$VPW" | base64 | tr -d '\n')
+        (cd "$T" && printf 'valetuser\n%s\n' "$VPW" | PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --basic --ca ca1.pem) > "$T/mv.out" 2> "$T/mv.err" ||
+            fail "add myvalet --basic --ca: $(cat "$T/mv.err")"
+    else
+        (cd "$T" && pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca ca1.pem) > "$T/mv.out" 2> "$T/mv.err" ||
+            fail "add myvalet --ca: $(cat "$T/mv.err")"
+    fi
+    grep -q "ca $T/ca1.pem" "$T/mv.out" || fail "add myvalet output lacked resolved ca path: $(cat "$T/mv.out")"
+    pic endpoints list > "$T/mv.list"
+    grep -q "myvalet .*ca $T/ca1.pem" "$T/mv.list" || fail "endpoints list lacked ca: $(cat "$T/mv.list")"
+    if [ "$FAULTS" = yes ]; then
+        (cd / && PIC_TEST_PASSPHRASE=pass pic --model myvalet/gpt-x ask 'hi') > "$T/mv.ask" 2> "$T/mv.ask.err" ||
+            fail "myvalet TLS ask failed: $(cat "$T/mv.ask.err")"
+        grep -q "POST /v1/chat/completions Basic $VWANT" "$T/t1.log" || fail "myvalet TLS Basic header missing: $(cat "$T/t1.log")"
+    else
+        (cd / && pic --model myvalet/gpt-x ask 'hi') > "$T/mv.ask" 2> "$T/mv.ask.err" ||
+            fail "myvalet TLS ask failed: $(cat "$T/mv.ask.err")"
+    fi
+    grep -q 'Hello, "world"' "$T/mv.ask" || fail "myvalet TLS answer: $(cat "$T/mv.ask")"
+
+    # Strict CA pin: server 2 (signed by ca2) is rejected when pinned to ca1!
+    pic endpoints add wrongpin "https://127.0.0.1:$tport2/v1" --ca "$T/ca1.pem" > "$T/wp.out" 2> "$T/wp.err" && fail "wrongpin accepted ca2 server"
+    grep -q "not signed by a trusted CA" "$T/wp.err" || fail "wrongpin error: $(cat "$T/wp.err")"
+    pic endpoints remove wrongpin > /dev/null
+
+    # Second endpoint pinned to ca2 works independently; default providers remain unaffected.
+    pic endpoints add myvalet2 "https://127.0.0.1:$tport2/v1" --ca "$T/ca2.pem" > /dev/null 2> "$T/mv2.err" ||
+        fail "myvalet2 --ca ca2 failed: $(cat "$T/mv2.err")"
+    pic endpoints remove myvalet2 > /dev/null
+
+    # Same-URL re-add without --ca preserves the pinned CA (and stored credentials).
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" > /dev/null 2> "$T/mvp.err" ||
+            fail "same-URL preserve failed: $(cat "$T/mvp.err")"
+    else
+        pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" > /dev/null 2> "$T/mvp.err" ||
+            fail "same-URL preserve failed: $(cat "$T/mvp.err")"
+    fi
+    pic endpoints list > "$T/mvp.list"
+    grep -q "myvalet .*ca $T/ca1.pem" "$T/mvp.list" || fail "same-URL re-add lost ca: $(cat "$T/mvp.list")"
+
+    # Same-URL re-add with a new --ca replaces the pin; --ca none clears it without touching credentials.
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca "$T/ca2.pem" > /dev/null 2> "$T/mvr.err" &&
+            fail "replacing with wrong ca2 succeeded"
+    else
+        pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca "$T/ca2.pem" > /dev/null 2> "$T/mvr.err" &&
+            fail "replacing with wrong ca2 succeeded"
+    fi
+    grep -q "not signed by a trusted CA" "$T/mvr.err" || fail "replace ca2 err: $(cat "$T/mvr.err")"
+    pic endpoints list | grep -q "myvalet .*ca $T/ca2.pem" || fail "replace ca2 did not update row: $(pic endpoints list)"
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca none > /dev/null 2> "$T/mvc.err" &&
+            fail "--ca none against private CA succeeded"
+    else
+        pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca none > /dev/null 2> "$T/mvc.err" &&
+            fail "--ca none against private CA succeeded"
+    fi
+    grep -q "not signed by a trusted CA" "$T/mvc.err" || fail "--ca none err: $(cat "$T/mvc.err")"
+    pic endpoints list > "$T/mvc.list"
+    grep -q "myvalet .*ca " "$T/mvc.list" && fail "--ca none did not clear ca: $(cat "$T/mvc.list")"
+    if [ "$FAULTS" = yes ]; then
+        grep -q "myvalet .*user valetuser, password set" "$T/mvc.list" || fail "--ca none disturbed credentials: $(cat "$T/mvc.list")"
+    fi
+
+    # Changing URL without --ca clears the old pin; re-pinning restores it.
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca "$T/ca1.pem" > /dev/null 2> "$T/mvre.err" ||
+            fail "re-pin ca1 failed: $(cat "$T/mvre.err")"
+        PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport2/v1" > /dev/null 2> "$T/mvu.err" &&
+            fail "URL change without --ca succeeded against private ca2"
+    else
+        pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca "$T/ca1.pem" > /dev/null 2> "$T/mvre.err" ||
+            fail "re-pin ca1 failed: $(cat "$T/mvre.err")"
+        pic endpoints add myvalet "https://127.0.0.1:$tport2/v1" > /dev/null 2> "$T/mvu.err" &&
+            fail "URL change without --ca succeeded against private ca2"
+    fi
+    pic endpoints list | grep -q "myvalet .*ca " && fail "URL change kept old ca: $(pic endpoints list)"
+    if [ "$FAULTS" = yes ]; then
+        PIC_TEST_PASSPHRASE=pass pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca "$T/ca1.pem" > /dev/null 2> "$T/mvre2.err" ||
+            fail "re-pin ca1 for rpc failed: $(cat "$T/mvre2.err")"
+    else
+        pic endpoints add myvalet "https://127.0.0.1:$tport1/v1" --ca "$T/ca1.pem" > /dev/null 2> "$T/mvre2.err" ||
+            fail "re-pin ca1 for rpc failed: $(cat "$T/mvre2.err")"
+    fi
+
+    # RPC: get_endpoints exposes caFile; add_endpoint accepts, preserves (omitted), clears (null/"") and rejects bad caFile.
+    cat > "$T/ca.rpc.in" <<EOF
+{"id":"c1","type":"get_endpoints"}
+{"id":"c2","type":"add_endpoint","name":"rpcca","url":"https://127.0.0.1:$tport1/v1","caFile":"$T/ca1.pem"}
+{"id":"c2b","type":"add_endpoint","name":"rpcca","url":"https://127.0.0.1:$tport1/v1"}
+{"id":"c2c","type":"get_endpoints"}
+{"id":"c2d","type":"add_endpoint","name":"rpcca","url":"https://127.0.0.1:$tport1/v1","caFile":null}
+{"id":"c2e","type":"get_endpoints"}
+{"id":"c2f","type":"add_endpoint","name":"rpcca","url":"https://127.0.0.1:$tport1/v1","caFile":"$T/ca1.pem"}
+{"id":"c2g","type":"add_endpoint","name":"rpcca","url":"https://127.0.0.1:$tport1/v1","caFile":""}
+{"id":"c2h","type":"get_endpoints"}
+{"id":"c3","type":"add_endpoint","name":"rpcbadca","url":"https://127.0.0.1:$tport1/v1","caFile":"$T/no-such.pem"}
+{"id":"c4","type":"remove_endpoint","name":"rpcca"}
+EOF
+    pic --mode rpc < "$T/ca.rpc.in" > "$T/ca.rpc.out" 2> "$T/ca.rpc.err" || fail "ca rpc: $(cat "$T/ca.rpc.err")"
+    grep '"id":"c1"' "$T/ca.rpc.out" | grep -q "\"name\":\"myvalet\".*\"caFile\":\"$T/ca1.pem\"" ||
+        fail "get_endpoints caFile: $(grep '"id":"c1"' "$T/ca.rpc.out")"
+    grep '"id":"c2"' "$T/ca.rpc.out" | grep -q '"success":true.*"data":{"name":"rpcca","api":"openai-completions","count":2}' ||
+        fail "add_endpoint caFile: $(grep '"id":"c2"' "$T/ca.rpc.out")"
+    grep '"id":"c2b"' "$T/ca.rpc.out" | grep -q '"success":true.*"data":{"name":"rpcca","api":"openai-completions","count":2}' ||
+        fail "add_endpoint preserve caFile: $(grep '"id":"c2b"' "$T/ca.rpc.out")"
+    grep '"id":"c2c"' "$T/ca.rpc.out" | grep -q "\"name\":\"rpcca\".*\"caFile\":\"$T/ca1.pem\"" ||
+        fail "get_endpoints preserved caFile: $(grep '"id":"c2c"' "$T/ca.rpc.out")"
+    grep '"id":"c2d"' "$T/ca.rpc.out" | grep -q '"count":0,"error":".*not signed by a trusted CA' ||
+        fail "add_endpoint caFile null: $(grep '"id":"c2d"' "$T/ca.rpc.out")"
+    grep '"id":"c2e"' "$T/ca.rpc.out" | grep -q '"name":"rpcca",.*"caFile":null}\]' ||
+        fail "get_endpoints cleared caFile null: $(grep '"id":"c2e"' "$T/ca.rpc.out")"
+    grep '"id":"c2f"' "$T/ca.rpc.out" | grep -q '"success":true.*"count":2' ||
+        fail "add_endpoint re-pin caFile: $(grep '"id":"c2f"' "$T/ca.rpc.out")"
+    grep '"id":"c2g"' "$T/ca.rpc.out" | grep -q '"count":0,"error":".*not signed by a trusted CA' ||
+        fail "add_endpoint caFile empty: $(grep '"id":"c2g"' "$T/ca.rpc.out")"
+    grep '"id":"c2h"' "$T/ca.rpc.out" | grep -q '"name":"rpcca",.*"caFile":null}\]' ||
+        fail "get_endpoints cleared caFile empty: $(grep '"id":"c2h"' "$T/ca.rpc.out")"
+    grep '"id":"c3"' "$T/ca.rpc.out" | grep -q '"success":false' ||
+        fail "add_endpoint bad caFile: $(grep '"id":"c3"' "$T/ca.rpc.out")"
+    pic endpoints remove myvalet > /dev/null
+    stop_tls
+    printf 'PASS: per-endpoint --ca strict pinning and TLS IP-SAN verification work end-to-end\n'
+fi

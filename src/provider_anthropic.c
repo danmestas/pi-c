@@ -434,7 +434,7 @@ static int anthropic_open(pic_provider *p, const pic_model *m, const char *url, 
         (void)snprintf(err, errcap, "out of memory");
         return -1;
     }
-    st->net = pic_net_new(err, errcap);
+    st->net = pic_net_new_ca(m->ca_file[0] ? m->ca_file : NULL, err, errcap);
     return st->net ? 0 : -1;
 }
 

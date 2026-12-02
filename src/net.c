@@ -35,6 +35,7 @@
 #define ANCHORS_FILE_MAX (1u << 20) /* bytes of PEM */
 #define ANCHORS_MAX 512             /* certificates kept */
 #define ANCHORS_DER_MAX 16384       /* bytes of one certificate */
+#define LEAF_DER_MAX 65536u         /* bytes of the peer's leaf certificate */
 #define ADDRS_MAX 16
 
 #ifdef MSG_NOSIGNAL
@@ -51,9 +52,24 @@ typedef struct {
     struct sockaddr_storage addr;
 } addr_rec;
 
+/* Wraps br_x509_minimal to enforce RFC 6125/9525 iPAddress SAN matching when the
+ * target host is a literal IPv4 or IPv6 address (br_x509_minimal matches dNSName only). */
+typedef struct {
+    const br_x509_class *vtable;
+    br_x509_minimal_context *inner;
+    unsigned char ip[16];
+    size_t ip_len; /* 0: DNS host; 4: IPv4; 16: IPv6 */
+    unsigned cert_index;
+    unsigned char *leaf;
+    size_t leaf_len, leaf_cap;
+    int leaf_over;
+    int ip_matched;
+} net_x509_ip_ctx;
+
 struct pic_net {
     br_ssl_client_context cc;
     br_x509_minimal_context xc;
+    net_x509_ip_ctx xw;
     br_sslio_context io;
     unsigned char iobuf[BR_SSL_BUFSIZE_BIDI];
     size_t anchors_n;
@@ -258,12 +274,266 @@ static int parse_pem(pic_net *n, const unsigned char *data, size_t len, const ch
     return n->anchors_n > 0 ? 0 : why(n, "%s holds no certificate pic can use", path);
 }
 
-/* Only you or root may have written the file or its folder. */
-static int load_anchors(pic_net *n) {
+/* ---- leaf certificate iPAddress SAN check (RFC 6125 / RFC 9525) ------------ */
+
+/* Reads one strict DER TLV from [*p, end): tag, value slice and length; advances *p.
+ * Rejects high-tag-number form, indefinite lengths, non-minimal lengths and truncation. */
+static int net_der_next(const unsigned char **p, const unsigned char *end, unsigned char *tag, const unsigned char **val,
+                        size_t *vlen) {
+    unsigned char t, lb;
+    size_t len = 0;
+    if (*p >= end) {
+        return -1;
+    }
+    t = *(*p)++;
+    if ((t & 0x1Fu) == 0x1Fu || *p >= end) {
+        return -1;
+    }
+    lb = *(*p)++;
+    if ((lb & 0x80u) == 0) {
+        len = lb;
+    } else {
+        unsigned nb = lb & 0x7Fu;
+        if (nb == 0 || nb > 4 || (size_t)(end - *p) < nb || (*p)[0] == 0) {
+            return -1;
+        }
+        for (unsigned i = 0; i < nb; i++) {
+            len = (len << 8) | *(*p)++;
+        }
+        if (len < 128u) {
+            return -1;
+        }
+    }
+    if (len > (size_t)(end - *p)) {
+        return -1;
+    }
+    *tag = t;
+    *val = *p;
+    *vlen = len;
+    *p += len;
+    return 0;
+}
+
+int pic_net_cert_matches_ip(const unsigned char *der, size_t len, const unsigned char *ip, size_t ip_len) {
+    static const unsigned char oid_san[3] = {0x55, 0x1d, 0x11}; /* 2.5.29.17 */
+    static const unsigned char tbs_tags[6] = {0x02, 0x30, 0x30, 0x30, 0x30, 0x30};
+    const unsigned char *p, *end, *cert_v, *tbs_v, *ext_wrap_v = NULL, *exts_v;
+    size_t cert_n, tbs_n, ext_wrap_n = 0, exts_n;
+    unsigned char tag;
+    int seen_uid1 = 0, seen_uid2 = 0, san_count = 0, matched = 0;
+    if (!der || len == 0 || !ip || (ip_len != 4 && ip_len != 16)) {
+        return 0;
+    }
+    p = der;
+    end = der + len;
+    if (net_der_next(&p, end, &tag, &cert_v, &cert_n) != 0 || tag != 0x30 || p != end) {
+        return 0;
+    }
+    p = cert_v;
+    end = cert_v + cert_n;
+    if (net_der_next(&p, end, &tag, &tbs_v, &tbs_n) != 0 || tag != 0x30) {
+        return 0;
+    }
+    p = tbs_v;
+    end = tbs_v + tbs_n;
+    /* Only X.509 v3 certificates carry extensions: [0] EXPLICIT INTEGER 2. */
+    {
+        const unsigned char *ver_v;
+        size_t ver_n;
+        if (net_der_next(&p, end, &tag, &ver_v, &ver_n) != 0 || tag != 0xA0 || ver_n != 3 || ver_v[0] != 0x02 ||
+            ver_v[1] != 0x01 || ver_v[2] != 0x02) {
+            return 0;
+        }
+    }
+    for (size_t i = 0; i < sizeof tbs_tags; i++) {
+        const unsigned char *skip_v;
+        size_t skip_n;
+        if (net_der_next(&p, end, &tag, &skip_v, &skip_n) != 0 || tag != tbs_tags[i]) {
+            return 0;
+        }
+    }
+    while (p < end) {
+        const unsigned char *opt_v;
+        size_t opt_n;
+        if (net_der_next(&p, end, &tag, &opt_v, &opt_n) != 0) {
+            return 0;
+        }
+        if (tag == 0x81 && !seen_uid1 && !seen_uid2 && !ext_wrap_v) {
+            seen_uid1 = 1;
+        } else if (tag == 0x82 && !seen_uid2 && !ext_wrap_v) {
+            seen_uid2 = 1;
+        } else if (tag == 0xA3 && !ext_wrap_v) {
+            ext_wrap_v = opt_v;
+            ext_wrap_n = opt_n;
+        } else {
+            return 0;
+        }
+    }
+    if (!ext_wrap_v) {
+        return 0;
+    }
+    p = ext_wrap_v;
+    end = ext_wrap_v + ext_wrap_n;
+    if (net_der_next(&p, end, &tag, &exts_v, &exts_n) != 0 || tag != 0x30 || p != end) {
+        return 0;
+    }
+    p = exts_v;
+    end = exts_v + exts_n;
+    while (p < end) {
+        const unsigned char *ext_v, *ep, *eend, *oid_v, *val_v;
+        size_t ext_n, oid_n, val_n;
+        if (net_der_next(&p, end, &tag, &ext_v, &ext_n) != 0 || tag != 0x30) {
+            return 0;
+        }
+        ep = ext_v;
+        eend = ext_v + ext_n;
+        if (net_der_next(&ep, eend, &tag, &oid_v, &oid_n) != 0 || tag != 0x06) {
+            return 0;
+        }
+        if (net_der_next(&ep, eend, &tag, &val_v, &val_n) != 0) {
+            return 0;
+        }
+        if (tag == 0x01) { /* optional critical BOOLEAN */
+            if (val_n != 1 || (val_v[0] != 0x00 && val_v[0] != 0xFF)) {
+                return 0;
+            }
+            if (net_der_next(&ep, eend, &tag, &val_v, &val_n) != 0) {
+                return 0;
+            }
+        }
+        if (tag != 0x04 || ep != eend) {
+            return 0;
+        }
+        if (oid_n == sizeof oid_san && memcmp(oid_v, oid_san, sizeof oid_san) == 0) {
+            const unsigned char *sp = val_v, *send = val_v + val_n, *gns_v, *gp, *gend;
+            size_t gns_n;
+            if (++san_count > 1) {
+                return 0;
+            }
+            if (net_der_next(&sp, send, &tag, &gns_v, &gns_n) != 0 || tag != 0x30 || sp != send) {
+                return 0;
+            }
+            gp = gns_v;
+            gend = gns_v + gns_n;
+            while (gp < gend) {
+                const unsigned char *gn_v;
+                size_t gn_n;
+                if (net_der_next(&gp, gend, &tag, &gn_v, &gn_n) != 0) {
+                    return 0;
+                }
+                if (tag == 0x87 && gn_n == ip_len && memcmp(gn_v, ip, ip_len) == 0) {
+                    matched = 1;
+                }
+            }
+        }
+    }
+    return san_count == 1 && matched ? 1 : 0;
+}
+
+static void net_x509_start_chain(const br_x509_class **ctx, const char *server_name) {
+    net_x509_ip_ctx *w = (net_x509_ip_ctx *)(void *)ctx;
+    w->cert_index = 0;
+    w->leaf_len = 0;
+    w->leaf_over = 0;
+    w->ip_matched = 0;
+    w->inner->vtable->start_chain(&w->inner->vtable, w->ip_len ? NULL : server_name);
+}
+
+static void net_x509_start_cert(const br_x509_class **ctx, uint32_t length) {
+    net_x509_ip_ctx *w = (net_x509_ip_ctx *)(void *)ctx;
+    if (w->ip_len > 0 && w->cert_index == 0) {
+        w->leaf_len = 0;
+        w->leaf_over = 0;
+        if (length == 0 || length > LEAF_DER_MAX) {
+            w->leaf_over = 1;
+        } else if (length > w->leaf_cap) {
+            unsigned char *grown = realloc(w->leaf, length);
+            if (!grown) {
+                w->leaf_over = 1;
+            } else {
+                w->leaf = grown;
+                w->leaf_cap = length;
+            }
+        }
+    }
+    w->inner->vtable->start_cert(&w->inner->vtable, length);
+}
+
+static void net_x509_append(const br_x509_class **ctx, const unsigned char *buf, size_t len) {
+    net_x509_ip_ctx *w = (net_x509_ip_ctx *)(void *)ctx;
+    if (w->ip_len > 0 && w->cert_index == 0 && !w->leaf_over) {
+        if (!w->leaf || len > w->leaf_cap - w->leaf_len) {
+            w->leaf_over = 1;
+        } else {
+            memcpy(w->leaf + w->leaf_len, buf, len);
+            w->leaf_len += len;
+        }
+    }
+    w->inner->vtable->append(&w->inner->vtable, buf, len);
+}
+
+static void net_x509_end_cert(const br_x509_class **ctx) {
+    net_x509_ip_ctx *w = (net_x509_ip_ctx *)(void *)ctx;
+    if (w->ip_len > 0 && w->cert_index == 0) {
+        if (!w->leaf_over && w->leaf && w->leaf_len > 0) {
+            w->ip_matched = pic_net_cert_matches_ip(w->leaf, w->leaf_len, w->ip, w->ip_len);
+        }
+    }
+    w->cert_index++;
+    w->inner->vtable->end_cert(&w->inner->vtable);
+}
+
+static unsigned net_x509_end_chain(const br_x509_class **ctx) {
+    net_x509_ip_ctx *w = (net_x509_ip_ctx *)(void *)ctx;
+    unsigned rc = w->inner->vtable->end_chain(&w->inner->vtable);
+    if (rc == 0 && w->ip_len > 0 && !w->ip_matched) {
+        return BR_ERR_X509_BAD_SERVER_NAME;
+    }
+    return rc;
+}
+
+static const br_x509_pkey *net_x509_get_pkey(const br_x509_class *const *ctx, unsigned *usages) {
+    const net_x509_ip_ctx *w = (const net_x509_ip_ctx *)(const void *)ctx;
+    if (w->ip_len > 0 && !w->ip_matched) {
+        return NULL;
+    }
+    return w->inner->vtable->get_pkey(&w->inner->vtable, usages);
+}
+
+static const br_x509_class net_x509_ip_vtable = {
+    sizeof(net_x509_ip_ctx),
+    net_x509_start_chain,
+    net_x509_start_cert,
+    net_x509_append,
+    net_x509_end_cert,
+    net_x509_end_chain,
+    net_x509_get_pkey,
+};
+
+/* Only you or root may have written the file or its folder. When ca_file is set,
+ * anchors come strictly from that file with no fallback to system or built-in roots. */
+static int load_anchors(pic_net *n, const char *ca_file) {
     const char *list[1 + sizeof system_bundles / sizeof system_bundles[0]];
     const char *env = getenv("SSL_CERT_FILE");
     size_t count = 0;
     const char *ca = getenv("PIC_CA"); /* "builtin": skip the system bundles */
+    if (ca_file && *ca_file) {
+        size_t len = 0;
+        int rc;
+        char *pem = pic_input_read(ca_file, ANCHORS_FILE_MAX, PIC_INPUT_TRUSTED, &len, NULL);
+        if (!pem) {
+            return errno == EPERM ? why(n, "%s is not trusted: not a regular file owned by you or root and writable only by its owner", ca_file)
+                   : errno == EFBIG ? why(n, "%s is over %u bytes", ca_file, ANCHORS_FILE_MAX)
+                                    : why(n, "cannot read %s: %s", ca_file, strerror(errno));
+        }
+        if (!(n->arena = malloc(ANCHORS_FILE_MAX + 1))) {
+            free(pem);
+            return why(n, "out of memory");
+        }
+        rc = parse_pem(n, (unsigned char *)pem, len, ca_file);
+        free(pem);
+        return rc;
+    }
     if (env && env[0] == '/') {
         list[count++] = env;
     }
@@ -315,7 +585,7 @@ static int load_anchors(pic_net *n) {
 
 /* ---- setup ------------------------------------------------------------------ */
 
-pic_net *pic_net_new(char *err, size_t cap) {
+pic_net *pic_net_new_ca(const char *ca_file, char *err, size_t cap) {
     static const uint16_t suites[] = {
         BR_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,       BR_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         BR_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,       BR_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
@@ -340,7 +610,7 @@ pic_net *pic_net_new(char *err, size_t cap) {
         return NULL;
     }
     n->fd = n->stop_fd = -1;
-    if (load_anchors(n) != 0) {
+    if (load_anchors(n, ca_file) != 0) {
         (void)snprintf(err, cap, "%s", n->err);
         pic_net_free(n);
         return NULL;
@@ -363,7 +633,9 @@ pic_net *pic_net_new(char *err, size_t cap) {
         br_ssl_engine_set_hash(eng, hashes[i].id, hashes[i].impl);
         br_x509_minimal_set_hash(&n->xc, hashes[i].id, hashes[i].impl);
     }
-    br_ssl_engine_set_x509(eng, &n->xc.vtable);
+    n->xw.vtable = &net_x509_ip_vtable;
+    n->xw.inner = &n->xc;
+    br_ssl_engine_set_x509(eng, &n->xw.vtable);
     br_ssl_engine_set_prf_sha256(eng, &br_tls12_sha256_prf);
     br_ssl_engine_set_prf_sha384(eng, &br_tls12_sha384_prf);
     br_ssl_engine_set_default_aes_gcm(eng);
@@ -376,11 +648,14 @@ pic_net *pic_net_new(char *err, size_t cap) {
     return n;
 }
 
+pic_net *pic_net_new(char *err, size_t cap) { return pic_net_new_ca(NULL, err, cap); }
+
 void pic_net_stop_fd(pic_net *n, int fd) { n->stop_fd = fd; }
 
 void pic_net_free(pic_net *n) {
     if (n) {
         pic_net_close(n);
+        free(n->xw.leaf);
         free(n->arena);
         free(n);
     }
@@ -720,9 +995,17 @@ int pic_net_connect(pic_net *n, const char *host, int port, int tls, int idle_se
     }
     n->tls = tls;
     if (tls) {
-        /* A failed reset leaves the engine closed with its error, which the
+        /* Literal IP addresses are forbidden in TLS SNI (RFC 6066) and matched
+         * against SubjectAltName iPAddress in net_x509_ip_ctx instead of dNSName.
+         * A failed reset leaves the engine closed with its error, which the
          * handshake reports. */
-        (void)br_ssl_client_reset(&n->cc, host, 0);
+        n->xw.ip_len = 0;
+        if (inet_pton(AF_INET, host, n->xw.ip) == 1) {
+            n->xw.ip_len = 4;
+        } else if (inet_pton(AF_INET6, host, n->xw.ip) == 1) {
+            n->xw.ip_len = 16;
+        }
+        (void)br_ssl_client_reset(&n->cc, n->xw.ip_len ? NULL : host, 0);
         br_sslio_init(&n->io, &n->cc.eng, ll_read, n, ll_write, n);
         if (br_sslio_flush(&n->io) != 0) {
             tls_failure(n, "the TLS handshake");

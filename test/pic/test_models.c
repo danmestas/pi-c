@@ -263,13 +263,21 @@ int main(void) {
         assert(pic_endpoint_api("ep-anth", got_api, sizeof got_api) == 1 && strcmp(got_api, "anthropic-messages") == 0);
         assert(pic_endpoint_api("ep-resp", got_api, sizeof got_api) == 1 && strcmp(got_api, "openai-responses") == 0);
 
+        {
+            char got_ca[PIC_ENDPOINT_CA_CAP] = "";
+            assert(pic_endpoint_ca("ep-def", got_ca, sizeof got_ca) == 0);
+            assert(pic_endpoint_ca_set("ep-def", "/tmp/custom-ca.pem") == 0);
+            assert(pic_endpoint_ca("ep-def", got_ca, sizeof got_ca) == 1 && strcmp(got_ca, "/tmp/custom-ca.pem") == 0);
+        }
+
         m = resolve("ep-def/m1");
         assert(strcmp(m.api, "openai-completions") == 0 && m.saved_endpoint && !m.endpoint_custom_api);
+        assert(strcmp(m.ca_file, "/tmp/custom-ca.pem") == 0);
         pic_model_url(&m, url, sizeof url);
         assert(strcmp(url, "http://127.0.0.1:8080/v1/chat/completions") == 0);
 
         m = resolve("ep-anth/claude-x");
-        assert(strcmp(m.api, "anthropic-messages") == 0 && m.saved_endpoint && m.endpoint_custom_api);
+        assert(strcmp(m.api, "anthropic-messages") == 0 && m.saved_endpoint && m.endpoint_custom_api && m.ca_file[0] == '\0');
         pic_model_url(&m, url, sizeof url);
         assert(strcmp(url, "http://127.0.0.1:8080/v1/messages") == 0);
 
