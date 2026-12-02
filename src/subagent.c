@@ -3795,8 +3795,8 @@ int pic_subagent_steer(const char *db_path, const char *id, const char *message,
                 sa_errf(err, errcap, "out of memory");
                 return -1;
             }
-            /* Non-interrupting queue: wait for current turn (if busy) + all queued turns including this one. */
-            target_turn = h->completed_turns + (h->busy ? 1 : 0) + (int)h->prompt_q_count;
+            /* Non-interrupting queue: wait for current turn (unless cancelling for steer) + all queued turns. */
+            target_turn = h->completed_turns + (h->busy && !h->cancel_for_steer ? 1 : 0) + (int)h->prompt_q_count;
         }
         pthread_cond_broadcast(&h->cmd_cond);
         if (state_out && state_cap) {
