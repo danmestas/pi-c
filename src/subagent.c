@@ -3249,6 +3249,10 @@ int pic_subagent_permission(const char *db_path, const char *id, const char *dec
         }
         pthread_mutex_unlock(&h->mu);
         sa_release(h);
+        if (ask_id[0]) {
+            /* This caller already won atomic pic_ask arbitration; worker polled and consumed it first. */
+            return 0;
+        }
         sa_errf(err, errcap, "permission request for subagent %s was already decided", id);
         return -1;
     }
