@@ -270,8 +270,28 @@ export PIC_MODELS_FILE="$T/models$n.json"
 # its bytes, which it asks for by entry and index; a steer carries its image through the inbox; an
 # image over several records arrives whole, and pic acknowledges what it read, so the relay is not
 # left holding it; a new conversation starts with one; and what is not an image is refused.
+cat > "$T/read_big_img.sse" <<'EOF'
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"stop_reason":null,"usage":{"input_tokens":25,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_rimg","name":"read","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\": \"tool_big.png\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":30}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+EOF
 spid=
-serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse"
+serve "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$T/read_big_img.sse" "sse:$S/text.sse"
 sed 's/{"id":"m"}/{"id":"m","input":["text","image"]}/' "$PIC_MODELS_FILE" > "$T/models-see.json"
 export PIC_MODELS_FILE="$T/models-see.json"
 pic ask 'image first' > /dev/null 2> "$T/aski.err" || fail "ask: $(cat "$T/aski.err")"
@@ -373,6 +393,26 @@ grep -F '"key":"k-img-new-00000001"' "$T/ph1.run" | grep -qF '"command":"prompt"
 [ "$(q "SELECT count(*) FROM pic_attachment a JOIN pic_entry e ON e.seq = a.entry_seq JOIN pic_submission u ON u.id = e.submission_id
     WHERE u.request_key LIKE 'rc:%:k-img-new-00000001'")" = 1 ] || fail "image new conversation: attachments"
 printf 'PASS: a new conversation from the phone starts with an image and no text\n'
+
+# A tool_execution_end carrying a >256 KB image strips base64 data into an image reference
+# (mimeType, index, bytes) so the event reaches the phone instead of being elided.
+cp "$T/big.png" "$WS/tool_big.png"
+BIGSZ=$(wc -c < "$T/big.png" | tr -d ' ')
+script "$T/ph1" <<EOS
+send {"type":"sync","session":"$SESSI","seq":-1}
+expect "running":false
+cmd k-img-tool-0000001 {"type":"command","session":"$SESSI","key":"k-img-tool-0000001","payload":{"type":"prompt","message":"read big image"}}
+expect "type":"tool_execution_end"
+expect "status":"answered"
+EOS
+done_ok $PR "tool image ref"
+grep -F '"type":"tool_execution_end"' "$T/ph1.run" | grep -qF '{"type":"image","mimeType":"image/png","index":0,"bytes":'"$BIGSZ"'}' ||
+    fail "tool image ref: missing image ref on tool_execution_end: $(grep -F 'tool_execution_end' "$T/ph1.run" | head -c 400)"
+! grep -F '"type":"tool_execution_end"' "$T/ph1.run" | grep -qF '"data":' ||
+    fail "tool image ref: base64 data leaked into tool_execution_end"
+! grep -F '"eventType":"tool_execution_end"' "$T/ph1.run" ||
+    fail "tool image ref: tool_execution_end was elided"
+printf 'PASS: tool_execution_end with a large image strips base64 data into an image reference instead of eliding\n'
 kill "$spid" 2> /dev/null
 
 # A large journal written while phones are served: 60 conversations over 50,000 entries, the most

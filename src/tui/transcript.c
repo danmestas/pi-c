@@ -29,7 +29,7 @@ typedef struct {
 struct tui_transcript {
     transcript_item *items;
     size_t n, cap;
-    int img_proto, cell_w, cell_h, show_images, has_images;
+    int img_proto, cell_w, cell_h, img_max_rows, show_images, has_images;
 };
 
 tui_transcript *tui_transcript_new(void) {
@@ -206,13 +206,14 @@ int tui_transcript_image(tui_transcript *t, const unsigned char *data, size_t le
     return 0;
 }
 
-void tui_transcript_image_opts(tui_transcript *t, int protocol, int cell_w, int cell_h, int show_images) {
+void tui_transcript_image_opts(tui_transcript *t, int protocol, int cell_w, int cell_h, int max_rows, int show_images) {
     if (!t) {
         return;
     }
     t->img_proto = protocol;
     t->cell_w = cell_w > 0 ? cell_w : 9;
     t->cell_h = cell_h > 0 ? cell_h : 18;
+    t->img_max_rows = max_rows > 0 ? max_rows : 0;
     t->show_images = show_images != 0;
 }
 
@@ -275,8 +276,8 @@ int tui_transcript_render(const tui_transcript *t, int expanded, int hide_thinki
             tui_bash b = {it->title, it->output, it->state, it->exit_code, it->no_context};
             rc = tui_bash_lines(&b, expanded, cols, out);
         } else if (it->kind == ITEM_IMAGE) {
-            rc = tui_image_render(it->img_data, it->img_len, it->img_mime, it->title, (int)cols, t->cell_w, t->cell_h,
-                                  t->img_proto, t->show_images, out);
+            rc = tui_image_render(it->img_data, it->img_len, it->img_mime, it->title, (int)cols, t->img_max_rows,
+                                  t->cell_w, t->cell_h, t->img_proto, t->show_images, out);
         } else {
             rc = tui_thinking_lines(it->text, hide_thinking, cols, out);
         }

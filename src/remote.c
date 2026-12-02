@@ -4072,20 +4072,29 @@ typedef struct {
     int ran, running, more, busy;
 } rmt_tfollow;
 
-/* A person's message with images goes without their bytes: each image part names its index among
- * the message's images (attach.c puts image K at K + 1) and its size, and the phone asks for the
- * bytes with an image message when it shows it. NULL: EVENT has none. */
+/* A person's message or tool result with images goes without their bytes: each image part names
+ * its index among the entry's images (attach.c puts image K at K + 1) and its size, and the phone
+ * asks for the bytes with an image message when it shows it. NULL: EVENT has none. */
 static char *rmt_image_refs(const char *event) {
     if (!strstr(event, "\"type\":\"image\"")) {
         return NULL;
     }
-    return rmt_q("SELECT CASE WHEN json_extract(?1, '$.message.role') = 'user' AND json_type(?1, '$.message.content') = 'array'"
-                 " THEN json_set(?1, '$.message.content', json((SELECT json_group_array(CASE WHEN json_extract(value, '$.type') = 'image'"
-                 " THEN json_object('type', 'image', 'mimeType', json_extract(value, '$.mimeType'), 'index', key - 1, 'bytes',"
-                 " length(json_extract(value, '$.data')) / 4 * 3 - (json_extract(value, '$.data') LIKE '%=')"
-                 " - (json_extract(value, '$.data') LIKE '%==')) ELSE json(value) END ORDER BY key)"
-                 " FROM json_each(?1, '$.message.content')))) END",
-                 1, event);
+    return rmt_q(
+        "SELECT CASE"
+        " WHEN json_extract(?1, '$.message.role') = 'user' AND json_type(?1, '$.message.content') = 'array'"
+        " THEN json_set(?1, '$.message.content', json((SELECT json_group_array(CASE WHEN json_extract(value, '$.type') = 'image'"
+        " THEN json_object('type', 'image', 'mimeType', json_extract(value, '$.mimeType'), 'index', key - 1, 'bytes',"
+        " length(json_extract(value, '$.data')) / 4 * 3 - (json_extract(value, '$.data') LIKE '%=')"
+        " - (json_extract(value, '$.data') LIKE '%==')) ELSE json(value) END ORDER BY key)"
+        " FROM json_each(?1, '$.message.content'))))"
+        " WHEN json_extract(?1, '$.type') = 'tool_execution_end' AND json_type(?1, '$.result.content') = 'array'"
+        " THEN json_set(?1, '$.result.content', json((SELECT json_group_array(CASE WHEN json_extract(value, '$.type') = 'image'"
+        " THEN json_object('type', 'image', 'mimeType', json_extract(value, '$.mimeType'), 'index', key - 1, 'bytes',"
+        " length(json_extract(value, '$.data')) / 4 * 3 - (json_extract(value, '$.data') LIKE '%=')"
+        " - (json_extract(value, '$.data') LIKE '%==')) ELSE json(value) END ORDER BY key)"
+        " FROM json_each(?1, '$.result.content'))))"
+        " END",
+        1, event);
 }
 
 static int rmt_emit(void *ctx, long long seq, const char *event) {

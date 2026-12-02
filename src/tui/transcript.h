@@ -23,8 +23,9 @@ int tui_transcript_expandable(tui_transcript *t, const char *const *collapsed, s
                               size_t ne);
 /* Adds an image preview item (bytes, MIME type and optional filename are copied). 0 or -1. */
 int tui_transcript_image(tui_transcript *t, const unsigned char *data, size_t len, const char *mime, const char *filename);
-/* Configures image preview rendering: protocol (TUI_IMG_*), cell size in pixels, and show_images. */
-void tui_transcript_image_opts(tui_transcript *t, int protocol, int cell_w, int cell_h, int show_images);
+/* Configures image preview rendering: protocol (TUI_IMG_*), cell size in pixels,
+ * max_rows (<= 0 for default 24), and show_images. */
+void tui_transcript_image_opts(tui_transcript *t, int protocol, int cell_w, int cell_h, int max_rows, int show_images);
 /* 1 if the transcript holds at least one image item. */
 int tui_transcript_has_images(const tui_transcript *t);
 /* Forgets every item. */

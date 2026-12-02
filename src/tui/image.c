@@ -579,15 +579,34 @@ static void timg_fmt_bytes(size_t bytes, char *out, size_t cap) {
 }
 
 static void timg_sanitize_text(const char *src, char *dst, size_t cap) {
-    size_t o = 0;
+    size_t o = 0, len;
     if (!cap) {
         return;
     }
-    for (size_t i = 0; src && src[i] && o + 1 < cap; i++) {
-        unsigned char c = (unsigned char)src[i];
-        if (c >= 0x20 && c != 0x7f) {
-            dst[o++] = (char)c;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    len = strlen(src);
+    for (size_t i = 0; i < len;) {
+        uint32_t cp = 0;
+        size_t n = tui_utf8_decode(src + i, len - i, &cp);
+        /* Drop C0, DEL, C1 (U+0080..U+009F) and invalid UTF-8 bytes (incl. raw 0x80..0x9F). */
+        if (cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f)) {
+            i += n;
+            continue;
         }
+        if (cp == 0xfffd && !(n == 3 && (unsigned char)src[i] == 0xef && (unsigned char)src[i + 1] == 0xbf &&
+                              (unsigned char)src[i + 2] == 0xbd)) {
+            i += n;
+            continue;
+        }
+        if (o + n >= cap) {
+            break; /* keep whole UTF-8 code points only */
+        }
+        memcpy(dst + o, src + i, n);
+        o += n;
+        i += n;
     }
     dst[o] = '\0';
 }
@@ -687,9 +706,12 @@ static int timg_add_meta_line(int kind, int role, int rows, int offset, int cols
 }
 
 int tui_image_render(const unsigned char *data, size_t len, const char *mime, const char *filename, int term_cols,
-                     int cell_w, int cell_h, int protocol, int show_images, tui_lines *out) {
+                     int max_rows_cap, int cell_w, int cell_h, int protocol, int show_images, tui_lines *out) {
     pic_image info = {0};
+    const char *sniffed = NULL;
     const char *eff_mime = mime;
+    int inspect_rc = PIC_IMAGE_INVALID;
+    int is_bmp = 0;
     long w = 0, h = 0;
     char fb[160];
     int max_cols, max_rows, cols = 1, rows = 1;
@@ -698,21 +720,27 @@ int tui_image_render(const unsigned char *data, size_t len, const char *mime, co
         return -1;
     }
     if (data && len) {
+        sniffed = pic_image_sniff(data, len);
         info.data = data;
         info.len = len;
-        if (pic_image_inspect(&info, NULL, NULL, 0) == PIC_IMAGE_OK) {
+        inspect_rc = pic_image_inspect(&info, NULL, NULL, 0);
+        if (inspect_rc == PIC_IMAGE_OK) {
             if (info.mime) {
                 eff_mime = info.mime;
             }
             w = info.width;
             h = info.height;
-        } else if (!eff_mime) {
-            eff_mime = pic_image_sniff(data, len);
+        } else if (sniffed) {
+            eff_mime = sniffed;
         }
+        is_bmp = inspect_rc == PIC_IMAGE_UNSUPPORTED && sniffed && strcmp(sniffed, "image/bmp") == 0;
     }
     tui_image_fallback(eff_mime ? eff_mime : "image", w, h, len, filename, fb, sizeof fb);
 
     if (!show_images || protocol == TUI_IMG_NONE || !data || !len) {
+        return timg_emit_fallback(fb, out);
+    }
+    if (inspect_rc != PIC_IMAGE_OK && !is_bmp) {
         return timg_emit_fallback(fb, out);
     }
 
@@ -730,6 +758,9 @@ int tui_image_render(const unsigned char *data, size_t len, const char *mime, co
     if (max_rows > TIMG_MAX_ROWS) {
         max_rows = TIMG_MAX_ROWS;
     }
+    if (max_rows_cap > 0 && max_rows > max_rows_cap) {
+        max_rows = max_rows_cap;
+    }
     if (max_rows < 1) {
         max_rows = 1;
     }
@@ -740,7 +771,7 @@ int tui_image_render(const unsigned char *data, size_t len, const char *mime, co
         char *seq;
         unsigned id;
 
-        if (!eff_mime || strcmp(eff_mime, "image/png") != 0) {
+        if (!(inspect_rc == PIC_IMAGE_OK && sniffed && strcmp(sniffed, "image/png") == 0)) {
             int pw = 0, ph = 0;
             png = timg_transcode_png(data, len, &png_len, &pw, &ph);
             if (!png) {
@@ -778,18 +809,17 @@ int tui_image_render(const unsigned char *data, size_t len, const char *mime, co
         size_t raw_len = len;
         char *seq;
 
-        if (eff_mime && strcmp(eff_mime, "image/bmp") == 0) {
+        if (is_bmp) {
             int pw = 0, ph = 0;
             const unsigned char *png = timg_transcode_png(data, len, &raw_len, &pw, &ph);
-            if (png) {
-                raw = png;
-                if (pw > 0 && ph > 0) {
-                    w = pw;
-                    h = ph;
-                }
-            } else {
-                raw = data;
-                raw_len = len;
+            if (!png) {
+                return timg_emit_fallback(fb, out);
+            }
+            raw = png;
+            if (pw > 0 && ph > 0) {
+                w = pw;
+                h = ph;
+                tui_image_fallback(eff_mime ? eff_mime : "image", w, h, len, filename, fb, sizeof fb);
             }
         }
 
