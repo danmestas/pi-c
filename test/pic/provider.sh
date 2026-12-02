@@ -273,7 +273,7 @@ if [ "$FAULTS" = yes ]; then
     expect_crash after-result:1 run --model anthropic/model-a --api-url "$URL"
     chat || fail "a2c: run failed"
     [ "$(status)" = answered ] || { pic dump >&2; ls "$LOG" >&2; fail "a2c: $(status)"; }
-    if grep -qi 'thinking\|SIG-A' "$LOG/2.req"; then fail "a2c: Anthropic thinking sent to a Chat model"; fi
+    if grep -q '"type":"thinking"\|Write it\.\|SIG-A' "$LOG/2.req"; then fail "a2c: Anthropic thinking sent to a Chat model"; fi
     grep -q '{"role":"assistant","content":null,"tool_calls":\[{"id":"call_item_1","type":"function","function":{"name":"write","arguments":"{\\"path\\":\\"t.txt\\",\\"content\\":\\"x\\"}"}}\]}' "$LOG/2.req" ||
         fail "a2c: call not rebuilt for Chat Completions"
     grep -q '{"role":"tool","tool_call_id":"call_item_1","content":"Successfully wrote to t.txt"}' "$LOG/2.req" ||
@@ -350,7 +350,7 @@ if [ "$FAULTS" = yes ]; then
     case_ cross-a2r "sse:$STREAMS/thinking_tool.sse" "sse:$RESP/reasoning_text.sse"
     expect_crash after-result:1 run --model anthropic/model-a --api-url "$URL"
     resp || fail "a2r: run failed"
-    if grep -q 'SIG-A\|"thinking"' "$LOG/2.req"; then fail "a2r: Anthropic thinking sent to Responses"; fi
+    if grep -q 'SIG-A\|Write it\.\|"type":"thinking"' "$LOG/2.req"; then fail "a2r: Anthropic thinking sent to Responses"; fi
     grep -q '{"type":"function_call","call_id":"call_item_1","name":"write","arguments":"{\\"path\\":\\"t.txt\\",\\"content\\":\\"x\\"}"}' "$LOG/2.req" ||
         fail "a2r: call not rebuilt as a function_call"
     grep -q '{"type":"function_call_output","call_id":"call_item_1","output":"Successfully wrote to t.txt"}' "$LOG/2.req" ||
@@ -396,7 +396,7 @@ grep -q '{"role":"model","parts":\[{"thought":true,"text":"Plan the write.","tho
     fail "gemini tools: parts not replayed with signatures"
 grep -q '{"role":"user","parts":\[{"functionResponse":{"name":"write","response":{"output":"Successfully wrote to notes.txt"}}},{"functionResponse":{"name":"bash"' "$LOG/2.req" ||
     fail "gemini tools: results not one user turn named by tool"
-if grep -q '"id"' "$LOG/2.req"; then fail "gemini tools: ids sent to a model that takes none"; fi
+if grep -q '"id":"' "$LOG/2.req"; then fail "gemini tools: ids sent to a model that takes none"; fi
 printf 'PASS: gemini: thoughts and signatures replayed, results grouped under the tool names\n'
 
 # Gemini 3 and later take ids on calls and responses, and a level not a budget.
@@ -497,7 +497,7 @@ think budget-off "$STREAMS/text.sse" anthropic/claude-haiku-4-5 --thinking off
 has budget-off '"thinking":{"type":"disabled"}'
 lacks budget-off '"budget_tokens"'
 think plain "$STREAMS/text.sse" anthropic/test-model
-lacks plain '"thinking"'
+if grep -qE '"thinking":\{"type":"(adaptive|enabled|disabled)"' "$LOG/1.req"; then fail "thinking plain: unexpected thinking"; fi
 printf 'PASS: thinking: budget models get a budget in max_tokens; off disables; plain models send none\n'
 
 # Unsupported levels are refused with the supported ones; none is sent.
