@@ -264,6 +264,25 @@ static void run_protocol_suite(const char *label, pic_acp_conn *conn, const char
     }
 }
 
+static void shell_quote(const char *src, char *dst, size_t cap) {
+    size_t n = 0;
+    if (cap < 3) {
+        if (cap > 0) dst[0] = '\0';
+        return;
+    }
+    dst[n++] = '\'';
+    for (const char *p = src; *p && n + 5 < cap; p++) {
+        if (*p == '\'') {
+            memcpy(dst + n, "'\\''", 4);
+            n += 4;
+        } else {
+            dst[n++] = *p;
+        }
+    }
+    dst[n++] = '\'';
+    dst[n] = '\0';
+}
+
 int main(int argc, char **argv) {
     const char *fake_acp = argc > 1 ? argv[1] : getenv("FAKE_ACP");
     const char *sidecar = argc > 2 ? argv[2] : getenv("ACP_SIDECAR");
@@ -428,11 +447,13 @@ int main(int argc, char **argv) {
 
     /* Remote HTTP+SSE check via tools/pic-acp-sidecar.py WITH pic_acp_pipe_register(NULL) (noos proof!). */
     if (sidecar && *sidecar && access(sidecar, R_OK) == 0) {
-        char port_file[700], http_log[700], cmd_arg[1024], url[256];
+        char port_file[700], http_log[700], q_acp[1024], q_log[1024], cmd_arg[2200], url[256];
         pid_t spid;
         (void)snprintf(port_file, sizeof port_file, "%s/sidecar.port", dir);
         (void)snprintf(http_log, sizeof http_log, "%s/http.log", dir);
-        (void)snprintf(cmd_arg, sizeof cmd_arg, "%s --log %s", fake_acp, http_log);
+        shell_quote(fake_acp, q_acp, sizeof q_acp);
+        shell_quote(http_log, q_log, sizeof q_log);
+        (void)snprintf(cmd_arg, sizeof cmd_arg, "%s --log %s", q_acp, q_log);
         spid = fork();
         if (spid == 0) {
             const char *py = getenv("PIC_PYTHON");
