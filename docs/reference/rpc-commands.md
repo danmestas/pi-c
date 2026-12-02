@@ -63,6 +63,10 @@ mode](../manual/rpc.md).
 | `add_mcp_server` | pic's: `args`, `pic mcp add`'s arguments as strings: save the server (sealing its values) and list its tools; `data.servers`, each `name`, `count`, `era` and `error` (null when it was reached; one not reached is kept) |
 | `remove_mcp_server` | pic's: `name`: forget it and its sealed values; `data.removed`; a project's server is an error |
 | `logout_mcp_server` | pic's: `name`: remove stored OAuth tokens for that HTTP MCP server; `data.name`, `data.removed` |
+| `get_harnesses` | pic's: `data.harnesses`, each saved ACP harness's `name`, `kind` (`stdio` or `http`), `command` or `url`, `caFile`, `hasKey`, `basicUser`, `addedAt`, `agentName`, `agentVersion`, `capabilities`, `checkedAt`, and `error` ([ACP harnesses](../manual/harnesses.md)) |
+| `add_harness` | pic's: `name`, and either `command` (array of strings for stdio) or `url` (optional `caFile`, `key`, or `user` and `password` for HTTP Basic): save an ACP harness, sealing any credentials |
+| `remove_harness` | pic's: `name`: forget the ACP harness and its sealed credential; `data.removed` |
+| `test_harness` | pic's: `name`: connect to the ACP harness and run `initialize`; `data.ok`, `agentName`, `agentVersion`, `capabilities`, `error` |
 | `refresh_mcp_servers` | pic's: `name` (optional: every enabled one): connect and list the tools again; `data.servers`, each `name`, `count`, `era` and `error` |
 | `set_codemode` | pic's: `enabled`: the codemode tool on or off for this process and what it starts, and for the open conversation, whose tools change with it; `data.enabled` |
 | `set_mcp_server_enabled` | pic's: `name`, `enabled`: turn the server on or off from the next request; `data.name`, `data.enabled`; a project's server is an error |

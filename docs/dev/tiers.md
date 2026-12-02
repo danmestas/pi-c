@@ -68,13 +68,19 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 61 |
-| bundled | 99 |
+| bundled | 105 |
 | client | 42 |
 | root | 1 |
 | data | 6 |
 
 | File | Tier | Seam | Clock | Why |
 |---|---|---|---|---|
+| `src/acp.c` | bundled | tool | vendor | the ACP harness registry: picu_harness rows, sealed credentials, and RPC commands |
+| `src/acp.h` | bundled | tool | vendor | ACP harness registry interface |
+| `src/acp_stdio.c` | bundled | tool | os | the ACP stdio transport on a host: a harness program in its own process group, lines on its pipes |
+| `src/acp_stdio.h` | bundled | tool | os | ACP stdio transport interface |
+| `src/acp_wire.c` | bundled | tool | vendor | the ACP v1 protocol: JSON-RPC 2.0 over HTTP+SSE and the pluggable stdio seam |
+| `src/acp_wire.h` | bundled | tool | vendor | ACP protocol interface |
 | `src/anthropic.c` | bundled | provider | vendor | Anthropic stream decoding, its neutral form and cache_control; pure over a provider interface |
 | `src/anthropic.h` | bundled | provider | vendor | Anthropic adapter interface |
 | `src/ask.c` | core | - | durability | asks: a question a conversation puts to a person, kept in pic_ask, answered once by any client; a wake's OK is one |

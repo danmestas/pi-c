@@ -1,0 +1,1 @@
+- Added ACP v1 protocol engine (`acp_wire.c`) with pluggable host stdio transport (`acp_stdio.c`) and `noos`-safe remote HTTP+SSE transport, `pic harnesses` CLI and RPC registry (`picu_harness` with sealed credentials), and the reference `tools/pic-acp-sidecar.py` bridge.

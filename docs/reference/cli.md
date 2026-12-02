@@ -309,6 +309,12 @@ See [remote control](../manual/remote-control.md) for the relay.
   NAME`, `pic mcp call SERVER TOOL [JSON]`; `pic mcp add-from-claude-desktop [NAME...]` adds Claude
   Desktop's servers (the named ones, or all), a name you have already taken getting `_1`; `pic mcp
   serve` offers pic's own tools to an MCP client over stdio.
+- `pic harnesses [list [--json]]`, `pic harnesses add NAME -- COMMAND [ARGS...]`, `pic harnesses
+  add NAME URL [--key | --basic] [--ca PATH]`, `pic harnesses test NAME`, `pic harnesses remove
+  NAME`: saved local stdio and remote HTTP+SSE ACP harnesses ([ACP harnesses](../manual/harnesses.md)).
+  Remote `--key` (Bearer) and `--basic` (HTTP Basic) read secrets with echo off or from stdin and
+  seal them internally under `~/.pic/pic.sqlite`; `--ca PATH` pins TLS trust for that harness alone
+  (`--ca none` clears it); `test` runs ACP `initialize` and records the agent metadata.
 - `pic auth login PROVIDER [--api-key] [--as LABEL] [--no-browser] [--json]`: sign in with
   PROVIDER's subscription (OpenAI: Sign in with ChatGPT) in the browser, or store an API key with
   `--api-key` (and for a provider with no sign-in). `--as LABEL` stores another API key beside the provider's
