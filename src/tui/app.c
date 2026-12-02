@@ -9939,10 +9939,397 @@ static int au_provider(void *ctx, const char *provider) {
     return 0;
 }
 
+static void au_due_str(long long due_ms, long long now_ms, char *out, size_t cap) {
+    long long diff;
+    if (!out || !cap) {
+        return;
+    }
+    out[0] = '\0';
+    if (due_ms <= 0) {
+        return;
+    }
+    diff = due_ms - now_ms;
+    if (diff <= 0) {
+        (void)snprintf(out, cap, "! renewal overdue");
+    } else if (diff < 3600000LL) {
+        long long m = (diff + 59999LL) / 60000LL;
+        (void)snprintf(out, cap, "due in %lldm", m < 1 ? 1 : m);
+    } else if (diff < 86400000LL) {
+        long long mins = (diff + 59999LL) / 60000LL;
+        (void)snprintf(out, cap, "due in %lldh %lldm", mins / 60, mins % 60);
+    } else {
+        (void)snprintf(out, cap, "due in %lldd", (diff + 43200000LL) / 86400000LL);
+    }
+}
+
+static void au_valet_rows(au_rows *r, const char *ename, const char *eurl, const char *sjson, long long status_ms) {
+    sqlite3_stmt *q = NULL;
+    tui_setting *row;
+    int reachable = 1, ledger_valid = 1, lschema = 0, hb_age = 0, needs_attn = 0;
+    char maint[32] = "", err_msg[200] = "", age[32] = "", buf[760], det[960];
+    if (!cl_db || !sjson || !*sjson) {
+        return;
+    }
+    if (sqlite3_prepare_v2(
+            cl_db,
+            "SELECT iif(coalesce(json_extract(?1, '$.reachable'), 1), 1, 0),"
+            " coalesce(json_extract(?1, '$.error'), ''),"
+            " iif(coalesce(json_extract(?1, '$.ledger.valid'), 1), 1, 0),"
+            " coalesce(json_extract(?1, '$.ledger.schema'), 0),"
+            " coalesce(json_extract(?1, '$.ledger.maintenance'), ''),"
+            " coalesce(json_extract(?1, '$.ledger.heartbeat_age_s'), 0),"
+            " coalesce(json_extract(?1, '$.ledger.needs_attention'), 0)"
+            " WHERE json_valid(?1)",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, sjson, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            reachable = sqlite3_column_int(q, 0);
+            (void)snprintf(err_msg, sizeof err_msg, "%s", (const char *)sqlite3_column_text(q, 1));
+            ledger_valid = sqlite3_column_int(q, 2);
+            lschema = sqlite3_column_int(q, 3);
+            (void)snprintf(maint, sizeof maint, "%s", (const char *)sqlite3_column_text(q, 4));
+            hb_age = sqlite3_column_int(q, 5);
+            needs_attn = sqlite3_column_int(q, 6);
+        }
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (status_ms > 0) {
+        pic_cred_age_str(status_ms, r->now, age, sizeof age);
+    }
+    if ((row = au_row(r)) != NULL) {
+        size_t pos = 0, dpos = 0;
+        int maint_bad = maint[0] && (strcmp(maint, "stale") == 0 || strcmp(maint, "missing") == 0);
+        int bad = !reachable || !ledger_valid || maint_bad || needs_attn > 0;
+        (void)snprintf(buf, sizeof buf, "ep:valet:%s", ename);
+        row->id = strdup(buf);
+        row->group = strdup(ename);
+        row->name = strdup("via Valet");
+        buf[0] = '\0';
+        if (!reachable) {
+            au_appendf(buf, sizeof buf, &pos, "! Valet not running");
+            if (err_msg[0]) {
+                au_appendf(buf, sizeof buf, &pos, " (%s)", err_msg);
+            }
+        } else {
+            au_appendf(buf, sizeof buf, &pos, "%s", ledger_valid ? "valid" : "! ledger invalid");
+            if (lschema) {
+                au_appendf(buf, sizeof buf, &pos, " s%d", lschema);
+            }
+            if (maint[0]) {
+                au_appendf(buf, sizeof buf, &pos, " \xc2\xb7 %smaint %s", maint_bad ? "! " : "", maint);
+            }
+            if (needs_attn > 0) {
+                au_appendf(buf, sizeof buf, &pos, " \xc2\xb7 ! %d need attention", needs_attn);
+            }
+        }
+        if (age[0]) {
+            au_appendf(buf, sizeof buf, &pos, " \xc2\xb7 %s", age);
+        }
+        row->value = strdup(buf);
+        row->valid = !bad;
+        det[0] = '\0';
+        au_appendf(det, sizeof det, &dpos, "Valet endpoint %s (%s).", ename, eurl && *eurl ? eurl : "");
+        if (!reachable) {
+            au_appendf(det, sizeof det, &dpos, " Valet not running%s%s.", err_msg[0] ? ": " : "", err_msg);
+        } else {
+            au_appendf(det, sizeof det, &dpos, " Ledger %s (schema %d, maintenance %s, heartbeat %ds ago, attention %d).",
+                       ledger_valid ? "valid" : "invalid", lschema, maint[0] ? maint : "unknown", hb_age, needs_attn);
+        }
+        row->description = strdup(det);
+        row->applies = strdup("via Valet \xc2\xb7 c: check \xc2\xb7 m: models");
+    }
+    if (sqlite3_prepare_v2(
+            cl_db,
+            "SELECT coalesce(json_extract(g.value, '$.alias'), ''),"
+            " coalesce(json_extract(g.value, '$.upstream_model'), ''),"
+            " coalesce(json_extract(g.value, '$.provider'), ''),"
+            " coalesce(json_extract(g.value, '$.kind'), ''),"
+            " coalesce((SELECT group_concat(a.value, ', ') FROM json_each(g.value, '$.apis') a WHERE a.type = 'text'), ''),"
+            " coalesce(json_extract(g.value, '$.family'), 0),"
+            " coalesce(json_extract(g.value, '$.generation'), 0),"
+            " coalesce(json_extract(g.value, '$.epochs.connection'), 0),"
+            " coalesce(json_extract(g.value, '$.epochs.family'), 0),"
+            " coalesce(json_extract(g.value, '$.epochs.grant'), 0),"
+            " iif(coalesce(json_extract(g.value, '$.enabled'), 1), 1, 0),"
+            " iif(coalesce(json_extract(g.value, '$.retired'), 0), 1, 0),"
+            " iif(coalesce(json_extract(g.value, '$.quarantined'), 0), 1, 0),"
+            " coalesce(json_extract(g.value, '$.due_ms'), 0),"
+            " coalesce(json_extract(g.value, '$.last_outcome'), ''),"
+            " coalesce((SELECT group_concat(n.value, ', ') FROM json_each(g.value, '$.notices') n WHERE n.type = 'text'), ''),"
+            " coalesce(json_extract(g.value, '$.windows'), '[]')"
+            " FROM json_each(?1, '$.grants') g WHERE json_valid(?1) AND g.type = 'object'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, sjson, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *alias = (const char *)sqlite3_column_text(q, 0);
+            const char *upstream = (const char *)sqlite3_column_text(q, 1);
+            const char *prov = (const char *)sqlite3_column_text(q, 2);
+            const char *kind = (const char *)sqlite3_column_text(q, 3);
+            const char *apis = (const char *)sqlite3_column_text(q, 4);
+            int fam = sqlite3_column_int(q, 5), gen = sqlite3_column_int(q, 6);
+            int ep_c = sqlite3_column_int(q, 7), ep_f = sqlite3_column_int(q, 8), ep_g = sqlite3_column_int(q, 9);
+            int enabled = sqlite3_column_int(q, 10), retired = sqlite3_column_int(q, 11), quar = sqlite3_column_int(q, 12);
+            long long due_ms = sqlite3_column_int64(q, 13);
+            const char *outcome = (const char *)sqlite3_column_text(q, 14);
+            const char *notices = (const char *)sqlite3_column_text(q, 15);
+            const char *wjson = (const char *)sqlite3_column_text(q, 16);
+            pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+            int nw = pic_cred_windows_decode(wjson, wins, PIC_QUOTA_MAX_WINDOWS);
+            int win_exh = 0, bad_out = outcome && *outcome && strcmp(outcome, "ok") != 0;
+            int due_over = due_ms > 0 && due_ms <= r->now;
+            int bad = quar || retired || !enabled || (notices && *notices) || bad_out || due_over;
+            char win_in[220] = "", win_det[300] = "", due[48] = "", full_mod[256];
+            size_t pos = 0, dpos = 0;
+            if (!(row = au_row(r))) {
+                break;
+            }
+            if (nw > 0) {
+                pic_cred_windows_inline(wins, nw, r->now, &win_exh, win_in, sizeof win_in);
+                pic_cred_windows_detail(wins, nw, r->now, win_det, sizeof win_det);
+                bad |= win_exh;
+            }
+            if (due_ms > 0) {
+                au_due_str(due_ms, r->now, due, sizeof due);
+            }
+            (void)snprintf(buf, sizeof buf, "ep:grant:%s:%s", ename, alias && *alias ? alias : "grant");
+            row->id = strdup(buf);
+            row->group = strdup(ename);
+            (void)snprintf(full_mod, sizeof full_mod, "%s/%s", ename, alias ? alias : "");
+            (void)snprintf(buf, sizeof buf, "%s%s", alias && *alias ? alias : "-",
+                           strcmp(r->a->model, full_mod) == 0 ? "  \xe2\x86\x90 this model" : "");
+            row->name = strdup(buf);
+            buf[0] = '\0';
+            if (prov && *prov) {
+                au_appendf(buf, sizeof buf, &pos, "%s%s%s%s", prov, kind && *kind ? " (" : "", kind && *kind ? kind : "",
+                           kind && *kind ? ")" : "");
+            }
+            if (quar) {
+                au_appendf(buf, sizeof buf, &pos, "%s! quarantined", pos ? " \xc2\xb7 " : "");
+            }
+            if (retired) {
+                au_appendf(buf, sizeof buf, &pos, "%s! retired", pos ? " \xc2\xb7 " : "");
+            }
+            if (!enabled) {
+                au_appendf(buf, sizeof buf, &pos, "%s! disabled", pos ? " \xc2\xb7 " : "");
+            }
+            if (notices && *notices) {
+                au_appendf(buf, sizeof buf, &pos, "%s! %s", pos ? " \xc2\xb7 " : "", notices);
+            }
+            if (win_in[0]) {
+                au_appendf(buf, sizeof buf, &pos, "%s%s%s", pos ? " \xc2\xb7 " : "", win_exh ? "! " : "", win_in);
+            }
+            if (due[0]) {
+                au_appendf(buf, sizeof buf, &pos, "%s%s", pos ? " \xc2\xb7 " : "", due);
+            }
+            if (bad_out) {
+                au_appendf(buf, sizeof buf, &pos, "%s! last: %s", pos ? " \xc2\xb7 " : "", outcome);
+            }
+            if (apis && *apis && !bad && !win_in[0]) {
+                au_appendf(buf, sizeof buf, &pos, "%s%s", pos ? " \xc2\xb7 " : "", apis);
+            }
+            row->value = strdup(buf[0] ? buf : "ok");
+            row->valid = !bad;
+            det[0] = '\0';
+            if (upstream && *upstream) {
+                au_appendf(det, sizeof det, &dpos, "Upstream %s", upstream);
+            } else {
+                au_appendf(det, sizeof det, &dpos, "Grant %s", alias ? alias : "");
+            }
+            if (apis && *apis) {
+                au_appendf(det, sizeof det, &dpos, " \xc2\xb7 apis: %s", apis);
+            }
+            au_appendf(det, sizeof det, &dpos, " \xc2\xb7 family %d gen %d epochs %d/%d/%d", fam, gen, ep_c, ep_f, ep_g);
+            if (due[0]) {
+                au_appendf(det, sizeof det, &dpos, " \xc2\xb7 %s", due);
+            }
+            if (outcome && *outcome) {
+                au_appendf(det, sizeof det, &dpos, " \xc2\xb7 last: %s", outcome);
+            }
+            if (notices && *notices) {
+                au_appendf(det, sizeof det, &dpos, " \xc2\xb7 notices: %s", notices);
+            }
+            if (win_det[0]) {
+                au_appendf(det, sizeof det, &dpos, "  %s", win_det);
+            }
+            row->description = strdup(det);
+            row->applies = strdup("via Valet \xc2\xb7 c: check \xc2\xb7 m: models");
+        }
+    }
+    sqlite3_finalize(q);
+}
+
+static void au_cliproxy_rows(au_rows *r, const char *ename, const char *eurl, const char *sjson, long long status_ms) {
+    sqlite3_stmt *q = NULL;
+    tui_setting *row;
+    int reachable = 1, total = 0, active = 0, degraded = 0, idx = 0;
+    char err_msg[200] = "", age[32] = "", buf[512], det[640];
+    if (!cl_db || !sjson || !*sjson) {
+        return;
+    }
+    if (sqlite3_prepare_v2(
+            cl_db,
+            "SELECT iif(coalesce(json_extract(?1, '$.reachable'), 1), 1, 0),"
+            " coalesce(json_extract(?1, '$.error'), ''),"
+            " coalesce((SELECT count(*) FROM json_each(?1, '$.accounts') a WHERE a.type = 'object'), 0),"
+            " coalesce((SELECT count(*) FROM json_each(?1, '$.accounts') a WHERE a.type = 'object'"
+            "   AND NOT coalesce(json_extract(a.value, '$.disabled'), 0)"
+            "   AND NOT coalesce(json_extract(a.value, '$.unavailable'), 0)"
+            "   AND coalesce(json_extract(a.value, '$.status'), 'active') IN ('active', 'ok', 'valid', '')), 0)"
+            " WHERE json_valid(?1)",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, sjson, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            reachable = sqlite3_column_int(q, 0);
+            (void)snprintf(err_msg, sizeof err_msg, "%s", (const char *)sqlite3_column_text(q, 1));
+            total = sqlite3_column_int(q, 2);
+            active = sqlite3_column_int(q, 3);
+            degraded = total - active;
+        }
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (status_ms > 0) {
+        pic_cred_age_str(status_ms, r->now, age, sizeof age);
+    }
+    if ((row = au_row(r)) != NULL) {
+        size_t pos = 0;
+        (void)snprintf(buf, sizeof buf, "ep:cliproxy:%s", ename);
+        row->id = strdup(buf);
+        row->group = strdup(ename);
+        row->name = strdup("CLIProxyAPI");
+        buf[0] = '\0';
+        if (!reachable) {
+            au_appendf(buf, sizeof buf, &pos, "! CLIProxyAPI not running");
+            if (err_msg[0]) {
+                au_appendf(buf, sizeof buf, &pos, " (%s)", err_msg);
+            }
+        } else {
+            au_appendf(buf, sizeof buf, &pos, "%d active / %d total", active, total);
+            if (degraded > 0) {
+                au_appendf(buf, sizeof buf, &pos, " \xc2\xb7 ! %d degraded", degraded);
+            }
+        }
+        if (age[0]) {
+            au_appendf(buf, sizeof buf, &pos, " \xc2\xb7 %s", age);
+        }
+        row->value = strdup(buf);
+        row->valid = reachable && degraded == 0;
+        (void)snprintf(det, sizeof det, "CLIProxyAPI management at %s: %s (%d active, %d degraded of %d).",
+                       eurl && *eurl ? eurl : ename, reachable ? "reachable" : "CLIProxyAPI not running", active, degraded,
+                       total);
+        row->description = strdup(det);
+        row->applies = strdup("CLIProxyAPI \xc2\xb7 c: check \xc2\xb7 m: models");
+    }
+    if (sqlite3_prepare_v2(
+            cl_db,
+            "SELECT coalesce(json_extract(a.value, '$.label'), json_extract(a.value, '$.provider'), '-'),"
+            " coalesce(json_extract(a.value, '$.provider'), 'unknown'),"
+            " coalesce(json_extract(a.value, '$.type'), ''),"
+            " coalesce(json_extract(a.value, '$.status'), ''),"
+            " iif(coalesce(json_extract(a.value, '$.disabled'), 0), 1, 0),"
+            " iif(coalesce(json_extract(a.value, '$.unavailable'), 0), 1, 0)"
+            " FROM json_each(?1, '$.accounts') a WHERE json_valid(?1) AND a.type = 'object'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, sjson, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *lab = (const char *)sqlite3_column_text(q, 0);
+            const char *prov = (const char *)sqlite3_column_text(q, 1);
+            const char *type = (const char *)sqlite3_column_text(q, 2);
+            const char *st = (const char *)sqlite3_column_text(q, 3);
+            int disabled = sqlite3_column_int(q, 4), unavail = sqlite3_column_int(q, 5);
+            int bad = disabled || unavail ||
+                      (st && *st && strcmp(st, "active") != 0 && strcmp(st, "ok") != 0 && strcmp(st, "valid") != 0);
+            const char *state_s;
+            char st_buf[128];
+            if (!(row = au_row(r))) {
+                break;
+            }
+            if (disabled && unavail) {
+                state_s = "! disabled \xc2\xb7 unavailable";
+            } else if (disabled) {
+                state_s = "! disabled";
+            } else if (unavail) {
+                (void)snprintf(st_buf, sizeof st_buf, "! %s \xc2\xb7 unavailable",
+                               st && *st && strcmp(st, "active") != 0 ? st : "error");
+                state_s = st_buf;
+            } else if (bad) {
+                (void)snprintf(st_buf, sizeof st_buf, "! %s", st);
+                state_s = st_buf;
+            } else {
+                state_s = "active";
+            }
+            (void)snprintf(buf, sizeof buf, "ep:acct:%s:%d", ename, idx++);
+            row->id = strdup(buf);
+            row->group = strdup(ename);
+            row->name = strdup(lab);
+            if (type && *type && strcmp(type, prov) != 0) {
+                (void)snprintf(buf, sizeof buf, "%s (%s) \xc2\xb7 %s", prov, type, state_s);
+            } else {
+                (void)snprintf(buf, sizeof buf, "%s \xc2\xb7 %s", prov, state_s);
+            }
+            row->value = strdup(buf);
+            row->valid = !bad;
+            (void)snprintf(det, sizeof det, "CLIProxyAPI account %s (%s%s%s): status=%s, disabled=%s, unavailable=%s.", lab,
+                           prov, type && *type && strcmp(type, prov) != 0 ? "/" : "",
+                           type && *type && strcmp(type, prov) != 0 ? type : "", st && *st ? st : "active",
+                           disabled ? "yes" : "no", unavail ? "yes" : "no");
+            row->description = strdup(det);
+            row->applies = strdup("CLIProxyAPI \xc2\xb7 c: check");
+        }
+    }
+    sqlite3_finalize(q);
+}
+
+/* Appends saved-endpoint rows from get_endpoints JSON EP_DATA: when ONLY_MPROV is 1, only for
+ * MPROV (its Valet/CLIProxyAPI rows); when 0, every other endpoint (key + Valet/CLIProxyAPI).
+ * Returns 1 if any Valet/CLIProxyAPI rows were added. */
+static int au_endpoints_for(au_rows *r, const char *ep_data, const char *mprov, int only_mprov) {
+    sqlite3_stmt *q = NULL;
+    int added = 0;
+    if (!cl_db || !ep_data ||
+        sqlite3_prepare_v2(
+            cl_db,
+            "SELECT json_extract(value, '$.name'), coalesce(json_extract(value, '$.url'), ''),"
+            " iif(coalesce(json_extract(value, '$.hasKey'), 0), 1, 0),"
+            " coalesce(json_extract(value, '$.mgmtKind'), ''),"
+            " coalesce(json_extract(value, '$.statusAt'), 0),"
+            " json_extract(value, '$.status')"
+            " FROM json_each(?1, '$.endpoints') WHERE json_valid(?1)",
+            -1, &q, NULL) != SQLITE_OK) {
+        return 0;
+    }
+    sqlite3_bind_text(q, 1, ep_data, -1, SQLITE_STATIC);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *ename = (const char *)sqlite3_column_text(q, 0);
+        const char *eurl = (const char *)sqlite3_column_text(q, 1);
+        int has_key = sqlite3_column_int(q, 2);
+        const char *mkind = (const char *)sqlite3_column_text(q, 3);
+        long long status_ms = sqlite3_column_int64(q, 4);
+        const char *sjson = (const char *)sqlite3_column_text(q, 5);
+        int is_mprov = ename && mprov && *mprov && strcmp(ename, mprov) == 0;
+        if (!ename || (only_mprov ? !is_mprov : is_mprov)) {
+            continue;
+        }
+        if (!only_mprov && has_key) {
+            (void)au_provider(r, ename);
+        }
+        if (mkind && strcmp(mkind, "valet") == 0 && sjson && *sjson) {
+            au_valet_rows(r, ename, eurl, sjson, status_ms);
+            added = 1;
+        } else if (mkind && strcmp(mkind, "cliproxy") == 0 && sjson && *sjson) {
+            au_cliproxy_rows(r, ename, eurl, sjson, status_ms);
+            added = 1;
+        }
+    }
+    sqlite3_finalize(q);
+    return added;
+}
+
 /* The rows and the line above them again, from what pic knows now; the selected row stays. */
 static void au_build(app *a) {
     au_rows r = {a, &a->au.l, 0, key_wall_ms(), ""};
-    char mprov[PIC_CRED_PROVIDER_CAP] = "", key[PIC_CRED_LABEL_CAP] = "";
+    char mprov[PIC_CRED_PROVIDER_CAP] = "", key[PIC_CRED_LABEL_CAP] = "", *ep_data;
     pic_model m;
     size_t before;
     tui_setting *row;
@@ -9960,12 +10347,15 @@ static void au_build(app *a) {
         }
         a->au.spend_at = now_ms();
     }
+    ep_data = cl_ask("get_endpoints", "", NULL, 0);
     pic_cred_model(a->model); /* the model's key follows its rule */
     if (key_model_provider(a->model, mprov, sizeof mprov, &m) == 0) {
+        int managed = 0;
         r.mprov = mprov;
         before = a->au.l.n;
         (void)pic_cred_entries(mprov, m.key_env, m.key_literal, au_entry, &r);
-        if (a->au.l.n == before && (row = au_row(&r)) != NULL) { /* the model's provider has none */
+        managed = au_endpoints_for(&r, ep_data, mprov, 1);
+        if (a->au.l.n == before && !managed && (row = au_row(&r)) != NULL) { /* the model's provider has none */
             char buf[300];
             row->id = strdup(mprov);
             row->group = strdup(mprov);
@@ -9980,10 +10370,9 @@ static void au_build(app *a) {
         }
     }
     (void)cl_each("get_providers", "$.providers", au_provider, &r);
-    /* a saved endpoint's key is the store's row under its name, and listed with the rest */
-    (void)cl_each_sql("get_endpoints", "SELECT json_extract(value, '$.name') FROM json_each(?1, '$.endpoints')"
-                                       " WHERE json_extract(value, '$.hasKey')",
-                      NULL, au_provider, &r);
+    /* saved endpoints: their keys and any Valet / CLIProxyAPI management status */
+    (void)au_endpoints_for(&r, ep_data, mprov, 0);
+    free(ep_data);
     if ((row = au_row(&r)) != NULL) {
         row->id = strdup("+");
         row->group = strdup("");
@@ -10054,6 +10443,10 @@ static void au_fix(app *a) {
     if (strcmp(id, "+") == 0) {
         au_close(a);
         login_picker(a);
+        return;
+    }
+    if (strncmp(id, "ep:", 3) == 0) {
+        au_note(a, 0, "%s%sManaged endpoint status is read-only; press c to refresh.", "", "");
         return;
     }
     label = strchr(id, ' ');

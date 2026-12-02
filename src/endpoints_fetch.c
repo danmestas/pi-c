@@ -3,6 +3,7 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -15,11 +16,14 @@
 #include "http.h"
 #include "image.h"
 #include "net.h"
+#include "platform.h"
 #include "provider_http.h"
 #include "sqlite3.h"
 #include "userdb.h"
 
 #define EP_BODY_CAP (4u << 20)
+#define EP_STATUS_FRESH_MS 600000LL
+#define EP_PROBE_TIMEOUT 5
 
 typedef struct {
     char *buf;
@@ -44,16 +48,25 @@ static int ep_on_body(void *ctx, const char *bytes, size_t n) {
     return 0;
 }
 
-/* The list in BODY as [{id, owned_by}] (malloc'd), or NULL when it is not an OpenAI model list. */
+/* The list in BODY as [{id, owned_by[, apis]}] (malloc'd), or NULL when it is not a model list. */
 static char *ep_list(sqlite3 *db, const char *body) {
     sqlite3_stmt *q = NULL;
     char *out = NULL;
-    if (sqlite3_prepare_v2(db,
-                           "SELECT (SELECT json_group_array(json_object('id', json_extract(value, '$.id'),"
-                           "   'owned_by', CASE json_type(value, '$.owned_by') WHEN 'text' THEN json_extract(value, '$.owned_by') END))"
-                           "  FROM json_each(?1, '$.data') WHERE json_type(value, '$.id') = 'text')"
-                           " WHERE json_valid(?1) AND json_type(?1, '$.data') = 'array'",
-                           -1, &q, NULL) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT (SELECT json_group_array("
+            "   CASE WHEN apis IS NOT NULL THEN json_object('id', id, 'owned_by', owned_by, 'apis', json(apis))"
+            "        ELSE json_object('id', id, 'owned_by', owned_by) END)"
+            "  FROM (SELECT json_extract(m.value, '$.id') AS id,"
+            "    CASE json_type(m.value, '$.owned_by') WHEN 'text' THEN json_extract(m.value, '$.owned_by') END AS owned_by,"
+            "    (SELECT CASE WHEN count(*) > 0 THEN json_group_array(a.value) END"
+            "     FROM json_each(CASE"
+            "       WHEN json_type(m.value, '$.valet_apis') = 'array' THEN json_extract(m.value, '$.valet_apis')"
+            "       WHEN json_type(m.value, '$.apis') = 'array' THEN json_extract(m.value, '$.apis')"
+            "       ELSE '[]' END) a WHERE a.type = 'text') AS apis"
+            "   FROM json_each(?1, '$.data') m WHERE json_type(m.value, '$.id') = 'text'))"
+            " WHERE json_valid(?1) AND json_type(?1, '$.data') = 'array'",
+            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, body, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
             out = strdup((const char *)sqlite3_column_text(q, 0));
@@ -242,21 +255,511 @@ done:
     free(list);
     free(b.buf);
     sqlite3_close(db);
+    {
+        const char *nochk = getenv("PIC_NO_KEY_CHECKS");
+        if (!(nochk && *nochk)) {
+            (void)pic_endpoint_probe_status(name, 0, NULL, 0);
+        }
+    }
     return rc;
 }
 
+/* ---- Valet and CLIProxyAPI status probing ---------------------------------- */
+
+static long long ep_fetch_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
+
+/* Strips path components, trailing ".json", and control chars from a CLIProxyAPI filename/label. */
+static void ep_clean_label(const char *raw, char *out, size_t cap) {
+    const char *s = raw ? raw : "", *slash;
+    size_t n = 0;
+    if (!out || !cap) {
+        return;
+    }
+    if ((slash = strrchr(s, '/'))) {
+        s = slash + 1;
+    }
+    if ((slash = strrchr(s, '\\'))) {
+        s = slash + 1;
+    }
+    for (; *s && n + 1 < cap && n < 48; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c >= ' ' && c != 0x7f) {
+            out[n++] = (char)c;
+        }
+    }
+    out[n] = '\0';
+    if (n > 5 && out[n - 5] == '.' && (out[n - 4] == 'j' || out[n - 4] == 'J') &&
+        (out[n - 3] == 's' || out[n - 3] == 'S') && (out[n - 2] == 'o' || out[n - 2] == 'O') &&
+        (out[n - 1] == 'n' || out[n - 1] == 'N')) {
+        out[n - 5] = '\0';
+    }
+}
+
+/* Extracts scheme://host[:port] from URL into out. 0 or -1. */
+static int ep_origin(const char *url, char *out, size_t cap) {
+    const char *scheme_end = url ? strstr(url, "://") : NULL;
+    const char *host, *slash;
+    size_t n;
+    if (!scheme_end || !out || !cap) {
+        return -1;
+    }
+    host = scheme_end + 3;
+    slash = strchr(host, '/');
+    n = slash ? (size_t)(slash - url) : strlen(url);
+    if (n == 0 || n >= cap) {
+        return -1;
+    }
+    memcpy(out, url, n);
+    out[n] = '\0';
+    return 0;
+}
+
+/* Preserves prior grants/accounts in PREV_JSON while marking reachable=false and error=REASON. */
+static char *ep_status_unreachable(sqlite3 *db, const char *prev_json, const char *obj_type, const char *reason) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    const char *fallback = strcmp(obj_type, "cliproxy.status") == 0
+                               ? "{\"object\":\"cliproxy.status\",\"reachable\":false,\"accounts\":[]}"
+                               : "{\"object\":\"valet.status\",\"reachable\":false,\"grants\":[]}";
+    if (sqlite3_prepare_v2(db,
+                           "SELECT json_set(CASE WHEN ?1 IS NOT NULL AND json_valid(?1) THEN ?1 ELSE ?2 END,"
+                           " '$.reachable', json('false'), '$.error', ?3)",
+                           -1, &q, NULL) == SQLITE_OK) {
+        if (prev_json && *prev_json) {
+            sqlite3_bind_text(q, 1, prev_json, -1, SQLITE_STATIC);
+        } else {
+            sqlite3_bind_null(q, 1);
+        }
+        sqlite3_bind_text(q, 2, fallback, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 3, reason ? reason : "unreachable", -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            out = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+/* Normalizes a Valet GET /v1/status payload into allowlisted non-secret JSON (malloc'd), or NULL. */
+static char *ep_valet_normalize(sqlite3 *db, const char *body) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (!body || !*body) {
+        return NULL;
+    }
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT json_object("
+            " 'object', 'valet.status',"
+            " 'reachable', json('true'),"
+            " 'error', NULL,"
+            " 'ledger', CASE WHEN json_type(?1, '$.ledger') = 'object' THEN json_object("
+            "   'valid', json(iif(json_extract(?1, '$.ledger.valid'), 'true', 'false')),"
+            "   'schema', coalesce(json_extract(?1, '$.ledger.schema'), 0),"
+            "   'maintenance', coalesce(json_extract(?1, '$.ledger.maintenance'), ''),"
+            "   'heartbeat_age_s', coalesce(json_extract(?1, '$.ledger.heartbeat_age_s'), 0),"
+            "   'needs_attention', coalesce(json_extract(?1, '$.ledger.needs_attention'), 0)) END,"
+            " 'grants', json(coalesce((SELECT json_group_array(json_object("
+            "   'alias', coalesce(json_extract(g.value, '$.alias'), ''),"
+            "   'upstream_model', coalesce(json_extract(g.value, '$.upstream_model'), ''),"
+            "   'provider', coalesce(json_extract(g.value, '$.provider'), ''),"
+            "   'apis', json(coalesce((SELECT json_group_array(a.value) FROM json_each(CASE json_type(g.value, '$.apis')"
+            "       WHEN 'array' THEN json_extract(g.value, '$.apis') ELSE '[]' END) a WHERE a.type = 'text'), '[]')),"
+            "   'kind', coalesce(json_extract(g.value, '$.kind'), ''),"
+            "   'family', coalesce(json_extract(g.value, '$.family'), 0),"
+            "   'generation', coalesce(json_extract(g.value, '$.generation'), 0),"
+            "   'epochs', CASE WHEN json_type(g.value, '$.epochs') = 'object' THEN json_object("
+            "     'connection', coalesce(json_extract(g.value, '$.epochs.connection'), 0),"
+            "     'family', coalesce(json_extract(g.value, '$.epochs.family'), 0),"
+            "     'grant', coalesce(json_extract(g.value, '$.epochs.grant'), 0)) END,"
+            "   'enabled', json(iif(coalesce(json_extract(g.value, '$.enabled'), 1), 'true', 'false')),"
+            "   'retired', json(iif(coalesce(json_extract(g.value, '$.retired'), 0), 'true', 'false')),"
+            "   'quarantined', json(iif(coalesce(json_extract(g.value, '$.quarantined'), 0), 'true', 'false')),"
+            "   'due_ms', coalesce(json_extract(g.value, '$.due_ms'), 0),"
+            "   'last_outcome', coalesce(json_extract(g.value, '$.last_outcome'), ''),"
+            "   'notices', json(coalesce((SELECT json_group_array(CASE n.type WHEN 'text' THEN n.value"
+            "       ELSE coalesce(json_extract(n.value, '$.code'), json_extract(n.value, '$.kind'),"
+            "                     json_extract(n.value, '$.message')) END)"
+            "       FROM json_each(CASE json_type(g.value, '$.notices') WHEN 'array' THEN json_extract(g.value, '$.notices')"
+            "       ELSE '[]' END) n WHERE coalesce(CASE n.type WHEN 'text' THEN n.value"
+            "       ELSE coalesce(json_extract(n.value, '$.code'), json_extract(n.value, '$.kind'),"
+            "                     json_extract(n.value, '$.message')) END, '') != ''), '[]')),"
+            "   'windows', json(coalesce((SELECT json_group_array(json_object("
+            "     'name', coalesce(json_extract(w.value, '$.name'), json_extract(w.value, '$.label'), ''),"
+            "     'used_pct', json_extract(w.value, '$.used_pct'),"
+            "     'remaining', json_extract(w.value, '$.remaining'),"
+            "     'limit', json_extract(w.value, '$.limit'),"
+            "     'reset_ms', coalesce(json_extract(w.value, '$.reset_ms'), 0)))"
+            "     FROM json_each(CASE json_type(g.value, '$.windows') WHEN 'array' THEN json_extract(g.value, '$.windows')"
+            "     ELSE '[]' END) w WHERE w.type = 'object'), '[]'))))"
+            "   FROM json_each(CASE json_type(?1, '$.grants') WHEN 'array' THEN json_extract(?1, '$.grants')"
+            "   ELSE '[]' END) g WHERE g.type = 'object'), '[]')))"
+            " WHERE json_valid(?1) AND json_extract(?1, '$.object') = 'valet.status'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, body, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            out = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+/* Normalizes CLIProxyAPI /v0/management/auth-files into non-secret account summaries (malloc'd). */
+static char *ep_cliproxy_normalize(sqlite3 *db, const char *body) {
+    sqlite3_stmt *q = NULL;
+    sqlite3_str *t;
+    char *res, *out = NULL;
+    int first = 1, valid = 0;
+    if (!body || !*body) {
+        return NULL;
+    }
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT 1 WHERE json_valid(?1) AND (json_type(?1) = 'array' OR json_type(?1, '$.files') = 'array'"
+            " OR json_type(?1, '$.auth_files') = 'array' OR json_type(?1, '$.data') = 'array')",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, body, -1, SQLITE_STATIC);
+        valid = sqlite3_step(q) == SQLITE_ROW;
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+    if (!valid) {
+        return NULL;
+    }
+    t = sqlite3_str_new(NULL);
+    sqlite3_str_appendall(t, "{\"object\":\"cliproxy.status\",\"reachable\":true,\"error\":null,\"accounts\":[");
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT coalesce(json_extract(a.value, '$.provider'), json_extract(a.value, '$.type'), 'unknown'),"
+            " coalesce(json_extract(a.value, '$.type'), json_extract(a.value, '$.provider'), ''),"
+            " coalesce(json_extract(a.value, '$.status'), ''),"
+            " iif(coalesce(json_extract(a.value, '$.disabled'), 0), 1, 0),"
+            " iif(coalesce(json_extract(a.value, '$.unavailable'), 0), 1, 0),"
+            " coalesce(json_extract(a.value, '$.label'), json_extract(a.value, '$.name'), '')"
+            " FROM json_each(CASE"
+            "   WHEN json_type(?1) = 'array' THEN ?1"
+            "   WHEN json_type(?1, '$.files') = 'array' THEN json_extract(?1, '$.files')"
+            "   WHEN json_type(?1, '$.auth_files') = 'array' THEN json_extract(?1, '$.auth_files')"
+            "   WHEN json_type(?1, '$.data') = 'array' THEN json_extract(?1, '$.data')"
+            "   ELSE '[]' END) a WHERE a.type = 'object'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, body, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *prov = (const char *)sqlite3_column_text(q, 0);
+            const char *type = (const char *)sqlite3_column_text(q, 1);
+            const char *st = (const char *)sqlite3_column_text(q, 2);
+            int disabled = sqlite3_column_int(q, 3);
+            int unavail = sqlite3_column_int(q, 4);
+            const char *raw_lab = (const char *)sqlite3_column_text(q, 5);
+            char clean_lab[64], clean_prov[64], clean_type[64], clean_st[32];
+            ep_clean_label(raw_lab, clean_lab, sizeof clean_lab);
+            ep_clean_label(prov, clean_prov, sizeof clean_prov);
+            ep_clean_label(type, clean_type, sizeof clean_type);
+            ep_clean_label(st, clean_st, sizeof clean_st);
+            if (!clean_prov[0]) {
+                (void)snprintf(clean_prov, sizeof clean_prov, "unknown");
+            }
+            if (!clean_st[0]) {
+                (void)snprintf(clean_st, sizeof clean_st, "%s", disabled ? "disabled" : unavail ? "error" : "active");
+            }
+            sqlite3_str_appendall(t, first ? "{\"provider\":" : ",{\"provider\":");
+            first = 0;
+            pic_rpc_quote(t, clean_prov);
+            sqlite3_str_appendall(t, ",\"type\":");
+            pic_rpc_quote(t, clean_type);
+            sqlite3_str_appendall(t, ",\"label\":");
+            pic_rpc_quote(t, clean_lab[0] ? clean_lab : clean_prov);
+            sqlite3_str_appendall(t, ",\"status\":");
+            pic_rpc_quote(t, clean_st);
+            sqlite3_str_appendf(t, ",\"disabled\":%s,\"unavailable\":%s}", disabled ? "true" : "false",
+                                unavail ? "true" : "false");
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_str_appendall(t, "]}");
+    res = sqlite3_str_finish(t);
+    out = res ? strdup(res) : NULL;
+    sqlite3_free(res);
+    return out;
+}
+
+static int ep_probe_cliproxy(const char *name, const char *base, const char *ca_file, const char *prev_json, int no_prompt,
+                             char *err, size_t errcap) {
+    char cred_name[PIC_CRED_PROVIDER_CAP], mkey[PIC_CRED_TOKEN_CAP], auth[PIC_CRED_TOKEN_CAP + 32];
+    char origin[PIC_ENDPOINT_URL_CAP], url[PIC_ENDPOINT_URL_CAP + 64], herr[256] = "";
+    const char *headers[3];
+    ep_body b = {NULL, 0, 0};
+    pic_http_resp r;
+    pic_net *net = NULL;
+    sqlite3 *db = NULL;
+    char *snap = NULL;
+    int got, rc = 0;
+    if (no_prompt && pic_cred_state() != PIC_CRED_OPEN) {
+        return 0;
+    }
+    if (pic_endpoint_mgmt_cred_name(name, cred_name, sizeof cred_name) != 0 ||
+        ep_origin(base, origin, sizeof origin) != 0) {
+        return -1;
+    }
+    if ((got = pic_cred_get(cred_name, "", "", mkey, sizeof mkey, herr, sizeof herr)) != 0) {
+        pic_cred_wipe(mkey, sizeof mkey);
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "%s", herr);
+        }
+        return got < 0 ? -1 : 0;
+    }
+    pic_auth_line(PIC_AUTH_BEARER, mkey, auth, sizeof auth);
+    headers[0] = "Accept: application/json";
+    headers[1] = "User-Agent: pic";
+    headers[2] = auth;
+    (void)snprintf(url, sizeof url, "%s/v0/management/auth-files", origin);
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        rc = -1;
+        goto done;
+    }
+    if (!(net = pic_net_new_ca(ca_file && *ca_file ? ca_file : NULL, herr, sizeof herr))) {
+        snap = ep_status_unreachable(db, prev_json, "cliproxy.status", herr);
+        if (snap) {
+            (void)pic_endpoint_status_note(name, "cliproxy", snap);
+        }
+        goto done;
+    }
+    pic_http_resp_init(&r, ep_on_body, &b);
+    if (pic_http_get(net, url, headers, 3, &r, EP_PROBE_TIMEOUT, EP_PROBE_TIMEOUT, herr, sizeof herr) != 0) {
+        pic_cred_scrub(herr, mkey);
+        snap = ep_status_unreachable(db, prev_json, "cliproxy.status", herr);
+        if (snap) {
+            (void)pic_endpoint_status_note(name, "cliproxy", snap);
+        }
+    } else if (r.status == 200 && !b.too_big && b.buf && (snap = ep_cliproxy_normalize(db, b.buf)) != NULL) {
+        /* Best-effort quota probe: ignore 404/unsupported silently. */
+        ep_body qb = {NULL, 0, 0};
+        pic_http_resp qr;
+        char qurl[PIC_ENDPOINT_URL_CAP + 64], qerr[128];
+        (void)snprintf(qurl, sizeof qurl, "%s/v0/management/quota/providers", origin);
+        pic_http_resp_init(&qr, ep_on_body, &qb);
+        (void)pic_http_get(net, qurl, headers, 3, &qr, EP_PROBE_TIMEOUT, EP_PROBE_TIMEOUT, qerr, sizeof qerr);
+        free(qb.buf);
+        (void)pic_endpoint_status_note(name, "cliproxy", snap);
+    } else {
+        char why[200];
+        if (r.status == 401 || r.status == 403) {
+            (void)snprintf(why, sizeof why, "HTTP %d (management key refused)", r.status);
+        } else {
+            (void)snprintf(why, sizeof why, "HTTP %d", r.status);
+        }
+        snap = ep_status_unreachable(db, prev_json, "cliproxy.status", why);
+        if (snap) {
+            (void)pic_endpoint_status_note(name, "cliproxy", snap);
+        }
+    }
+done:
+    if (err && errcap && herr[0]) {
+        pic_cred_scrub(herr, mkey);
+        (void)snprintf(err, errcap, "%s", herr);
+    }
+    pic_cred_wipe(mkey, sizeof mkey);
+    pic_cred_wipe(auth, sizeof auth);
+    pic_net_free(net);
+    free(snap);
+    free(b.buf);
+    sqlite3_close(db);
+    return rc;
+}
+
+int pic_endpoint_probe_status(const char *name, int no_prompt, char *err, size_t errcap) {
+    char base[PIC_ENDPOINT_URL_CAP], api[PIC_ENDPOINT_API_CAP] = PIC_ENDPOINT_API_DEFAULT;
+    char ca_file[PIC_ENDPOINT_CA_CAP] = "", prev_kind[32] = "";
+    char url[PIC_ENDPOINT_URL_CAP + 32], key[PIC_CRED_TOKEN_CAP], auth[PIC_CRED_TOKEN_CAP + 32];
+    char herr[256] = "";
+    const char *headers[4];
+    size_t nh = 0;
+    ep_body b = {NULL, 0, 0};
+    pic_http_resp r;
+    pic_net *net = NULL;
+    sqlite3 *db = NULL;
+    char *prev_json = NULL, *snap = NULL;
+    int got = 1, is_anth, has_v1, was_valet;
+    if (err && errcap) {
+        err[0] = '\0';
+    }
+    if (pic_offline()) {
+        return 0;
+    }
+    if (!pic_endpoint_url(name, base, sizeof base)) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "no endpoint is saved as %s", name ? name : "");
+        }
+        return -1;
+    }
+    (void)pic_endpoint_api(name, api, sizeof api);
+    (void)pic_endpoint_ca(name, ca_file, sizeof ca_file);
+    (void)pic_endpoint_status_get(name, prev_kind, sizeof prev_kind, &prev_json, NULL);
+    if (pic_endpoint_mgmt_stored(name) && pic_endpoint_is_loopback(base)) {
+        int rc = ep_probe_cliproxy(name, base, ca_file, prev_json, no_prompt, err, errcap);
+        free(prev_json);
+        return rc;
+    }
+    was_valet = strcmp(prev_kind, "valet") == 0;
+    is_anth = strcmp(api, "anthropic-messages") == 0;
+    {
+        size_t blen = strlen(base);
+        has_v1 = blen >= 3 && strcmp(base + blen - 3, "/v1") == 0;
+    }
+    if (pic_cred_stored(name)) {
+        if (no_prompt && pic_cred_state() != PIC_CRED_OPEN) {
+            free(prev_json);
+            return 0;
+        }
+        got = pic_cred_get(name, "", "", key, sizeof key, herr, sizeof herr);
+        if (got < 0) {
+            pic_cred_wipe(key, sizeof key);
+            free(prev_json);
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "%s", herr);
+            }
+            return -1;
+        }
+    }
+    headers[nh++] = "Accept: application/json";
+    headers[nh++] = "User-Agent: pic";
+    if (is_anth) {
+        headers[nh++] = "anthropic-version: " PIC_ANTHROPIC_VERSION;
+    }
+    auth[0] = '\0';
+    if (got == 0) {
+        if (pic_endpoint_basic_user(name, NULL, 0)) {
+            pic_auth_line(PIC_AUTH_BASIC, key, auth, sizeof auth);
+        } else if (is_anth) {
+            pic_auth_line(PIC_AUTH_X_API_KEY, key, auth, sizeof auth);
+        } else {
+            pic_auth_line(PIC_AUTH_BEARER, key, auth, sizeof auth);
+        }
+        headers[nh++] = auth;
+    }
+    (void)snprintf(url, sizeof url, "%s%s", base, is_anth && !has_v1 ? "/v1/status" : "/status");
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        goto done;
+    }
+    if (!(net = pic_net_new_ca(ca_file[0] ? ca_file : NULL, herr, sizeof herr))) {
+        if (was_valet && (snap = ep_status_unreachable(db, prev_json, "valet.status", herr))) {
+            (void)pic_endpoint_status_note(name, "valet", snap);
+        }
+        goto done;
+    }
+    pic_http_resp_init(&r, ep_on_body, &b);
+    if (pic_http_get(net, url, headers, nh, &r, EP_PROBE_TIMEOUT, EP_PROBE_TIMEOUT, herr, sizeof herr) != 0) {
+        if (got == 0) {
+            pic_cred_scrub(herr, key);
+        }
+        if (was_valet && (snap = ep_status_unreachable(db, prev_json, "valet.status", herr))) {
+            (void)pic_endpoint_status_note(name, "valet", snap);
+        }
+    } else if (r.status == 200 && !b.too_big && b.buf) {
+        if ((snap = ep_valet_normalize(db, b.buf)) != NULL) {
+            (void)pic_endpoint_status_note(name, "valet", snap);
+        }
+    } else if (r.status == 404 || r.status == 405) {
+        /* Non-Valet server: ignore silently. */
+    } else if (was_valet) {
+        char why[200];
+        (void)snprintf(why, sizeof why, "HTTP %d", r.status);
+        if ((snap = ep_status_unreachable(db, prev_json, "valet.status", why))) {
+            (void)pic_endpoint_status_note(name, "valet", snap);
+        }
+    }
+done:
+    if (got == 0) {
+        pic_cred_wipe(key, sizeof key);
+    }
+    pic_cred_wipe(auth, sizeof auth);
+    pic_net_free(net);
+    free(snap);
+    free(prev_json);
+    free(b.buf);
+    sqlite3_close(db);
+    return 0;
+}
+
+typedef struct {
+    const char *only;
+    long long now;
+    int force;
+    char **names;
+    size_t n;
+} ep_probe_list;
+
+static int ep_collect_probe(void *ctx, const pic_endpoint *e) {
+    ep_probe_list *l = ctx;
+    char **grown;
+    if (l->only && strcmp(l->only, e->name) != 0) {
+        return 0;
+    }
+    if (!l->force && e->status_ms > 0 && l->now - e->status_ms < EP_STATUS_FRESH_MS) {
+        return 0;
+    }
+    grown = realloc(l->names, (l->n + 1) * sizeof *grown);
+    if (!grown) {
+        return 1;
+    }
+    l->names = grown;
+    if ((l->names[l->n] = strdup(e->name))) {
+        l->n++;
+    }
+    return 0;
+}
+
+int pic_endpoints_probe_all(const char *only, int no_prompt, int force) {
+    ep_probe_list l = {only, ep_fetch_now_ms(), force, NULL, 0};
+    int probed = 0;
+    if (pic_offline()) {
+        return 0;
+    }
+    if (pic_endpoints_each(ep_collect_probe, &l) != 0) {
+        return -1;
+    }
+    for (size_t i = 0; i < l.n; i++) {
+        if (pic_endpoint_probe_status(l.names[i], no_prompt, NULL, 0) == 0) {
+            probed++;
+        }
+        free(l.names[i]);
+    }
+    free(l.names);
+    return probed;
+}
+
 int pic_endpoint_add(const char *name, const char *url, const char *api, const char *ca_file, const char *user,
-                     const char *key, int *count, char *err, size_t errcap) {
+                     const char *key, const char *mgmt_key, int *count, char *err, size_t errcap) {
     char norm[PIC_ENDPOINT_URL_CAP], ca_norm[PIC_ENDPOINT_CA_CAP] = "", joined[PIC_CRED_KEY_CAP + 1];
+    char mgmt_cred[PIC_CRED_PROVIDER_CAP] = "", mgmt_trim[PIC_CRED_KEY_CAP + 64] = "";
     const char *capi;
     int clear_ca = ca_file && (!*ca_file || strcmp(ca_file, "none") == 0);
+    int clear_mgmt = mgmt_key && (!*mgmt_key || strcmp(mgmt_key, "none") == 0);
     *count = 0;
     if (pic_endpoint_name_check(name, err, errcap) != 0 || pic_endpoint_url_check(url, norm, sizeof norm, err, errcap) != 0 ||
         !(capi = pic_endpoint_api_check(api, err, errcap)) ||
         (!clear_ca && pic_endpoint_ca_check(ca_file, ca_norm, sizeof ca_norm, err, errcap) != 0)) {
         return -1;
     }
+    if (mgmt_key && !clear_mgmt) {
+        if (!pic_endpoint_is_loopback(norm)) {
+            (void)snprintf(err, errcap, "--mgmt-key is allowed only for loopback endpoints (127.0.0.1, localhost, [::1])");
+            return -1;
+        }
+        if (strlen(mgmt_key) >= sizeof mgmt_trim) {
+            (void)snprintf(err, errcap, "the management key is longer than %d bytes", PIC_CRED_KEY_CAP - 1);
+            return -1;
+        }
+        (void)pic_cred_trim(mgmt_key, mgmt_trim, sizeof mgmt_trim);
+        if (pic_cred_check("the management key", mgmt_trim, err, errcap) != 0 ||
+            pic_endpoint_mgmt_cred_name(name, mgmt_cred, sizeof mgmt_cred) != 0) {
+            pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
+            return -1;
+        }
+    }
     if (user && (!key || pic_endpoint_basic_check(user, key, err, errcap) != 0)) {
+        pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
         if (!key) {
             (void)snprintf(err, errcap, "the password is empty");
         }
@@ -268,20 +771,34 @@ int pic_endpoint_add(const char *name, const char *url, const char *api, const c
     }
     if (key && (user ? pic_cred_login_exact(name, key, err, errcap) : pic_cred_login(name, key, err, errcap)) != 0) {
         pic_cred_wipe(joined, sizeof joined);
+        pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
         return -1;
     }
     pic_cred_wipe(joined, sizeof joined);
     if (pic_endpoint_save(name, norm, capi, err, errcap) != 0) {
+        pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
         return -1;
     }
     if ((clear_ca || ca_norm[0]) && pic_endpoint_ca_set(name, clear_ca ? NULL : ca_norm) != 0) {
+        pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
         (void)snprintf(err, errcap, "cannot save the endpoint in ~/.pic/pic.sqlite");
         return -1;
     }
     if (key && pic_endpoint_basic_set(name, user) != 0) {
+        pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
         (void)snprintf(err, errcap, "cannot save the endpoint in ~/.pic/pic.sqlite");
         return -1;
     }
+    if (clear_mgmt) {
+        (void)pic_endpoint_mgmt_clear(name);
+    } else if (mgmt_key) {
+        int mrc = pic_cred_login(mgmt_cred, mgmt_trim, err, errcap);
+        pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
+        if (mrc != 0) {
+            return -1;
+        }
+    }
+    pic_cred_wipe(mgmt_trim, sizeof mgmt_trim);
     return pic_endpoint_refresh(name, count, err, errcap) == 0 ? 0 : 1;
 }
 
@@ -315,6 +832,24 @@ static int ep_row(void *ctx, const pic_endpoint *e) {
     sqlite3_str_appendall(t, ",\"error\":");
     if (e->error) {
         pic_rpc_quote(t, e->error);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
+    sqlite3_str_appendf(t, ",\"hasMgmtKey\":%s,\"mgmtKind\":", pic_endpoint_mgmt_stored(e->name) ? "true" : "false");
+    if (e->mgmt_kind && *e->mgmt_kind) {
+        pic_rpc_quote(t, e->mgmt_kind);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
+    sqlite3_str_appendall(t, ",\"statusAt\":");
+    if (e->status_ms) {
+        sqlite3_str_appendf(t, "%lld", e->status_ms);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
+    sqlite3_str_appendall(t, ",\"status\":");
+    if (e->status_json && *e->status_json) {
+        sqlite3_str_appendall(t, e->status_json);
     } else {
         sqlite3_str_appendall(t, "null");
     }
@@ -370,13 +905,14 @@ static int ep_json_is_null(const char *json, const char *path) {
     return is_null;
 }
 
-/* add_endpoint name url [api] [caFile] [key]: saved, then its list fetched. A failed fetch keeps
- * the endpoint and answers {"name", "api", "count": 0, "error"}. */
+/* add_endpoint name url [api] [caFile] [key] [mgmtKey]: saved, then its list fetched. A failed
+ * fetch keeps the endpoint and answers {"name", "api", "count": 0, "error"}. */
 static int ep_add_answer(pic_rpc_call *c) {
     char *name = pic_rpc_text(c, "$.name"), *url = pic_rpc_text(c, "$.url"), *api = pic_rpc_text(c, "$.api"),
          *ca = pic_rpc_text(c, "$.caFile"), *key = pic_rpc_text(c, "$.key"), *user = pic_rpc_text(c, "$.user"),
-         *pass = pic_rpc_text(c, "$.password");
+         *pass = pic_rpc_text(c, "$.password"), *mgmt = pic_rpc_text(c, "$.mgmtKey");
     const char *capi = NULL, *ca_arg = ca ? ca : (ep_json_is_null(c->line, "$.caFile") ? "" : NULL);
+    const char *mgmt_arg = mgmt ? mgmt : (ep_json_is_null(c->line, "$.mgmtKey") ? "" : NULL);
     int count = 0, rc = -1, got;
     if (!name || !url) {
         (void)snprintf(c->err, sizeof c->err, "add_endpoint needs name and url");
@@ -385,7 +921,8 @@ static int ep_add_answer(pic_rpc_call *c) {
     } else if (!(capi = pic_endpoint_api_check(api, c->err, sizeof c->err))) {
         rc = -1;
     } else if ((got = pic_endpoint_add(name, url, capi, ca_arg, user && *user ? user : NULL,
-                                       user && *user ? pass : key && *key ? key : NULL, &count, c->err, sizeof c->err)) == 0) {
+                                       user && *user ? pass : key && *key ? key : NULL, mgmt_arg, &count, c->err,
+                                       sizeof c->err)) == 0) {
         rc = ep_counted(c, name, capi, count);
     } else if (got == 1) {
         sqlite3_str *t = sqlite3_str_new(NULL);
@@ -405,6 +942,9 @@ static int ep_add_answer(pic_rpc_call *c) {
     if (pass) {
         pic_cred_wipe(pass, strlen(pass));
     }
+    if (mgmt) {
+        pic_cred_wipe(mgmt, strlen(mgmt));
+    }
     free(name);
     free(url);
     free(api);
@@ -412,6 +952,7 @@ static int ep_add_answer(pic_rpc_call *c) {
     free(key);
     free(user);
     free(pass);
+    free(mgmt);
     return rc;
 }
 

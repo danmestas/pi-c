@@ -88,6 +88,26 @@ static void error_message(pic_store *s, const char *body, char *msg, size_t cap)
 
 static long long phttp_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
 
+/* Persists quota windows from a response whose state itself is not recorded (e.g. a short 429
+ * or a keyless saved endpoint), preserving any prior key health state. */
+static void phttp_note_windows_only(const char *cred_name, int status, long long now, const char *windows_json) {
+    pic_key_health before;
+    if (!cred_name || !*cred_name || !windows_json || !*windows_json) {
+        return;
+    }
+    (void)pic_cred_health_of(cred_name, &before);
+    if (before.state != PIC_KEY_OK && before.state != PIC_KEY_INVALID && before.state != PIC_KEY_CREDIT &&
+        before.state != PIC_KEY_LIMITED) {
+        memset(&before, 0, sizeof before);
+        before.state = PIC_KEY_OK;
+        before.status = status;
+        before.checked_ms = now;
+    }
+    (void)snprintf(before.windows_json, sizeof before.windows_json, "%s", windows_json);
+    before.has_windows = 1;
+    (void)pic_cred_health_note(cred_name, &before);
+}
+
 /* A refused request: what it says of the key (recorded against the key it
  * went with, s->credential), and the error a user reads, into err. 1 when it
  * is worth trying again as it is (a transient failure). */
@@ -112,7 +132,13 @@ static int refusal(pic_store *s, const pic_model *m, const pic_http_resp *r, con
     }
     pic_cred_classify(m->provider, r->status, body, msg, r->ratelimit, r->retry_after, now, &h);
     if (s->credential[0]) {
-        (void)pic_cred_health_note(s->credential, &h);
+        if (h.state == PIC_KEY_TRANSIENT && h.has_windows) {
+            phttp_note_windows_only(s->credential, r->status, now, h.windows_json);
+        } else {
+            (void)pic_cred_health_note(s->credential, &h);
+        }
+    } else if (m->saved_endpoint && h.has_windows) {
+        phttp_note_windows_only(m->provider, r->status, now, h.windows_json);
     }
     s->key_state = (int)h.state;
     s->key_status = r->status;
@@ -173,6 +199,8 @@ static void key_answered(pic_store *s, const pic_model *m, const pic_http_resp *
     }
     if (s->credential[0]) {
         (void)pic_cred_health_note(s->credential, &h);
+    } else if (m && m->saved_endpoint && h.has_windows) {
+        (void)pic_cred_health_note(m->provider, &h);
     }
 }
 

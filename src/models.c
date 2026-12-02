@@ -639,13 +639,14 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
         goto done;
     }
     if (endpoint_url[0]) { /* a saved model endpoint; its key is the store's row under its name */
-        char endpoint_api[PIC_ENDPOINT_API_CAP] = API_CHAT;
-        (void)pic_endpoint_api(out->provider, endpoint_api, sizeof endpoint_api);
+        char endpoint_api[PIC_ENDPOINT_API_CAP] = API_CHAT, def_api[PIC_ENDPOINT_API_CAP] = API_CHAT;
+        (void)pic_endpoint_model_api(out->provider, out->id, endpoint_api, sizeof endpoint_api);
+        (void)pic_endpoint_api(out->provider, def_api, sizeof def_api);
         copy(out->api, sizeof out->api, api_known(endpoint_api) ? endpoint_api : API_CHAT);
         copy(out->base_url, sizeof out->base_url, endpoint_url);
         (void)pic_endpoint_ca(out->provider, out->ca_file, sizeof out->ca_file);
         out->saved_endpoint = 1;
-        out->endpoint_custom_api = strcmp(out->api, PIC_ENDPOINT_API_DEFAULT) != 0;
+        out->endpoint_custom_api = strcmp(def_api, PIC_ENDPOINT_API_DEFAULT) != 0;
         out->auth_basic = pic_endpoint_basic_user(out->provider, NULL, 0);
     } else if (builtin) {
         copy(out->api, sizeof out->api, builtin->api);
