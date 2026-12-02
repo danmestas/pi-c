@@ -250,6 +250,7 @@ static void on_interrupt(int sig) {
         (void)raise(sig);
     }
     pic_interrupted = 1;
+    pic_interrupt_notify();
 }
 
 static void catch_interrupt(void) {
@@ -1247,21 +1248,32 @@ static int agents_command(const char *db_path, int argc, char **argv) {
     if (strcmp(argv[0], "steer") == 0 && argc >= 3) {
         sqlite3_str *ms = sqlite3_str_new(NULL);
         char *msg, st[24] = "";
-        int rc;
-        for (int k = 2; k < argc; k++) {
-            if (k > 2) {
+        int rc, intr = 1, first_msg = 2;
+        if (strcmp(argv[2], "--queue") == 0) {
+            intr = 0;
+            first_msg = 3;
+        } else if (strcmp(argv[2], "--interrupt") == 0) {
+            intr = 1;
+            first_msg = 3;
+        }
+        if (first_msg >= argc) {
+            sqlite3_free(sqlite3_str_finish(ms));
+            return usage();
+        }
+        for (int k = first_msg; k < argc; k++) {
+            if (k > first_msg) {
                 sqlite3_str_appendall(ms, " ");
             }
             sqlite3_str_appendall(ms, argv[k]);
         }
         msg = sqlite3_str_finish(ms);
-        rc = msg ? pic_subagent_steer(db_path, argv[1], msg, 1, 0, st, sizeof st, err, sizeof err) : -1;
+        rc = msg ? pic_subagent_steer(db_path, argv[1], msg, intr, 0, st, sizeof st, err, sizeof err) : -1;
         sqlite3_free(msg);
         if (rc != 0) {
             fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot steer subagent");
             return 1;
         }
-        printf("Steered subagent %s (%s).\n", argv[1], st[0] ? st : "running");
+        printf("%s subagent %s (%s).\n", intr ? "Steered" : "Queued message for", argv[1], st[0] ? st : "running");
         return 0;
     }
     if (strcmp(argv[0], "stop") == 0 && (argc == 2 || (argc == 3 && strcmp(argv[2], "--cancel") == 0))) {
@@ -1890,6 +1902,7 @@ static int key_login(const char *provider, const char *label, const pic_model *m
 static void on_cancel(int sig) {
     (void)sig;
     pic_interrupted = 1;
+    pic_interrupt_notify();
 }
 
 /* PROVIDER's subscription sign-in on this terminal (FLAGS: PIC_CRED_NO_BROWSER),
@@ -4304,14 +4317,24 @@ static int ask(pic_store *s, const char *workspace, const char *model, const cha
     }
     s->provider_for = provider_for;
     s->session_only = 1; /* its own conversation's requests: another's unfinished one is left to it */
+    pic_events *prev_ev = pic_events_get_active();
     pic_events_init(&events, stdout, stderr, json_events, !json_events && (force_stream || isatty(STDOUT_FILENO)));
     s->events = &events;
+    if (json_events) {
+        pic_events_set_active(&events);
+    }
     if (context_window >= 0) {
         provider.context_window = context_window;
     }
     skills_budget_warning(workspace, provider.context_window);
     catch_interrupt();
     rc = run_with_commands(s, workspace, &provider, exec_seconds);
+    if (json_events) {
+        if (pic_push_ready && pic_push_fd >= 0) {
+            pic_push_ready();
+        }
+        pic_events_set_active(prev_ev);
+    }
     provider.free(&provider);
     if (rc != 0 && !json_events) {
         key_failure_hint(s);
@@ -4835,7 +4858,7 @@ static char *read_input(void) {
         if (!fgets(line, sizeof line, stdin)) {
             if (ferror(stdin) && errno == EINTR) {
                 clearerr(stdin);
-                pic_interrupted = 0;
+                pic_interrupt_reset();
                 fputc('\n', stdout);
                 free(all);
                 all = malloc(1);

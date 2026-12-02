@@ -116,5 +116,11 @@ void pic_ev_user_message_from(struct pic_store *s, const char *text, const char 
 /* One JSON object as a line on out, in JSON mode (queue_update, command
  * responses). */
 void pic_ev_line(struct pic_store *s, const char *json);
+/* A subagent_update JSON line in JSON mode (main thread only). */
+void pic_ev_subagent_update(struct pic_store *s, const char *json_payload);
+/* Active main-thread JSON event sink (NULL when not emitting JSON events). */
+void pic_events_set_active(pic_events *e);
+pic_events *pic_events_get_active(void);
+int pic_events_is_main_thread(void);
 
 #endif

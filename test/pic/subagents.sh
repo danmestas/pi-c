@@ -485,7 +485,7 @@ if [ -n "$DRIVE" ] && [ -x "$DRIVE" ]; then
 expect pic
 send /agents\r
 expect Subagents
-expect desc-child-1
+expect child-1
 send \r
 expect Inspected
 send \e
@@ -656,5 +656,191 @@ PYEOF
     "$PY" "$T/noos_ctrl.py" "$INPROC" "$NDB" "$T/noos_ws" "$T/noos_home" | grep -q 'NOOS_CTRL_PASS' || fail "noos ctrl test failed"
     printf 'PASS: noos (pic-inproc) runs agent, inspect, permission, steer, and stop over HTTPS+TLS sidecars (fake_acp + pic acp)\n'
 fi
+
+# =============================================================================================
+# 7. Pure event-driven RPC push (`subagent_update` while active AND idle without get_subagents),
+#    default `follow_up` queued reports, cross-process OS bell wakeups, and FIFO --queue vs
+#    --interrupt steering!
+# =============================================================================================
+cat > "$T/rpc_event_driven.py" <<'PYEOF'
+import http.server, json, re, select, sqlite3, subprocess, sys, threading, time
+
+pic, db, ws = sys.argv[1], sys.argv[2], sys.argv[3]
+
+class H(http.server.BaseHTTPRequestHandler):
+    turn = 0
+    saw_default_followup = False
+    def log_message(self, fmt, *args):
+        pass
+    def sse_tool(self, name, inp, tid):
+        return (
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"model":"test","usage":{"input_tokens":5,"output_tokens":5}}}\n\n'
+            f'event: content_block_start\ndata: {{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"{tid}","name":"{name}","input":{{}}}}}}\n\n'
+            f'event: content_block_delta\ndata: {{"type":"content_block_delta","index":0,"delta":{{"type":"input_json_delta","partial_json":{json.dumps(json.dumps(inp))}}}}}\n\n'
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}\n\n'
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+    def sse_text(self, txt):
+        return (
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"model":"test","usage":{"input_tokens":5,"output_tokens":5}}}\n\n'
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+            f'event: content_block_delta\ndata: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":{json.dumps(txt)}}}}}\n\n'
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}\n\n'
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(n).decode("utf-8", "replace")
+        H.turn += 1
+        if H.turn == 1:
+            # Omit `mode` intentionally: default MUST be non-blocking "follow_up"!
+            out = self.sse_tool("agent", {
+                "harness": "ext",
+                "task": "ask-perm-slow",
+                "permissionMode": "ask-parent",
+                "title": "RPC push child"
+            }, "ev1")
+        else:
+            if "mode=follow_up" in raw and "Reports will queue" in raw:
+                H.saw_default_followup = True
+            out = self.sse_text("Spawned async child.")
+        b = out.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+import os
+models_path = os.path.join(ws, "models_ev.json")
+with open(models_path, "w") as mf:
+    json.dump({
+        "providers": {
+            "fake": {
+                "baseUrl": f"http://127.0.0.1:{port}",
+                "api": "anthropic-messages",
+                "apiKey": "$ANTHROPIC_API_KEY",
+                "models": [{"id": "m"}]
+            }
+        }
+    }, mf)
+
+rpc_env = dict(os.environ)
+rpc_env["PIC_MODELS_FILE"] = models_path
+
+p = subprocess.Popen(
+    [pic, "--db", db, "--workspace", ws, "--model", "fake/m", "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    env=rpc_env, bufsize=0
+)
+
+def send(obj):
+    p.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+    p.stdin.flush()
+
+events = []
+raw_buf = bytearray()
+out_fd = p.stdout.fileno()
+
+def wait_for(pred, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    for ev in events:
+        if pred(ev):
+            return ev
+    while True:
+        while b"\n" in raw_buf:
+            idx = raw_buf.index(b"\n")
+            line = bytes(raw_buf[:idx]).decode("utf-8", "replace").strip()
+            del raw_buf[:idx + 1]
+            if not line:
+                continue
+            msg = json.loads(line)
+            events.append(msg)
+            if pred(msg):
+                return msg
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            p.kill()
+            raise RuntimeError(f"timeout waiting for event; seen={events}; stderr={p.stderr.read().decode('utf-8', 'replace')}")
+        rlist, _, _ = select.select([out_fd], [], [], min(rem, 0.5))
+        if not rlist:
+            continue
+        chunk = os.read(out_fd, 4096)
+        if not chunk:
+            raise RuntimeError(f"EOF waiting for event; seen={events}; stderr={p.stderr.read().decode('utf-8', 'replace')}")
+        raw_buf.extend(chunk)
+
+# 1. Start parent prompt; client NEVER calls get_subagents!
+send({"id": "p1", "type": "prompt", "message": "spawn event-driven child"})
+wait_for(lambda e: e.get("type") == "agent_settled")
+assert H.saw_default_followup, "default agent mode was not non-blocking follow_up"
+
+# Must have received live pushed subagent_update events for running AND requires_action!
+ev_run = wait_for(lambda e: e.get("type") == "subagent_update" and e.get("state") == "running" and e.get("title") == "RPC push child")
+sub_id = ev_run["subagentId"]
+ev_perm = wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("state") == "requires_action" and e.get("pendingPerm") == 1)
+
+# 2. While pic --mode rpc is completely IDLE, approve permission via cross-process CLI!
+#    OS bell wakes subagent immediately and idle RPC process pushes state="done" on stdout!
+events.clear()
+t0 = time.monotonic()
+subprocess.run([pic, "--db", db, "--workspace", ws, "agents", "allow", sub_id], check=True, capture_output=True, timeout=10)
+ev_done = wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("state") == "done" and e.get("running") == 0 and e.get("pendingPerm") == 0, timeout=10.0)
+dt_ms = (time.monotonic() - t0) * 1000.0
+assert dt_ms < 2000.0, f"slow bell wakeup: {dt_ms:.1f} ms"
+
+# Verify report queued in pic_inbox as followUp (NOT steer)!
+con = sqlite3.connect(db)
+rows = con.execute("SELECT command FROM pic_inbox WHERE sender = ?", (f"subagent:{sub_id}",)).fetchall()
+con.close()
+assert len(rows) >= 2, f"expected ask-parent + done inbox rows, got {rows}"
+assert all(json.loads(r[0]).get("streamingBehavior") == "followUp" for r in rows), f"expected followUp behavior: {rows}"
+
+# 3. While RPC is still IDLE, send TWO cross-process --queue messages via CLI!
+#    Both MUST execute in FIFO order via OS bell wakeup and push state="done"!
+events.clear()
+subprocess.run([pic, "--db", db, "--workspace", ws, "agents", "steer", sub_id, "--queue", "queued-alpha"], check=True, capture_output=True, timeout=10)
+subprocess.run([pic, "--db", db, "--workspace", ws, "agents", "steer", sub_id, "--queue", "queued-beta"], check=True, capture_output=True, timeout=10)
+wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("state") == "done", timeout=10.0)
+# Wait briefly if alpha finished before beta was picked up (cross-process CLI #2 might have started right after #1)
+con = sqlite3.connect(db)
+for _ in range(40):
+    out_txt = con.execute("SELECT output_text FROM pic_subagent WHERE id = ?", (sub_id,)).fetchone()[0]
+    if "Echo: queued-alpha" in out_txt and "Echo: queued-beta" in out_txt:
+        break
+    wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("state") == "done", timeout=5.0)
+    events.clear()
+con.close()
+assert "Echo: queued-alpha" in out_txt and "Echo: queued-beta" in out_txt, out_txt
+assert out_txt.index("Echo: queued-alpha") < out_txt.index("Echo: queued-beta"), out_txt
+
+# 4. Cross-process --interrupt while running slow-steer cancels mid-task and runs urgent-now!
+events.clear()
+subprocess.run([pic, "--db", db, "--workspace", ws, "agents", "steer", sub_id, "--interrupt", "slow-steer"], check=True, capture_output=True, timeout=10)
+wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("state") == "running", timeout=10.0)
+events.clear()
+t1 = time.monotonic()
+subprocess.run([pic, "--db", db, "--workspace", ws, "agents", "steer", sub_id, "--interrupt", "urgent-now"], check=True, capture_output=True, timeout=10)
+wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sub_id and e.get("state") == "done", timeout=10.0)
+dt_intr_ms = (time.monotonic() - t1) * 1000.0
+con = sqlite3.connect(db)
+out_txt = con.execute("SELECT output_text FROM pic_subagent WHERE id = ?", (sub_id,)).fetchone()[0]
+con.close()
+assert "Echo: urgent-now" in out_txt, out_txt
+assert dt_intr_ms < 2500.0, f"slow interrupt steer: {dt_intr_ms:.1f} ms"
+
+p.stdin.close()
+p.wait(timeout=10)
+srv.shutdown()
+print("RPC_EVENT_DRIVEN_PASS")
+PYEOF
+"$PY" "$T/rpc_event_driven.py" "$PIC" "$DB" "$WS" | grep -q 'RPC_EVENT_DRIVEN_PASS' || fail "RPC event-driven test failed"
+printf 'PASS: RPC pushes subagent_update live (active + idle, zero polling), default follow_up queues reports, and --queue/--interrupt wake via OS bell\n'
 
 printf 'ALL PASS: subagents end-to-end suite\n'

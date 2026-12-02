@@ -47,7 +47,7 @@ and Enter runs it; `/login opnrouter` opens the provider list filtered by the wo
 | `/permissions` | [MODE] | the conversation's [permission mode](../manual/permissions.md) and the tools allowed for it; with MODE (`allow`, `ask-edits`, `ask-all`, `read-only`) it changes it |
 | `/codemode` | [on\|off] | switch the codemode tool for this session, the open conversation included ([codemode](../manual/codemode.md)) |
 | `/mcp` | [add ARGS \| login NAME \| logout NAME] | the MCP servers, those needing sign-in or attention first, with their tools and revision; Enter lists a server's tools, `l` signs in, `o` signs out, `r` reconnects, `e` turns one off or on, `d` removes, `a` adds; `/mcp add` takes `pic mcp add`'s arguments, `/mcp login` and `/mcp logout` manage OAuth sign-in ([MCP servers](../manual/mcp.md)) |
-| `/agents` | [inspect\|steer\|stop\|allow\|deny ID ...] | live and recent subagents with status, cost and mirrored descendants; Enter inspects, `s` steers inline, `x` cancels or stops, `X` terminates, `a`/`A`/`d` allow, allow always or deny pending permission requests, `r` refreshes ([subagents](../manual/subagents.md)) |
+| `/agents` | [inspect\|steer\|stop\|allow\|deny ID ...] | live and recent subagents pushed via `subagent_update` events; Enter inspects, `s` steers (interrupt), `q` queues, `x` cancels or stops, `X` terminates, `a`/`A`/`d` allow, allow always or deny pending permission requests, `r` refreshes ([subagents](../manual/subagents.md)) |
 | `/hotkeys` | | show keyboard shortcuts |
 | `/help` | [TOPIC] | a short card of the keys and commands by what you want to do; `/help keys` has every key, `/help slash` every command, `/help TOPIC` a topic of the manual (`pic help` lists them) |
 | `/quit` | | quit pic |

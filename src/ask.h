@@ -43,6 +43,10 @@ int pic_ask_open(pic_store *s, const pic_ask_new *a, char id[PIC_ASK_ID_LEN + 1]
 
 /* Registers FN (NULL: clear) to be called right after pic_ask_open commits a new open ask row. */
 void pic_ask_on_open(void (*fn)(void *ctx, const char *id, const pic_ask_new *a), void *ctx);
+/* Registers FN (NULL: clear) to be called right after an ask settles (answered or withdrawn). */
+void pic_ask_on_settle(void (*fn)(void *ctx, const char *ask_key), void *ctx);
+/* Rings the journal's ask bell after a caller-committed pic_ask_settle(). */
+void pic_ask_ring(pic_store *s);
 
 /* The answer VALUE (JSON: true or false to a confirm, one of the labels to a select, text to an
  * input; null dismisses it) from BY ("terminal", "rpc", "attach", "remote:DEVICE").
@@ -57,8 +61,9 @@ int pic_ask_answer(pic_store *s, const char *id, const char *value, const char *
  * such ask) and, when VALUE is not NULL, its answer (malloc'd JSON, NULL when none). 0 or -1. */
 int pic_ask_state(pic_store *s, const char *id, char *state, size_t cap, char **value);
 
-/* Waits until ask ID is no longer open, reading it every 100 ms. 0 with STATE and *VALUE as
- * pic_ask_state's; 1 when pic_interrupted cut the wait short (the ask stays open); -1. */
+/* Waits until ask ID is no longer open (via OS file watch on the ask bell, or fallback when the
+ * platform has no watch). 0 with STATE and *VALUE as pic_ask_state's; 1 when pic_interrupted cut
+ * the wait short (the ask stays open); -1. */
 int pic_ask_wait(pic_store *s, const char *id, char *state, size_t cap, char **value);
 
 /* KEY's ask, while open, closed as withdrawn: its asker stopped waiting (a wake stopped). Inside

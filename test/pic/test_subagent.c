@@ -22,8 +22,10 @@
 #include "acp.h"
 #include "acp_stdio.h"
 #include "ask.h"
+#include "events.h"
 #include "inbox.h"
 #include "pic.h"
+#include "platform.h"
 #include "settings.h"
 #include "sqlite3.h"
 #include "subagent.h"
@@ -59,6 +61,11 @@ static struct {
     int last_perm_outcome;
     int opens;
     int closes;
+    int use_gate;
+    int gate_fd;          /* if use_gate on turn 1, mock_prompt blocks in poll([gate_fd, stop_fd], -1) */
+    int gate_entered_fd;  /* if use_gate, mock_prompt writes 1 byte when entering turn 1 */
+    char prompt_log[8][128];
+    size_t prompt_log_n;
 } mock_cfg;
 
 static pthread_mutex_t mock_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -133,7 +140,27 @@ static int mock_prompt(void *conn, const char *session_id, const char *prompt_te
     c->prompt_count++;
     (void)snprintf(c->seen_prompt, sizeof c->seen_prompt, "%s", prompt_text ? prompt_text : "");
     (void)snprintf(mock_cfg.last_prompt, sizeof mock_cfg.last_prompt, "%s", c->seen_prompt);
+    if (mock_cfg.prompt_log_n < 8) {
+        (void)snprintf(mock_cfg.prompt_log[mock_cfg.prompt_log_n++], 128, "%s", c->seen_prompt);
+    }
+    int turn_num = c->prompt_count;
+    int gate_fd = (turn_num == 1 && mock_cfg.use_gate) ? mock_cfg.gate_fd : -1;
+    int gate_entered_fd = (turn_num == 1 && mock_cfg.use_gate) ? mock_cfg.gate_entered_fd : -1;
     pthread_mutex_unlock(&mock_mu);
+
+    if (gate_fd >= 0) {
+        if (gate_entered_fd >= 0) {
+            char b = 1;
+            (void)!write(gate_entered_fd, &b, 1);
+        }
+        struct pollfd pfds[2] = {{gate_fd, POLLIN, 0}, {stop_fd, POLLIN, 0}};
+        (void)poll(pfds, 2, 5000);
+        if (stop_fd >= 0 && pfds[1].revents) {
+            out->cancelled = 1;
+            (void)snprintf(out->stop_reason, sizeof out->stop_reason, "cancelled");
+            return 0;
+        }
+    }
 
     if (cb && cb->on_subagent && (c->desc_cost > 0.0 || c->emit_escapes)) {
         pic_acp_subagent_event ev;
@@ -713,6 +740,240 @@ static void test_security_and_lifecycle(const char *tmp) {
            "cross-session boundary, atomic first-writer-wins permission, and maxTurns steer guard\n");
 }
 
+/* ---- test 4: pure event-driven wakeups, default follow_up queue, FIFO queue vs interrupt --- */
+
+typedef struct {
+    char lines[64][512];
+    size_t n;
+} ev_capture;
+
+static void capture_emit(void *ctx, const char *json) {
+    ev_capture *cap = ctx;
+    if (cap->n < 64) {
+        (void)snprintf(cap->lines[cap->n++], sizeof cap->lines[0], "%s", json);
+    }
+}
+
+static int capture_has(const ev_capture *cap, const char *sub1, const char *sub2) {
+    for (size_t i = 0; i < cap->n; i++) {
+        if (strstr(cap->lines[i], sub1) && (!sub2 || strstr(cap->lines[i], sub2))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    const char *db_path;
+    char ask_id[PIC_ASK_ID_LEN + 1];
+    int ready_fd;
+    uint64_t answered_ns;
+} ask_answer_arg;
+
+static void *delayed_ask_answer(void *arg) {
+    ask_answer_arg *a = arg;
+    char b = 0;
+    struct pollfd p = {a->ready_fd, POLLIN, 0};
+    (void)poll(&p, 1, 2000);
+    (void)read(a->ready_fd, &b, 1);
+    /* Give waiter 15 ms to enter poll() on asks.bell, then answer. */
+    (void)poll(NULL, 0, 15);
+    {
+        pic_store s;
+        assert(pic_open_narrow(&s, a->db_path) == 0);
+        a->answered_ns = pic_platform_get()->mono_ns();
+        assert(pic_ask_answer(&s, a->ask_id, "\"Allow\"", "terminal", NULL) == PIC_ASK_ANSWERED);
+        pic_close(&s);
+    }
+    return NULL;
+}
+
+static void test_event_driven_and_queue_interrupt(const char *tmp) {
+    char ws[PATH_MAX], db[PATH_MAX], id[32], err[PIC_ERR_CAP];
+    pic_sub_spawn_opts o;
+    ev_capture cap;
+    pic_store evs;
+    pic_events ev;
+    int ev_fd;
+
+    (void)snprintf(ws, sizeof ws, "%s/ws_ev", tmp);
+    mkdirs(ws);
+    (void)snprintf(db, sizeof db, "%s/ev.sqlite", tmp);
+    create_session(db, "sess-ev");
+    assert(pic_settings_write(pic_settings_find("subagents.maxSpend"), "0", err, sizeof err) == 0);
+    assert(pic_settings_write(pic_settings_find("subagents.terseMode"), "false", err, sizeof err) == 0);
+
+    memset(&cap, 0, sizeof cap);
+    memset(&evs, 0, sizeof evs);
+    pic_events_init(&ev, NULL, NULL, 1, 0);
+    ev.emit = capture_emit;
+    ev.emit_ctx = &cap;
+    evs.events = &ev;
+    ev_fd = pic_subagent_event_fd();
+    assert(ev_fd >= 0);
+    pic_subagent_event_drain(NULL); /* clear any leftover events from prior tests */
+
+    /* 1. Default deliver_mode (NULL) MUST be non-blocking "follow_up" and push subagent_update
+     *    events through pic_subagent_event_fd() + queue report in pic_inbox as followUp! */
+    {
+        int gate[2], entered[2];
+        char b = 1;
+        assert(pipe(gate) == 0 && pipe(entered) == 0);
+        memset(&mock_cfg, 0, sizeof mock_cfg);
+        mock_cfg.use_gate = 1;
+        mock_cfg.gate_fd = gate[0];
+        mock_cfg.gate_entered_fd = entered[1];
+        mock_cfg.supports_sys = 1;
+        memset(&o, 0, sizeof o);
+        o.db_path = db;
+        o.workspace = ws;
+        o.parent_session = "sess-ev";
+        o.task = "turn1-default";
+        o.harness = "a2a-endpoint";
+        o.protocol = "a2a-mock";
+        o.deliver_mode = NULL; /* default MUST be follow_up! */
+        assert(pic_subagent_spawn(&o, id, sizeof id, err, sizeof err) == 0);
+
+        /* Wait for worker to enter Turn 1 (proves spawn returned BEFORE Turn 1 finished!). */
+        {
+            struct pollfd ep = {entered[0], POLLIN, 0};
+            assert(poll(&ep, 1, 2000) == 1);
+            (void)read(entered[0], &b, 1);
+        }
+
+        /* Drain push event fd via poll (zero sleep!): must see state="running", running:1! */
+        {
+            struct pollfd p = {ev_fd, POLLIN, 0};
+            assert(poll(&p, 1, 2000) == 1);
+            pic_subagent_event_drain(&evs);
+            assert(capture_has(&cap, "\"type\":\"subagent_update\"", "\"state\":\"running\""));
+            assert(capture_has(&cap, "\"running\":1", "\"pendingPerm\":0"));
+        }
+
+        /* 2. FIFO queue delivery: while Turn 1 is blocked on gate, queue TWO messages (interrupt=0)!
+         *    Both MUST be preserved in FIFO order, NEVER overwritten, and run sequentially after Turn 1! */
+        assert(pic_subagent_steer(db, id, "queued-1", 0, 0, NULL, 0, err, sizeof err) == 0);
+        assert(pic_subagent_steer(db, id, "queued-2", 0, 0, NULL, 0, err, sizeof err) == 0);
+
+        /* Release Turn 1 gate -> Turn 1 finishes & reports, then queued-1 runs & reports, then queued-2! */
+        assert(write(gate[1], &b, 1) == 1);
+
+        /* Wait event-driven on ev_fd until state="done" arrives! */
+        while (!capture_has(&cap, "\"state\":\"done\"", "\"running\":0")) {
+            struct pollfd p = {ev_fd, POLLIN, 0};
+            assert(poll(&p, 1, 5000) == 1);
+            pic_subagent_event_drain(&evs);
+        }
+
+        /* Verify exact FIFO order across all 3 turns! */
+        pthread_mutex_lock(&mock_mu);
+        assert(mock_cfg.prompt_log_n == 3);
+        assert(strcmp(mock_cfg.prompt_log[0], "turn1-default") == 0);
+        assert(strcmp(mock_cfg.prompt_log[1], "queued-1") == 0);
+        assert(strcmp(mock_cfg.prompt_log[2], "queued-2") == 0);
+        pthread_mutex_unlock(&mock_mu);
+
+        /* Verify all 3 reports queued in parent pic_inbox as streamingBehavior="followUp"! */
+        {
+            pic_store s;
+            sqlite3_stmt *q = NULL;
+            int cnt = 0;
+            assert(pic_open_narrow(&s, db) == 0);
+            assert(sqlite3_prepare_v2(
+                       s.db,
+                       "SELECT count(*) FROM pic_inbox WHERE session_id = 'sess-ev'"
+                       " AND json_extract(command, '$.streamingBehavior') = 'followUp'",
+                       -1, &q, NULL) == SQLITE_OK);
+            assert(sqlite3_step(q) == SQLITE_ROW);
+            cnt = sqlite3_column_int(q, 0);
+            sqlite3_finalize(q);
+            pic_close(&s);
+            assert(cnt == 3);
+        }
+        close(gate[0]);
+        close(gate[1]);
+        close(entered[0]);
+        close(entered[1]);
+    }
+
+    /* 3. Interrupt delivery: while Turn 1 is blocked on gate, interrupt (interrupt=1) cancels Turn 1
+     *    immediately via stop_pipe and runs the interrupting message! */
+    pic_subagent_shutdown();
+    {
+        int gate[2], entered[2];
+        char b = 1;
+        uint64_t t0, elapsed_ms;
+        assert(pipe(gate) == 0 && pipe(entered) == 0);
+        memset(&mock_cfg, 0, sizeof mock_cfg);
+        mock_cfg.use_gate = 1;
+        mock_cfg.gate_fd = gate[0];
+        mock_cfg.gate_entered_fd = entered[1];
+        mock_cfg.supports_sys = 1;
+        o.task = "slow-turn-to-interrupt";
+        assert(pic_subagent_spawn(&o, id, sizeof id, err, sizeof err) == 0);
+        {
+            struct pollfd ep = {entered[0], POLLIN, 0};
+            assert(poll(&ep, 1, 2000) == 1);
+            (void)read(entered[0], &b, 1);
+        }
+        /* Queue one message, then interrupt -> interrupt preempts both Turn 1 AND pending queue! */
+        assert(pic_subagent_steer(db, id, "stale-queued", 0, 0, NULL, 0, err, sizeof err) == 0);
+        t0 = pic_platform_get()->mono_ns();
+        assert(pic_subagent_steer(db, id, "urgent-interrupt", 1, 1, NULL, 0, err, sizeof err) == 0);
+        elapsed_ms = (pic_platform_get()->mono_ns() - t0) / 1000000u;
+        assert(elapsed_ms < 500);
+        pthread_mutex_lock(&mock_mu);
+        assert(mock_cfg.prompt_log_n == 2);
+        assert(strcmp(mock_cfg.prompt_log[0], "slow-turn-to-interrupt") == 0);
+        assert(strcmp(mock_cfg.prompt_log[1], "urgent-interrupt") == 0);
+        pthread_mutex_unlock(&mock_mu);
+        close(gate[0]);
+        close(gate[1]);
+        close(entered[0]);
+        close(entered[1]);
+    }
+
+    /* 4. Fast OS-bell wakeup on pic_ask_wait (<50 ms, proving zero 100 ms sleep polling)! */
+    {
+        pic_store s;
+        pic_ask_new an;
+        ask_answer_arg arg;
+        int ready[2];
+        pthread_t th;
+        char st[24] = "", *val = NULL;
+        uint64_t wake_ms;
+        char b = 1;
+        assert(pipe(ready) == 0);
+        assert(pic_open_narrow(&s, db) == 0);
+        memset(&an, 0, sizeof an);
+        an.key = "ev-ask-bell-test";
+        an.session = "sess-ev";
+        an.kind = "select";
+        an.title = "Bell test";
+        an.options = "[\"Allow\",\"Deny\"]";
+        memset(&arg, 0, sizeof arg);
+        arg.db_path = db;
+        arg.ready_fd = ready[0];
+        assert(pic_ask_open(&s, &an, arg.ask_id) == 0);
+        assert(pthread_create(&th, NULL, delayed_ask_answer, &arg) == 0);
+        assert(write(ready[1], &b, 1) == 1);
+        assert(pic_ask_wait(&s, arg.ask_id, st, sizeof st, &val) == 0);
+        wake_ms = (pic_platform_get()->mono_ns() - arg.answered_ns) / 1000000u;
+        assert(strcmp(st, "answered") == 0 && val && strcmp(val, "\"Allow\"") == 0);
+        assert(wake_ms < 50);
+        free(val);
+        pic_close(&s);
+        pthread_join(th, NULL);
+        close(ready[0]);
+        close(ready[1]);
+    }
+
+    assert(pic_settings_write(pic_settings_find("subagents.terseMode"), "true", err, sizeof err) == 0);
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+    printf("PASS: event-driven push pipe, default follow_up queued reports, FIFO queue vs interrupt, and <50ms OS bell wakeup\n");
+}
+
 int main(int argc, char **argv) {
     char tmpl[PATH_MAX];
     char *tmp;
@@ -725,6 +986,7 @@ int main(int argc, char **argv) {
     test_roles_and_trust(tmp);
     test_driver_and_guardrails(tmp);
     test_security_and_lifecycle(tmp);
+    test_event_driven_and_queue_interrupt(tmp);
     pic_subagent_shutdown();
     pic_userdb_close();
     return 0;

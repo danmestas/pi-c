@@ -10,13 +10,14 @@ When `subagents.enabled` is true (the default), conversations offer five tools:
 
 - `agent`: start a subagent with `task`, optional role definition `as`, `harness` (default
   `subagents.defaultHarness`, usually `pic`), `model`, `thinking`, `context` (`fresh` or `fork`),
-  `permissionMode` (`read-only` default, `ask-parent`, `ask-user`, `allow`), `mode` (`wait`
-  default, `follow_up`, `steer`), `maxTurns`, `maxSpend`, and `title`.
+  `permissionMode` (`read-only` default, `ask-parent`, `ask-user`, `allow`), `mode` (`follow_up`
+  default, `steer`, `wait`), `maxTurns`, `maxSpend`, and `title`.
 - `agent_inspect`: inspect one subagent by `id` (state, live streamed output with optional `offset`
   and `limit` byte pagination, tool summary, mirrored descendants, pending permission request,
   tokens, and cost), or omit `id` to list every subagent in the conversation.
-- `agent_steer`: interrupt (`interrupt`, default true) and send a new `message` to a live subagent
-  on its existing session.
+- `agent_steer`: send a new `message` to a live subagent on its existing session with `delivery`
+  (`interrupt`, default, cancels any running turn and runs immediately; `queue` appends to the
+  subagent's FIFO queue so the current turn finishes and reports first).
 - `agent_stop`: cancel the running turn (`action: "cancel"`, keeping the session idle and
   steerable) or terminate the subagent permanently (`action: "terminate"`, default).
 - `agent_permission`: approve (`allow`, `allow_always`) or deny (`deny`) a subagent's pending
@@ -24,6 +25,23 @@ When `subagents.enabled` is true (the default), conversations offer five tools:
 
 Outputs larger than 50 KB are truncated inline when returned or delivered to the inbox; the full
 output stays available through `agent_inspect` with `offset` and `limit`.
+
+## Event-driven delivery in both directions
+
+All agent and subagent communication is purely event-driven with no polling loops or timers:
+
+- **Subagent to main agent and clients**: by default (`mode: "follow_up"`), `agent` returns
+  immediately while the subagent runs in the background. Completion reports, errors, spend stops,
+  and `ask-parent` permission requests queue cleanly on the main conversation's inbox (waking it
+  when idle or arriving at the next turn boundary when busy). Pass `mode: "steer"` to interrupt the
+  main agent on report, or `mode: "wait"` to block synchronously. Every state change, tool event,
+  mirrored descendant update, and permission transition also pushes a `subagent_update` JSON event
+  immediately to `pic --mode rpc`, `pic --json`, and the terminal interface.
+- **Main agent, terminal, CLI, and phone to subagent**: in-process and cross-process controls
+  (`agent_steer`, `agent_stop`, `agent_permission`, `pic agents`, `/agents`, `/asks`, and phones)
+  wake the live subagent immediately via OS file-watch events (`kqueue` on macOS, `inotify` on
+  Linux) and condition variables. The main agent or user can either `queue` multiple messages in
+  FIFO order or `interrupt` the running turn immediately on the same live ACP session.
 
 ## Non-human operator prompt and roles
 
@@ -55,16 +73,17 @@ Type `/agents` in the terminal interface to watch live and recent subagents, inc
 rows for mirrored descendant subagents reported over ACP:
 
 - `Enter`: inspect the selected subagent's output, tools, and pending permissions.
-- `s`: type and send a steering message inline.
+- `s`: type and send an interrupting steering message inline.
+- `q`: type and queue a follow-up message in FIFO order inline.
 - `x` / `X`: cancel a running turn (or stop an idle subagent) / terminate permanently.
 - `a` / `A` / `d`: allow once, allow always, or deny a pending permission request.
 - `r`: refresh the list.
 
 Direct commands work from both the terminal and the command line: `/agents inspect ID`,
-`/agents steer ID MSG`, `/agents stop ID [--cancel]`, `/agents allow ID [--always]`,
-`/agents deny ID`, and `pic agents [list] [--json]`, `pic agents inspect ID`,
-`pic agents steer ID MSG`, `pic agents stop ID [--cancel]`, `pic agents allow ID [--always]`,
-`pic agents deny ID`.
+`/agents steer ID [--queue|--interrupt] MSG`, `/agents stop ID [--cancel]`,
+`/agents allow ID [--always]`, `/agents deny ID`, and `pic agents [list] [--json]`,
+`pic agents inspect ID`, `pic agents steer ID [--queue|--interrupt] MSG`,
+`pic agents stop ID [--cancel]`, `pic agents allow ID [--always]`, `pic agents deny ID`.
 
 ## Limits and hooks
 

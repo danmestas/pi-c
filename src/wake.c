@@ -595,6 +595,7 @@ int pic_wake_answer(pic_store *s, long long id, int approve, const char *by) {
     }
     pic_fault("wake_decide");
     pic_inbox_ring(s, session);
+    pic_ask_ring(s);
     free(line);
     return 0;
 out:

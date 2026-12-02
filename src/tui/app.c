@@ -351,19 +351,18 @@ typedef struct {
         char head[300], confirm[200], server[200];
         app_child c;
     } mc;
-    /* /agents: live and recent subagents from get_subagents, with inline steer input, stop, and
-     * first-writer-wins permission approval/denial. */
+    /* /agents: live and recent subagents pushed via subagent_update events, with inline steer/queue,
+     * stop, and first-writer-wins permission approval/denial. Zero polling timers. */
     struct {
         int on;
         tui_panel p;
         tui_settings l;
-        long at;
         char head[300];
         char steer_id[64];
         char steer_buf[512];
         size_t steer_len;
+        int steer_queue;
         int running, perm;
-        long foot_at;
     } ag;
     /* an overlay: /scoped-models, /thinking, /tree, /trust, /share, the theme picker */
     int ov;
@@ -514,6 +513,8 @@ static void key_footer(app *a);
 static void up_restart_ask(app *a);
 static void wk_mark(const app *a, char *out, size_t cap);
 static void ag_mark(app *a, char *out, size_t cap);
+static void ag_build(app *a);
+static void ag_fetch_counts(app *a);
 static const char *perm_shown(const app *a);
 static const char *wk_word(const char *kind);
 static const char *wk_Word(const char *kind);
@@ -2145,7 +2146,6 @@ static void mc_key(app *a, const tui_key *k);
 static void mc_tick(app *a);
 static void ag_command(app *a, const char *arg);
 static void ag_key(app *a, const tui_key *k);
-static void ag_tick(app *a);
 static void au_build(app *a);
 static void key_chosen(app *a, const char *id);
 
@@ -3247,6 +3247,16 @@ static void on_event(app *a, const char *ev) {
         qload(a, ev, "$.followUp", a->follow_q, &a->nfollow);
         /* What the child lists is journaled: nothing of ours is in flight any more. */
         qfree(a->sent_q, &a->nsent);
+    } else if (strcmp(type, "subagent_update") == 0) {
+        char *psess = jget(a, ev, "$.parentSession");
+        if (!a->conversation[0] || !psess || !*psess || strcmp(psess, a->conversation) == 0) {
+            a->ag.running = (int)jnum(a, ev, "$.running");
+            a->ag.perm = (int)jnum(a, ev, "$.pendingPerm");
+            if (a->ag.on) {
+                ag_build(a);
+            }
+        }
+        free(psess);
     } else if (strcmp(type, "queue_returned") == 0) {
         /* The request ended without running what it still held. */
         qload(a, ev, "$.steering", a->steer_q, &a->nsteer);
@@ -4119,6 +4129,7 @@ static void err_line(const char *err, char *out, size_t cap) {
 /* This conversation was deleted: the next message starts a new one, as after /new. */
 static void deleted_current(app *a) {
     a->conversation[0] = a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+    a->ag.running = a->ag.perm = 0;
     a->in = a->out = a->context = 0;
     a->cost = 0;
     notice(a, DIM, "\xe2\x94\x80 this conversation was deleted; your next message starts a new one \xe2\x94\x80");
@@ -4319,6 +4330,7 @@ static void resume(app *a, const char *id) {
     }
     (void)snprintf(a->conversation, sizeof a->conversation, "%s", id);
     a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+    ag_fetch_counts(a);
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
             char *lid, *name, *title, *pending, *model;
@@ -6329,6 +6341,7 @@ static void fork_go(app *a) {
             hook_end(a, "other");
         }
         a->conversation[0] = a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+        a->ag.running = a->ag.perm = 0;
         notice(a, DIM, "\xe2\x94\x80 forked: a new conversation \xe2\x94\x80");
     } else {
         const char *args[] = {"fork", a->conversation, "--at", row, NULL};
@@ -6503,6 +6516,7 @@ static void rewind_go(app *a, const char *id, int force) {
             resume(a, conv);
         } else {
             a->conversation[0] = a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+            a->ag.running = a->ag.perm = 0;
             notice(a, DIM, "\xe2\x94\x80 rewound: a new conversation \xe2\x94\x80");
         }
         tui_editor_set(a->ed, text ? text : "");
@@ -11641,7 +11655,7 @@ static void mc_tick(app *a) {
 
 /* ---- /agents panel & slash commands --------------------------------------------------------- */
 
-static const char ag_hint[] = "enter: inspect \xc2\xb7 s: steer \xc2\xb7 x/X: stop \xc2\xb7 a/A/d: perm \xc2\xb7 r: reload";
+static const char ag_hint[] = "enter: inspect \xc2\xb7 s: steer \xc2\xb7 q: queue \xc2\xb7 x/X: stop \xc2\xb7 a/A/d: perm \xc2\xb7 r: reload";
 
 static void ag_note(app *a, int err, const char *fmt, const char *x, const char *y) {
     (void)snprintf(a->ag.p.note, sizeof a->ag.p.note, fmt, x ? x : "", y ? y : "");
@@ -11667,25 +11681,27 @@ static void ag_refresh_counts(app *a, const char *data) {
     sqlite3_finalize(q);
     a->ag.running = running;
     a->ag.perm = perm;
-    a->ag.foot_at = now_ms();
 }
 
-static void ag_mark(app *a, char *out, size_t cap) {
-    long now = now_ms();
-    out[0] = '\0';
+static void ag_fetch_counts(app *a) {
     if (!a->conversation[0]) {
         a->ag.running = 0;
         a->ag.perm = 0;
         return;
     }
-    if (!a->ag.on && (a->ag.foot_at == 0 || now - a->ag.foot_at >= 2000)) {
-        char *data = cl_ask("get_subagents", "", NULL, 0);
-        if (data) {
-            ag_refresh_counts(a, data);
-            free(data);
-        } else {
-            a->ag.foot_at = now;
-        }
+    char *data = cl_ask("get_subagents", "", NULL, 0);
+    if (data) {
+        ag_refresh_counts(a, data);
+        free(data);
+    }
+}
+
+static void ag_mark(app *a, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!a->conversation[0]) {
+        a->ag.running = 0;
+        a->ag.perm = 0;
+        return;
     }
     if (a->ag.running > 0 && a->ag.perm > 0) {
         (void)snprintf(out, cap, "agents: %d running, %d perm", a->ag.running, a->ag.perm);
@@ -11896,7 +11912,7 @@ static void ag_build(app *a) {
             }
             row->description = strdup(buf);
             row->applies = strdup(is_perm ? "a: allow \xc2\xb7 A: allow always \xc2\xb7 d: deny \xc2\xb7 enter: inspect \xc2\xb7 x/X: cancel/kill"
-                                          : "enter: inspect \xc2\xb7 s: steer \xc2\xb7 x: cancel/stop \xc2\xb7 X: terminate \xc2\xb7 r: refresh");
+                                          : "enter: inspect \xc2\xb7 s: steer \xc2\xb7 q: queue \xc2\xb7 x: cancel/stop \xc2\xb7 X: terminate \xc2\xb7 r: refresh");
             total++;
             running += is_run;
             perm += is_perm;
@@ -11973,7 +11989,6 @@ static void ag_build(app *a) {
     (void)snprintf(a->ag.head, sizeof a->ag.head, "%d subagent%s \xc2\xb7 %d running%s%s", total,
                    total == 1 ? "" : "s", running, perm ? " \xc2\xb7 " : "",
                    perm ? "permission waiting" : "");
-    a->ag.at = now_ms();
 }
 
 static void ag_close(app *a) {
@@ -11981,6 +11996,7 @@ static void ag_close(app *a) {
     a->ag.steer_id[0] = '\0';
     a->ag.steer_buf[0] = '\0';
     a->ag.steer_len = 0;
+    a->ag.steer_queue = 0;
     tui_settings_free(&a->ag.l);
 }
 
@@ -11992,6 +12008,7 @@ static void ag_open(app *a) {
     a->ag.steer_id[0] = '\0';
     a->ag.steer_buf[0] = '\0';
     a->ag.steer_len = 0;
+    a->ag.steer_queue = 0;
     a->ag.on = 1;
     ag_build(a);
 }
@@ -12037,7 +12054,7 @@ static void ag_inspect_one(app *a, const char *id, int in_panel) {
     free(data);
 }
 
-static void ag_send_steer(app *a, const char *id, const char *msg, int in_panel) {
+static void ag_send_steer(app *a, const char *id, const char *msg, int queue, int in_panel) {
     char err[PIC_ERR_CAP] = "";
     sqlite3_str *t = sqlite3_str_new(NULL);
     char *m, *data;
@@ -12045,7 +12062,7 @@ static void ag_send_steer(app *a, const char *id, const char *msg, int in_panel)
     cl_quote_to(t, id);
     sqlite3_str_appendall(t, ",\"message\":");
     cl_quote_to(t, msg);
-    sqlite3_str_appendall(t, ",\"interrupt\":true");
+    sqlite3_str_appendall(t, queue ? ",\"delivery\":\"queue\"" : ",\"delivery\":\"interrupt\"");
     m = sqlite3_str_finish(t);
     data = m ? cl_ask("steer_subagent", m, err, sizeof err) : NULL;
     sqlite3_free(m);
@@ -12057,9 +12074,9 @@ static void ag_send_steer(app *a, const char *id, const char *msg, int in_panel)
         }
     } else {
         if (in_panel) {
-            ag_note(a, 0, "Steered %s.%s", id, "");
+            ag_note(a, 0, "%s %s.", queue ? "Queued message for" : "Steered", id);
         } else {
-            notice(a, DIM, "steered subagent %s", id);
+            notice(a, DIM, "%s subagent %s", queue ? "queued message for" : "steered", id);
         }
     }
     free(data);
@@ -12160,6 +12177,17 @@ static void ag_command(app *a, const char *arg) {
         }
     } else if (strcmp(sub, "steer") == 0) {
         if (ag_scan_tok(&p, id, sizeof id) > 0 && *p) {
+            int queue = 0;
+            const char *saved = p;
+            if (ag_scan_tok(&p, flag, sizeof flag) > 0) {
+                if (strcmp(flag, "--queue") == 0) {
+                    queue = 1;
+                } else if (strcmp(flag, "--interrupt") == 0) {
+                    queue = 0;
+                } else {
+                    p = saved;
+                }
+            }
             size_t mlen = strlen(p);
             while (mlen > 0 && (p[mlen - 1] == ' ' || p[mlen - 1] == '\t')) {
                 mlen--;
@@ -12169,7 +12197,7 @@ static void ag_command(app *a, const char *arg) {
                 if (msg) {
                     memcpy(msg, p, mlen);
                     msg[mlen] = '\0';
-                    ag_send_steer(a, id, msg, 0);
+                    ag_send_steer(a, id, msg, queue, 0);
                     free(msg);
                     return;
                 }
@@ -12209,7 +12237,8 @@ static void ag_command(app *a, const char *arg) {
             return;
         }
     }
-    notice(a, DIM, "usage: /agents [inspect ID | steer ID MSG | stop ID [--cancel] | allow ID [--always] | deny ID]");
+    notice(a, DIM,
+           "usage: /agents [inspect ID | steer ID [--queue|--interrupt] MSG | stop ID [--cancel] | allow ID [--always] | deny ID]");
 }
 
 static void ag_key(app *a, const tui_key *k) {
@@ -12218,24 +12247,27 @@ static void ag_key(app *a, const tui_key *k) {
     a->esc_at = 0;
     a->ctrl_c_at = 0;
 
-    /* Inline steer input mode */
+    /* Inline steer / queue input mode */
     if (a->ag.steer_id[0]) {
         if (k->kind == TUI_KEY_ESC || k->kind == TUI_KEY_CTRL_C) {
             a->ag.steer_id[0] = '\0';
             a->ag.steer_buf[0] = '\0';
             a->ag.steer_len = 0;
+            a->ag.steer_queue = 0;
             a->ag.p.note[0] = '\0';
             return;
         }
         if (k->kind == TUI_KEY_ENTER) {
             char sid[64], msg[512];
+            int queue = a->ag.steer_queue;
             (void)snprintf(sid, sizeof sid, "%s", a->ag.steer_id);
             (void)snprintf(msg, sizeof msg, "%s", a->ag.steer_buf);
             a->ag.steer_id[0] = '\0';
             a->ag.steer_buf[0] = '\0';
             a->ag.steer_len = 0;
+            a->ag.steer_queue = 0;
             if (msg[0]) {
-                ag_send_steer(a, sid, msg, 1);
+                ag_send_steer(a, sid, msg, queue, 1);
                 ag_build(a);
             } else {
                 a->ag.p.note[0] = '\0';
@@ -12258,7 +12290,9 @@ static void ag_key(app *a, const tui_key *k) {
                 a->ag.steer_buf[a->ag.steer_len] = '\0';
             }
         }
-        ag_note(a, 0, "steer %s> %s_", a->ag.steer_id, a->ag.steer_buf);
+        (void)snprintf(a->ag.p.note, sizeof a->ag.p.note, "%s %s> %s_", a->ag.steer_queue ? "queue" : "steer",
+                       a->ag.steer_id, a->ag.steer_buf);
+        a->ag.p.note_err = 0;
         return;
     }
 
@@ -12308,11 +12342,13 @@ static void ag_key(app *a, const tui_key *k) {
         if (!row || !row->def_label || strcmp(row->def_label, "subagent") != 0) {
             return;
         }
-        if (c == 's') {
+        if (c == 's' || c == 'q') {
             (void)snprintf(a->ag.steer_id, sizeof a->ag.steer_id, "%s", row->id);
             a->ag.steer_buf[0] = '\0';
             a->ag.steer_len = 0;
-            ag_note(a, 0, "steer %s> _ (enter sends, esc cancels)", a->ag.steer_id, "");
+            a->ag.steer_queue = (c == 'q');
+            ag_note(a, 0, "%s %s> _ (enter sends, esc cancels)", a->ag.steer_queue ? "queue" : "steer",
+                    a->ag.steer_id);
         } else if (c == 'x') {
             int running = row->key && (strcmp(row->key, "running") == 0 || strcmp(row->key, "requires_action") == 0);
             char id[64];
@@ -12330,12 +12366,6 @@ static void ag_key(app *a, const tui_key *k) {
             ag_send_perm(a, id, c == 'a' ? "allow" : c == 'A' ? "allow_always" : "deny", 1);
             ag_build(a);
         }
-    }
-}
-
-static void ag_tick(app *a) {
-    if (a->ag.on && !a->ag.steer_id[0] && now_ms() - a->ag.at >= 500) {
-        ag_build(a);
     }
 }
 
@@ -13309,6 +13339,7 @@ static void app_command(app *a, char *line) {
             hook_end(a, "clear");
         }
         a->conversation[0] = a->name[0] = a->pending_name[0] = a->conv_title[0] = a->unfinished[0] = '\0';
+        a->ag.running = a->ag.perm = 0;
         a->in = a->out = a->context = 0;
         a->cost = 0;
         notice(a, DIM, had ? "\xe2\x94\x80 new conversation (the last one is in /resume) \xe2\x94\x80" : "\xe2\x94\x80 new conversation \xe2\x94\x80");
@@ -15460,7 +15491,6 @@ int pic_tui_main(const pic_tui_options *o) {
         up_tick(&a);
         up_pump(&a);
         mc_tick(&a);
-        ag_tick(&a);
     }
     if (a.lg == LG_WAIT) { /* quitting under a sign-in: it closes its listener and ends */
         (void)kill(a.lg_child.pid, SIGTERM);

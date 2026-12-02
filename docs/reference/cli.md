@@ -123,6 +123,8 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--no-follow` | | `attach` | print what is committed, then exit |
 | `--link` | | `rc` | print the phone page's address for the conversation alone |
 | `--ssh` | | `rc` | print the ssh command and its checks instead of the phone's address |
+| `--queue` | | `agents steer` | append the message to the subagent's FIFO queue without cancelling its current turn |
+| `--interrupt` | | `agents steer` | cancel the subagent's running turn and run the message immediately (default) |
 | `--cancel` | | `agents stop` | cancel the current turn and keep the subagent session idle and steerable |
 | `--always` | | `agents allow` | approve the pending subagent permission request with `allow_always` |
 | `--help`, `-h` | | | print the usage text below |

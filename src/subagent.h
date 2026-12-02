@@ -82,7 +82,7 @@ typedef struct {
     const char *thinking;        /* optional */
     const char *context_mode;    /* "fresh" (default) or "fork" */
     const char *permission_mode; /* "read-only" (default), "ask-parent", "ask-user", "allow" */
-    const char *deliver_mode;    /* "wait" (default), "follow_up", "steer" */
+    const char *deliver_mode;    /* "follow_up" (default), "steer", or "wait" */
     const char *title;           /* optional display title */
     long max_turns;              /* <= 0: unlimited */
     double max_spend;            /* <= 0: use setting or unlimited */
@@ -123,7 +123,12 @@ int pic_subagent_permission(const char *db_path, const char *id, const char *dec
  * agent_permission) in pic's tool registry. */
 void pic_subagent_register_tools(void);
 
-/* Cleanly cancels, closes, and joins all live subagent worker threads and control watcher. Safe to
+/* Readable fd signaled whenever a subagent_update event is queued (or -1 on error). */
+int pic_subagent_event_fd(void);
+/* Drains queued subagent_update events on the main thread, emitting each via pic_ev_subagent_update. */
+void pic_subagent_event_drain(pic_store *s);
+
+/* Cleanly cancels, closes, and joins all live subagent worker threads and control listener. Safe to
  * call multiple times and registered via atexit on first spawn. */
 void pic_subagent_shutdown(void);
 
