@@ -287,6 +287,11 @@ static char *finish_text(const sr_sbuf *text, size_t total, const char *extra1, 
         free(out.p);
         return NULL;
     }
+    if (out.p && !pic_utf8_valid(out.p, out.len)) {
+        char *fixed = pic_utf8_sanitize(out.p, out.len, NULL);
+        free(out.p);
+        return fixed;
+    }
     return out.p ? out.p : fmt_dup("%s", "");
 }
 
@@ -942,8 +947,9 @@ static int line_matches(grep_st *g, const char *s, size_t n) {
 
 /* Pi's truncateLine: 500 characters, then a mark. */
 static void push_line(grep_st *g, const char *file, long lineno, int match, const char *s, size_t n) {
-    size_t chars = 0, keep = n;
-    char head[64];
+    size_t chars = 0, keep = n, clean_len = 0;
+    char head[64], *clean = NULL;
+    const char *text = s;
     int hn;
     if (n && s[n - 1] == '\r') {
         n--;
@@ -955,6 +961,18 @@ static void push_line(grep_st *g, const char *file, long lineno, int match, cons
             break;
         }
     }
+    if (keep < n) {
+        keep = pic_utf8_clip(s, keep);
+    }
+    if (!pic_utf8_valid(s, keep)) {
+        if (!(clean = pic_utf8_sanitize(s, keep, &clean_len))) {
+            g->oom = 1;
+            return;
+        }
+        text = clean;
+    } else {
+        clean_len = keep;
+    }
     hn = snprintf(head, sizeof head, "%c%ld%c ", match ? ':' : '-', lineno, match ? ':' : '-');
     if (g->total > 0) {
         g->total += 1;
@@ -964,11 +982,11 @@ static void push_line(grep_st *g, const char *file, long lineno, int match, cons
     }
     {
         size_t fl = strlen(file), cut = keep < n ? 15 : 0;
-        g->total += fl + (size_t)hn + keep + cut;
+        g->total += fl + (size_t)hn + clean_len + cut;
         if (g->out.len <= MAX_BYTES || g->out.len == 0) {
             sr_sb_add(&g->out, file, fl);
             sr_sb_add(&g->out, head, (size_t)hn);
-            sr_sb_add(&g->out, s, keep);
+            sr_sb_add(&g->out, text, clean_len);
             if (keep < n) {
                 sb_adds(&g->out, "... [truncated]");
             }
@@ -977,6 +995,7 @@ static void push_line(grep_st *g, const char *file, long lineno, int match, cons
             g->lines_cut = 1;
         }
     }
+    free(clean);
 }
 
 static size_t sr_line_end(const char *data, size_t len, size_t from) {

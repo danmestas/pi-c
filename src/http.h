@@ -27,10 +27,11 @@ struct pic_http_resp {
     char last_modified[64];  /* Last-Modified, if any */
     char peer[8];            /* Pic-Peer, if any (remote control's relay) */
     char www_authenticate[2048]; /* WWW-Authenticate header, if any */
-    /* The rate-limit headers (every one whose name has "ratelimit" in it,
-     * the vendors' prefixes alike), one "name: value" line each, the name
-     * lowercased; what does not fit is dropped whole. */
-    char ratelimit[1024];
+    /* The rate-limit and quota headers (every one whose name has "ratelimit"
+     * in it or starts with "x-codex-", the vendors' prefixes alike), one
+     * "name: value" line each, the name lowercased; what does not fit is
+     * dropped whole. */
+    char ratelimit[2048];
     pic_http_body_fn on_body;
     pic_http_head_fn on_head; /* NULL unless set after pic_http_resp_init; gets ctx too */
     /* One more header the caller names (NULL unless set after pic_http_resp_init; any case),

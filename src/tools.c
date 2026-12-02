@@ -529,7 +529,7 @@ static char *tool_read(const char *workspace, const pic_tool_args *a, const pic_
     }
     {
         size_t shown_end = start + kept;
-        out = format("%.*s", (int)bytes, data + sel_start);
+        out = pic_utf8_sanitize(data + sel_start, bytes, NULL);
         if (out && shown_end < end_line) {
             char *more = format("%s\n\n[Showing lines %zu-%zu of %zu%s. Use offset=%zu to continue.]", out, start + 1,
                                 shown_end, total, by_bytes ? " (50KB limit)" : "", shown_end + 1);
@@ -1068,7 +1068,7 @@ static void full_add(tail_buf *t, const char *p, size_t n) {
 static void tail_add(tail_buf *t, const char *p, size_t n) {
     full_add(t, p, n);
     for (size_t i = 0; i < n; i++) {
-        char c = p[i] == '\0' ? ' ' : p[i]; /* results are text; a NUL would cut them */
+        char c = p[i];
         t->ring[t->head] = c;
         t->head = (t->head + 1) % MAX_BYTES;
         t->filled += t->filled < MAX_BYTES;
@@ -1080,7 +1080,7 @@ static void tail_add(tail_buf *t, const char *p, size_t n) {
 
 /* Pi's tail truncation: the last whole lines within 2000 lines and 50KB. */
 static char *tail_text(tail_buf *t, const char *where, char **notice) {
-    char *all = malloc(t->filled + 1);
+    char *all = malloc(t->filled + 1), *clean;
     size_t len = t->filled, total_lines, kept_lines = 0, s = 0;
     int by_bytes = t->total_bytes > t->filled;
     *notice = NULL;
@@ -1099,10 +1099,15 @@ static char *tail_text(tail_buf *t, const char *where, char **notice) {
         char *nl = memchr(all, '\n', len);
         if (!nl) {
             char size[32], whole[32];
-            format_size(len, size, sizeof size);
+            while (s < len && s < 3 && ((unsigned char)all[s] & 0xC0) == 0x80) {
+                s++; /* ring cut a single long line mid-sequence: advance to next UTF-8 boundary */
+            }
+            format_size(len - s, size, sizeof size);
             format_size(t->total_bytes, whole, sizeof whole);
             *notice = format("[Showing last %s of line %zu (line is %s)%s]", size, total_lines, whole, where);
-            return all;
+            clean = pic_utf8_sanitize(all + s, len - s, NULL);
+            free(all);
+            return clean;
         }
         s = (size_t)(nl - all) + 1; /* drop the partial first line */
     }
@@ -1119,8 +1124,9 @@ static char *tail_text(tail_buf *t, const char *where, char **notice) {
         *notice = format("[Showing lines %zu-%zu of %zu%s%s]", total_lines - kept_lines + 1, total_lines, total_lines,
                          t->total_bytes > t->filled ? " (50KB limit)" : "", where);
     }
-    memmove(all, all + s, len - s + 1);
-    return all;
+    clean = pic_utf8_sanitize(all + s, len - s, NULL);
+    free(all);
+    return clean;
 }
 
 /* Runs inside the supervisor process. Starts the command in its own process
@@ -1526,7 +1532,7 @@ static char *host_run(void *state, const char *workspace, const char *command, i
             continue;
         }
         if (head[0] == 'P') { /* live output: emit it and keep waiting */
-            char *text = rlen <= MAX_BYTES + 1024 ? malloc((size_t)rlen + 1) : NULL;
+            char *text = rlen <= 3 * MAX_BYTES + 1024 ? malloc((size_t)rlen + 1) : NULL;
             if (!text || pull(report[0], gate[1], &told, text, (size_t)rlen) != 0) {
                 free(text);
                 break;
@@ -1538,7 +1544,7 @@ static char *host_run(void *state, const char *workspace, const char *command, i
             free(text);
             continue;
         }
-        if (rlen <= 2 * MAX_BYTES + 1024 && (buf = malloc((size_t)rlen + 1)) &&
+        if (rlen <= 3 * MAX_BYTES + 2048 && (buf = malloc((size_t)rlen + 1)) &&
             pull(report[0], gate[1], &told, buf, (size_t)rlen) == 0 &&
             pull(report[0], gate[1], &told, (char *)&flen, sizeof flen) == 0 && flen <= FULL_KEEP &&
             (flen == 0 || ((full = malloc((size_t)flen)) && pull(report[0], gate[1], &told, full, (size_t)flen) == 0))) {
@@ -1908,6 +1914,14 @@ static void sp_run(const pic_spawn_req *q, pic_spawn_result *r) {
         }
     }
     sp_close(&in[1]), sp_close(&out[0]), sp_close(&err[0]), sp_close(&life[1]), sp_close(&report[0]);
+    if (ob.p && ob.n == ob.max) {
+        ob.n = pic_utf8_clip(ob.p, ob.n);
+        ob.p[ob.n] = '\0';
+    }
+    if (eb.p && eb.n == eb.max) {
+        eb.n = pic_utf8_clip(eb.p, eb.n);
+        eb.p[eb.n] = '\0';
+    }
     r->out = ob.p;
     r->out_len = ob.n;
     r->err = eb.p;

@@ -119,9 +119,9 @@ static void add_tools_and_rules(context_text *t) {
 
 /* Appends one instructions block if path is a readable regular file. */
 static int add_file(context_text *t, const char *path, int *any) {
-    size_t len = 0;
+    size_t len = 0, clean_len = 0;
     int cut = 0;
-    char *buf = pic_input_read(path, INSTRUCTIONS_CAP + 3, PIC_INPUT_TRUNCATE, &len, &cut), *body;
+    char *buf = pic_input_read(path, INSTRUCTIONS_CAP + 3, PIC_INPUT_TRUNCATE, &len, &cut), *body, *clean;
     if (!buf) {
         return 0;
     }
@@ -131,6 +131,15 @@ static int add_file(context_text *t, const char *path, int *any) {
         len = INSTRUCTIONS_CAP;
         cut = 1;
     }
+    if (cut) {
+        len = pic_utf8_clip(body, len);
+    }
+    clean = pic_utf8_sanitize(body, len, &clean_len);
+    free(buf);
+    if (!clean) {
+        t->failed = 1;
+        return 1;
+    }
     if (!*any) {
         adds(t, "<project_context>\nProject-specific instructions and guidelines:\n");
         *any = 1;
@@ -138,11 +147,11 @@ static int add_file(context_text *t, const char *path, int *any) {
     adds(t, "\n<project_instructions path=\"");
     adds(t, path);
     adds(t, "\">\n");
-    ctx_add(t, body, len);
+    ctx_add(t, clean, clean_len);
     if (cut) {
         adds(t, "\n[pic: instructions truncated at 256KB]");
     }
-    free(buf);
+    free(clean);
     adds(t, "\n</project_instructions>\n");
     return 1;
 }
@@ -207,11 +216,18 @@ void pic_context_files_disable(int disabled) { ctx_no_context_files = disabled ?
 static char *read_text(const char *path) {
     size_t len = 0;
     int cut = 0;
-    char *buf = pic_input_read(path, INSTRUCTIONS_CAP, PIC_INPUT_TRUNCATE, &len, &cut);
-    if (buf && len >= 3 && memcmp(buf, "\xEF\xBB\xBF", 3) == 0) {
-        memmove(buf, buf + 3, len - 2);
+    char *buf = pic_input_read(path, INSTRUCTIONS_CAP, PIC_INPUT_TRUNCATE, &len, &cut), *body, *clean;
+    if (!buf) {
+        return NULL;
     }
-    return buf;
+    body = len >= 3 && memcmp(buf, "\xEF\xBB\xBF", 3) == 0 ? buf + 3 : buf;
+    len -= (size_t)(body - buf);
+    if (cut) {
+        len = pic_utf8_clip(body, len);
+    }
+    clean = pic_utf8_sanitize(body, len, NULL);
+    free(buf);
+    return clean;
 }
 
 /* Pi's resolvePromptInput: the file's contents when input names a readable

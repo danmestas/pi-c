@@ -4,9 +4,11 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -1140,6 +1142,232 @@ int pic_cred_expiry_parse(const char *when, long long now_ms, long long *ms) {
         }
     }
     return 0;
+}
+
+int pic_cred_budget_set(const char *name, double amount, const char *period) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    const char *p = period && strcmp(period, "total") == 0 ? "total" : "monthly";
+    int rc = -1;
+    if (!name || !*name || !isfinite(amount) || amount < 0.0) {
+        return -1;
+    }
+    if (db && sqlite3_prepare_v2(db,
+                                 "INSERT INTO picu_credential_meta(name, budget_amount, budget_period)"
+                                 " VALUES(?1, CASE WHEN ?2 > 0 THEN ?2 ELSE NULL END,"
+                                 "  CASE WHEN ?2 > 0 THEN ?3 ELSE NULL END)"
+                                 " ON CONFLICT(name) DO UPDATE SET"
+                                 " budget_amount = excluded.budget_amount,"
+                                 " budget_period = excluded.budget_period",
+                                 -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        sqlite3_bind_double(q, 2, amount);
+        sqlite3_bind_text(q, 3, p, -1, SQLITE_STATIC);
+        rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
+    }
+    sqlite3_finalize(q);
+    return rc;
+}
+
+int pic_cred_budget_of(const char *name, double *amount, char *period, size_t cap) {
+    sqlite3 *db = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    int found = 0;
+    if (amount) {
+        *amount = 0.0;
+    }
+    if (period && cap) {
+        period[0] = '\0';
+    }
+    if (db && name &&
+        sqlite3_prepare_v2(db, "SELECT budget_amount, coalesce(budget_period, 'monthly') FROM picu_credential_meta WHERE name = ?1",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) != SQLITE_NULL) {
+            double v = sqlite3_column_double(q, 0);
+            if (isfinite(v) && v > 0.0) {
+                if (amount) {
+                    *amount = v;
+                }
+                if (period && cap) {
+                    const char *raw = (const char *)sqlite3_column_text(q, 1);
+                    (void)snprintf(period, cap, "%s", raw && strcmp(raw, "total") == 0 ? "total" : "monthly");
+                }
+                found = 1;
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    return found;
+}
+
+int pic_cred_budget_parse(const char *spec, double *amount, char *period, size_t period_cap) {
+    char *end = NULL;
+    double v;
+    const char *p = spec, *per = "monthly";
+    if (!spec || !amount) {
+        return -1;
+    }
+    while (*p && isspace((unsigned char)*p)) {
+        p++;
+    }
+    if (!*p) {
+        return -1;
+    }
+    if (strcasecmp(p, "none") == 0 || strcasecmp(p, "off") == 0 || strcasecmp(p, "clear") == 0) {
+        *amount = 0.0;
+        if (period && period_cap) {
+            (void)snprintf(period, period_cap, "monthly");
+        }
+        return 0;
+    }
+    if (*p == '$') {
+        p++;
+    }
+    if (!isdigit((unsigned char)*p) && *p != '.') {
+        return -1;
+    }
+    errno = 0;
+    v = strtod(p, &end);
+    if (errno || end == p || !isfinite(v) || v < 0.0 || v > 1e9) {
+        return -1;
+    }
+    while (*end && isspace((unsigned char)*end)) {
+        end++;
+    }
+    if (*end) {
+        if (*end == '/') {
+            end++;
+        }
+        if (strcasecmp(end, "mo") == 0 || strcasecmp(end, "month") == 0 || strcasecmp(end, "monthly") == 0) {
+            per = "monthly";
+        } else if (strcasecmp(end, "total") == 0 || strcasecmp(end, "all") == 0) {
+            per = "total";
+        } else {
+            return -1;
+        }
+    }
+    *amount = v;
+    if (period && period_cap) {
+        (void)snprintf(period, period_cap, "%s", per);
+    }
+    return 0;
+}
+
+static int spend_add(pic_cred_spend **arr, int *n, int *cap, const char *name, double c30, double cmo, double ctot,
+                     long long t7, long long t30, long long ttot) {
+    if (!name || !*name) {
+        return 0;
+    }
+    for (int i = 0; i < *n; i++) {
+        if (strcmp((*arr)[i].name, name) == 0) {
+            (*arr)[i].cost_30d += c30;
+            (*arr)[i].cost_month += cmo;
+            (*arr)[i].cost_total += ctot;
+            (*arr)[i].turns_7d += t7;
+            (*arr)[i].turns_30d += t30;
+            (*arr)[i].turns_total += ttot;
+            return 0;
+        }
+    }
+    if (*n == *cap) {
+        int ncap = *cap ? *cap * 2 : 16;
+        pic_cred_spend *g = realloc(*arr, (size_t)ncap * sizeof *g);
+        if (!g) {
+            return -1;
+        }
+        *arr = g;
+        *cap = ncap;
+    }
+    memset(&(*arr)[*n], 0, sizeof (*arr)[*n]);
+    (void)snprintf((*arr)[*n].name, sizeof (*arr)[*n].name, "%s", name);
+    (*arr)[*n].cost_30d = c30;
+    (*arr)[*n].cost_month = cmo;
+    (*arr)[*n].cost_total = ctot;
+    (*arr)[*n].turns_7d = t7;
+    (*arr)[*n].turns_30d = t30;
+    (*arr)[*n].turns_total = ttot;
+    (*n)++;
+    return 0;
+}
+
+int pic_cred_spend_all(long long now_ms, pic_cred_spend **out) {
+    sqlite3 *u = pic_userdb(NULL, 0);
+    sqlite3_stmt *q = NULL;
+    pic_cred_spend *arr = NULL;
+    int n = 0, cap = 0;
+    long long since_7d = now_ms > 7LL * 86400000LL ? now_ms - 7LL * 86400000LL : 0;
+    long long since_30d = now_ms > 30LL * 86400000LL ? now_ms - 30LL * 86400000LL : 0;
+    long long since_month = 0;
+    time_t t = (time_t)(now_ms / 1000);
+    struct tm tm;
+    *out = NULL;
+    if (gmtime_r(&t, &tm)) {
+        since_month = days_from_civil((long long)tm.tm_year + 1900, (unsigned)(tm.tm_mon + 1), 1) * 86400000LL;
+    }
+    if (!u || sqlite3_prepare_v2(u, "SELECT DISTINCT journal FROM picu_workspace ORDER BY last_used_ms DESC", -1, &q, NULL) !=
+                  SQLITE_OK) {
+        return -1;
+    }
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *path = (const char *)sqlite3_column_text(q, 0);
+        sqlite3 *db = NULL;
+        sqlite3_stmt *sq = NULL;
+        if (!path || access(path, R_OK) != 0 ||
+            sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, pic_platform_get()->vfs) != SQLITE_OK) {
+            sqlite3_close(db);
+            continue;
+        }
+        sqlite3_busy_timeout(db, 500);
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT g.credential,"
+                " sum(CASE WHEN coalesce(e.created_ms,"
+                "   (SELECT max(x.created_ms) FROM pic_entry x WHERE x.submission_id = g.submission_id), 0) >= ?1"
+                "  THEN CASE WHEN json_valid(g.usage) THEN coalesce(json_extract(g.usage, '$.pic_cost.total'), 0) ELSE 0 END ELSE 0 END),"
+                " sum(CASE WHEN coalesce(e.created_ms,"
+                "   (SELECT max(x.created_ms) FROM pic_entry x WHERE x.submission_id = g.submission_id), 0) >= ?2"
+                "  THEN CASE WHEN json_valid(g.usage) THEN coalesce(json_extract(g.usage, '$.pic_cost.total'), 0) ELSE 0 END ELSE 0 END),"
+                " sum(CASE WHEN json_valid(g.usage) THEN coalesce(json_extract(g.usage, '$.pic_cost.total'), 0) ELSE 0 END),"
+                " sum(CASE WHEN coalesce(e.created_ms,"
+                "   (SELECT max(x.created_ms) FROM pic_entry x WHERE x.submission_id = g.submission_id), 0) >= ?3 THEN 1 ELSE 0 END),"
+                " sum(CASE WHEN coalesce(e.created_ms,"
+                "   (SELECT max(x.created_ms) FROM pic_entry x WHERE x.submission_id = g.submission_id), 0) >= ?1 THEN 1 ELSE 0 END),"
+                " count(*)"
+                " FROM pic_generation g LEFT JOIN pic_entry e ON e.seq = g.entry_seq"
+                " WHERE g.state = 'done' AND g.credential IS NOT NULL AND g.credential != ''"
+                " GROUP BY g.credential",
+                -1, &sq, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(sq, 1, since_30d);
+            sqlite3_bind_int64(sq, 2, since_month);
+            sqlite3_bind_int64(sq, 3, since_7d);
+            while (sqlite3_step(sq) == SQLITE_ROW) {
+                const char *cname = (const char *)sqlite3_column_text(sq, 0);
+                if (spend_add(&arr, &n, &cap, cname, sqlite3_column_double(sq, 1), sqlite3_column_double(sq, 2),
+                              sqlite3_column_double(sq, 3), sqlite3_column_int64(sq, 4), sqlite3_column_int64(sq, 5),
+                              sqlite3_column_int64(sq, 6)) != 0) {
+                    break;
+                }
+            }
+            sqlite3_finalize(sq);
+        }
+        sqlite3_close(db);
+    }
+    sqlite3_finalize(q);
+    *out = arr;
+    return n;
+}
+
+const pic_cred_spend *pic_cred_spend_find(const pic_cred_spend *arr, int n, const char *name) {
+    if (!arr || !name || !*name) {
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        if (strcmp(arr[i].name, name) == 0) {
+            return &arr[i];
+        }
+    }
+    return NULL;
 }
 
 static void cred_health_forget(const char *name) {
@@ -2337,14 +2565,15 @@ int pic_cred_health_note(const char *name, const pic_key_health *h) {
     /* A failure seen again keeps the time it was first seen ("out of credit since"). */
     if (sqlite3_prepare_v2(db,
                            "INSERT INTO picu_credential_health(name, state, reason, status, until_ms, checked_ms, remaining, unit, probed_ms,"
-                           " answered_ms, valid_ms)"
+                           " answered_ms, valid_ms, windows_json)"
                            " VALUES(?1, ?2, nullif(?3, ''), nullif(?4, 0), nullif(?5, 0), ?6, ?7, nullif(?8, ''), nullif(?9, 0),"
-                           " nullif(?10, 0), nullif(?11, 0))"
+                           " nullif(?10, 0), nullif(?11, 0), CASE WHEN ?12 THEN nullif(?13, '') ELSE NULL END)"
                            " ON CONFLICT(name) DO UPDATE SET reason = excluded.reason, status = excluded.status,"
                            " until_ms = excluded.until_ms, remaining = coalesce(excluded.remaining, remaining),"
                            " unit = CASE WHEN excluded.remaining IS NULL THEN unit ELSE excluded.unit END,"
                            " probed_ms = coalesce(excluded.probed_ms, probed_ms),"
                            " answered_ms = coalesce(excluded.answered_ms, answered_ms), valid_ms = coalesce(excluded.valid_ms, valid_ms),"
+                           " windows_json = CASE WHEN ?12 THEN excluded.windows_json ELSE windows_json END,"
                            " checked_ms = CASE WHEN state = excluded.state AND state != 'ok' THEN checked_ms"
                            "   ELSE excluded.checked_ms END, state = excluded.state",
                            -1, &q, NULL) == SQLITE_OK) {
@@ -2361,6 +2590,8 @@ int pic_cred_health_note(const char *name, const pic_key_health *h) {
         sqlite3_bind_int64(q, 9, h->probed_ms);
         sqlite3_bind_int64(q, 10, h->answered_ms);
         sqlite3_bind_int64(q, 11, h->valid_ms);
+        sqlite3_bind_int(q, 12, h->has_windows ? 1 : 0);
+        sqlite3_bind_text(q, 13, h->has_windows ? h->windows_json : "", -1, SQLITE_STATIC);
         rc = sqlite3_step(q) == SQLITE_DONE ? 0 : -1;
     }
     sqlite3_finalize(q);
@@ -2384,7 +2615,7 @@ int pic_cred_health_of(const char *name, pic_key_health *h) {
     memset(h, 0, sizeof *h);
     if (db && name && sqlite3_prepare_v2(db, "SELECT state, coalesce(reason, ''), coalesce(status, 0), coalesce(until_ms, 0),"
                                              " checked_ms, remaining, coalesce(unit, ''), coalesce(probed_ms, 0), coalesce(answered_ms, 0),"
-                                             " coalesce(valid_ms, 0) FROM picu_credential_health WHERE name = ?1",
+                                             " coalesce(valid_ms, 0), coalesce(windows_json, '') FROM picu_credential_health WHERE name = ?1",
                                          -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
@@ -2406,6 +2637,8 @@ int pic_cred_health_of(const char *name, pic_key_health *h) {
             h->probed_ms = sqlite3_column_int64(q, 7);
             h->answered_ms = sqlite3_column_int64(q, 8);
             h->valid_ms = sqlite3_column_int64(q, 9);
+            (void)snprintf(h->windows_json, sizeof h->windows_json, "%s", (const char *)sqlite3_column_text(q, 10));
+            h->has_windows = h->windows_json[0] != '\0';
             found = 1;
         }
     }
@@ -2526,6 +2759,103 @@ void pic_cred_key_until(long long until_ms, long long now_ms, char *out, size_t 
         return;
     }
     (void)snprintf(out, cap, "in %lld min", (until_ms - now_ms + 59999) / 60000);
+}
+
+int pic_cred_parse_windows(const char *provider, const char *ratelimit, const char *source, long long now_ms,
+                           char *out_json, size_t cap) {
+    if (out_json && cap) {
+        out_json[0] = '\0';
+    }
+    if (cred_failure_ops && cred_failure_ops->parse_windows && ratelimit && *ratelimit) {
+        return cred_failure_ops->parse_windows(provider ? provider : "", ratelimit, source ? source : "header", now_ms,
+                                               out_json, cap);
+    }
+    return 0;
+}
+
+int pic_cred_windows_decode(const char *json, pic_quota_window *out, int max) {
+    sqlite3 *db = NULL, *own = NULL;
+    sqlite3_stmt *q = NULL;
+    int n = 0;
+    if (!json || !*json || !out || max <= 0) {
+        return 0;
+    }
+    db = pic_userdb(NULL, 0);
+    if (!db && sqlite3_open_v2(":memory:", &own, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY, NULL) == SQLITE_OK) {
+        db = own;
+    }
+    if (db && sqlite3_prepare_v2(
+                  db,
+                  "SELECT coalesce(json_extract(value, '$.label'), ''),"
+                  " coalesce(json_extract(value, '$.used_pct'), -1.0),"
+                  " coalesce(json_extract(value, '$.remaining'), -1),"
+                  " coalesce(json_extract(value, '$.limit'), -1),"
+                  " coalesce(json_extract(value, '$.unit'), ''),"
+                  " coalesce(json_extract(value, '$.reset_ms'), 0),"
+                  " coalesce(json_extract(value, '$.observed_ms'), 0),"
+                  " coalesce(json_extract(value, '$.source'), '')"
+                  " FROM json_each(?1) WHERE json_valid(?1) AND json_type(?1) = 'array' AND type = 'object'",
+                  -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+        while (n < max && sqlite3_step(q) == SQLITE_ROW) {
+            const char *lab = (const char *)sqlite3_column_text(q, 0);
+            if (!lab || !*lab) {
+                continue;
+            }
+            memset(&out[n], 0, sizeof out[n]);
+            (void)snprintf(out[n].label, sizeof out[n].label, "%s", lab);
+            out[n].used_pct = sqlite3_column_double(q, 1);
+            out[n].remaining = sqlite3_column_int64(q, 2);
+            out[n].limit = sqlite3_column_int64(q, 3);
+            (void)snprintf(out[n].unit, sizeof out[n].unit, "%s", (const char *)sqlite3_column_text(q, 4));
+            out[n].reset_ms = sqlite3_column_int64(q, 5);
+            out[n].observed_ms = sqlite3_column_int64(q, 6);
+            (void)snprintf(out[n].source, sizeof out[n].source, "%s", (const char *)sqlite3_column_text(q, 7));
+            n++;
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(own);
+    return n;
+}
+
+void pic_cred_windows_inline(const pic_quota_window *w, int n, long long now_ms, int *exhausted, char *out, size_t cap) {
+    if (exhausted) {
+        *exhausted = 0;
+    }
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    if (cred_failure_ops && cred_failure_ops->windows_inline) {
+        cred_failure_ops->windows_inline(w, n, now_ms, exhausted, out, cap);
+    }
+}
+
+void pic_cred_windows_detail(const pic_quota_window *w, int n, long long now_ms, char *out, size_t cap) {
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    if (cred_failure_ops && cred_failure_ops->windows_detail) {
+        cred_failure_ops->windows_detail(w, n, now_ms, out, cap);
+    }
+}
+
+void pic_cred_meter(double rem_pct, int width, char *out, size_t cap) {
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    if (cred_failure_ops && cred_failure_ops->meter) {
+        cred_failure_ops->meter(rem_pct, width, out, cap);
+    }
+}
+
+void pic_cred_age_str(long long at_ms, long long now_ms, char *out, size_t cap) {
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    if (cred_failure_ops && cred_failure_ops->age_str) {
+        cred_failure_ops->age_str(at_ms, now_ms, out, cap);
+    }
 }
 
 /* What a request whose credential is sealed is told when there is no terminal to ask for the

@@ -259,6 +259,29 @@ EOF
 [ "$(count responses)" = 8 ] || fail "tui: $(count responses) answered"
 printf 'PASS: the terminal interface offers the choice on the first message and signs in\n'
 
+# Explicit --check probes OpenAI OAuth usage via PIC_TEST_OPENAI_USAGE and degrades cleanly on 403.
+if [ -n "${SERVER:-}" ] && [ -x "${SERVER:-}" ]; then
+    mkdir -p "$T/ulog"
+    printf '{"rate_limit":{"primary_window":{"used_percent":28,"limit_window_seconds":18000,"reset_after_seconds":7200},"secondary_window":{"used_percent":59,"limit_window_seconds":604800,"reset_after_seconds":200000}}}' > "$T/usage.json"
+    printf '{"detail":"forbidden"}' > "$T/forbid.json"
+    "$SERVER" "$T/uport" "$T/ulog" 60 "status:200:$T/usage.json" "status:403:$T/forbid.json" &
+    upid=$!
+    i=0
+    while [ ! -s "$T/uport" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "usage server"; sleep 0.05; done
+    uport=$(cat "$T/uport")
+    (PIC_TEST_OPENAI_USAGE="http://127.0.0.1:$uport/backend-api/wham/usage" && export PIC_TEST_OPENAI_USAGE &&
+        pic ousage1 auth status --check --json openai < /dev/null) || fail "ousage1: $(cat "$T/out/ousage1.err")"
+    grep -qF '"label":"5h","used_pct":28.0' "$T/out/ousage1.out" || fail "ousage1 5h: $(cat "$T/out/ousage1.out")"
+    grep -qF '"label":"7d","used_pct":59.0' "$T/out/ousage1.out" || fail "ousage1 7d: $(cat "$T/out/ousage1.out")"
+    (PIC_TEST_OPENAI_USAGE="http://127.0.0.1:$uport/backend-api/wham/usage" && export PIC_TEST_OPENAI_USAGE &&
+        pic ousage2 auth status --check --json openai < /dev/null) || fail "ousage2: $(cat "$T/out/ousage2.err")"
+    grep -qF '"state":"ok"' "$T/out/ousage2.out" && grep -qF '"label":"5h","used_pct":28.0' "$T/out/ousage2.out" ||
+        fail "ousage2 403 tainted oauth health: $(cat "$T/out/ousage2.out")"
+    kill "$upid" 2>/dev/null || :
+    wait "$upid" 2>/dev/null || :
+    printf 'PASS: explicit --check probes ChatGPT OAuth usage and degrades silently on 403\n'
+fi
+
 # No token anywhere pic writes: outputs, transcripts, ~/.pic (the database and its WAL) or the journal.
 if grep -a -r -l 'oauth-sentinel' "$T/out" "$T/home" "$T/ws" "$T"/j* 2> /dev/null; then
     fail "a token reached the files above"

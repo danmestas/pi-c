@@ -1394,6 +1394,8 @@ static void json_text(FILE *out, const char *v);
 static int auth_json;
 static void iso_ms(long long ms, char *out, size_t cap);
 static int record_expiry(const pic_model *m, const char *label, const char *when, long long *ms, char *err, size_t errcap);
+static int record_budget(const pic_model *m, const char *label, const char *spec, const char *period_opt, double *amount,
+                         char *period, size_t period_cap, char *err, size_t errcap);
 
 /* --expires WHEN on auth login and auth import, recorded once the key is stored. */
 static const char *login_expires;
@@ -1791,6 +1793,69 @@ static int expires_command(int argc, char **argv) {
     return 0;
 }
 
+/* pic auth budget PROVIDER[:LABEL] AMOUNT [--period monthly|total] [--json]
+ * (also accepts PROVIDER LABEL AMOUNT): records a local dollar spend cap for that key. */
+static int budget_command(int argc, char **argv) {
+    char provider[PIC_CRED_PROVIDER_CAP], err[300], period[16] = "monthly";
+    const char *colon, *label = "default", *pos[3] = {NULL, NULL, NULL}, *period_opt = NULL;
+    const char *what = NULL, *spec = NULL;
+    int npos = 0;
+    pic_model m;
+    double amount = 0.0;
+    for (int k = 0; k < argc; k++) {
+        if (strcmp(argv[k], "--json") == 0) {
+            auth_json = 1;
+        } else if (strcmp(argv[k], "--period") == 0 && k + 1 < argc) {
+            period_opt = argv[++k];
+        } else if (argv[k][0] != '-' && npos < 3) {
+            pos[npos++] = argv[k];
+        } else {
+            npos = 0;
+            break;
+        }
+    }
+    if (npos == 2) {
+        what = pos[0];
+        spec = pos[1];
+    } else if (npos == 3 && !strchr(pos[0], ':')) {
+        what = pos[0];
+        label = pos[1];
+        spec = pos[2];
+    }
+    if (!what || !spec) {
+        fputs("usage: pic auth budget PROVIDER[:LABEL] AMOUNT|none [--period monthly|total] [--json]\n", stderr);
+        return 2;
+    }
+    colon = strchr(what, ':');
+    (void)snprintf(provider, sizeof provider, "%.*s", colon ? (int)(colon - what) : (int)strlen(what), what);
+    if (colon) {
+        label = colon + 1;
+    }
+    if (known_provider(provider, &m) != 0) {
+        return 1;
+    }
+    if (record_budget(&m, label, spec, period_opt, &amount, period, sizeof period, err, sizeof err) != 0) {
+        fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    if (auth_json) {
+        fputs("{\"provider\":", stdout);
+        json_text(stdout, provider);
+        fputs(",\"label\":", stdout);
+        json_text(stdout, label);
+        if (amount > 0.0) {
+            printf(",\"amount\":%.2f,\"period\":\"%s\"}\n", amount, period);
+        } else {
+            puts(",\"amount\":null}");
+        }
+    } else if (amount > 0.0) {
+        printf("Recorded a $%.2f %s budget cap for the key \"%s\" for %s.\n", amount, period, label, provider);
+    } else {
+        printf("Cleared the budget cap for the key \"%s\" for %s.\n", label, provider);
+    }
+    return 0;
+}
+
 /* pic auth use PROVIDER LABEL --for PATTERN | PROVIDER --for PATTERN --clear: the rule that the models
  * PATTERN matches use PROVIDER's key LABEL, or none. */
 static int rule_command(const char *provider, const char *label, const char *pattern) {
@@ -1962,12 +2027,15 @@ typedef struct {
     long long now;
     int stored; /* stored credentials seen */
     const char *only; /* just this provider's keys; NULL: all */
+    pic_cred_spend *spend;
+    int nspend;
 } status_ctx;
 
 static int status_entry(void *ctx, const pic_cred_entry *e) {
     status_ctx *c = ctx;
-    char label[48], how[64], state[160];
+    char label[48], how[64], state[420];
     pic_key_health h;
+    const pic_cred_spend *sp = pic_cred_spend_find(c->spend, c->nspend, e->name);
     (void)snprintf(label, sizeof label, "%s%s", e->label, e->active ? "*" : "");
     if (strcmp(e->kind, "oauth") == 0) {
         const char *sign = pic_cred_oauth_label(e->provider);
@@ -2006,6 +2074,47 @@ static int status_entry(void *ctx, const pic_cred_entry *e) {
             if (c->expiring >= 0 && e->active && left <= (long long)c->expiring * 86400000LL) {
                 c->soon++;
             }
+        }
+    }
+    if (h.has_windows) {
+        pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+        int nw = pic_cred_windows_decode(h.windows_json, wins, PIC_QUOTA_MAX_WINDOWS);
+        char wtxt[160] = "";
+        if (nw > 0) {
+            pic_keyhealth_windows_cli(wins, nw, c->now, wtxt, sizeof wtxt);
+            if (wtxt[0]) {
+                size_t used = strlen(state);
+                char age[32] = "";
+                if (wins[0].observed_ms > 0) {
+                    pic_keyhealth_age_str(wins[0].observed_ms, c->now, age, sizeof age);
+                }
+                (void)snprintf(state + used, sizeof state - used, " \xc2\xb7 %s%s%s%s", wtxt, age[0] ? " (" : "", age,
+                               age[0] ? ")" : "");
+            }
+        }
+    }
+    {
+        double bamt = 0.0;
+        char bper[16] = "";
+        if (pic_cred_budget_of(e->name, &bamt, bper, sizeof bper)) {
+            double spent = sp ? (strcmp(bper, "total") == 0 ? sp->cost_total : sp->cost_month) : 0.0;
+            double rem = bamt - spent;
+            size_t used = strlen(state);
+            const char *tag = strcmp(bper, "total") == 0 ? "cap" : "mo cap";
+            if (rem <= 0.0) {
+                (void)snprintf(state + used, sizeof state - used, " \xc2\xb7 ! over $%.2f %s ($%.2f spent)", bamt, tag, spent);
+            } else {
+                (void)snprintf(state + used, sizeof state - used, " \xc2\xb7 $%.2f/$%.2f %s", rem, bamt, tag);
+            }
+        }
+    }
+    if (sp) {
+        size_t used = strlen(state);
+        if (sp->cost_30d >= 0.005) {
+            (void)snprintf(state + used, sizeof state - used, " \xc2\xb7 $%.2f in pic (30d)", sp->cost_30d);
+        } else if (sp->turns_7d > 0) {
+            (void)snprintf(state + used, sizeof state - used, " \xc2\xb7 %lld turn%s (7d)", sp->turns_7d,
+                           sp->turns_7d == 1 ? "" : "s");
         }
     }
     printf("%-12s %-10s %-22s %s\n", e->provider, label, how, state);
@@ -2108,7 +2217,7 @@ static int keys_expiring(const char *only, int days) {
  * every key is first asked its provider's free check, with --refresh only those not checked in
  * ten minutes, and without ever asking for the passphrase (what the terminal interface runs). */
 static int auth_status(int argc, char **argv) {
-    status_ctx c = {0, -1, 0, 0, (long long)(pic_platform_get()->wall_ns() / 1000000), 0, NULL};
+    status_ctx c = {0, -1, 0, 0, (long long)(pic_platform_get()->wall_ns() / 1000000), 0, NULL, NULL, 0};
     pic_keyprobe_opts probe;
     int check = 0;
     memset(&probe, 0, sizeof probe);
@@ -2166,7 +2275,14 @@ static int auth_status(int argc, char **argv) {
         return 1;
     }
     c.now = (long long)(pic_platform_get()->wall_ns() / 1000000);
+    c.nspend = pic_cred_spend_all(c.now, &c.spend);
+    if (c.nspend < 0) {
+        c.nspend = 0;
+    }
     (void)pic_providers_each(status_provider, &c);
+    free(c.spend);
+    c.spend = NULL;
+    c.nspend = 0;
     c.stored = 0;
     (void)pic_cred_each(status_orphan, &c);
     if (c.stored == 0) {
@@ -2298,6 +2414,9 @@ static int user_command(int argc, char **argv, const char *workspace) {
     }
     if (strcmp(argv[0], "auth") == 0 && argc >= 3 && strcmp(argv[1], "expires") == 0) {
         return expires_command(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "budget") == 0) {
+        return budget_command(argc - 2, argv + 2);
     }
     if (strcmp(argv[0], "auth") == 0 && argc >= 3 && strcmp(argv[1], "import") == 0) {
         return import_command(argc - 2, argv + 2);
@@ -3680,9 +3799,11 @@ static char *read_piped_stdin(void) {
         free(buf);
         return NULL;
     }
-    memmove(buf, buf + start, len - start);
-    buf[len - start] = '\0';
-    return buf;
+    {
+        char *clean = pic_utf8_sanitize(buf + start, len - start, NULL);
+        free(buf);
+        return clean;
+    }
 }
 
 static int grow_text(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
@@ -3749,10 +3870,17 @@ static int attach_files(const char *workspace, char **text, size_t *len, size_t 
                  grow_text(text, len, cap, "\"></file>\n", 10) == 0;
         } else {
             const char *body = n >= 3 && memcmp(data, "\xEF\xBB\xBF", 3) == 0 ? data + 3 : data;
-            ok = grow_text(text, len, cap, "<file name=\"", 12) == 0 && grow_text(text, len, cap, path, strlen(path)) == 0 &&
-                 grow_text(text, len, cap, "\">\n", 3) == 0 && grow_text(text, len, cap, body, strlen(body)) == 0 &&
-                 grow_text(text, len, cap, "\n</file>\n", 9) == 0;
+            size_t body_len = n - (size_t)(body - data), clean_len = 0;
+            char *clean = pic_utf8_sanitize(body, body_len, &clean_len);
             free(data);
+            if (!clean) {
+                fputs("pic: out of memory\n", stderr);
+                return -1;
+            }
+            ok = grow_text(text, len, cap, "<file name=\"", 12) == 0 && grow_text(text, len, cap, path, strlen(path)) == 0 &&
+                 grow_text(text, len, cap, "\">\n", 3) == 0 && grow_text(text, len, cap, clean, clean_len) == 0 &&
+                 grow_text(text, len, cap, "\n</file>\n", 9) == 0;
+            free(clean);
         }
         if (!ok) {
             fputs("pic: out of memory\n", stderr);
@@ -4374,6 +4502,8 @@ typedef struct {
     const char *only;
     int n;
     long long now;
+    pic_cred_spend *spend;
+    int nspend;
 } rpc_keys;
 
 /* MS as an RFC 3339 time in UTC, into out. */
@@ -4393,10 +4523,12 @@ static long expiry_warn_days(void) {
     return d >= 0 ? d : 7;
 }
 
-/* The credential named NAME's expiry fields and what is left on it, appended to O. */
-static void key_extra_json(sqlite3_str *o, const char *name, const pic_key_health *h, long long now) {
+/* The credential named NAME's expiry, quota windows, budget cap, local spend, and what is left, appended to O. */
+static void key_extra_json(sqlite3_str *o, const char *name, const pic_key_health *h, const pic_cred_spend *sp,
+                           long long now) {
     long long exp = 0, rotated = 0, as_of = h->probed_ms > h->checked_ms ? h->probed_ms : h->checked_ms;
-    char src[16], iso[40];
+    char src[16], iso[40], bper[16] = "";
+    double bamt = 0.0;
     if (pic_cred_expiry_of(name, &exp, src, sizeof src, &rotated)) {
         long long left = exp - now;
         iso_ms(exp, iso, sizeof iso);
@@ -4417,6 +4549,27 @@ static void key_extra_json(sqlite3_str *o, const char *name, const pic_key_healt
         }
         sqlite3_str_appendf(o, ",\"source\":\"%s\",\"as_of\":\"%s\",\"stale\":%s}", h->probed_ms >= h->checked_ms ? "check" : "reply",
                             iso, now - as_of > 600000LL ? "true" : "false");
+    }
+    if (h->has_windows) {
+        pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+        char clean[PIC_CRED_WINDOWS_CAP];
+        int nw = pic_cred_windows_decode(h->windows_json, wins, PIC_QUOTA_MAX_WINDOWS);
+        if (nw > 0 && pic_keyhealth_encode_windows(wins, nw, clean, sizeof clean) > 0) {
+            sqlite3_str_appendf(o, ",\"windows\":%s", clean);
+        }
+    }
+    if (pic_cred_budget_of(name, &bamt, bper, sizeof bper)) {
+        const char *norm_per = strcmp(bper, "total") == 0 ? "total" : "monthly";
+        double spent = sp ? (strcmp(norm_per, "total") == 0 ? sp->cost_total : sp->cost_month) : 0.0;
+        double rem = bamt > spent ? bamt - spent : 0.0;
+        sqlite3_str_appendf(o, ",\"budget\":{\"amount\":%.2f,\"period\":\"%s\",\"spent\":%.2f,\"remaining\":%.2f,\"exceeded\":%s}",
+                            bamt, norm_per, spent, rem, spent >= bamt ? "true" : "false");
+    }
+    if (sp) {
+        sqlite3_str_appendf(o,
+                            ",\"spend\":{\"cost_30d\":%.2f,\"cost_month\":%.2f,\"cost_total\":%.2f,"
+                            "\"turns_7d\":%lld,\"turns_30d\":%lld,\"turns_total\":%lld}",
+                            sp->cost_30d, sp->cost_month, sp->cost_total, sp->turns_7d, sp->turns_30d, sp->turns_total);
     }
 }
 
@@ -4456,7 +4609,7 @@ static int rpc_key_entry(void *ctx, const pic_cred_entry *e) {
         sqlite3_str_appendall(k->out, ",\"reason\":");
         rpc_keys_str(k->out, h.reason);
     }
-    key_extra_json(k->out, e->name, &h, k->now);
+    key_extra_json(k->out, e->name, &h, pic_cred_spend_find(k->spend, k->nspend, e->name), k->now);
     sqlite3_str_appendchar(k->out, 1, '}');
     return 0;
 }
@@ -4475,14 +4628,21 @@ static int rpc_key_provider(void *ctx, const char *provider) {
 /* get_credentials's data for ONLY (NULL: every provider), led by "checked":CHECKED when it is not
  * negative; malloc'd, NULL out of memory. Never a value. */
 static char *credentials_json(const char *only, int checked) {
-    rpc_keys k = {sqlite3_str_new(NULL), only, 0, (long long)(pic_platform_get()->wall_ns() / 1000000)};
+    rpc_keys k = {sqlite3_str_new(NULL), only, 0, (long long)(pic_platform_get()->wall_ns() / 1000000), NULL, 0};
     char *json, *out;
+    k.nspend = pic_cred_spend_all(k.now, &k.spend);
+    if (k.nspend < 0) {
+        k.nspend = 0;
+    }
     sqlite3_str_appendall(k.out, "{");
     if (checked >= 0) {
         sqlite3_str_appendf(k.out, "\"checked\":%d,", checked);
     }
     sqlite3_str_appendall(k.out, "\"credentials\":[");
     (void)pic_providers_each(rpc_key_provider, &k);
+    free(k.spend);
+    k.spend = NULL;
+    k.nspend = 0;
     sqlite3_str_appendall(k.out, "],\"bindings\":[");
     { /* the rules, by pattern: a model family to a provider's key */
         pic_cred_rule *rules = NULL;
@@ -4594,6 +4754,34 @@ static int record_expiry(const pic_model *m, const char *label, const char *when
     }
     if (pic_cred_expiry_set(name, *ms, "recorded") != 0) {
         (void)snprintf(err, errcap, "cannot save the expiry in ~/.pic/pic.sqlite");
+        return -1;
+    }
+    return 0;
+}
+
+/* Records SPEC (amount, or none/0 to clear) with optional PERIOD_OPT ("monthly"|"total")
+ * as the local budget cap of PROVIDER's key LABEL. 0, or -1 with err. */
+static int record_budget(const pic_model *m, const char *label, const char *spec, const char *period_opt, double *amount,
+                         char *period, size_t period_cap, char *err, size_t errcap) {
+    char name[PIC_CRED_NAME_CAP];
+    if (pic_cred_budget_parse(spec, amount, period, period_cap) != 0) {
+        (void)snprintf(err, errcap, "a budget is a dollar amount (50, 50/mo, 100 total) or none");
+        return -1;
+    }
+    if (period_opt && *period_opt) {
+        if (strcmp(period_opt, "monthly") != 0 && strcmp(period_opt, "total") != 0) {
+            (void)snprintf(err, errcap, "budget --period must be monthly or total");
+            return -1;
+        }
+        (void)snprintf(period, period_cap, "%s", period_opt);
+    }
+    if (key_name(m, label, name, sizeof name) != 0) {
+        (void)snprintf(err, errcap, "%s has no key named \"%.40s\": pic auth status lists its keys", m->provider,
+                       label && *label ? label : "default");
+        return -1;
+    }
+    if (pic_cred_budget_set(name, *amount, period) != 0) {
+        (void)snprintf(err, errcap, "cannot save the budget cap in ~/.pic/pic.sqlite");
         return -1;
     }
     return 0;
@@ -4907,6 +5095,43 @@ static int rpc_set_credential_expiry(pic_rpc_call *c) {
     return rc;
 }
 
+/* set_credential_budget provider [label] amount [period]: records a local dollar cap for that key
+ * (amount null or 0 clears it; period monthly or total, default monthly). */
+static int rpc_set_credential_budget(pic_rpc_call *c) {
+    sqlite3 *udb = pic_userdb(c->err, sizeof c->err);
+    char *provider = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.provider')", 1, c->line) : NULL;
+    char *label = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.label')", 1, c->line) : NULL;
+    char *amt_s = udb ? pic_json_body(udb, "SELECT coalesce(CAST(json_extract(?1, '$.amount') AS TEXT), 'none')", 1, c->line) : NULL;
+    char *per_opt = udb ? pic_json_body(udb, "SELECT json_extract(?1, '$.period')", 1, c->line) : NULL;
+    pic_model m;
+    double amount = 0.0;
+    char period[16] = "monthly";
+    int rc = -1;
+    if (udb && auth_provider(provider, &m, c->err, sizeof c->err) == 0 &&
+        record_budget(&m, label, amt_s ? amt_s : "none", per_opt, &amount, period, sizeof period, c->err, sizeof c->err) == 0) {
+        sqlite3_str *o = sqlite3_str_new(NULL);
+        char *json;
+        sqlite3_str_appendall(o, "{\"provider\":");
+        rpc_keys_str(o, provider);
+        sqlite3_str_appendall(o, ",\"label\":");
+        rpc_keys_str(o, label && *label ? label : "default");
+        if (amount > 0.0) {
+            sqlite3_str_appendf(o, ",\"amount\":%.2f,\"period\":\"%s\"}", amount, period);
+        } else {
+            sqlite3_str_appendall(o, ",\"amount\":null}");
+        }
+        json = sqlite3_str_finish(o);
+        c->data = json ? pic_strdup(json) : NULL;
+        sqlite3_free(json);
+        rc = 0;
+    }
+    free(provider);
+    free(label);
+    free(amt_s);
+    free(per_opt);
+    return rc;
+}
+
 static int profile_json(void *ctx, const char *name, const char *model, const char *key, const char *thinking) {
     sqlite3_str *o = ctx;
     const char *slash = strchr(model, '/');
@@ -4955,6 +5180,8 @@ static const pic_rpc_command main_get_profiles = {"get_profiles", "the profiles:
                                                   PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_get_profiles};
 static const pic_rpc_command main_set_credential_expiry = {"set_credential_expiry", "record when a key expires",
                                                            PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_set_credential_expiry};
+static const pic_rpc_command main_set_credential_budget = {"set_credential_budget", "record a local spend cap for a key",
+                                                           PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_set_credential_budget};
 static const pic_rpc_command main_set_model_credential = {"set_model_credential", "the key a family of models uses: a saved rule",
                                                           PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, rpc_set_model_credential};
 static const pic_rpc_command main_add_credential = {"add_credential", "store an API key, sealed; the same key again changes nothing",
@@ -4964,7 +5191,7 @@ static const pic_rpc_command main_check_credentials = {"check_credentials", "run
 
 /* The RPC command registry: the commands components answer. */
 static const pic_rpc_command *const rpc_commands[] = {
-    &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential, &main_add_credential, &main_check_credentials, &main_set_model_credential, &main_set_credential_expiry, &main_get_profiles,
+    &pic_rewind_rpc,      &pic_models_rpc,      &pic_commands_rpc,    &main_get_credentials, &main_set_credential, &main_add_credential, &main_check_credentials, &main_set_model_credential, &main_set_credential_expiry, &main_set_credential_budget, &main_get_profiles,
     &pic_providers_rpc,   &pic_context_rpc,     &pic_files_rpc,       &pic_help_rpc,         &pic_changelog_rpc,
     &pic_compaction_settings_rpc, &pic_get_setting_rpc, &pic_set_setting_rpc, &pic_get_settings_rpc, &pic_get_trust_rpc, &pic_set_trust_rpc,
     &pic_get_scoped_rpc,  &pic_set_scoped_rpc,  &pic_get_recent_rpc,  &pic_report_bug_rpc,  &pic_get_phones_rpc,   &pic_get_hooks_rpc,

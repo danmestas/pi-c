@@ -8,6 +8,7 @@
 
 #include "events.h"
 #include "image.h"
+#include "input.h"
 #include "model.h"
 #include "sqlite3.h"
 

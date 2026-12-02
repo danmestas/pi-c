@@ -126,6 +126,31 @@ int pic_cred_expiry_of(const char *name, long long *ms, char *source, size_t cap
  * never (0). 0 with *MS, or -1. */
 int pic_cred_expiry_parse(const char *when, long long now_ms, long long *ms);
 
+/* ---- local budget caps and spend -------------------------------------------
+ * An optional user-recorded dollar cap per credential ("monthly" UTC calendar
+ * month, or "total" across all journals in picu_workspace), kept alongside
+ * expiry in picu_credential_meta; gone with the key or a new value. */
+/* Sets NAME's budget cap (amount <= 0 clears it); period is "monthly" or "total". 0 or -1. */
+int pic_cred_budget_set(const char *name, double amount, const char *period);
+/* NAME's budget cap into *AMOUNT and PERIOD (cap bytes): 1 if set, 0 if none. */
+int pic_cred_budget_of(const char *name, double *amount, char *period, size_t cap);
+/* Parses SPEC: "50", "$50", "50/mo", "50 monthly", "100 total", or "none"/"0"/"off" (0). 0 or -1. */
+int pic_cred_budget_parse(const char *spec, double *amount, char *period, size_t period_cap);
+
+typedef struct {
+    char name[PIC_CRED_NAME_CAP];
+    double cost_30d;
+    double cost_month;
+    double cost_total;
+    long long turns_7d;
+    long long turns_30d;
+    long long turns_total;
+} pic_cred_spend;
+/* Scans every readable workspace journal listed in picu_workspace for per-credential
+ * spend and turn counts. Returns the count (with malloc'd array in *out; caller frees), or -1. */
+int pic_cred_spend_all(long long now_ms, pic_cred_spend **out);
+const pic_cred_spend *pic_cred_spend_find(const pic_cred_spend *arr, int n, const char *name);
+
 /* ---- rules: a model family to a key ----------------------------------------
  * A rule (the setting keyFor:PATTERN, its value a label) says which of a provider's keys the models
  * matching PATTERN use: a model id with '*' standing for any run of characters (vendor/big-*).
@@ -191,6 +216,22 @@ typedef enum {
     PIC_KEY_TRANSIENT, /* retried as before */
     PIC_KEY_OTHER      /* any other failure */
 } pic_key_state;
+#define PIC_QUOTA_MAX_WINDOWS 8
+#define PIC_CRED_WINDOWS_CAP 2048
+
+/* One normalized rolling quota or rate-limit window observed from a provider's
+ * response headers or explicit usage probe. */
+typedef struct {
+    char label[24];      /* "5h", "7d", "month", "rpm", "itpm", "otpm", "tpm" */
+    double used_pct;     /* 0..100, or -1 when unknown */
+    long long remaining; /* -1 when percentage-only */
+    long long limit;     /* -1 when percentage-only */
+    char unit[16];       /* "pct", "requests", "tokens" */
+    long long reset_ms;  /* unix ms, 0 when unknown */
+    long long observed_ms; /* unix ms */
+    char source[16];     /* "header" or "probe" */
+} pic_quota_window;
+
 typedef struct {
     pic_key_state state;
     int status;               /* the HTTP status it was learnt from; 0 none */
@@ -204,6 +245,8 @@ typedef struct {
     long long answered_ms;    /* when a request's reply last came back; 0 never */
     long long valid_ms;       /* when a free check last said the key is valid; 0 never */
     char reason[200];         /* the provider's words, short */
+    char windows_json[PIC_CRED_WINDOWS_CAP]; /* normalized JSON array of quota windows, or "" */
+    int has_windows;          /* 1 when windows_json should replace stored windows */
 } pic_key_health;
 /* "ok", "invalid", "credit", "limited", "transient", "other" or "unknown". */
 const char *pic_key_state_name(pic_key_state s);
@@ -244,6 +287,12 @@ typedef struct {
     void (*alert)(const pic_key_health *h, long long now_ms, char *out, size_t cap);
     int (*bad)(const pic_key_health *h, long long now_ms);
     void (*until)(long long until_ms, long long now_ms, char *out, size_t cap);
+    int (*parse_windows)(const char *provider, const char *ratelimit, const char *source, long long now_ms,
+                         char *out_json, size_t cap);
+    void (*windows_inline)(const pic_quota_window *w, int n, long long now_ms, int *exhausted, char *out, size_t cap);
+    void (*windows_detail)(const pic_quota_window *w, int n, long long now_ms, char *out, size_t cap);
+    void (*meter)(double rem_pct, int width, char *out, size_t cap);
+    void (*age_str)(long long at_ms, long long now_ms, char *out, size_t cap);
 } pic_cred_health_ops;
 void pic_cred_health_register(const pic_cred_health_ops *ops);
 void pic_cred_classify(const char *provider, int status, const char *body, const char *message, const char *ratelimit,
@@ -258,6 +307,17 @@ void pic_cred_key_alert(const pic_key_health *h, long long now_ms, char *out, si
 int pic_cred_key_bad(const pic_key_health *h, long long now_ms);
 /* "15:45 (38 min)". */
 void pic_cred_key_until(long long until_ms, long long now_ms, char *out, size_t cap);
+/* Parses vendor rate-limit/quota header lines into a normalized JSON array in out_json.
+ * Returns the number of windows parsed (0 when none or no parser registered). */
+int pic_cred_parse_windows(const char *provider, const char *ratelimit, const char *source, long long now_ms,
+                           char *out_json, size_t cap);
+/* Decodes a stored windows_json array into out[0..max): returns count (0 when empty/invalid). */
+int pic_cred_windows_decode(const char *json, pic_quota_window *out, int max);
+/* Display helpers dispatched through registered health ops. */
+void pic_cred_windows_inline(const pic_quota_window *w, int n, long long now_ms, int *exhausted, char *out, size_t cap);
+void pic_cred_windows_detail(const pic_quota_window *w, int n, long long now_ms, char *out, size_t cap);
+void pic_cred_meter(double rem_pct, int width, char *out, size_t cap);
+void pic_cred_age_str(long long at_ms, long long now_ms, char *out, size_t cap);
 
 /* ---- subscription sign-in ---------------------------------------------------
  * The flows are provider code, outside core: the composition root registers
