@@ -1129,7 +1129,8 @@ static void asv_handle_initialize(asv_server *srv, const char *id_json, const ch
         " 'agentInfo', json_object('name', 'pic', 'version', ?1),"
         " 'agentCapabilities', json_object("
         "   'loadSession', json('true'),"
-        "   'sessionCapabilities', json_object('list', json_object(), 'resume', json_object(), 'close', json_object()),"
+        "   'sessionCapabilities', json_object('list', json_object(), 'resume', json_object(), 'close', json_object(),"
+        "     'systemPrompt', json_object('mode', json_object('override', json_object()))),"
         "   '_meta', json_object('pic', json_object("
         "     'systemPrompt', json('true'),"
         "     'forkFrom', json('true'),"
@@ -1165,22 +1166,115 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
         asv_send_error(srv, srv->db, id_json, -32602, "session/new cwd must be an existing directory");
         return;
     }
-    /* _meta.systemPrompt: string (append) or object {"replace":..., "append":...}. */
+    /* Spec top-level systemPrompt: {"mode":"append"|"override", "content":[{"type":"text","text":"..."}]}.
+     * Always treated strictly as literal text (never read as local file paths). Falls back to
+     * _meta.systemPrompt when params.systemPrompt is absent. */
     {
-        char *sty = asv_text(srv->db, "SELECT json_type(?1, '$._meta.systemPrompt')", params, NULL, NULL);
-        if (sty && strcmp(sty, "text") == 0) {
-            sys_append = asv_text(srv->db, "SELECT json_extract(?1, '$._meta.systemPrompt')", params, NULL, NULL);
-        } else if (sty && strcmp(sty, "object") == 0) {
-            sys_replace = asv_text(
-                srv->db,
-                "SELECT json_extract(?1, '$._meta.systemPrompt.replace') WHERE json_type(?1, '$._meta.systemPrompt.replace') = 'text'",
-                params, NULL, NULL);
-            sys_append = asv_text(
-                srv->db,
-                "SELECT json_extract(?1, '$._meta.systemPrompt.append') WHERE json_type(?1, '$._meta.systemPrompt.append') = 'text'",
-                params, NULL, NULL);
+        char *top_ty = asv_text(srv->db, "SELECT json_type(?1, '$.systemPrompt')", params, NULL, NULL);
+        if (top_ty && strcmp(top_ty, "null") != 0) {
+            if (strcmp(top_ty, "object") != 0) {
+                free(top_ty);
+                asv_send_error(srv, srv->db, id_json, -32602, "systemPrompt must be an object");
+                goto cleanup;
+            }
+            free(top_ty);
+            char *mty = asv_text(srv->db, "SELECT json_type(?1, '$.systemPrompt.mode')", params, NULL, NULL);
+            int is_override = 0;
+            if (mty && strcmp(mty, "null") != 0) {
+                if (strcmp(mty, "text") != 0) {
+                    free(mty);
+                    asv_send_error(srv, srv->db, id_json, -32602, "invalid systemPrompt.mode");
+                    goto cleanup;
+                }
+                char *mval = asv_text(srv->db, "SELECT json_extract(?1, '$.systemPrompt.mode')", params, NULL, NULL);
+                if (!mval || (strcmp(mval, "append") != 0 && strcmp(mval, "override") != 0)) {
+                    free(mval);
+                    free(mty);
+                    asv_send_error(srv, srv->db, id_json, -32602,
+                                   "unsupported systemPrompt.mode (expected append or override)");
+                    goto cleanup;
+                }
+                is_override = strcmp(mval, "override") == 0;
+                free(mval);
+            }
+            free(mty);
+            {
+                char *cty = asv_text(srv->db, "SELECT json_type(?1, '$.systemPrompt.content')", params, NULL, NULL);
+                if (!cty || strcmp(cty, "array") != 0) {
+                    free(cty);
+                    asv_send_error(srv, srv->db, id_json, -32602,
+                                   "systemPrompt.content must be a non-empty array of text blocks");
+                    goto cleanup;
+                }
+                free(cty);
+            }
+            {
+                sqlite3_stmt *cq = NULL;
+                sqlite3_str *cb = sqlite3_str_new(NULL);
+                int cnt = 0, bad_block = 0;
+                if (sqlite3_prepare_v2(
+                        srv->db,
+                        "SELECT json_type(value), json_extract(value, '$.type'),"
+                        " json_type(value, '$.text'), json_extract(value, '$.text')"
+                        " FROM json_each(?1, '$.systemPrompt.content')",
+                        -1, &cq, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(cq, 1, params, -1, SQLITE_STATIC);
+                    while (sqlite3_step(cq) == SQLITE_ROW) {
+                        const char *vty = (const char *)sqlite3_column_text(cq, 0);
+                        const char *btype = (const char *)sqlite3_column_text(cq, 1);
+                        const char *tty = (const char *)sqlite3_column_text(cq, 2);
+                        const char *btxt = (const char *)sqlite3_column_text(cq, 3);
+                        if (!vty || strcmp(vty, "object") != 0 || !btype || strcmp(btype, "text") != 0 || !tty ||
+                            strcmp(tty, "text") != 0 || !btxt || !*btxt) {
+                            bad_block = 1;
+                            break;
+                        }
+                        if (cnt > 0) {
+                            sqlite3_str_appendall(cb, "\n");
+                        }
+                        sqlite3_str_appendall(cb, btxt);
+                        cnt++;
+                    }
+                } else {
+                    bad_block = 1;
+                }
+                sqlite3_finalize(cq);
+                char *raw = sqlite3_str_finish(cb);
+                if (bad_block || cnt == 0 || !raw || !*raw) {
+                    sqlite3_free(raw);
+                    asv_send_error(srv, srv->db, id_json, -32602,
+                                   "systemPrompt.content must contain only non-empty text blocks");
+                    goto cleanup;
+                }
+                if (is_override) {
+                    sys_replace = strdup(raw);
+                } else {
+                    sys_append = strdup(raw);
+                }
+                sqlite3_free(raw);
+                if ((is_override && !sys_replace) || (!is_override && !sys_append)) {
+                    asv_send_error(srv, srv->db, id_json, -32603, "out of memory");
+                    goto cleanup;
+                }
+            }
+        } else {
+            free(top_ty);
+            /* Legacy _meta.systemPrompt: string (append) or object {"replace":..., "append":...}. */
+            char *sty = asv_text(srv->db, "SELECT json_type(?1, '$._meta.systemPrompt')", params, NULL, NULL);
+            if (sty && strcmp(sty, "text") == 0) {
+                sys_append = asv_text(srv->db, "SELECT json_extract(?1, '$._meta.systemPrompt')", params, NULL, NULL);
+            } else if (sty && strcmp(sty, "object") == 0) {
+                sys_replace = asv_text(
+                    srv->db,
+                    "SELECT json_extract(?1, '$._meta.systemPrompt.replace') WHERE json_type(?1, '$._meta.systemPrompt.replace') = 'text'",
+                    params, NULL, NULL);
+                sys_append = asv_text(
+                    srv->db,
+                    "SELECT json_extract(?1, '$._meta.systemPrompt.append') WHERE json_type(?1, '$._meta.systemPrompt.append') = 'text'",
+                    params, NULL, NULL);
+            }
+            free(sty);
         }
-        free(sty);
     }
     fork_from = asv_text(
         srv->db, "SELECT json_extract(?1, '$._meta.pic.forkFrom') WHERE json_type(?1, '$._meta.pic.forkFrom') = 'text'",

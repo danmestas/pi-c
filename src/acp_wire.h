@@ -63,7 +63,8 @@ typedef enum {
 typedef struct {
     const char *cwd;              /* required workspace directory */
     const char *mcp_servers_json; /* optional JSON array string (NULL: []) */
-    const char *system_prompt;    /* optional _meta.systemPrompt for non-human operator */
+    const char *system_prompt;      /* optional system prompt (spec systemPrompt or _meta.systemPrompt) */
+    const char *system_prompt_mode; /* optional "append" (default) or "override" */
     int disable_builtin_tools;    /* nonzero: _meta.disableBuiltInTools = true */
     /* Optional pic-specific session/new parameters emitted under _meta.pic when set. */
     const char *fork_from;        /* parent conversation ID to fork */
@@ -83,6 +84,7 @@ typedef struct {
     void (*on_thought)(void *ctx, const char *text, size_t len);
     void (*on_tool)(void *ctx, const pic_acp_tool_event *ev);
     void (*on_subagent)(void *ctx, const pic_acp_subagent_event *ev);
+    void (*on_usage)(void *ctx, long long used, long long size, double cost_usd, int has_cost);
     /* Server-to-client request callbacks. When read_only != 0 or NULL, writes and permissions fail
      * closed. on_permission receives stop_fd so it may block waiting on a parent LLM or human
      * decision while honoring cancellation; returns PIC_ACP_PERM_SELECT (with option_id_out set)
@@ -103,6 +105,8 @@ typedef struct {
     int has_cost;
     long long input_tokens;
     long long output_tokens;
+    long long context_used;
+    long long context_size;
 } pic_acp_prompt_result;
 
 void pic_acp_prompt_result_free(pic_acp_prompt_result *r);
@@ -116,6 +120,8 @@ const char *pic_acp_agent_version(const pic_acp_conn *c);
 int pic_acp_protocol_version(const pic_acp_conn *c);
 const char *pic_acp_capabilities(const pic_acp_conn *c);
 const char *pic_acp_http_session(const pic_acp_conn *c);
+/* 1 when agentCapabilities advertises spec sessionCapabilities.systemPrompt support, else 0. */
+int pic_acp_supports_spec_system_prompt(const pic_acp_conn *c);
 /* 1 when agentCapabilities advertises native systemPrompt / _meta.systemPrompt support, else 0. */
 int pic_acp_supports_system_prompt(const pic_acp_conn *c);
 /* Returns a malloc'd prompt text: prepends PRE when non-empty and the agent does not

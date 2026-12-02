@@ -368,7 +368,15 @@ static const char subagent_sql[] =
     "  ctrl_action TEXT,"
     "  ctrl_message TEXT,"
     "  ctrl_interrupt INTEGER NOT NULL DEFAULT 1,"
-    "  ctrl_ack_seq INTEGER NOT NULL DEFAULT 0);"
+    "  ctrl_ack_seq INTEGER NOT NULL DEFAULT 0,"
+    "  kind TEXT NOT NULL DEFAULT '',"
+    "  transport TEXT NOT NULL DEFAULT 'stdio',"
+    "  active_tool TEXT,"
+    "  tool_count INTEGER NOT NULL DEFAULT 0,"
+    "  started_ms INTEGER NOT NULL DEFAULT 0,"
+    "  context_used INTEGER NOT NULL DEFAULT 0,"
+    "  context_size INTEGER NOT NULL DEFAULT 0,"
+    "  transcript_json TEXT);"
     "CREATE INDEX IF NOT EXISTS pic_subagent_parent_idx ON pic_subagent(parent_session, created_ms);";
 
 /* The file history (filelog.c). */

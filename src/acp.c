@@ -542,6 +542,25 @@ pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeou
     return pic_acp_harness_open_env(name, cwd, NULL, NULL, timeout_ms, err, errcap);
 }
 
+const char *pic_acp_harness_transport(const char *name) {
+    sqlite3 *db;
+    sqlite3_stmt *q = NULL;
+    int is_http = 0;
+    if (!name || !*name) {
+        return "stdio";
+    }
+    db = ah_db(NULL, 0);
+    if (db && sqlite3_prepare_v2(db, "SELECT kind FROM picu_harness WHERE name = ?1", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0) &&
+            strcmp((const char *)sqlite3_column_text(q, 0), "http") == 0) {
+            is_http = 1;
+        }
+    }
+    sqlite3_finalize(q);
+    return is_http ? "remote" : "stdio";
+}
+
 static void ah_record_test(const char *name, const char *agent_name, const char *agent_version,
                            const char *capabilities, const char *error) {
     sqlite3 *db = ah_db(NULL, 0);

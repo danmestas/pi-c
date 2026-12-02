@@ -47,6 +47,8 @@ struct pic_acp_conn {
     char agent_version[64];
     int protocol_version;
     char *capabilities;
+    int supports_spec_system_prompt;
+    int supports_meta_system_prompt;
     long long next_id;
 };
 
@@ -671,7 +673,8 @@ static void aw_extract_usage(sqlite3 *db, const char *obj_json, pic_acp_prompt_r
         return;
     }
     if (aw_double(db,
-                  "SELECT coalesce(json_extract(?1, '$.usage.costUsd'), json_extract(?1, '$.usage.cost_usd'),"
+                  "SELECT coalesce(json_extract(?1, '$.cost.amount'),"
+                  " json_extract(?1, '$.usage.costUsd'), json_extract(?1, '$.usage.cost_usd'),"
                   " json_extract(?1, '$.costUsd'), json_extract(?1, '$.cost_usd'),"
                   " json_extract(?1, '$._meta.costUsd'), json_extract(?1, '$._meta.cost_usd'))",
                   obj_json, &cost)) {
@@ -795,6 +798,30 @@ static void aw_handle_notification(pic_acp_conn *c, const char *msg, const pic_a
             free(pid);
             free(st);
             free(title);
+        }
+    } else if (strcmp(kind, "usage_update") == 0) {
+        long long used = aw_int(c->db, "SELECT coalesce(json_extract(?1, '$.used'), -1)", upd, -1);
+        long long size = aw_int(c->db, "SELECT coalesce(json_extract(?1, '$.size'), -1)", upd, -1);
+        double cost = 0.0;
+        int has_cost = aw_double(c->db,
+                                 "SELECT coalesce(json_extract(?1, '$.cost.amount'),"
+                                 " json_extract(?1, '$.costUsd'), json_extract(?1, '$.cost_usd'),"
+                                 " json_extract(?1, '$.usage.costUsd'), json_extract(?1, '$.usage.cost_usd'))",
+                                 upd, &cost);
+        if (out) {
+            if (used >= 0) {
+                out->context_used = used;
+            }
+            if (size >= 0) {
+                out->context_size = size;
+            }
+            if (has_cost) {
+                out->cost_usd = cost;
+                out->has_cost = 1;
+            }
+        }
+        if (cb && cb->on_usage) {
+            cb->on_usage(cb->ctx, used, size, has_cost ? cost : 0.0, has_cost);
         }
     }
     free(kind);
@@ -1249,6 +1276,21 @@ static int aw_initialize(pic_acp_conn *c, char *err, size_t errcap) {
     }
     free(c->capabilities);
     c->capabilities = caps ? caps : strdup("{}");
+    c->supports_spec_system_prompt =
+        c->capabilities &&
+        aw_int(c->db,
+               "SELECT CASE WHEN json_type(?1, '$.sessionCapabilities.systemPrompt') IN ('object', 'true')"
+               " THEN 1 ELSE 0 END WHERE json_valid(?1)",
+               c->capabilities, 0) == 1;
+    c->supports_meta_system_prompt =
+        c->capabilities &&
+        aw_int(c->db,
+               "SELECT CASE WHEN coalesce(json_extract(?1, '$.systemPrompt'), 0) != 0"
+               " OR coalesce(json_extract(?1, '$._meta.systemPrompt'), 0) != 0"
+               " OR coalesce(json_extract(?1, '$._meta.pic.systemPrompt'), 0) != 0"
+               " OR coalesce(json_extract(?1, '$._meta.antigravity.systemPrompt'), 0) != 0 THEN 1 ELSE 0 END"
+               " WHERE json_valid(?1)",
+               c->capabilities, 0) == 1;
     free(aname);
     free(aver);
     aw_reply_free(&rep);
@@ -1352,17 +1394,12 @@ int pic_acp_protocol_version(const pic_acp_conn *c) { return c ? c->protocol_ver
 const char *pic_acp_capabilities(const pic_acp_conn *c) { return c && c->capabilities ? c->capabilities : "{}"; }
 const char *pic_acp_http_session(const pic_acp_conn *c) { return c ? c->http_session : ""; }
 
+int pic_acp_supports_spec_system_prompt(const pic_acp_conn *c) {
+    return c && c->supports_spec_system_prompt ? 1 : 0;
+}
+
 int pic_acp_supports_system_prompt(const pic_acp_conn *c) {
-    if (!c || !c->db || !c->capabilities) {
-        return 0;
-    }
-    return aw_int(c->db,
-                  "SELECT CASE WHEN coalesce(json_extract(?1, '$.systemPrompt'), 0) != 0"
-                  " OR coalesce(json_extract(?1, '$._meta.systemPrompt'), 0) != 0"
-                  " OR coalesce(json_extract(?1, '$._meta.pic.systemPrompt'), 0) != 0"
-                  " OR coalesce(json_extract(?1, '$._meta.antigravity.systemPrompt'), 0) != 0 THEN 1 ELSE 0 END"
-                  " WHERE json_valid(?1)",
-                  c->capabilities, 0) == 1;
+    return c && (c->supports_spec_system_prompt || c->supports_meta_system_prompt) ? 1 : 0;
 }
 
 char *pic_acp_prepend_preamble(const pic_acp_conn *c, const char *pre, const char *prompt) {
@@ -1386,11 +1423,14 @@ char *pic_acp_prepend_preamble(const pic_acp_conn *c, const char *pre, const cha
 
 int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char *session_id_out, size_t cap, char *err,
                         size_t errcap) {
-    char *params = NULL, *sid = NULL, *pic_meta = NULL, *meta = NULL;
+    char *params = NULL, *sid = NULL, *pic_meta = NULL, *meta = NULL, *spec_sp = NULL;
     aw_reply rep;
     const char *cwd = opts ? opts->cwd : NULL;
     const char *mcp_arr = opts && opts->mcp_servers_json && *opts->mcp_servers_json ? opts->mcp_servers_json : "[]";
     const char *sysp = opts && opts->system_prompt && *opts->system_prompt ? opts->system_prompt : NULL;
+    const char *sp_mode = (opts && opts->system_prompt_mode && strcmp(opts->system_prompt_mode, "override") == 0)
+                              ? "override"
+                              : "append";
     const char *fork_from = opts && opts->fork_from && *opts->fork_from ? opts->fork_from : NULL;
     long long fork_at = opts && opts->fork_at > 0 ? opts->fork_at : 0;
     const char *model = opts && opts->model && *opts->model ? opts->model : NULL;
@@ -1399,6 +1439,8 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
     long max_req = opts && opts->max_requests > 0 ? opts->max_requests : 0;
     const char *db_path = opts && opts->db_path && *opts->db_path ? opts->db_path : NULL;
     int disable_bi = opts ? opts->disable_builtin_tools : 0;
+    int use_spec_sp = sysp != NULL && c != NULL && c->supports_spec_system_prompt;
+    const char *meta_sysp = use_spec_sp ? NULL : sysp;
     int has_pic_meta = fork_from || fork_at > 0 || model || thinking || perm_mode || max_req > 0 || db_path;
     if (session_id_out && cap) {
         session_id_out[0] = '\0';
@@ -1408,6 +1450,18 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
             (void)snprintf(err, errcap, "session/new requires a connection and cwd");
         }
         return -1;
+    }
+    if (use_spec_sp) {
+        spec_sp = aw_text(
+            c->db,
+            "SELECT json_object('mode', ?1, 'content', json_array(json_object('type', 'text', 'text', ?2)))",
+            sp_mode, sysp);
+        if (!spec_sp) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "out of memory");
+            }
+            return -1;
+        }
     }
     if (has_pic_meta) {
         sqlite3_stmt *q = NULL;
@@ -1458,13 +1512,14 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
         }
         sqlite3_finalize(q);
         if (!pic_meta) {
+            free(spec_sp);
             if (err && errcap) {
                 (void)snprintf(err, errcap, "out of memory");
             }
             return -1;
         }
     }
-    if (disable_bi || sysp || pic_meta) {
+    if (disable_bi || meta_sysp || pic_meta) {
         sqlite3_stmt *q = NULL;
         if (sqlite3_prepare_v2(
                 c->db,
@@ -1474,8 +1529,8 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
                 "  'pic', CASE WHEN ?3 IS NOT NULL THEN json(?3) ELSE NULL END))",
                 -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_int(q, 1, disable_bi ? 1 : 0);
-            if (sysp) {
-                sqlite3_bind_text(q, 2, sysp, -1, SQLITE_STATIC);
+            if (meta_sysp) {
+                sqlite3_bind_text(q, 2, meta_sysp, -1, SQLITE_STATIC);
             } else {
                 sqlite3_bind_null(q, 2);
             }
@@ -1491,6 +1546,7 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
         sqlite3_finalize(q);
         free(pic_meta);
         if (!meta) {
+            free(spec_sp);
             if (err && errcap) {
                 (void)snprintf(err, errcap, "out of memory");
             }
@@ -1501,23 +1557,31 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
         sqlite3_stmt *q = NULL;
         if (sqlite3_prepare_v2(
                 c->db,
-                "SELECT CASE WHEN ?3 IS NOT NULL THEN"
-                "  json_object('cwd', ?1, 'mcpServers', json(?2), '_meta', json(?3))"
-                " ELSE json_object('cwd', ?1, 'mcpServers', json(?2)) END"
+                "SELECT json_patch("
+                "  json_object('cwd', ?1, 'mcpServers', json(?2)),"
+                "  json_patch('{}', json_object("
+                "    'systemPrompt', CASE WHEN ?3 IS NOT NULL THEN json(?3) ELSE NULL END,"
+                "    '_meta', CASE WHEN ?4 IS NOT NULL THEN json(?4) ELSE NULL END)))"
                 " WHERE json_valid(?2) AND json_type(?2) = 'array'",
                 -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_text(q, 1, cwd, -1, SQLITE_STATIC);
             sqlite3_bind_text(q, 2, mcp_arr, -1, SQLITE_STATIC);
-            if (meta) {
-                sqlite3_bind_text(q, 3, meta, -1, SQLITE_STATIC);
+            if (spec_sp) {
+                sqlite3_bind_text(q, 3, spec_sp, -1, SQLITE_STATIC);
             } else {
                 sqlite3_bind_null(q, 3);
+            }
+            if (meta) {
+                sqlite3_bind_text(q, 4, meta, -1, SQLITE_STATIC);
+            } else {
+                sqlite3_bind_null(q, 4);
             }
             if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
                 params = strdup((const char *)sqlite3_column_text(q, 0));
             }
         }
         sqlite3_finalize(q);
+        free(spec_sp);
         free(meta);
     }
     if (!params) {

@@ -41,7 +41,9 @@
 #define SA_LIVE_MAX 64
 #define SA_DESCENDANTS_MAX 64
 #define SA_QUEUE_MAX 16
-#define SA_EV_QUEUE_CAP 256
+#define SA_EV_QUEUE_CAP 1024
+#define SA_EVENT_DELTA_CAP 4096u
+#define SA_TRANSCRIPT_CAP (512u << 10)
 #define SA_TOOLS_SUMMARY_CAP 2048
 #define SA_OUTPUT_DB_CAP (1u << 20) /* 1 MB full output kept in pic_subagent */
 #define SA_ROLE_FILE_MAX (256u << 10)
@@ -89,7 +91,15 @@ static const char sa_table_sql[] =
     "  ctrl_action TEXT,"
     "  ctrl_message TEXT,"
     "  ctrl_interrupt INTEGER NOT NULL DEFAULT 1,"
-    "  ctrl_ack_seq INTEGER NOT NULL DEFAULT 0);"
+    "  ctrl_ack_seq INTEGER NOT NULL DEFAULT 0,"
+    "  kind TEXT NOT NULL DEFAULT '',"
+    "  transport TEXT NOT NULL DEFAULT 'stdio',"
+    "  active_tool TEXT,"
+    "  tool_count INTEGER NOT NULL DEFAULT 0,"
+    "  started_ms INTEGER NOT NULL DEFAULT 0,"
+    "  context_used INTEGER NOT NULL DEFAULT 0,"
+    "  context_size INTEGER NOT NULL DEFAULT 0,"
+    "  transcript_json TEXT);"
     "CREATE INDEX IF NOT EXISTS pic_subagent_parent_idx ON pic_subagent(parent_session, created_ms);"
     "CREATE TABLE IF NOT EXISTS pic_subagent_ctrl("
     "  seq INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -210,17 +220,71 @@ static char *sa_sql_text(sqlite3 *db, const char *sql, const char *a, const char
     return out;
 }
 
-static int sa_ensure_table(sqlite3 *db) {
-    return db && sqlite3_exec(db, sa_table_sql, NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
+static int sa_migrate_table(sqlite3 *db) {
+    static const struct {
+        const char *name;
+        const char *ddl;
+    } cols[] = {
+        {"kind", "ALTER TABLE pic_subagent ADD COLUMN kind TEXT NOT NULL DEFAULT ''"},
+        {"transport", "ALTER TABLE pic_subagent ADD COLUMN transport TEXT NOT NULL DEFAULT 'stdio'"},
+        {"active_tool", "ALTER TABLE pic_subagent ADD COLUMN active_tool TEXT"},
+        {"tool_count", "ALTER TABLE pic_subagent ADD COLUMN tool_count INTEGER NOT NULL DEFAULT 0"},
+        {"started_ms", "ALTER TABLE pic_subagent ADD COLUMN started_ms INTEGER NOT NULL DEFAULT 0"},
+        {"context_used", "ALTER TABLE pic_subagent ADD COLUMN context_used INTEGER NOT NULL DEFAULT 0"},
+        {"context_size", "ALTER TABLE pic_subagent ADD COLUMN context_size INTEGER NOT NULL DEFAULT 0"},
+        {"transcript_json", "ALTER TABLE pic_subagent ADD COLUMN transcript_json TEXT"},
+    };
+    unsigned mask = 0;
+    sqlite3_stmt *q = NULL;
+    if (!db) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(db, "PRAGMA table_info(pic_subagent)", -1, &q, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *cname = (const char *)sqlite3_column_text(q, 1);
+        if (!cname) {
+            continue;
+        }
+        for (size_t i = 0; i < sizeof cols / sizeof cols[0]; i++) {
+            if (strcmp(cname, cols[i].name) == 0) {
+                mask |= (1u << i);
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    for (size_t i = 0; i < sizeof cols / sizeof cols[0]; i++) {
+        if (!(mask & (1u << i))) {
+            if (sqlite3_exec(db, cols[i].ddl, NULL, NULL, NULL) != SQLITE_OK) {
+                return -1;
+            }
+        }
+    }
+    return 0;
 }
 
-/* Opens DB_PATH narrowly on the calling thread, sets busy_timeout, and ensures pic_subagent exists. */
-static int sa_open_db(const char *db_path, pic_store *s, char *err, size_t errcap) {
+static int sa_ensure_table(sqlite3 *db) {
+    if (!db || sqlite3_exec(db, sa_table_sql, NULL, NULL, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    return sa_migrate_table(db);
+}
+
+/* Opens DB_PATH narrowly on the calling thread, sets busy_timeout, and ensures pic_subagent exists.
+ * When CREATE_IF_MISSING is nonzero and DB_PATH does not yet exist, initializes the journal via pic_open. */
+static int sa_open_db_ex(const char *db_path, pic_store *s, int create_if_missing, char *err, size_t errcap) {
+    int rc;
     if (!db_path || !*db_path) {
         sa_errf(err, errcap, "missing journal path");
         return -1;
     }
-    if (pic_open_narrow(s, db_path) != 0) {
+    if (create_if_missing && access(db_path, F_OK) != 0) {
+        rc = pic_open(s, db_path);
+    } else {
+        rc = pic_open_narrow(s, db_path);
+    }
+    if (rc != 0) {
         sa_errf(err, errcap, "%s", s->err[0] ? s->err : "cannot open journal");
         pic_close(s);
         return -1;
@@ -234,18 +298,122 @@ static int sa_open_db(const char *db_path, pic_store *s, char *err, size_t errca
     return 0;
 }
 
-static void sa_gen_id(char *out, size_t cap) {
-    static pthread_mutex_t id_mu = PTHREAD_MUTEX_INITIALIZER;
-    static unsigned long long seq = 0;
-    unsigned char raw[4];
-    if (pic_platform_get()->entropy(raw, sizeof raw) == 0) {
-        (void)snprintf(out, cap, "sa-%02x%02x%02x%02x", raw[0], raw[1], raw[2], raw[3]);
+static int sa_open_db(const char *db_path, pic_store *s, char *err, size_t errcap) {
+    return sa_open_db_ex(db_path, s, 0, err, errcap);
+}
+
+static const char *sa_kind_for(const char *harness) {
+    return (harness && strcmp(harness, "pic") == 0) ? "subagent" : "subharness";
+}
+
+int pic_sub_id_valid(const char *id) {
+    size_t n;
+    int slashes = 0;
+    if (!id || !*id) {
+        return 0;
+    }
+    n = strlen(id);
+    if (n > 64) {
+        return 0;
+    }
+    if (!(islower((unsigned char)id[0]) || isdigit((unsigned char)id[0]))) {
+        return 0;
+    }
+    if (id[n - 1] == '/') {
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)id[i];
+        if (!(islower(c) || isdigit(c) || c == '.' || c == '_' || c == '/' || c == '-')) {
+            return 0;
+        }
+        if (c == '.') {
+            if (i + 1 < n && id[i + 1] == '.') {
+                return 0;
+            }
+        } else if (c == '/') {
+            slashes++;
+            if (slashes > 1 || (i + 1 < n && id[i + 1] == '/')) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int sa_check_id(const char *id) { return pic_sub_id_valid(id); }
+
+static int sa_is_stopword(const char *w, size_t len) {
+    static const char *const stops[] = {
+        "a",   "an",  "and", "are", "at",   "be",  "by",  "can", "for", "from", "in",  "is",
+        "it",  "me",  "my",  "of",  "on",   "or",  "our", "please", "that", "the", "this", "to",
+        "with", "you",
+    };
+    for (size_t i = 0; i < sizeof stops / sizeof stops[0]; i++) {
+        if (strlen(stops[i]) == len && memcmp(w, stops[i], len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void sa_slugify_pass(const char *src, int drop_stops, int max_words, char *out, size_t cap, size_t max_len) {
+    size_t n = 0, words = 0;
+    const unsigned char *p = (const unsigned char *)(src ? src : "");
+    if (!out || cap == 0) {
         return;
     }
-    pthread_mutex_lock(&id_mu);
-    seq++;
-    (void)snprintf(out, cap, "sa-%08llx", seq);
-    pthread_mutex_unlock(&id_mu);
+    out[0] = '\0';
+    if (max_len >= cap) {
+        max_len = cap - 1;
+    }
+    while (*p && n < max_len) {
+        char tok[64];
+        size_t tlen = 0;
+        while (*p && !isalnum(*p)) {
+            p++;
+        }
+        while (*p && isalnum(*p)) {
+            if (tlen + 1 < sizeof tok) {
+                tok[tlen++] = (char)tolower(*p);
+            }
+            p++;
+        }
+        tok[tlen] = '\0';
+        if (tlen == 0) {
+            break;
+        }
+        if (drop_stops && sa_is_stopword(tok, tlen)) {
+            continue;
+        }
+        if (max_words > 0 && (int)words >= max_words) {
+            break;
+        }
+        if (n > 0) {
+            if (n + 1 >= max_len) {
+                break;
+            }
+            out[n++] = '-';
+        }
+        {
+            size_t avail = max_len - n;
+            size_t copy = tlen < avail ? tlen : avail;
+            memcpy(out + n, tok, copy);
+            n += copy;
+        }
+        words++;
+    }
+    while (n > 0 && out[n - 1] == '-') {
+        n--;
+    }
+    out[n] = '\0';
+}
+
+static void sa_slugify(const char *src, int drop_stops, int max_words, char *out, size_t cap, size_t max_len) {
+    sa_slugify_pass(src, drop_stops, max_words, out, cap, max_len);
+    if (drop_stops && out[0] == '\0') {
+        sa_slugify_pass(src, 0, max_words, out, cap, max_len);
+    }
 }
 
 static int sa_setting_enabled(void) {
@@ -260,6 +428,15 @@ static int sa_setting_terse(void) {
     int off = v && (strcmp(v, "false") == 0 || strcmp(v, "off") == 0 || strcmp(v, "0") == 0);
     free(v);
     return !off;
+}
+
+static char *sa_setting_system_prompt(void) {
+    char *v = pic_settings_get("subagents.systemPrompt");
+    if (v && !*v) {
+        free(v);
+        return NULL;
+    }
+    return v;
 }
 
 static int sa_setting_max_depth(void) {
@@ -379,6 +556,7 @@ static const pic_sub_driver sa_default_acp_driver = {
     .prepend_preamble = sa_acp_prepend,
     .agent_name = sa_acp_aname,
     .agent_version = sa_acp_aver,
+    .transport = pic_acp_harness_transport,
 };
 
 static pthread_mutex_t sa_drv_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -615,25 +793,60 @@ int pic_sub_role_load(const char *workspace, const char *name, pic_sub_role *out
     return 1;
 }
 
-char *pic_sub_compose_prompt(int terse, const char *role_body) {
-    int has_body = role_body && *role_body;
-    if (!terse && !has_body) {
+char *pic_sub_compose_prompt_ex(int terse, const char *global_prompt, const char *role_body, const char *inline_prompt,
+                                const char *mode) {
+    if (mode && strcmp(mode, "override") == 0) {
+        if (inline_prompt && *inline_prompt) {
+            return strdup(inline_prompt);
+        }
+        if (role_body && *role_body) {
+            return strdup(role_body);
+        }
         return NULL;
     }
-    if (terse && !has_body) {
-        return strdup(pic_subagent_terse_prompt);
-    }
-    if (!terse) {
-        return strdup(role_body);
-    }
     {
-        size_t n = strlen(pic_subagent_terse_prompt) + 2 + strlen(role_body) + 1;
-        char *out = malloc(n);
-        if (out) {
-            (void)snprintf(out, n, "%s\n\n%s", pic_subagent_terse_prompt, role_body);
+        const char *parts[4];
+        size_t np = 0, total = 0;
+        char *out, *dst;
+        if (terse) {
+            parts[np++] = pic_subagent_terse_prompt;
         }
+        if (global_prompt && *global_prompt) {
+            parts[np++] = global_prompt;
+        }
+        if (role_body && *role_body) {
+            parts[np++] = role_body;
+        }
+        if (inline_prompt && *inline_prompt) {
+            parts[np++] = inline_prompt;
+        }
+        if (np == 0) {
+            return NULL;
+        }
+        for (size_t i = 0; i < np; i++) {
+            total += strlen(parts[i]) + (i > 0 ? 2 : 0);
+        }
+        out = malloc(total + 1);
+        if (!out) {
+            return NULL;
+        }
+        dst = out;
+        for (size_t i = 0; i < np; i++) {
+            size_t len = strlen(parts[i]);
+            if (i > 0) {
+                *dst++ = '\n';
+                *dst++ = '\n';
+            }
+            memcpy(dst, parts[i], len);
+            dst += len;
+        }
+        *dst = '\0';
         return out;
     }
+}
+
+char *pic_sub_compose_prompt(int terse, const char *role_body) {
+    return pic_sub_compose_prompt_ex(terse, NULL, role_body, NULL, "append");
 }
 
 /* ---- live subagent registry & worker loop -------------------------------------------------- */
@@ -648,6 +861,16 @@ typedef struct {
 } sa_descendant;
 
 typedef struct {
+    char kind[16];   /* "user", "assistant", "thought", "tool", "permission", "error" */
+    char id[128];    /* toolCallId for "tool" */
+    char title[256]; /* tool or permission title */
+    char status[32]; /* tool status or permission state */
+    char *text;      /* text for user/assistant/thought/error */
+    size_t text_len;
+    size_t text_cap;
+} sa_tx_item;
+
+typedef struct {
     int used;
     char id[PIC_SUBAGENT_ID_CAP];
     char parent_session[64];
@@ -655,6 +878,8 @@ typedef struct {
     char db_path[PATH_MAX];
     char workspace[PATH_MAX];
     char harness[64];
+    char kind[16];      /* "subagent" or "subharness" */
+    char transport[16]; /* "stdio" or "remote" */
     char protocol[32];
     char role_name[68];
     char model[160];
@@ -662,6 +887,8 @@ typedef struct {
     char context_mode[16];
     char permission_mode[16];
     char deliver_mode[16];
+    char system_prompt_mode[16];
+    int is_portal;
     char title[160];
     char agent_name[128];
     char child_session_id[128];
@@ -671,7 +898,7 @@ typedef struct {
     int timeout_ms;
     int depth;
     const pic_sub_driver *drv;
-    char *system_prompt; /* composed terse + role body */
+    char *system_prompt; /* composed terse + global + role + inline */
     char *initial_task;
 
     /* Synchronization & worker lifecycle */
@@ -719,24 +946,36 @@ typedef struct {
     char perm_option_id[128];
     char perm_by[24];
     char pending_ask_id[PIC_ASK_ID_LEN + 1];
+    char pending_perm_title[256];
     long long pending_ask_expires_ms;
     long long perm_seq;
 
-    /* Streaming accumulators (protected by mu) */
+    /* Streaming accumulators & structured transcript (protected by mu) */
     char *out_buf;
     size_t out_len;
     size_t out_cap;
     int out_truncated;
     char tool_summary[SA_TOOLS_SUMMARY_CAP];
+    char active_tool[180];
+    int tool_count;
     sa_descendant descendants[SA_DESCENDANTS_MAX];
     size_t ndescendants;
+    long long started_ms;
+    long long updated_ms;
     long long input_tokens;
     long long output_tokens;
+    long long context_used;
+    long long context_size;
+    double turn_base_cost;
     double cost_usd;
     int has_cost;
     long long last_flush_ms;
     long long last_ctrl_ack;
     int stop_hook_fired;
+    sa_tx_item *tx_items;
+    size_t tx_count;
+    size_t tx_cap;
+    size_t tx_bytes;
 } sa_live;
 
 static pthread_mutex_t sa_reg_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -809,6 +1048,424 @@ static char *sa_q_pop_front_locked(sa_live *h) {
     h->prompt_q_head = (h->prompt_q_head + 1) % SA_QUEUE_MAX;
     h->prompt_q_count--;
     return out;
+}
+
+/* ---- structured live transcript helpers (bounded at SA_TRANSCRIPT_CAP, caller holds h->mu) - */
+
+static size_t sa_tx_item_cost(const sa_tx_item *it) {
+    return 48 + strlen(it->kind) + strlen(it->id) + strlen(it->title) + strlen(it->status) + it->text_len;
+}
+
+static void sa_tx_free_locked(sa_live *h) {
+    for (size_t i = 0; i < h->tx_count; i++) {
+        free(h->tx_items[i].text);
+    }
+    free(h->tx_items);
+    h->tx_items = NULL;
+    h->tx_count = 0;
+    h->tx_cap = 0;
+    h->tx_bytes = 0;
+}
+
+static void sa_tx_evict_locked(sa_live *h, size_t need) {
+    while (h->tx_count > 1 && h->tx_bytes + need > SA_TRANSCRIPT_CAP) {
+        size_t c = sa_tx_item_cost(&h->tx_items[0]);
+        free(h->tx_items[0].text);
+        h->tx_bytes = h->tx_bytes > c ? h->tx_bytes - c : 0;
+        memmove(&h->tx_items[0], &h->tx_items[1], (h->tx_count - 1) * sizeof h->tx_items[0]);
+        h->tx_count--;
+    }
+}
+
+static sa_tx_item *sa_tx_push_locked(sa_live *h, const char *kind) {
+    if (h->tx_count == h->tx_cap) {
+        size_t ncap = h->tx_cap ? h->tx_cap * 2 : 16;
+        sa_tx_item *ni = realloc(h->tx_items, ncap * sizeof *ni);
+        if (!ni) {
+            return NULL;
+        }
+        h->tx_items = ni;
+        h->tx_cap = ncap;
+    }
+    {
+        sa_tx_item *it = &h->tx_items[h->tx_count++];
+        memset(it, 0, sizeof *it);
+        (void)snprintf(it->kind, sizeof it->kind, "%s", kind);
+        h->tx_bytes += 48 + strlen(it->kind);
+        return it;
+    }
+}
+
+static void sa_tx_append_text_locked(sa_live *h, const char *kind, const char *clean, size_t len, int coalesce) {
+    sa_tx_item *it;
+    if (!clean || len == 0) {
+        return;
+    }
+    if (len > SA_TRANSCRIPT_CAP / 2) {
+        len = pic_utf8_clip(clean, SA_TRANSCRIPT_CAP / 2);
+        if (len == 0) {
+            return;
+        }
+    }
+    sa_tx_evict_locked(h, len + 64);
+    if (coalesce && h->tx_count > 0 && strcmp(h->tx_items[h->tx_count - 1].kind, kind) == 0) {
+        it = &h->tx_items[h->tx_count - 1];
+    } else {
+        it = sa_tx_push_locked(h, kind);
+        if (!it) {
+            return;
+        }
+    }
+    if (it->text_len + len > SA_TRANSCRIPT_CAP - 128) {
+        size_t avail = (SA_TRANSCRIPT_CAP - 128) > it->text_len ? (SA_TRANSCRIPT_CAP - 128) - it->text_len : 0;
+        len = pic_utf8_clip(clean, avail);
+        if (len == 0) {
+            return;
+        }
+    }
+    if (it->text_len + len + 1 > it->text_cap) {
+        size_t ncap = it->text_cap ? it->text_cap * 2 : 256;
+        while (ncap < it->text_len + len + 1) {
+            ncap *= 2;
+        }
+        char *nb = realloc(it->text, ncap);
+        if (!nb) {
+            return;
+        }
+        it->text = nb;
+        it->text_cap = ncap;
+    }
+    memcpy(it->text + it->text_len, clean, len);
+    it->text_len += len;
+    it->text[it->text_len] = '\0';
+    h->tx_bytes += len;
+}
+
+static void sa_tx_upsert_tool_locked(sa_live *h, const char *tid, const char *title, const char *status) {
+    sa_tx_item *it = NULL;
+    if (tid && *tid) {
+        for (size_t i = h->tx_count; i > 0; i--) {
+            sa_tx_item *cand = &h->tx_items[i - 1];
+            if (strcmp(cand->kind, "tool") == 0 && strcmp(cand->id, tid) == 0) {
+                it = cand;
+                break;
+            }
+        }
+    }
+    if (!it) {
+        sa_tx_evict_locked(h, 256);
+        it = sa_tx_push_locked(h, "tool");
+        if (!it) {
+            return;
+        }
+        if (tid && *tid) {
+            (void)snprintf(it->id, sizeof it->id, "%s", tid);
+            h->tx_bytes += strlen(it->id);
+        }
+        h->tool_count++;
+    }
+    if (title && *title && !it->title[0]) {
+        (void)snprintf(it->title, sizeof it->title, "%s", title);
+        h->tx_bytes += strlen(it->title);
+    }
+    if (status && *status) {
+        (void)snprintf(it->status, sizeof it->status, "%s", status);
+    }
+}
+
+static void sa_tx_push_perm_locked(sa_live *h, const char *title, const char *state) {
+    sa_tx_item *it;
+    sa_tx_evict_locked(h, 256);
+    it = sa_tx_push_locked(h, "permission");
+    if (!it) {
+        return;
+    }
+    if (title && *title) {
+        (void)snprintf(it->title, sizeof it->title, "%s", title);
+        h->tx_bytes += strlen(it->title);
+    }
+    (void)snprintf(it->status, sizeof it->status, "%s", state && *state ? state : "pending");
+}
+
+static void sa_tx_settle_perm_locked(sa_live *h, const char *state) {
+    for (size_t i = h->tx_count; i > 0; i--) {
+        sa_tx_item *it = &h->tx_items[i - 1];
+        if (strcmp(it->kind, "permission") == 0 && strcmp(it->status, "pending") == 0) {
+            (void)snprintf(it->status, sizeof it->status, "%s", state && *state ? state : "denied");
+            return;
+        }
+    }
+}
+
+static char *sa_tx_to_json_locked(const sa_live *h) {
+    sqlite3_str *s = sqlite3_str_new(NULL);
+    char *raw, *out;
+    sqlite3_str_appendall(s, "[");
+    for (size_t i = 0; i < h->tx_count; i++) {
+        const sa_tx_item *it = &h->tx_items[i];
+        if (i) {
+            sqlite3_str_appendall(s, ",");
+        }
+        sqlite3_str_appendall(s, "{\"kind\":");
+        pic_rpc_quote(s, it->kind);
+        if (strcmp(it->kind, "tool") == 0) {
+            sqlite3_str_appendall(s, ",\"id\":");
+            pic_rpc_quote(s, it->id);
+            sqlite3_str_appendall(s, ",\"title\":");
+            pic_rpc_quote(s, it->title);
+            sqlite3_str_appendall(s, ",\"status\":");
+            pic_rpc_quote(s, it->status);
+        } else if (strcmp(it->kind, "permission") == 0) {
+            sqlite3_str_appendall(s, ",\"title\":");
+            pic_rpc_quote(s, it->title);
+            sqlite3_str_appendall(s, ",\"state\":");
+            pic_rpc_quote(s, it->status);
+        } else {
+            sqlite3_str_appendall(s, ",\"text\":");
+            pic_rpc_quote(s, it->text ? it->text : "");
+        }
+        sqlite3_str_appendall(s, "}");
+    }
+    sqlite3_str_appendall(s, "]");
+    raw = sqlite3_str_finish(s);
+    out = raw ? strdup(raw) : strdup("[]");
+    sqlite3_free(raw);
+    return out;
+}
+
+/* ---- descriptive slug ID generation & unique suffix/prefix resolution ---------------------- */
+
+static int sa_id_exists(const char *db_path, const char *cand) {
+    int exists = 0;
+    pthread_mutex_lock(&sa_reg_mu);
+    if (sa_find_live_locked(cand) != NULL) {
+        exists = 1;
+    }
+    pthread_mutex_unlock(&sa_reg_mu);
+    if (exists) {
+        return 1;
+    }
+    if (db_path && *db_path && access(db_path, R_OK) == 0) {
+        pic_store s;
+        if (sa_open_db(db_path, &s, NULL, 0) == 0) {
+            sqlite3_stmt *q = NULL;
+            if (sqlite3_prepare_v2(s.db, "SELECT 1 FROM pic_subagent WHERE id = ?1", -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(q, 1, cand, -1, SQLITE_STATIC);
+                if (sqlite3_step(q) == SQLITE_ROW) {
+                    exists = 1;
+                }
+            }
+            sqlite3_finalize(q);
+            pic_close(&s);
+        }
+    }
+    return exists;
+}
+
+static void sa_gen_slug_id(const char *db_path, const char *harness, const char *ctx_mode, const char *name_hint,
+                           const char *title, const char *role_name, const char *task, char *out, size_t cap) {
+    char prefix[32] = "", slug[36] = "", cand[PIC_SUBAGENT_ID_CAP];
+    if (harness && strcmp(harness, "pic") == 0 && ctx_mode && strcmp(ctx_mode, "fork") == 0) {
+        (void)snprintf(prefix, sizeof prefix, "pic-fork");
+    } else if (harness && *harness) {
+        size_t pn = 0;
+        for (const unsigned char *p = (const unsigned char *)harness; *p && pn < 24; p++) {
+            unsigned char c = (unsigned char)tolower(*p);
+            if (islower(c) || isdigit(c) || c == '-' || c == '_' || c == '.') {
+                prefix[pn++] = (char)c;
+            }
+        }
+        prefix[pn] = '\0';
+        if (!prefix[0] || !(islower((unsigned char)prefix[0]) || isdigit((unsigned char)prefix[0]))) {
+            (void)snprintf(prefix, sizeof prefix, "agent");
+        }
+    } else {
+        (void)snprintf(prefix, sizeof prefix, "pic");
+    }
+
+    if (name_hint && *name_hint) {
+        sa_slugify(name_hint, 0, 0, slug, sizeof slug, 28);
+    }
+    if (!slug[0] && title && *title) {
+        sa_slugify(title, 0, 0, slug, sizeof slug, 28);
+    }
+    if (!slug[0] && role_name && *role_name) {
+        sa_slugify(role_name, 0, 0, slug, sizeof slug, 28);
+    }
+    if (!slug[0] && task && *task) {
+        sa_slugify(task, 1, 4, slug, sizeof slug, 28);
+    }
+    if (!slug[0]) {
+        unsigned char raw[2] = {0, 0};
+        static pthread_mutex_t fallback_mu = PTHREAD_MUTEX_INITIALIZER;
+        static unsigned fallback_seq = 0;
+        if (pic_platform_get()->entropy(raw, sizeof raw) == 0) {
+            (void)snprintf(slug, sizeof slug, "task-%02x%02x", raw[0], raw[1]);
+        } else {
+            pthread_mutex_lock(&fallback_mu);
+            fallback_seq = (fallback_seq + 1u) & 0xffffu;
+            (void)snprintf(slug, sizeof slug, "task-%04x", fallback_seq);
+            pthread_mutex_unlock(&fallback_mu);
+        }
+    }
+
+    (void)snprintf(cand, sizeof cand, "%s/%s", prefix, slug);
+    if (!sa_id_exists(db_path, cand)) {
+        (void)snprintf(out, cap, "%s", cand);
+        return;
+    }
+    for (int n = 2; n <= 99; n++) {
+        char suf[16], trimmed[36];
+        size_t max_slug;
+        (void)snprintf(suf, sizeof suf, "-%d", n);
+        max_slug = 63 - strlen(prefix) - 1 - strlen(suf);
+        (void)snprintf(trimmed, sizeof trimmed, "%.*s", (int)(max_slug < sizeof trimmed - 1 ? max_slug : sizeof trimmed - 1),
+                       slug);
+        while (trimmed[0] && trimmed[strlen(trimmed) - 1] == '-') {
+            trimmed[strlen(trimmed) - 1] = '\0';
+        }
+        (void)snprintf(cand, sizeof cand, "%s/%s%s", prefix, trimmed[0] ? trimmed : "t", suf);
+        if (!sa_id_exists(db_path, cand)) {
+            (void)snprintf(out, cap, "%s", cand);
+            return;
+        }
+    }
+    {
+        unsigned char raw[2] = {0xa5, 0x5a};
+        char trimmed[36];
+        size_t max_slug = 63 - strlen(prefix) - 1 - 5;
+        (void)pic_platform_get()->entropy(raw, sizeof raw);
+        (void)snprintf(trimmed, sizeof trimmed, "%.*s", (int)(max_slug < sizeof trimmed - 1 ? max_slug : sizeof trimmed - 1),
+                       slug);
+        while (trimmed[0] && trimmed[strlen(trimmed) - 1] == '-') {
+            trimmed[strlen(trimmed) - 1] = '\0';
+        }
+        (void)snprintf(out, cap, "%s/%s-%02x%02x", prefix, trimmed[0] ? trimmed : "t", raw[0], raw[1]);
+    }
+}
+
+static void sa_add_match(char hits[2][PIC_SUBAGENT_ID_CAP], int *nhits, const char *cand) {
+    for (int i = 0; i < *nhits && i < 2; i++) {
+        if (strcmp(hits[i], cand) == 0) {
+            return;
+        }
+    }
+    if (*nhits < 2) {
+        (void)snprintf(hits[*nhits], PIC_SUBAGENT_ID_CAP, "%s", cand);
+    }
+    (*nhits)++;
+}
+
+static int sa_match_suffix(const char *full_id, const char *needle) {
+    const char *sl = strchr(full_id, '/');
+    return sl && strcmp(sl + 1, needle) == 0;
+}
+
+static int sa_match_prefix(const char *full_id, const char *needle) {
+    size_t nlen = strlen(needle);
+    return nlen > 0 && strncmp(full_id, needle, nlen) == 0;
+}
+
+/* Resolves RAW_ID to a canonical subagent ID in OUT: exact match first, then unique suffix
+ * ("acp-exports" -> "claude/acp-exports"), then unique prefix. */
+static int sa_resolve_id(const char *db_path, const char *raw_id, const char *parent_filter, char *out, size_t cap,
+                         char *err, size_t errcap) {
+    char suf_hits[2][PIC_SUBAGENT_ID_CAP], pre_hits[2][PIC_SUBAGENT_ID_CAP];
+    int nsuf = 0, npre = 0;
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    if (!raw_id || !*raw_id) {
+        sa_errf(err, errcap, "missing subagent id");
+        return -1;
+    }
+    if (!sa_check_id(raw_id)) {
+        sa_errf(err, errcap, "invalid subagent id '%s'", raw_id);
+        return -1;
+    }
+    /* 1. Exact match in live slots. */
+    pthread_mutex_lock(&sa_reg_mu);
+    if (sa_find_live_locked(raw_id) != NULL) {
+        pthread_mutex_unlock(&sa_reg_mu);
+        (void)snprintf(out, cap, "%s", raw_id);
+        return 0;
+    }
+    for (size_t i = 0; i < SA_LIVE_MAX; i++) {
+        sa_live *s = sa_slots[i];
+        if (!s || (parent_filter && *parent_filter && strcmp(s->parent_session, parent_filter) != 0)) {
+            continue;
+        }
+        if (sa_match_suffix(s->id, raw_id)) {
+            sa_add_match(suf_hits, &nsuf, s->id);
+        } else if (sa_match_prefix(s->id, raw_id)) {
+            sa_add_match(pre_hits, &npre, s->id);
+        }
+    }
+    pthread_mutex_unlock(&sa_reg_mu);
+
+    /* 2. Exact match + suffix/prefix scan in pic_subagent. */
+    if (db_path && *db_path && access(db_path, R_OK) == 0) {
+        pic_store s;
+        if (sa_open_db(db_path, &s, err, errcap) != 0) {
+            return -1;
+        }
+        {
+            sqlite3_stmt *q = NULL;
+            if (sqlite3_prepare_v2(s.db, "SELECT id FROM pic_subagent WHERE id = ?1", -1, &q, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(q, 1, raw_id, -1, SQLITE_STATIC);
+                if (sqlite3_step(q) == SQLITE_ROW) {
+                    sqlite3_finalize(q);
+                    pic_close(&s);
+                    (void)snprintf(out, cap, "%s", raw_id);
+                    return 0;
+                }
+            }
+            sqlite3_finalize(q);
+        }
+        {
+            sqlite3_stmt *q = NULL;
+            const char *sql = (parent_filter && *parent_filter)
+                                  ? "SELECT id FROM pic_subagent WHERE parent_session = ?1"
+                                  : "SELECT id FROM pic_subagent";
+            if (sqlite3_prepare_v2(s.db, sql, -1, &q, NULL) == SQLITE_OK) {
+                if (parent_filter && *parent_filter) {
+                    sqlite3_bind_text(q, 1, parent_filter, -1, SQLITE_STATIC);
+                }
+                while (sqlite3_step(q) == SQLITE_ROW) {
+                    const char *cid = (const char *)sqlite3_column_text(q, 0);
+                    if (!cid) {
+                        continue;
+                    }
+                    if (sa_match_suffix(cid, raw_id)) {
+                        sa_add_match(suf_hits, &nsuf, cid);
+                    } else if (sa_match_prefix(cid, raw_id)) {
+                        sa_add_match(pre_hits, &npre, cid);
+                    }
+                }
+            }
+            sqlite3_finalize(q);
+        }
+        pic_close(&s);
+    }
+
+    if (nsuf == 1) {
+        (void)snprintf(out, cap, "%s", suf_hits[0]);
+        return 0;
+    }
+    if (nsuf > 1) {
+        sa_errf(err, errcap, "ambiguous subagent id '%s' (matches %s, %s)", raw_id, suf_hits[0], suf_hits[1]);
+        return -1;
+    }
+    if (npre == 1) {
+        (void)snprintf(out, cap, "%s", pre_hits[0]);
+        return 0;
+    }
+    if (npre > 1) {
+        sa_errf(err, errcap, "ambiguous subagent id '%s' (matches %s, %s)", raw_id, pre_hits[0], pre_hits[1]);
+        return -1;
+    }
+    sa_errf(err, errcap, "no subagent with id %s", raw_id);
+    return -1;
 }
 
 /* ---- subagent_update event push queue & pipe (Direction A: subagent -> TUI/RPC) ------------ */
@@ -900,9 +1557,12 @@ static void sa_wire_push_event(void) {
 }
 
 /* Must NEVER be called while holding sa_reg_mu or h->mu. */
-static void sa_ev_emit_for(sa_live *h, const char *state_override) {
-    char id[PIC_SUBAGENT_ID_CAP], psess[64], harness[64], title[160], st[24];
-    int running = 0, pending_perm = 0;
+static void sa_ev_emit_ex(sa_live *h, const char *state_override, const char *delta_kind, const char *delta_text) {
+    char id[PIC_SUBAGENT_ID_CAP], psess[64], kind[16], harness[64], transport[16], ctxm[16];
+    char title[160], st[24], active_tool[180], pperm_title[256];
+    int running = 0, pending_perm = 0, tool_count = 0, has_cost = 0;
+    long long started_ms = 0, updated_ms = 0, ctx_used = 0, ctx_size = 0;
+    double cost_usd = 0.0;
     sqlite3_str *t;
     char *json;
     if (!h) {
@@ -912,9 +1572,21 @@ static void sa_ev_emit_for(sa_live *h, const char *state_override) {
     pthread_mutex_lock(&h->mu);
     (void)snprintf(id, sizeof id, "%s", h->id);
     (void)snprintf(psess, sizeof psess, "%s", h->parent_session);
+    (void)snprintf(kind, sizeof kind, "%s", h->kind[0] ? h->kind : sa_kind_for(h->harness));
     (void)snprintf(harness, sizeof harness, "%s", h->harness);
+    (void)snprintf(transport, sizeof transport, "%s", h->transport[0] ? h->transport : "stdio");
+    (void)snprintf(ctxm, sizeof ctxm, "%s", h->context_mode[0] ? h->context_mode : "fresh");
     (void)snprintf(title, sizeof title, "%s", h->title);
     (void)snprintf(st, sizeof st, "%s", (state_override && *state_override) ? state_override : h->state);
+    (void)snprintf(active_tool, sizeof active_tool, "%s", h->active_tool);
+    (void)snprintf(pperm_title, sizeof pperm_title, "%s", h->pending_perm_title);
+    tool_count = h->tool_count;
+    started_ms = h->started_ms;
+    updated_ms = h->updated_ms ? h->updated_ms : sa_now_ms();
+    cost_usd = h->cost_usd;
+    has_cost = h->has_cost;
+    ctx_used = h->context_used;
+    ctx_size = h->context_size;
     pthread_mutex_unlock(&h->mu);
 
     for (size_t i = 0; i < SA_LIVE_MAX; i++) {
@@ -939,19 +1611,52 @@ static void sa_ev_emit_for(sa_live *h, const char *state_override) {
     pic_rpc_quote(t, id);
     sqlite3_str_appendall(t, ",\"parentSession\":");
     pic_rpc_quote(t, psess);
+    sqlite3_str_appendall(t, ",\"kind\":");
+    pic_rpc_quote(t, kind);
     sqlite3_str_appendall(t, ",\"harness\":");
     pic_rpc_quote(t, harness);
+    sqlite3_str_appendall(t, ",\"transport\":");
+    pic_rpc_quote(t, transport);
+    sqlite3_str_appendall(t, ",\"contextMode\":");
+    pic_rpc_quote(t, ctxm);
     sqlite3_str_appendall(t, ",\"title\":");
     pic_rpc_quote(t, title);
     sqlite3_str_appendall(t, ",\"state\":");
     pic_rpc_quote(t, st);
-    sqlite3_str_appendf(t, ",\"running\":%d,\"pendingPerm\":%d}", running, pending_perm);
+    sqlite3_str_appendf(t, ",\"running\":%d,\"pendingPerm\":%d,\"activeTool\":", running, pending_perm);
+    if (active_tool[0]) {
+        pic_rpc_quote(t, active_tool);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
+    sqlite3_str_appendf(t,
+                        ",\"toolCount\":%d,\"startedMs\":%lld,\"updatedMs\":%lld,\"costUsd\":%.6f,\"hasCost\":%s,"
+                        "\"contextUsed\":%lld,\"contextSize\":%lld,\"pendingPermTitle\":",
+                        tool_count, started_ms, updated_ms, cost_usd, has_cost ? "true" : "false", ctx_used, ctx_size);
+    if (pperm_title[0]) {
+        pic_rpc_quote(t, pperm_title);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
+    if (delta_kind && *delta_kind) {
+        sqlite3_str_appendall(t, ",\"deltaKind\":");
+        pic_rpc_quote(t, delta_kind);
+        if (delta_text) {
+            char dbuf[SA_EVENT_DELTA_CAP + 1];
+            pic_acp_sanitize_multiline(delta_text, dbuf, sizeof dbuf, SA_EVENT_DELTA_CAP);
+            sqlite3_str_appendall(t, ",\"delta\":");
+            pic_rpc_quote(t, dbuf);
+        }
+    }
+    sqlite3_str_appendall(t, "}");
     json = sqlite3_str_finish(t);
     if (json) {
         sa_ev_push_json(json);
         sqlite3_free(json);
     }
 }
+
+static void sa_ev_emit_for(sa_live *h, const char *state_override) { sa_ev_emit_ex(h, state_override, "state", NULL); }
 
 /* ---- cross-process OS bell helpers (Direction B: parent/CLI/TUI/phone -> subagent) --------- */
 
@@ -1091,7 +1796,12 @@ static int sa_valid_perm_mode(const char *s) {
 }
 
 static int sa_valid_deliver_mode(const char *s) {
-    return !s || !*s || strcmp(s, "wait") == 0 || strcmp(s, "follow_up") == 0 || strcmp(s, "steer") == 0;
+    return !s || !*s || strcmp(s, "wait") == 0 || strcmp(s, "follow_up") == 0 || strcmp(s, "steer") == 0 ||
+           strcmp(s, "portal") == 0;
+}
+
+static int sa_valid_sysprompt_mode(const char *s) {
+    return !s || !*s || strcmp(s, "append") == 0 || strcmp(s, "override") == 0;
 }
 
 static const char *sa_acp_perm_for_sub(const char *sub_perm) {
@@ -1106,12 +1816,14 @@ static const char *sa_acp_perm_for_sub(const char *sub_perm) {
 
 /* ---- DB persistence helpers (always open short-lived narrow store on caller thread) -------- */
 
-static void sa_db_update_live(sa_live *h, const char *state, const char *err_msg, int set_finished) {
+static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_msg, int set_finished,
+                                 const char *delta_kind, const char *delta_text) {
     pic_store s;
     sqlite3_stmt *q = NULL;
-    char *out_copy = NULL, *desc_json = NULL, tool_copy[SA_TOOLS_SUMMARY_CAP];
-    int out_trunc = 0, turns = 0, has_cost = 0;
-    long long in_tok = 0, out_tok = 0, now = sa_now_ms();
+    char *out_copy = NULL, *desc_json = NULL, *tx_json = NULL, tool_copy[SA_TOOLS_SUMMARY_CAP];
+    char active_tool[180];
+    int out_trunc = 0, turns = 0, has_cost = 0, tool_count = 0;
+    long long in_tok = 0, out_tok = 0, ctx_used = 0, ctx_size = 0, now = sa_now_ms();
     double cost = 0.0;
     char child_sid[128], aname[128], st_copy[24];
     sqlite3_str *ds = sqlite3_str_new(NULL);
@@ -1120,17 +1832,23 @@ static void sa_db_update_live(sa_live *h, const char *state, const char *err_msg
     if (state && *state) {
         (void)snprintf(h->state, sizeof h->state, "%s", state);
     }
+    h->updated_ms = now;
     (void)snprintf(st_copy, sizeof st_copy, "%s", h->state);
     (void)snprintf(child_sid, sizeof child_sid, "%s", h->child_session_id);
     (void)snprintf(aname, sizeof aname, "%s", h->agent_name);
     (void)snprintf(tool_copy, sizeof tool_copy, "%s", h->tool_summary);
+    (void)snprintf(active_tool, sizeof active_tool, "%s", h->active_tool);
+    tool_count = h->tool_count;
     out_copy = h->out_buf ? strdup(h->out_buf) : strdup("");
     out_trunc = h->out_truncated;
     turns = h->total_turns;
     in_tok = h->input_tokens;
     out_tok = h->output_tokens;
+    ctx_used = h->context_used;
+    ctx_size = h->context_size;
     cost = h->cost_usd;
     has_cost = h->has_cost;
+    tx_json = sa_tx_to_json_locked(h);
     sqlite3_str_appendall(ds, "[");
     for (size_t i = 0; i < h->ndescendants; i++) {
         const sa_descendant *d = &h->descendants[i];
@@ -1163,8 +1881,9 @@ static void sa_db_update_live(sa_live *h, const char *state, const char *err_msg
                     " state = ?4, output_text = ?5, output_truncated = ?6, tool_summary = ?7,"
                     " descendants_json = ?8, error = CASE WHEN ?9 IS NOT NULL THEN ?9 ELSE error END,"
                     " turns = ?10, input_tokens = ?11, output_tokens = ?12, cost_usd = ?13, has_cost = ?14,"
-                    " updated_ms = ?15, finished_ms = CASE WHEN ?16 != 0 THEN ?15 ELSE finished_ms END"
-                    " WHERE id = ?1",
+                    " updated_ms = ?15, finished_ms = CASE WHEN ?16 != 0 THEN ?15 ELSE finished_ms END,"
+                    " active_tool = ?17, tool_count = ?18, context_used = ?19, context_size = ?20,"
+                    " transcript_json = ?21 WHERE id = ?1",
                     -1, &q, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(q, 1, h->id, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 2, aname, -1, SQLITE_STATIC);
@@ -1188,6 +1907,15 @@ static void sa_db_update_live(sa_live *h, const char *state, const char *err_msg
                 sqlite3_bind_int(q, 14, has_cost);
                 sqlite3_bind_int64(q, 15, now);
                 sqlite3_bind_int(q, 16, set_finished ? 1 : 0);
+                if (active_tool[0]) {
+                    sqlite3_bind_text(q, 17, active_tool, -1, SQLITE_STATIC);
+                } else {
+                    sqlite3_bind_null(q, 17);
+                }
+                sqlite3_bind_int(q, 18, tool_count);
+                sqlite3_bind_int64(q, 19, ctx_used);
+                sqlite3_bind_int64(q, 20, ctx_size);
+                sqlite3_bind_text(q, 21, tx_json ? tx_json : "[]", -1, SQLITE_STATIC);
                 (void)sqlite3_step(q);
             }
             sqlite3_finalize(q);
@@ -1198,22 +1926,35 @@ static void sa_db_update_live(sa_live *h, const char *state, const char *err_msg
         pic_close(&s);
     }
     free(out_copy);
+    free(tx_json);
     sqlite3_free(desc_json);
-    sa_ev_emit_for(h, st_copy);
+    if (delta_kind && *delta_kind) {
+        sa_ev_emit_ex(h, st_copy, delta_kind, delta_text);
+    } else if (delta_kind == NULL) {
+        sa_ev_emit_ex(h, st_copy, "state", NULL);
+    }
+}
+
+static void sa_db_update_live(sa_live *h, const char *state, const char *err_msg, int set_finished) {
+    sa_db_update_live_ex(h, state, err_msg, set_finished, NULL, NULL);
 }
 
 static void sa_db_set_pending_perm(sa_live *h, const char *perm_json, const char *ask_id, const char *state) {
     pic_store s;
     sqlite3_stmt *q = NULL;
+    char *tx_json = NULL;
+    long long now = sa_now_ms();
     pthread_mutex_lock(&h->mu);
     (void)snprintf(h->state, sizeof h->state, "%s", state);
+    h->updated_ms = now;
+    tx_json = sa_tx_to_json_locked(h);
     pthread_mutex_unlock(&h->mu);
     if (sa_open_db(h->db_path, &s, NULL, 0) == 0) {
         if (pic_begin(&s) == 0) {
             if (sqlite3_prepare_v2(
                     s.db,
-                    "UPDATE pic_subagent SET state = ?2, pending_perm_json = ?3, pending_ask_id = ?4, updated_ms = ?5"
-                    " WHERE id = ?1",
+                    "UPDATE pic_subagent SET state = ?2, pending_perm_json = ?3, pending_ask_id = ?4,"
+                    " transcript_json = ?5, updated_ms = ?6 WHERE id = ?1",
                     -1, &q, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(q, 1, h->id, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 2, state, -1, SQLITE_STATIC);
@@ -1227,7 +1968,8 @@ static void sa_db_set_pending_perm(sa_live *h, const char *perm_json, const char
                 } else {
                     sqlite3_bind_null(q, 4);
                 }
-                sqlite3_bind_int64(q, 5, sa_now_ms());
+                sqlite3_bind_text(q, 5, tx_json ? tx_json : "[]", -1, SQLITE_STATIC);
+                sqlite3_bind_int64(q, 6, now);
                 (void)sqlite3_step(q);
             }
             sqlite3_finalize(q);
@@ -1237,6 +1979,7 @@ static void sa_db_set_pending_perm(sa_live *h, const char *perm_json, const char
         }
         pic_close(&s);
     }
+    free(tx_json);
     sa_ev_emit_for(h, state);
 }
 
@@ -1306,7 +2049,7 @@ static int sa_deliver_inbox_ex(const char *db_path, const char *parent_session, 
     pic_store s;
     sqlite3_stmt *q = NULL;
     char *line = NULL;
-    char sender[96], got_key[128], got_state[24];
+    char sender[128], got_key[128], got_state[24];
     const char *behavior = (deliver_mode && strcmp(deliver_mode, "steer") == 0) ? "steer" : "followUp";
     pic_inbox_msg m;
     int accepted = 0;
@@ -1464,23 +2207,73 @@ static void sa_on_text(void *ctx, const char *text, size_t len) {
     if (h->out_len > PIC_SUBAGENT_INLINE_CAP) {
         h->out_truncated = 1;
     }
+    sa_tx_append_text_locked(h, "assistant", clean, clen, 1);
+    h->updated_ms = now;
     if (now - h->last_flush_ms >= 200) {
         h->last_flush_ms = now;
         flush = 1;
     }
     pthread_mutex_unlock(&h->mu);
-    free(clean);
     if (flush) {
-        sa_db_update_live(h, NULL, NULL, 0);
+        sa_db_update_live_ex(h, NULL, NULL, 0, "text", clean);
+    } else {
+        sa_ev_emit_ex(h, NULL, "text", clean);
     }
+    free(clean);
+}
+
+static void sa_on_thought(void *ctx, const char *text, size_t len) {
+    sa_live *h = ctx;
+    int flush = 0;
+    long long now;
+    char *raw = NULL, *clean = NULL;
+    size_t clen = 0;
+    if (!h || !text || len == 0) {
+        return;
+    }
+    raw = malloc(len + 1);
+    if (!raw) {
+        return;
+    }
+    memcpy(raw, text, len);
+    raw[len] = '\0';
+    clean = sa_sanitize_alloc(raw, 1);
+    free(raw);
+    if (!clean) {
+        return;
+    }
+    clen = strlen(clean);
+    if (clen == 0) {
+        free(clean);
+        return;
+    }
+    now = sa_now_ms();
+    pthread_mutex_lock(&h->mu);
+    sa_tx_append_text_locked(h, "thought", clean, clen, 1);
+    h->updated_ms = now;
+    if (now - h->last_flush_ms >= 200) {
+        h->last_flush_ms = now;
+        flush = 1;
+    }
+    pthread_mutex_unlock(&h->mu);
+    if (flush) {
+        sa_db_update_live_ex(h, NULL, NULL, 0, "thought", clean);
+    } else {
+        sa_ev_emit_ex(h, NULL, "thought", clean);
+    }
+    free(clean);
 }
 
 static void sa_on_tool(void *ctx, const pic_acp_tool_event *ev) {
     sa_live *h = ctx;
-    char c_title[180] = "", c_kind[64] = "", c_status[64] = "", entry[256];
+    char c_tid[128] = "", c_title[180] = "", c_kind[64] = "", c_status[64] = "", entry[256];
     const char *label;
+    int is_done;
     if (!h || !ev) {
         return;
+    }
+    if (ev->tool_call_id && *ev->tool_call_id) {
+        pic_acp_sanitize(ev->tool_call_id, c_tid, sizeof c_tid, sizeof c_tid - 1);
     }
     if (ev->title && *ev->title) {
         pic_acp_sanitize(ev->title, c_title, sizeof c_title, sizeof c_title - 1);
@@ -1492,8 +2285,15 @@ static void sa_on_tool(void *ctx, const pic_acp_tool_event *ev) {
         pic_acp_sanitize(ev->status, c_status, sizeof c_status, sizeof c_status - 1);
     }
     label = c_title[0] ? c_title : c_kind[0] ? c_kind : "tool";
+    is_done = strcmp(c_status, "completed") == 0 || strcmp(c_status, "failed") == 0 || strcmp(c_status, "cancelled") == 0;
     (void)snprintf(entry, sizeof entry, "%s%s%s%s", label, c_status[0] ? " (" : "", c_status, c_status[0] ? ")" : "");
     pthread_mutex_lock(&h->mu);
+    sa_tx_upsert_tool_locked(h, c_tid, label, c_status[0] ? c_status : "in_progress");
+    if (is_done) {
+        h->active_tool[0] = '\0';
+    } else {
+        (void)snprintf(h->active_tool, sizeof h->active_tool, "%s", label);
+    }
     {
         size_t cur = strlen(h->tool_summary);
         size_t elen = strlen(entry);
@@ -1517,7 +2317,28 @@ static void sa_on_tool(void *ctx, const pic_acp_tool_event *ev) {
         }
     }
     pthread_mutex_unlock(&h->mu);
-    sa_db_update_live(h, NULL, NULL, 0);
+    sa_db_update_live_ex(h, NULL, NULL, 0, "tool", entry);
+}
+
+static void sa_on_usage(void *ctx, long long used, long long size, double cost_usd, int has_cost) {
+    sa_live *h = ctx;
+    if (!h) {
+        return;
+    }
+    pthread_mutex_lock(&h->mu);
+    if (used >= 0) {
+        h->context_used = used;
+    }
+    if (size >= 0) {
+        h->context_size = size;
+    }
+    if (has_cost) {
+        h->cost_usd = h->turn_base_cost + cost_usd;
+        h->has_cost = 1;
+    }
+    h->updated_ms = sa_now_ms();
+    pthread_mutex_unlock(&h->mu);
+    sa_db_update_live_ex(h, NULL, NULL, 0, "state", NULL);
 }
 
 static void sa_on_subagent(void *ctx, const pic_acp_subagent_event *ev) {
@@ -1715,7 +2536,7 @@ static pic_acp_perm_decision sa_on_permission(void *ctx, const char *params_json
                                               size_t option_cap) {
     sa_live *h = ctx;
     sqlite3 *mem = NULL;
-    char title[256] = "Permission request", ask_id[PIC_ASK_ID_LEN + 1] = "", ask_key[96];
+    char title[256] = "Permission request", ask_id[PIC_ASK_ID_LEN + 1] = "", ask_key[128];
     char *perm_json = NULL;
     char decision[24] = "deny", explicit_opt[128] = "", by[24] = "rpc";
     int decided_in_mem = 0;
@@ -1761,9 +2582,9 @@ static pic_acp_perm_decision sa_on_permission(void *ctx, const char *params_json
         if (sa_open_db(h->db_path, &s, NULL, 0) == 0) {
             char ask_title[160], ask_body[512];
             pic_ask_new an;
-            (void)snprintf(ask_title, sizeof ask_title, "Subagent %s (%s): %.80s", h->id, h->harness, title);
-            (void)snprintf(ask_body, sizeof ask_body, "Subagent %s (%s) requests permission: %s", h->id, h->harness,
-                           title);
+            const char *kcap = strcmp(h->kind, "subagent") == 0 ? "Subagent" : "Subharness";
+            (void)snprintf(ask_title, sizeof ask_title, "%s %s: %.80s", kcap, h->id, title);
+            (void)snprintf(ask_body, sizeof ask_body, "%s %s requests permission: %s", kcap, h->id, title);
             memset(&an, 0, sizeof an);
             an.key = ask_key;
             an.session = h->parent_session;
@@ -1788,8 +2609,10 @@ static pic_acp_perm_decision sa_on_permission(void *ctx, const char *params_json
 
     pthread_mutex_lock(&h->mu);
     (void)snprintf(h->pending_ask_id, sizeof h->pending_ask_id, "%s", ask_id);
+    (void)snprintf(h->pending_perm_title, sizeof h->pending_perm_title, "%s", title);
     h->pending_ask_expires_ms = ask_exp_ms;
     h->perm_waiting = 1;
+    sa_tx_push_perm_locked(h, title, "pending");
     pthread_mutex_unlock(&h->mu);
     if (ask_exp_ms > 0) {
         sa_pipe_signal(sa_ctrl_wake[1]);
@@ -1797,14 +2620,15 @@ static pic_acp_perm_decision sa_on_permission(void *ctx, const char *params_json
 
     sa_db_set_pending_perm(h, perm_json, ask_id, "requires_action");
 
-    /* Notify parent LLM via inbox when permissionMode is ask-parent. */
-    if (strcmp(h->permission_mode, "ask-parent") == 0) {
+    /* Notify parent LLM via inbox when permissionMode is ask-parent (never in portal mode). */
+    if (!h->is_portal && strcmp(h->permission_mode, "ask-parent") == 0) {
         char c_title[256], msg[768];
+        const char *klabel = h->kind[0] ? h->kind : sa_kind_for(h->harness);
         pic_acp_sanitize(title, c_title, sizeof c_title, sizeof c_title - 1);
         (void)snprintf(msg, sizeof msg,
-                       "[subagent %s (%s) NEEDS_PERMISSION] %s — call agent_permission(id=\"%s\", "
+                       "[%s %s \xc2\xb7 NEEDS_PERMISSION] %s — call agent_permission(id=\"%s\", "
                        "decision=\"allow\"|\"allow_always\"|\"deny\")",
-                       h->id, h->harness, c_title, h->id);
+                       klabel, h->id, c_title, h->id);
         sa_deliver_inbox(h->db_path, h->parent_session, h->id, h->deliver_mode, ask_key, msg);
     }
 
@@ -1892,7 +2716,11 @@ static pic_acp_perm_decision sa_on_permission(void *ctx, const char *params_json
     h->perm_decided = 0;
     h->perm_ask_settled = 0;
     h->pending_ask_id[0] = '\0';
+    h->pending_perm_title[0] = '\0';
     h->pending_ask_expires_ms = 0;
+    sa_tx_settle_perm_locked(h, (strcmp(decision, "allow") == 0 || strcmp(decision, "allow_always") == 0) ? "allowed"
+                                : strcmp(decision, "cancel") == 0                                        ? "cancelled"
+                                                                                                         : "denied");
     pthread_mutex_unlock(&h->mu);
 
     sa_db_set_pending_perm(h, NULL, NULL, "running");
@@ -1920,9 +2748,10 @@ static int sa_notify_parent_done_ex(sa_live *h, const char *final_state, const c
                                     int ring_now) {
     char *text_copy = NULL, *clean_text = NULL, *msg = NULL;
     char clean_err[PIC_ERR_CAP] = "";
+    const char *klabel = h->kind[0] ? h->kind : sa_kind_for(h->harness);
     int trunc = 0, accepted = 0;
-    char key[96];
-    if (strcmp(h->deliver_mode, "wait") == 0) {
+    char key[128];
+    if (h->is_portal || strcmp(h->deliver_mode, "wait") == 0 || strcmp(h->deliver_mode, "portal") == 0) {
         return 0;
     }
     if (err_msg && *err_msg) {
@@ -1947,17 +2776,17 @@ static int sa_notify_parent_done_ex(sa_live *h, const char *final_state, const c
         free(text_copy);
     }
     if (strcmp(final_state, "failed") == 0 || (strcmp(final_state, "stopped") == 0 && clean_err[0])) {
-        msg = sa_fmt(NULL, 0, "[subagent %s (%s) %s] %s", h->id, h->harness,
+        msg = sa_fmt(NULL, 0, "[%s %s \xc2\xb7 %s] %s", klabel, h->id,
                      strcmp(final_state, "failed") == 0 ? "FAILED" : "STOPPED",
                      clean_err[0] ? clean_err : "subagent failed");
     } else if (trunc) {
         msg = sa_fmt(NULL, 0,
-                     "[subagent %s (%s) %s]\n%s\n[Output truncated at 50 KB; full output saved — call "
+                     "[%s %s \xc2\xb7 %s]\n%s\n[Output truncated at 50 KB; full output saved — call "
                      "agent_inspect(id=\"%s\", offset=51200) to read.]",
-                     h->id, h->harness, strcmp(final_state, "done") == 0 ? "DONE" : final_state,
+                     klabel, h->id, strcmp(final_state, "done") == 0 ? "DONE" : final_state,
                      clean_text ? clean_text : "", h->id);
     } else {
-        msg = sa_fmt(NULL, 0, "[subagent %s (%s) %s]\n%s", h->id, h->harness,
+        msg = sa_fmt(NULL, 0, "[%s %s \xc2\xb7 %s]\n%s", klabel, h->id,
                      strcmp(final_state, "done") == 0 ? "DONE" : final_state,
                      clean_text && *clean_text ? clean_text : "(no output)");
     }
@@ -2014,6 +2843,7 @@ static void *sa_worker(void *arg) {
     memset(&sopts, 0, sizeof sopts);
     sopts.cwd = h->workspace;
     sopts.system_prompt = h->system_prompt;
+    sopts.system_prompt_mode = h->system_prompt_mode[0] ? h->system_prompt_mode : "append";
     sopts.model = h->model[0] ? h->model : NULL;
     sopts.thinking = h->thinking[0] ? h->thinking : NULL;
     sopts.permission_mode = sa_acp_perm_for_sub(h->permission_mode);
@@ -2059,23 +2889,27 @@ static void *sa_worker(void *arg) {
                 pic_acp_sanitize(an, h->agent_name, sizeof h->agent_name, sizeof h->agent_name - 1);
             }
         }
-        /* Queue initial task for the turn loop. */
+        /* Queue initial task for the turn loop (NULL in idle Portal Mode). */
+        int has_init = 0;
         if (h->initial_task) {
             (void)sa_q_push_back_locked(h, h->initial_task);
             free(h->initial_task);
             h->initial_task = NULL;
+            has_init = 1;
+        } else {
+            (void)snprintf(h->state, sizeof h->state, "idle");
         }
         h->ready = 1;
         h->ready_ok = 1;
         pthread_cond_broadcast(&h->ready_cond);
         pthread_mutex_unlock(&h->mu);
+        sa_db_update_live(h, has_init ? "running" : "idle", NULL, 0);
     }
-
-    sa_db_update_live(h, "running", NULL, 0);
 
     for (;;) {
         char *prompt_raw = NULL;
         char *prompt_send = NULL;
+        char *clean_user = NULL;
         pic_acp_callbacks cb;
         pic_acp_prompt_result res;
         int rc;
@@ -2101,7 +2935,26 @@ static void *sa_worker(void *arg) {
         h->cancel_for_steer = 0;
         h->busy = 1;
         h->turn_finishing = 0;
+        h->active_tool[0] = '\0';
+        h->turn_base_cost = h->cost_usd;
         (void)snprintf(h->state, sizeof h->state, "running");
+        if (!first_turn && h->out_buf && h->out_len > 0 && h->out_len + 2 < SA_OUTPUT_DB_CAP) {
+            if (h->out_len + 2 > h->out_cap) {
+                size_t ncap = h->out_cap ? h->out_cap * 2 : 4096;
+                if (ncap > SA_OUTPUT_DB_CAP + 1) {
+                    ncap = SA_OUTPUT_DB_CAP + 1;
+                }
+                char *nb = realloc(h->out_buf, ncap);
+                if (nb) {
+                    h->out_buf = nb;
+                    h->out_cap = ncap;
+                }
+            }
+            if (h->out_buf && h->out_len + 2 <= h->out_cap) {
+                h->out_buf[h->out_len++] = '\n';
+                h->out_buf[h->out_len] = '\0';
+            }
+        }
         /* Drain stale stop wakeups while holding h->mu so signals arriving after unlock are never lost. */
         sa_pipe_drain(h->stop_pipe[0]);
         pthread_mutex_unlock(&h->mu);
@@ -2109,19 +2962,14 @@ static void *sa_worker(void *arg) {
             sa_pipe_signal(sa_ctrl_wake[1]);
         }
 
-        if (!first_turn) {
-            int need_nl = 0;
+        clean_user = sa_sanitize_alloc(prompt_raw, 1);
+        if (clean_user && *clean_user) {
             pthread_mutex_lock(&h->mu);
-            need_nl = h->out_buf && h->out_len > 0 && h->out_len + 2 < SA_OUTPUT_DB_CAP;
+            sa_tx_append_text_locked(h, "user", clean_user, strlen(clean_user), 0);
             pthread_mutex_unlock(&h->mu);
-            if (need_nl) {
-                sa_on_text(h, "\n", 1);
-            }
         }
-
-        if (!first_turn) {
-            sa_db_update_live(h, "running", NULL, 0);
-        }
+        sa_db_update_live_ex(h, "running", NULL, 0, "user", clean_user ? clean_user : "");
+        free(clean_user);
 
         if (first_turn && h->system_prompt && h->system_prompt[0] && h->drv->prepend_preamble) {
             prompt_send = h->drv->prepend_preamble(ac, h->system_prompt, prompt_raw);
@@ -2132,6 +2980,9 @@ static void *sa_worker(void *arg) {
         first_turn = 0;
 
         if (!prompt_send) {
+            pthread_mutex_lock(&h->mu);
+            sa_tx_append_text_locked(h, "error", "out of memory", 13, 0);
+            pthread_mutex_unlock(&h->mu);
             sa_db_update_live(h, "failed", "out of memory", 1);
             sa_fire_stop_hook(h, "failed", "out of memory");
             sa_notify_parent_done(h, "failed", "out of memory", h->total_turns + 1);
@@ -2150,8 +3001,10 @@ static void *sa_worker(void *arg) {
         cb.read_only = strcmp(h->permission_mode, "read-only") == 0 ? 1 : 0;
         cb.workspace = h->workspace;
         cb.on_text = sa_on_text;
+        cb.on_thought = sa_on_thought;
         cb.on_tool = sa_on_tool;
         cb.on_subagent = sa_on_subagent;
+        cb.on_usage = sa_on_usage;
         cb.on_permission = sa_on_permission;
         cb.on_fs_read = sa_on_fs_read;
 
@@ -2169,14 +3022,21 @@ static void *sa_worker(void *arg) {
             pthread_mutex_lock(&h->mu);
             h->total_turns++;
             turn_num = h->total_turns;
+            h->active_tool[0] = '\0';
             if (res.input_tokens > 0) {
                 h->input_tokens += res.input_tokens;
             }
             if (res.output_tokens > 0) {
                 h->output_tokens += res.output_tokens;
             }
+            if (res.context_used > 0) {
+                h->context_used = res.context_used;
+            }
+            if (res.context_size > 0) {
+                h->context_size = res.context_size;
+            }
             if (res.has_cost) {
-                h->cost_usd += res.cost_usd;
+                h->cost_usd = h->turn_base_cost + res.cost_usd;
                 h->has_cost = 1;
             }
             was_steer_interrupt = h->cancel_for_steer;
@@ -2207,6 +3067,9 @@ static void *sa_worker(void *arg) {
                 int ring;
                 pic_acp_sanitize(err[0] ? err : "subagent prompt failed", clean_err, sizeof clean_err,
                                  sizeof clean_err - 1);
+                pthread_mutex_lock(&h->mu);
+                sa_tx_append_text_locked(h, "error", clean_err, strlen(clean_err), 0);
+                pthread_mutex_unlock(&h->mu);
                 ring = sa_notify_parent_done_ex(h, "failed", clean_err, turn_num, 0);
                 sa_db_update_live(h, "failed", clean_err, 1);
                 if (ring) {
@@ -2239,6 +3102,9 @@ static void *sa_worker(void *arg) {
             }
 
             if (hit_spend) {
+                pthread_mutex_lock(&h->mu);
+                sa_tx_append_text_locked(h, "error", "subagent spend cap exceeded", 27, 0);
+                pthread_mutex_unlock(&h->mu);
                 int ring = sa_notify_parent_done_ex(h, "stopped", "subagent spend cap exceeded", turn_num, 0);
                 sa_db_update_live(h, "stopped", "subagent spend cap exceeded", 1);
                 if (ring) {
@@ -2257,6 +3123,11 @@ static void *sa_worker(void *arg) {
             }
 
             if (was_term) {
+                if (sreason[0]) {
+                    pthread_mutex_lock(&h->mu);
+                    sa_tx_append_text_locked(h, "error", sreason, strlen(sreason), 0);
+                    pthread_mutex_unlock(&h->mu);
+                }
                 int ring = sreason[0] ? sa_notify_parent_done_ex(h, "stopped", sreason, turn_num, 0) : 0;
                 sa_db_update_live(h, "stopped", sreason[0] ? sreason : NULL, 1);
                 if (ring) {
@@ -2278,6 +3149,7 @@ static void *sa_worker(void *arg) {
                     int ring;
                     pthread_mutex_lock(&h->mu);
                     sa_q_clear_locked(h);
+                    sa_tx_append_text_locked(h, "error", "subagent maxTurns reached", 25, 0);
                     pthread_mutex_unlock(&h->mu);
                     ring = sa_notify_parent_done_ex(h, "stopped", "subagent maxTurns reached", turn_num, 0);
                     sa_db_update_live(h, "stopped", "subagent maxTurns reached", 1);
@@ -2337,14 +3209,18 @@ static void *sa_worker(void *arg) {
                 sa_q_clear_locked(h);
                 pthread_mutex_unlock(&h->mu);
             }
-            {
+            if (h->is_portal && !hit_turns) {
+                /* Interactive Portal Mode: return cleanly to idle for the next human turn with zero
+                 * parent conversation inbox spam. */
+                sa_db_update_live(h, "idle", NULL, 0);
+            } else {
                 int ring = sa_notify_parent_done_ex(h, "done", NULL, turn_num, 0);
                 sa_db_update_live(h, "done", NULL, 1);
                 if (ring) {
                     sa_ring_parent_inbox(h->db_path, h->parent_session);
                 }
+                sa_fire_stop_hook(h, "done", NULL);
             }
-            sa_fire_stop_hook(h, "done", NULL);
             pthread_mutex_lock(&h->mu);
             h->busy = 0;
             h->turn_finishing = 0;
@@ -2874,6 +3750,7 @@ static void sa_free_live(sa_live *h) {
         close(h->turn_pipe[1]);
     }
     sa_q_clear_locked(h);
+    sa_tx_free_locked(h);
     free(h->system_prompt);
     free(h->initial_task);
     free(h->out_buf);
@@ -3067,16 +3944,18 @@ void pic_subagent_shutdown(void) {
 
 int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_cap, char *err, size_t errcap) {
     pic_sub_role role;
-    int has_role = 0;
+    int has_role = 0, is_portal = 0, has_task = 0;
     const pic_sub_driver *drv;
-    char *def_harness = NULL, *sys_prompt = NULL;
-    const char *harness, *model, *thinking, *ctx_mode, *perm_mode, *deliv_mode, *proto;
+    char *def_harness = NULL, *global_sp = NULL, *sys_prompt = NULL;
+    const char *harness, *model, *thinking, *ctx_mode, *perm_mode, *deliv_mode, *sp_mode, *proto;
+    const char *kind, *transport;
     long max_turns;
     double max_spend, setting_spend;
     int depth, max_depth, max_conc;
     sa_live *h = NULL;
     size_t slot_idx = SA_LIVE_MAX;
     char id[PIC_SUBAGENT_ID_CAP] = "";
+    long long started_ms;
 
     memset(&role, 0, sizeof role);
     if (err && errcap) {
@@ -3085,8 +3964,13 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
     if (id_out && id_cap) {
         id_out[0] = '\0';
     }
-    if (!opts || !opts->db_path || !*opts->db_path || !opts->workspace || !*opts->workspace || !opts->task ||
-        !*opts->task) {
+    if (!opts || !opts->db_path || !*opts->db_path || !opts->workspace || !*opts->workspace) {
+        sa_errf(err, errcap, "agent requires workspace and journal");
+        return -1;
+    }
+    is_portal = opts->portal || (opts->deliver_mode && strcmp(opts->deliver_mode, "portal") == 0);
+    has_task = opts->task && opts->task[0] != '\0';
+    if (!has_task && !is_portal) {
         sa_errf(err, errcap, "agent requires task, workspace, and journal");
         return -1;
     }
@@ -3128,8 +4012,15 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
     ctx_mode = (opts->context_mode && opts->context_mode[0]) ? opts->context_mode : "fresh";
     perm_mode = (opts->permission_mode && opts->permission_mode[0]) ? opts->permission_mode
                 : (role.permission_mode && role.permission_mode[0]) ? role.permission_mode
+                : is_portal                                         ? "ask-user"
                                                                     : "read-only";
-    deliv_mode = (opts->deliver_mode && opts->deliver_mode[0]) ? opts->deliver_mode : "follow_up";
+    deliv_mode = (opts->deliver_mode && opts->deliver_mode[0]) ? opts->deliver_mode
+                 : is_portal                                   ? "portal"
+                                                               : "follow_up";
+    if (is_portal && strcmp(deliv_mode, "portal") != 0 && !opts->deliver_mode) {
+        deliv_mode = "portal";
+    }
+    sp_mode = (opts->system_prompt_mode && opts->system_prompt_mode[0]) ? opts->system_prompt_mode : "append";
     max_turns = opts->max_turns > 0 ? opts->max_turns : role.max_turns;
     max_spend = opts->max_spend > 0.0 ? opts->max_spend : role.max_spend;
 
@@ -3143,7 +4034,11 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
         goto fail;
     }
     if (!sa_valid_deliver_mode(deliv_mode)) {
-        sa_errf(err, errcap, "invalid mode '%s' (expected wait, follow_up, or steer)", deliv_mode);
+        sa_errf(err, errcap, "invalid mode '%s' (expected wait, follow_up, steer, or portal)", deliv_mode);
+        goto fail;
+    }
+    if (!sa_valid_sysprompt_mode(sp_mode)) {
+        sa_errf(err, errcap, "invalid systemPromptMode '%s' (expected append or override)", sp_mode);
         goto fail;
     }
     if (strcmp(perm_mode, "ask-parent") == 0 && strcmp(deliv_mode, "wait") == 0) {
@@ -3156,6 +4051,9 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
         sa_errf(err, errcap, "unknown subagent protocol driver '%s'", proto);
         goto fail;
     }
+
+    kind = sa_kind_for(harness);
+    transport = drv->transport ? drv->transport(harness) : "stdio";
 
     /* Spend cap pre-check (using top-level subagent costs only). */
     setting_spend = sa_setting_max_spend();
@@ -3234,14 +4132,15 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
     }
     pthread_mutex_unlock(&sa_reg_mu);
 
-    sa_gen_id(id, sizeof id);
+    sa_gen_slug_id(opts->db_path, harness, ctx_mode, opts->name, opts->title, has_role ? opts->as_role : NULL,
+                   opts->task, id, sizeof id);
 
     /* Fire SubagentStart hook before opening harness or inserting row. */
     {
         pic_hooks *hk = pic_hooks_load(opts->workspace, NULL, NULL);
         if (hk && pic_hooks_has(hk, "SubagentStart")) {
             pic_store hs;
-            if (sa_open_db(opts->db_path, &hs, err, errcap) != 0) {
+            if (sa_open_db_ex(opts->db_path, &hs, 1, err, errcap) != 0) {
                 pic_hooks_free(hk);
                 goto fail;
             }
@@ -3251,10 +4150,12 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
             pic_rpc_quote(ex, opts->parent_session ? opts->parent_session : "");
             sqlite3_str_appendall(ex, ",\"subagent_id\":");
             pic_rpc_quote(ex, id);
+            sqlite3_str_appendall(ex, ",\"kind\":");
+            pic_rpc_quote(ex, kind);
             sqlite3_str_appendall(ex, ",\"harness\":");
             pic_rpc_quote(ex, harness);
             sqlite3_str_appendall(ex, ",\"task\":");
-            pic_rpc_quote(ex, opts->task);
+            pic_rpc_quote(ex, has_task ? opts->task : "");
             sqlite3_str_appendall(ex, ",\"context\":");
             pic_rpc_quote(ex, ctx_mode);
             sqlite3_str_appendall(ex, ",\"permissionMode\":");
@@ -3280,7 +4181,11 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
         pic_hooks_free(hk);
     }
 
-    sys_prompt = pic_sub_compose_prompt(sa_setting_terse(), role.system_prompt);
+    global_sp = sa_setting_system_prompt();
+    sys_prompt = pic_sub_compose_prompt_ex(is_portal ? 0 : sa_setting_terse(), global_sp, role.system_prompt,
+                                           opts->system_prompt, sp_mode);
+    free(global_sp);
+    global_sp = NULL;
 
     h = calloc(1, sizeof *h);
     if (!h) {
@@ -3313,6 +4218,7 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
     pthread_cond_init(&h->turn_cond, NULL);
     pthread_cond_init(&h->perm_cond, NULL);
 
+    started_ms = sa_now_ms();
     h->used = 1;
     h->refs = 1; /* caller ref */
     (void)snprintf(h->id, sizeof h->id, "%s", id);
@@ -3321,6 +4227,8 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
     (void)snprintf(h->db_path, sizeof h->db_path, "%s", opts->db_path);
     (void)snprintf(h->workspace, sizeof h->workspace, "%s", opts->workspace);
     (void)snprintf(h->harness, sizeof h->harness, "%s", harness);
+    (void)snprintf(h->kind, sizeof h->kind, "%s", kind);
+    (void)snprintf(h->transport, sizeof h->transport, "%s", transport);
     (void)snprintf(h->protocol, sizeof h->protocol, "%s", proto);
     if (has_role) {
         (void)snprintf(h->role_name, sizeof h->role_name, "%s", opts->as_role);
@@ -3334,12 +4242,20 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
     (void)snprintf(h->context_mode, sizeof h->context_mode, "%s", ctx_mode);
     (void)snprintf(h->permission_mode, sizeof h->permission_mode, "%s", perm_mode);
     (void)snprintf(h->deliver_mode, sizeof h->deliver_mode, "%s", deliv_mode);
+    (void)snprintf(h->system_prompt_mode, sizeof h->system_prompt_mode, "%s", sp_mode);
+    h->is_portal = is_portal ? 1 : 0;
     if (opts->title && opts->title[0]) {
         pic_acp_sanitize(opts->title, h->title, sizeof h->title, sizeof h->title - 1);
-    } else {
+    } else if (has_task) {
         pic_acp_sanitize(opts->task, h->title, sizeof h->title, 80);
+    } else if (opts->name && opts->name[0]) {
+        pic_acp_sanitize(opts->name, h->title, sizeof h->title, sizeof h->title - 1);
+    } else {
+        (void)snprintf(h->title, sizeof h->title, "Portal (%s)", harness);
     }
-    (void)snprintf(h->state, sizeof h->state, "running");
+    (void)snprintf(h->state, sizeof h->state, "%s", has_task ? "running" : "idle");
+    h->started_ms = started_ms;
+    h->updated_ms = started_ms;
     h->max_turns = max_turns;
     h->max_spend = max_spend;
     h->timeout_ms = opts->timeout_ms;
@@ -3347,21 +4263,22 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
     h->drv = drv;
     h->system_prompt = sys_prompt;
     sys_prompt = NULL;
-    h->initial_task = strdup(opts->task);
-    if (!h->initial_task) {
-        sa_errf(err, errcap, "out of memory");
-        sa_free_live(h);
-        h = NULL;
-        goto fail;
+    if (has_task) {
+        h->initial_task = strdup(opts->task);
+        if (!h->initial_task) {
+            sa_errf(err, errcap, "out of memory");
+            sa_free_live(h);
+            h = NULL;
+            goto fail;
+        }
     }
 
     /* Persist initial pic_subagent row before starting worker thread. */
     {
         pic_store s;
         sqlite3_stmt *q = NULL;
-        long long now = sa_now_ms();
         int ok = 0;
-        if (sa_open_db(h->db_path, &s, err, errcap) != 0) {
+        if (sa_open_db_ex(h->db_path, &s, 1, err, errcap) != 0) {
             sa_free_live(h);
             h = NULL;
             goto fail;
@@ -3371,8 +4288,8 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
                     s.db,
                     "INSERT INTO pic_subagent(id, parent_session, parent_effect, harness, protocol, title, task,"
                     " role_name, model, context_mode, permission_mode, deliver_mode, state, output_text,"
-                    " descendants_json, created_ms, updated_ms)"
-                    " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'running','','[]',?13,?13)",
+                    " descendants_json, created_ms, updated_ms, kind, transport, started_ms, transcript_json)"
+                    " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'','[]',?14,?14,?15,?16,?14,'[]')",
                     -1, &q, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(q, 1, h->id, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 2, h->parent_session, -1, SQLITE_STATIC);
@@ -3380,7 +4297,7 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
                 sqlite3_bind_text(q, 4, h->harness, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 5, h->protocol, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 6, h->title, -1, SQLITE_STATIC);
-                sqlite3_bind_text(q, 7, opts->task, -1, SQLITE_STATIC);
+                sqlite3_bind_text(q, 7, has_task ? opts->task : "", -1, SQLITE_STATIC);
                 if (h->role_name[0]) {
                     sqlite3_bind_text(q, 8, h->role_name, -1, SQLITE_STATIC);
                 } else {
@@ -3394,7 +4311,10 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
                 sqlite3_bind_text(q, 10, h->context_mode, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 11, h->permission_mode, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 12, h->deliver_mode, -1, SQLITE_STATIC);
-                sqlite3_bind_int64(q, 13, now);
+                sqlite3_bind_text(q, 13, has_task ? "running" : "idle", -1, SQLITE_STATIC);
+                sqlite3_bind_int64(q, 14, started_ms);
+                sqlite3_bind_text(q, 15, h->kind, -1, SQLITE_STATIC);
+                sqlite3_bind_text(q, 16, h->transport, -1, SQLITE_STATIC);
                 ok = sqlite3_step(q) == SQLITE_DONE;
             }
             sqlite3_finalize(q);
@@ -3443,7 +4363,7 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
     }
     h->thread_started = 1;
     pthread_mutex_unlock(&sa_reg_mu);
-    sa_ev_emit_for(h, "running");
+    sa_ev_emit_for(h, has_task ? "running" : "idle");
 
     /* Wait for driver open + session/new handshake so connection errors surface immediately. */
     pthread_mutex_lock(&h->mu);
@@ -3480,7 +4400,7 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
     }
 
     /* For mode "wait", block event-driven until first turn completes or pic_interrupted fires. */
-    if (strcmp(deliv_mode, "wait") == 0) {
+    if (has_task && strcmp(deliv_mode, "wait") == 0) {
         sa_wait_for_turn(h, 1);
     }
 
@@ -3491,6 +4411,7 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
 
 fail:
     free(def_harness);
+    free(global_sp);
     free(sys_prompt);
     pic_sub_role_free(&role);
     return -1;
@@ -3527,14 +4448,29 @@ static void sa_append_row_json(sqlite3_str *t, sqlite3_stmt *q, int include_full
     long long updated = sqlite3_column_int64(q, 27);
     long long finished = sqlite3_column_type(q, 28) == SQLITE_NULL ? 0 : sqlite3_column_int64(q, 28);
     long long out_bytes_col = sqlite3_column_int64(q, 29);
+    const char *kind_col = (const char *)sqlite3_column_text(q, 30);
+    const char *transport_col = (const char *)sqlite3_column_text(q, 31);
+    const char *active_tool = (const char *)sqlite3_column_text(q, 32);
+    int tool_count = sqlite3_column_int(q, 33);
+    long long started_ms = sqlite3_column_int64(q, 34);
+    long long ctx_used = sqlite3_column_int64(q, 35);
+    long long ctx_size = sqlite3_column_int64(q, 36);
+    const char *tx_json = (const char *)sqlite3_column_text(q, 37);
+    const char *eff_kind = (kind_col && *kind_col) ? kind_col : sa_kind_for(harness);
+    const char *eff_transport = (transport_col && *transport_col) ? transport_col : "stdio";
+    long long eff_started = started_ms > 0 ? started_ms : created;
     size_t total = out_bytes_col > 0 ? (size_t)out_bytes_col : (out_txt ? strlen(out_txt) : 0);
 
     sqlite3_str_appendall(t, "{\"id\":");
     pic_rpc_quote(t, id ? id : "");
     sqlite3_str_appendall(t, ",\"parentSession\":");
     pic_rpc_quote(t, psess ? psess : "");
+    sqlite3_str_appendall(t, ",\"kind\":");
+    pic_rpc_quote(t, eff_kind);
     sqlite3_str_appendall(t, ",\"harness\":");
     pic_rpc_quote(t, harness ? harness : "");
+    sqlite3_str_appendall(t, ",\"transport\":");
+    pic_rpc_quote(t, eff_transport);
     sqlite3_str_appendall(t, ",\"protocol\":");
     pic_rpc_quote(t, proto ? proto : "acp");
     sqlite3_str_appendall(t, ",\"agentName\":");
@@ -3609,7 +4545,15 @@ static void sa_append_row_json(sqlite3_str *t, sqlite3_stmt *q, int include_full
     }
     sqlite3_str_appendall(t, ",\"toolSummary\":");
     pic_rpc_quote(t, tools ? tools : "");
+    sqlite3_str_appendall(t, ",\"activeTool\":");
+    if (active_tool && *active_tool) {
+        pic_rpc_quote(t, active_tool);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
+    sqlite3_str_appendf(t, ",\"toolCount\":%d", tool_count);
     sqlite3_str_appendf(t, ",\"descendants\":%s", (desc && *desc == '[') ? desc : "[]");
+    sqlite3_str_appendf(t, ",\"transcript\":%s", (tx_json && *tx_json == '[') ? tx_json : "[]");
     sqlite3_str_appendf(t, ",\"pendingPermission\":%s", (pperm && *pperm == '{') ? pperm : "null");
     sqlite3_str_appendall(t, ",\"pendingAskId\":");
     if (pask && *pask) {
@@ -3624,9 +4568,11 @@ static void sa_append_row_json(sqlite3_str *t, sqlite3_stmt *q, int include_full
         sqlite3_str_appendall(t, "null");
     }
     sqlite3_str_appendf(t,
-                        ",\"turns\":%d,\"inputTokens\":%lld,\"outputTokens\":%lld,\"costUsd\":%.6f,\"hasCost\":%s,"
-                        "\"createdMs\":%lld,\"updatedMs\":%lld",
-                        turns, in_tok, out_tok, cost, has_cost ? "true" : "false", created, updated);
+                        ",\"turns\":%d,\"inputTokens\":%lld,\"outputTokens\":%lld,"
+                        "\"contextUsed\":%lld,\"contextSize\":%lld,\"costUsd\":%.6f,\"hasCost\":%s,"
+                        "\"startedMs\":%lld,\"createdMs\":%lld,\"updatedMs\":%lld",
+                        turns, in_tok, out_tok, ctx_used, ctx_size, cost, has_cost ? "true" : "false", eff_started,
+                        created, updated);
     if (finished > 0) {
         sqlite3_str_appendf(t, ",\"finishedMs\":%lld}", finished);
     } else {
@@ -3639,13 +4585,16 @@ static void sa_append_row_json(sqlite3_str *t, sqlite3_stmt *q, int include_full
     " permission_mode, deliver_mode, state, child_session_id, substr(coalesce(output_text,''), 1, 512),"               \
     " output_truncated, tool_summary, descendants_json, pending_perm_json, pending_ask_id, error, turns,"              \
     " input_tokens, output_tokens, cost_usd, has_cost, created_ms, updated_ms, finished_ms,"                           \
-    " coalesce(length(CAST(output_text AS BLOB)), 0) FROM pic_subagent"
+    " coalesce(length(CAST(output_text AS BLOB)), 0), kind, transport, active_tool, tool_count, started_ms,"           \
+    " context_used, context_size, coalesce(transcript_json, '[]') FROM pic_subagent"
 
 #define SA_SELECT_FULL_COLS                                                                                            \
     "SELECT id, parent_session, harness, protocol, agent_name, title, task, role_name, model, context_mode,"           \
     " permission_mode, deliver_mode, state, child_session_id, output_text, output_truncated, tool_summary,"           \
     " descendants_json, pending_perm_json, pending_ask_id, error, turns, input_tokens, output_tokens, cost_usd,"       \
-    " has_cost, created_ms, updated_ms, finished_ms, coalesce(length(CAST(output_text AS BLOB)), 0) FROM pic_subagent"
+    " has_cost, created_ms, updated_ms, finished_ms, coalesce(length(CAST(output_text AS BLOB)), 0),"                  \
+    " kind, transport, active_tool, tool_count, started_ms, context_used, context_size,"                               \
+    " coalesce(transcript_json, '[]') FROM pic_subagent"
 
 char *pic_subagent_list_json(const char *db_path, const char *session, int all, char *err, size_t errcap) {
     pic_store s;
@@ -3701,8 +4650,12 @@ char *pic_subagent_inspect_json(const char *db_path, const char *id, size_t offs
     sqlite3_stmt *q = NULL;
     sqlite3_str *t;
     char *res, *out = NULL;
+    char resolved[PIC_SUBAGENT_ID_CAP] = "";
     if (!id || !*id) {
         sa_errf(err, errcap, "missing subagent id");
+        return NULL;
+    }
+    if (sa_resolve_id(db_path, id, NULL, resolved, sizeof resolved, err, errcap) != 0) {
         return NULL;
     }
     if (sa_open_db(db_path, &s, err, errcap) != 0) {
@@ -3710,7 +4663,7 @@ char *pic_subagent_inspect_json(const char *db_path, const char *id, size_t offs
     }
     t = sqlite3_str_new(NULL);
     if (sqlite3_prepare_v2(s.db, SA_SELECT_FULL_COLS " WHERE id = ?1", -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 1, resolved, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
             sa_append_row_json(t, q, 1, offset, limit);
             res = sqlite3_str_finish(t);
@@ -3734,10 +4687,15 @@ int pic_subagent_steer(const char *db_path, const char *id, const char *message,
                        char *state_out, size_t state_cap, char *err, size_t errcap) {
     sa_live *h;
     int target_turn = 0;
+    char resolved[PIC_SUBAGENT_ID_CAP] = "";
     if (!id || !*id || !message || !*message) {
         sa_errf(err, errcap, "steer requires subagent id and message");
         return -1;
     }
+    if (sa_resolve_id(db_path, id, NULL, resolved, sizeof resolved, err, errcap) != 0) {
+        return -1;
+    }
+    id = resolved;
 
     pthread_mutex_lock(&sa_reg_mu);
     h = sa_find_live_locked(id);
@@ -3915,6 +4873,7 @@ int pic_subagent_stop(const char *db_path, const char *id, const char *action, c
     const char *act = (action && *action) ? action : "terminate";
     sa_live *h;
     int is_cancel;
+    char resolved[PIC_SUBAGENT_ID_CAP] = "";
     if (!id || !*id) {
         sa_errf(err, errcap, "stop requires subagent id");
         return -1;
@@ -3923,6 +4882,10 @@ int pic_subagent_stop(const char *db_path, const char *id, const char *action, c
         sa_errf(err, errcap, "invalid stop action '%s' (expected cancel or terminate)", act);
         return -1;
     }
+    if (sa_resolve_id(db_path, id, NULL, resolved, sizeof resolved, err, errcap) != 0) {
+        return -1;
+    }
+    id = resolved;
     is_cancel = strcmp(act, "cancel") == 0;
 
     pthread_mutex_lock(&sa_reg_mu);
@@ -4069,6 +5032,7 @@ int pic_subagent_permission(const char *db_path, const char *id, const char *dec
                             const char *by, char *err, size_t errcap) {
     sa_live *h;
     const char *who = (by && *by) ? by : "rpc";
+    char resolved[PIC_SUBAGENT_ID_CAP] = "";
     if (!id || !*id || !decision || !*decision) {
         sa_errf(err, errcap, "permission decision requires id and decision (allow, allow_always, or deny)");
         return -1;
@@ -4077,6 +5041,10 @@ int pic_subagent_permission(const char *db_path, const char *id, const char *dec
         sa_errf(err, errcap, "invalid decision '%s' (expected allow, allow_always, or deny)", decision);
         return -1;
     }
+    if (sa_resolve_id(db_path, id, NULL, resolved, sizeof resolved, err, errcap) != 0) {
+        return -1;
+    }
+    id = resolved;
 
     /* Live handle in this process: settle pic_ask in SQLite FIRST (strict atomic first-writer-wins
      * with human /asks answers) before setting perm_decided and waking perm_cond. */
@@ -4226,12 +5194,14 @@ int pic_subagent_permission(const char *db_path, const char *id, const char *dec
 /* ---- 5 parent-operator tools --------------------------------------------------------------- */
 
 static const char sa_agent_schema[] =
-    "{\"name\":\"agent\",\"description\":\"Delegate a task to a subagent running on pic or any configured ACP harness. "
+    "{\"name\":\"agent\",\"description\":\"Delegate a task to a subagent (pic) or subharness (external ACP harness). "
     "Supports fresh or forked context, permission modes (read-only default, ask-parent, ask-user, allow), and "
-    "event-driven delivery back to this conversation (follow_up default queues reports on the main agent; steer "
-    "interrupts; wait blocks).\",\"input_schema\":{\"type\":\"object\","
+    "event-driven delivery back to this conversation (follow_up default queues reports automatically; steer "
+    "interrupts; wait blocks). Do NOT call agent_inspect just to wait for completion in follow_up or steer mode — "
+    "reports arrive automatically as queued follow-ups.\",\"input_schema\":{\"type\":\"object\","
     "\"properties\":{"
     "\"task\":{\"type\":\"string\",\"description\":\"The task prompt for the subagent\"},"
+    "\"name\":{\"type\":\"string\",\"description\":\"Optional short slug name hint (e.g. acp-exports)\"},"
     "\"as\":{\"type\":\"string\",\"description\":\"Optional agent definition name from .pic/agents, .claude/agents, or ~/.pic/agents\"},"
     "\"harness\":{\"type\":\"string\",\"description\":\"Optional ACP harness name (default: subagents.defaultHarness, usually 'pic')\"},"
     "\"model\":{\"type\":\"string\",\"description\":\"Optional provider/model override\"},"
@@ -4240,7 +5210,10 @@ static const char sa_agent_schema[] =
     "\"permissionMode\":{\"type\":\"string\",\"enum\":[\"read-only\",\"ask-parent\",\"ask-user\",\"allow\"],"
     "\"description\":\"Subagent permission policy (default: read-only)\"},"
     "\"mode\":{\"type\":\"string\",\"enum\":[\"follow_up\",\"steer\",\"wait\"],"
-    "\"description\":\"follow_up (default) returns immediately and queues reports on the main agent; steer interrupts; wait blocks for result\"},"
+    "\"description\":\"follow_up (default) returns immediately and queues reports automatically; steer interrupts; wait blocks for result\"},"
+    "\"systemPrompt\":{\"type\":\"string\",\"description\":\"Optional inline custom system prompt instructions\"},"
+    "\"systemPromptMode\":{\"type\":\"string\",\"enum\":[\"append\",\"override\"],"
+    "\"description\":\"append (default) appends to system prompt; override replaces with systemPrompt alone\"},"
     "\"maxTurns\":{\"type\":\"integer\",\"description\":\"Optional maximum turns for this subagent\"},"
     "\"maxSpend\":{\"type\":\"number\",\"description\":\"Optional USD spend cap for this subagent tree\"},"
     "\"title\":{\"type\":\"string\",\"description\":\"Optional short display title\"}},"
@@ -4318,21 +5291,25 @@ static int sa_parent_session_of(const pic_tool_hooks *hooks, char *sid_out, size
     return 0;
 }
 
-/* Verifies that subagent ID belongs to calling parent conversation SID (LLM tool boundary). */
-static int sa_check_parent_owner(const char *db_path, const char *id, const char *sid, char *err, size_t errcap) {
+/* Resolves subagent ID (exact, unique suffix, or unique prefix) and verifies it belongs to
+ * calling parent conversation SID (LLM tool boundary). Writes canonical ID into RESOLVED_OUT. */
+static int sa_check_parent_owner(const char *db_path, const char *id, const char *sid, char *resolved_out,
+                                 size_t resolved_cap, char *err, size_t errcap) {
     pic_store s;
     sqlite3_stmt *q = NULL;
-    char owner[64] = "";
+    char owner[64] = "", canon[PIC_SUBAGENT_ID_CAP] = "";
     int found = 0;
-    if (!id || !*id) {
-        sa_errf(err, errcap, "missing subagent id");
+    if (resolved_out && resolved_cap) {
+        resolved_out[0] = '\0';
+    }
+    if (sa_resolve_id(db_path, id, sid, canon, sizeof canon, err, errcap) != 0) {
         return -1;
     }
     if (sa_open_db(db_path, &s, err, errcap) != 0) {
         return -1;
     }
     if (sqlite3_prepare_v2(s.db, "SELECT parent_session FROM pic_subagent WHERE id = ?1", -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 1, canon, -1, SQLITE_STATIC);
         if (sqlite3_step(q) == SQLITE_ROW) {
             found = 1;
             if (sqlite3_column_text(q, 0)) {
@@ -4347,8 +5324,11 @@ static int sa_check_parent_owner(const char *db_path, const char *id, const char
         return -1;
     }
     if (!sid || strcmp(owner, sid) != 0) {
-        sa_errf(err, errcap, "subagent %s does not belong to this conversation", id);
+        sa_errf(err, errcap, "subagent %s does not belong to this conversation", canon);
         return -1;
+    }
+    if (resolved_out && resolved_cap) {
+        (void)snprintf(resolved_out, resolved_cap, "%s", canon);
     }
     return 0;
 }
@@ -4376,6 +5356,8 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
     if (strcmp(tool, "agent") == 0) {
         char *task = sa_sql_text(mem, "SELECT CASE json_type(?1,'$.task') WHEN 'text' THEN json_extract(?1,'$.task') END",
                                  hooks->input, NULL, NULL);
+        char *name = sa_sql_text(mem, "SELECT CASE json_type(?1,'$.name') WHEN 'text' THEN json_extract(?1,'$.name') END",
+                                 hooks->input, NULL, NULL);
         char *as_role = sa_sql_text(mem, "SELECT CASE json_type(?1,'$.as') WHEN 'text' THEN json_extract(?1,'$.as') END",
                                     hooks->input, NULL, NULL);
         char *harness = sa_sql_text(
@@ -4399,6 +5381,13 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
         char *title = sa_sql_text(
             mem, "SELECT CASE json_type(?1,'$.title') WHEN 'text' THEN json_extract(?1,'$.title') END", hooks->input,
             NULL, NULL);
+        char *sp = sa_sql_text(
+            mem, "SELECT CASE json_type(?1,'$.systemPrompt') WHEN 'text' THEN json_extract(?1,'$.systemPrompt') END",
+            hooks->input, NULL, NULL);
+        char *spm = sa_sql_text(
+            mem,
+            "SELECT CASE json_type(?1,'$.systemPromptMode') WHEN 'text' THEN json_extract(?1,'$.systemPromptMode') END",
+            hooks->input, NULL, NULL);
         char *mt_s = sa_sql_text(mem, "SELECT json_extract(?1,'$.maxTurns')", hooks->input, NULL, NULL);
         char *ms_s = sa_sql_text(mem, "SELECT json_extract(?1,'$.maxSpend')", hooks->input, NULL, NULL);
         char sub_id[PIC_SUBAGENT_ID_CAP] = "";
@@ -4411,6 +5400,7 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
         opts.parent_session = sid;
         opts.parent_effect = hooks->effect;
         opts.task = task;
+        opts.name = name;
         opts.as_role = as_role;
         opts.harness = harness;
         opts.model = model;
@@ -4419,6 +5409,8 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
         opts.permission_mode = pmode;
         opts.deliver_mode = dmode;
         opts.title = title;
+        opts.system_prompt = sp;
+        opts.system_prompt_mode = spm;
         if (mt_s && *mt_s) {
             char *ep = NULL;
             long n;
@@ -4452,6 +5444,8 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
             res = sa_fmt(is_error, 1, "%s", err[0] ? err : "failed to spawn subagent");
         } else {
             char *info = pic_subagent_inspect_json(hooks->journal, sub_id, 0, PIC_SUBAGENT_INLINE_CAP, err, sizeof err);
+            char *k_str = info ? sa_sql_text(mem, "SELECT json_extract(?1,'$.kind')", info, NULL, NULL) : NULL;
+            const char *eff_kind = (k_str && *k_str) ? k_str : sa_kind_for(harness && *harness ? harness : "pic");
             const char *eff_mode = (dmode && *dmode) ? dmode : "follow_up";
             if (strcmp(eff_mode, "wait") == 0) {
                 char *out_txt = info ? sa_sql_text(mem, "SELECT json_extract(?1,'$.output')", info, NULL, NULL) : NULL;
@@ -4460,14 +5454,15 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
                 char *em = info ? sa_sql_text(mem, "SELECT json_extract(?1,'$.error')", info, NULL, NULL) : NULL;
                 int has_more = hm && (strcmp(hm, "1") == 0 || strcmp(hm, "true") == 0);
                 if (st && strcmp(st, "failed") == 0) {
-                    res = sa_fmt(is_error, 1, "subagent %s failed: %s", sub_id, em && *em ? em : "unknown error");
+                    res = sa_fmt(is_error, 1, "%s %s failed: %s", eff_kind, sub_id, em && *em ? em : "unknown error");
                 } else if (has_more) {
                     res = sa_fmt(is_error, 0,
-                                 "[subagent %s state=%s]\n%s\n[Output truncated at 50 KB; full output saved — call "
+                                 "[%s %s \xc2\xb7 %s]\n%s\n[Output truncated at 50 KB; full output saved — call "
                                  "agent_inspect(id=\"%s\", offset=%u) to read.]",
-                                 sub_id, st ? st : "done", out_txt ? out_txt : "", sub_id, PIC_SUBAGENT_INLINE_CAP);
+                                 eff_kind, sub_id, st ? st : "done", out_txt ? out_txt : "", sub_id,
+                                 PIC_SUBAGENT_INLINE_CAP);
                 } else {
-                    res = sa_fmt(is_error, 0, "[subagent %s state=%s]\n%s", sub_id, st ? st : "done",
+                    res = sa_fmt(is_error, 0, "[%s %s \xc2\xb7 %s]\n%s", eff_kind, sub_id, st ? st : "done",
                                  out_txt && *out_txt ? out_txt : "(no output)");
                 }
                 free(out_txt);
@@ -4475,14 +5470,18 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
                 free(hm);
                 free(em);
             } else {
-                res = sa_fmt(is_error, 0,
-                             "Started subagent %s (harness=%s, mode=%s, state=running). Reports will queue on this "
-                             "conversation; use agent_inspect(id=\"%s\"), agent_steer, or agent_stop to control it.",
-                             sub_id, harness && *harness ? harness : "pic", eff_mode, sub_id);
+                res = sa_fmt(
+                    is_error, 0,
+                    "Started %s %s (mode=%s, state=running). Do NOT call agent_inspect just to wait for completion — "
+                    "its report will arrive automatically as a queued follow-up. End your turn if waiting, or continue "
+                    "other work.",
+                    eff_kind, sub_id, eff_mode);
             }
+            free(k_str);
             free(info);
         }
         free(task);
+        free(name);
         free(as_role);
         free(harness);
         free(model);
@@ -4491,6 +5490,8 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
         free(pmode);
         free(dmode);
         free(title);
+        free(sp);
+        free(spm);
         free(mt_s);
         free(ms_s);
     } else if (strcmp(tool, "agent_inspect") == 0) {
@@ -4503,10 +5504,11 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
         size_t off = off_l > 0 ? (size_t)off_l : 0;
         size_t lim = lim_l > 0 ? (size_t)lim_l : PIC_SUBAGENT_INLINE_CAP;
         if (id && *id) {
-            if (sa_check_parent_owner(hooks->journal, id, sid, err, sizeof err) != 0) {
+            char canon[PIC_SUBAGENT_ID_CAP] = "";
+            if (sa_check_parent_owner(hooks->journal, id, sid, canon, sizeof canon, err, sizeof err) != 0) {
                 res = sa_fmt(is_error, 1, "%s", err);
             } else {
-                char *json = pic_subagent_inspect_json(hooks->journal, id, off, lim, err, sizeof err);
+                char *json = pic_subagent_inspect_json(hooks->journal, canon, off, lim, err, sizeof err);
                 res = json ? json : sa_fmt(is_error, 1, "%s", err[0] ? err : "cannot inspect subagent");
             }
         } else {
@@ -4530,7 +5532,7 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
         int intr = 1;
         int bad_deliv = 0;
         int wait = wait_s && (strcmp(wait_s, "1") == 0 || strcmp(wait_s, "true") == 0);
-        char st[24] = "";
+        char st[24] = "", canon[PIC_SUBAGENT_ID_CAP] = "";
         if (deliv && *deliv) {
             if (strcmp(deliv, "queue") == 0) {
                 intr = 0;
@@ -4544,21 +5546,22 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
         }
         if (bad_deliv) {
             res = sa_fmt(is_error, 1, "invalid delivery '%s' (expected queue or interrupt)", deliv);
-        } else if (sa_check_parent_owner(hooks->journal, id, sid, err, sizeof err) != 0) {
+        } else if (sa_check_parent_owner(hooks->journal, id, sid, canon, sizeof canon, err, sizeof err) != 0) {
             res = sa_fmt(is_error, 1, "%s", err);
         } else {
-            if (pic_subagent_steer(hooks->journal, id, msg, intr, wait, st, sizeof st, err, sizeof err) != 0) {
+            if (pic_subagent_steer(hooks->journal, canon, msg, intr, wait, st, sizeof st, err, sizeof err) != 0) {
                 res = sa_fmt(is_error, 1, "%s", err[0] ? err : "cannot steer subagent");
             } else if (wait) {
-                char *info = pic_subagent_inspect_json(hooks->journal, id, 0, PIC_SUBAGENT_INLINE_CAP, err, sizeof err);
+                char *info =
+                    pic_subagent_inspect_json(hooks->journal, canon, 0, PIC_SUBAGENT_INLINE_CAP, err, sizeof err);
                 char *out_txt = info ? sa_sql_text(mem, "SELECT json_extract(?1,'$.output')", info, NULL, NULL) : NULL;
-                res = sa_fmt(is_error, 0, "[subagent %s %s state=%s]\n%s", id, intr ? "steered" : "queued",
+                res = sa_fmt(is_error, 0, "[%s %s \xc2\xb7 %s]\n%s", canon, intr ? "steered" : "queued",
                              st[0] ? st : "done", out_txt && *out_txt ? out_txt : "(no output)");
                 free(out_txt);
                 free(info);
             } else {
-                res = sa_fmt(is_error, 0, "%s subagent %s (delivery=%s, interrupt=%s, state=%s).",
-                             intr ? "Steered" : "Queued message for", id, intr ? "interrupt" : "queue",
+                res = sa_fmt(is_error, 0, "%s %s (delivery=%s, interrupt=%s, state=%s).",
+                             intr ? "Steered" : "Queued message for", canon, intr ? "interrupt" : "queue",
                              intr ? "true" : "false", st[0] ? st : "running");
             }
         }
@@ -4573,13 +5576,14 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
         char *act = sa_sql_text(
             mem, "SELECT CASE json_type(?1,'$.action') WHEN 'text' THEN json_extract(?1,'$.action') END", hooks->input,
             NULL, NULL);
-        char st[24] = "";
-        if (sa_check_parent_owner(hooks->journal, id, sid, err, sizeof err) != 0) {
+        char st[24] = "", canon[PIC_SUBAGENT_ID_CAP] = "";
+        if (sa_check_parent_owner(hooks->journal, id, sid, canon, sizeof canon, err, sizeof err) != 0) {
             res = sa_fmt(is_error, 1, "%s", err);
-        } else if (pic_subagent_stop(hooks->journal, id, act ? act : "terminate", st, sizeof st, err, sizeof err) != 0) {
+        } else if (pic_subagent_stop(hooks->journal, canon, act ? act : "terminate", st, sizeof st, err, sizeof err) !=
+                   0) {
             res = sa_fmt(is_error, 1, "%s", err[0] ? err : "cannot stop subagent");
         } else {
-            res = sa_fmt(is_error, 0, "Subagent %s %s (state=%s).", id,
+            res = sa_fmt(is_error, 0, "Subagent %s %s (state=%s).", canon,
                          act && strcmp(act, "cancel") == 0 ? "cancelled" : "terminated", st);
         }
         free(id);
@@ -4593,12 +5597,13 @@ static char *sa_tool_run(void *state, const char *workspace, const char *tool, c
         char *opt = sa_sql_text(
             mem, "SELECT CASE json_type(?1,'$.optionId') WHEN 'text' THEN json_extract(?1,'$.optionId') END",
             hooks->input, NULL, NULL);
-        if (sa_check_parent_owner(hooks->journal, id, sid, err, sizeof err) != 0) {
+        char canon[PIC_SUBAGENT_ID_CAP] = "";
+        if (sa_check_parent_owner(hooks->journal, id, sid, canon, sizeof canon, err, sizeof err) != 0) {
             res = sa_fmt(is_error, 1, "%s", err);
-        } else if (pic_subagent_permission(hooks->journal, id, dec, opt, "agent", err, sizeof err) != 0) {
+        } else if (pic_subagent_permission(hooks->journal, canon, dec, opt, "agent", err, sizeof err) != 0) {
             res = sa_fmt(is_error, 1, "%s", err[0] ? err : "cannot decide subagent permission");
         } else {
-            res = sa_fmt(is_error, 0, "Applied permission decision '%s' to subagent %s.", dec, id);
+            res = sa_fmt(is_error, 0, "Applied permission decision '%s' to %s.", dec, canon);
         }
         free(id);
         free(dec);
@@ -4628,7 +5633,137 @@ void pic_subagent_register_tools(void) {
     }
 }
 
-/* ---- 5 RPC commands ------------------------------------------------------------------------ */
+/* ---- 6 RPC commands ------------------------------------------------------------------------ */
+
+static int sa_rpc_spawn(pic_rpc_call *c) {
+    sqlite3 *mem = NULL;
+    char *harness = NULL, *task = NULL, *name = NULL, *title = NULL, *as_role = NULL, *model = NULL;
+    char *thinking = NULL, *context = NULL, *pmode = NULL, *dmode = NULL, *sp = NULL, *spm = NULL;
+    char *portal_s = NULL, *mt_s = NULL, *ms_s = NULL;
+    char sub_id[PIC_SUBAGENT_ID_CAP] = "";
+    pic_sub_spawn_opts opts;
+    int rc = -1, portal = 0, bad_num = 0;
+
+    if (c->line && sqlite3_open(":memory:", &mem) == SQLITE_OK) {
+        harness = sa_sql_text(mem,
+                              "SELECT CASE json_type(?1,'$.harness') WHEN 'text' THEN json_extract(?1,'$.harness') END",
+                              c->line, NULL, NULL);
+        task = sa_sql_text(mem, "SELECT CASE json_type(?1,'$.task') WHEN 'text' THEN json_extract(?1,'$.task') END",
+                           c->line, NULL, NULL);
+        name = sa_sql_text(mem, "SELECT CASE json_type(?1,'$.name') WHEN 'text' THEN json_extract(?1,'$.name') END",
+                           c->line, NULL, NULL);
+        title = sa_sql_text(mem, "SELECT CASE json_type(?1,'$.title') WHEN 'text' THEN json_extract(?1,'$.title') END",
+                            c->line, NULL, NULL);
+        as_role = sa_sql_text(mem, "SELECT CASE json_type(?1,'$.as') WHEN 'text' THEN json_extract(?1,'$.as') END",
+                              c->line, NULL, NULL);
+        model = sa_sql_text(mem, "SELECT CASE json_type(?1,'$.model') WHEN 'text' THEN json_extract(?1,'$.model') END",
+                            c->line, NULL, NULL);
+        thinking = sa_sql_text(
+            mem, "SELECT CASE json_type(?1,'$.thinking') WHEN 'text' THEN json_extract(?1,'$.thinking') END", c->line,
+            NULL, NULL);
+        context = sa_sql_text(
+            mem, "SELECT CASE json_type(?1,'$.context') WHEN 'text' THEN json_extract(?1,'$.context') END", c->line,
+            NULL, NULL);
+        pmode = sa_sql_text(
+            mem,
+            "SELECT CASE json_type(?1,'$.permissionMode') WHEN 'text' THEN json_extract(?1,'$.permissionMode') END",
+            c->line, NULL, NULL);
+        dmode = sa_sql_text(mem, "SELECT CASE json_type(?1,'$.mode') WHEN 'text' THEN json_extract(?1,'$.mode') END",
+                            c->line, NULL, NULL);
+        sp = sa_sql_text(
+            mem, "SELECT CASE json_type(?1,'$.systemPrompt') WHEN 'text' THEN json_extract(?1,'$.systemPrompt') END",
+            c->line, NULL, NULL);
+        spm = sa_sql_text(
+            mem,
+            "SELECT CASE json_type(?1,'$.systemPromptMode') WHEN 'text' THEN json_extract(?1,'$.systemPromptMode') END",
+            c->line, NULL, NULL);
+        portal_s = sa_sql_text(mem, "SELECT json_extract(?1,'$.portal')", c->line, NULL, NULL);
+        mt_s = sa_sql_text(mem, "SELECT json_extract(?1,'$.maxTurns')", c->line, NULL, NULL);
+        ms_s = sa_sql_text(mem, "SELECT json_extract(?1,'$.maxSpend')", c->line, NULL, NULL);
+        sqlite3_close(mem);
+    }
+
+    portal = (portal_s && (strcmp(portal_s, "1") == 0 || strcmp(portal_s, "true") == 0)) ||
+             (dmode && strcmp(dmode, "portal") == 0) || (!task || !*task);
+
+    memset(&opts, 0, sizeof opts);
+    opts.db_path = c->db;
+    opts.workspace = c->workspace;
+    opts.parent_session = c->session ? c->session : "";
+    opts.task = task;
+    opts.name = name;
+    opts.title = title;
+    opts.as_role = as_role;
+    opts.harness = harness;
+    opts.model = model;
+    opts.thinking = thinking;
+    opts.context_mode = context;
+    opts.permission_mode = pmode;
+    opts.deliver_mode = dmode ? dmode : (portal ? "portal" : "follow_up");
+    opts.system_prompt = sp;
+    opts.system_prompt_mode = spm;
+    opts.portal = portal;
+
+    if (mt_s && *mt_s) {
+        char *ep = NULL;
+        long n;
+        errno = 0;
+        n = strtol(mt_s, &ep, 10);
+        if (errno || !ep || *ep || n <= 0 || n > 1000000) {
+            sa_errf(c->err, sizeof c->err, "invalid maxTurns '%s' (expected positive integer)", mt_s);
+            bad_num = 1;
+        } else {
+            opts.max_turns = n;
+        }
+    }
+    if (!bad_num && ms_s && *ms_s) {
+        char *ep = NULL;
+        double d;
+        errno = 0;
+        d = strtod(ms_s, &ep);
+        if (errno || !ep || *ep || !isfinite(d) || d <= 0.0) {
+            sa_errf(c->err, sizeof c->err, "invalid maxSpend '%s' (expected positive finite number)", ms_s);
+            bad_num = 1;
+        } else {
+            opts.max_spend = d;
+        }
+    }
+
+    if (!bad_num && pic_subagent_spawn(&opts, sub_id, sizeof sub_id, c->err, sizeof c->err) == 0) {
+        char *obj = pic_subagent_inspect_json(c->db, sub_id, 0, PIC_SUBAGENT_INLINE_CAP, c->err, sizeof c->err);
+        if (obj) {
+            sqlite3_str *t = sqlite3_str_new(NULL);
+            char *res;
+            sqlite3_str_appendall(t, "{\"id\":");
+            pic_rpc_quote(t, sub_id);
+            sqlite3_str_appendall(t, ",\"subagent\":");
+            sqlite3_str_appendall(t, obj);
+            sqlite3_str_appendall(t, "}");
+            res = sqlite3_str_finish(t);
+            c->data = res ? strdup(res) : NULL;
+            sqlite3_free(res);
+            free(obj);
+            rc = c->data ? 0 : -1;
+        }
+    }
+
+    free(harness);
+    free(task);
+    free(name);
+    free(title);
+    free(as_role);
+    free(model);
+    free(thinking);
+    free(context);
+    free(pmode);
+    free(dmode);
+    free(sp);
+    free(spm);
+    free(portal_s);
+    free(mt_s);
+    free(ms_s);
+    return rc;
+}
 
 static int sa_rpc_get(pic_rpc_call *c) {
     sqlite3 *mem = NULL;
@@ -4698,7 +5833,7 @@ static int sa_rpc_steer(pic_rpc_call *c) {
     sqlite3 *mem = NULL;
     char *id = NULL, *msg = NULL, *deliv = NULL, *intr_s = NULL;
     int intr = 1, rc = -1;
-    char st[24] = "";
+    char st[24] = "", canon[PIC_SUBAGENT_ID_CAP] = "";
     sqlite3_str *t;
     if (c->line && sqlite3_open(":memory:", &mem) == SQLITE_OK) {
         id = sa_rpc_subagent_id(mem, c->line);
@@ -4726,12 +5861,14 @@ static int sa_rpc_steer(pic_rpc_call *c) {
     } else if (intr_s && (strcmp(intr_s, "0") == 0 || strcmp(intr_s, "false") == 0)) {
         intr = 0;
     }
-    rc = pic_subagent_steer(c->db, id, msg, intr, 0, st, sizeof st, c->err, sizeof c->err);
+    if (sa_resolve_id(c->db, id, NULL, canon, sizeof canon, c->err, sizeof c->err) == 0) {
+        rc = pic_subagent_steer(c->db, canon, msg, intr, 0, st, sizeof st, c->err, sizeof c->err);
+    }
     if (rc == 0) {
         char *res;
         t = sqlite3_str_new(NULL);
         sqlite3_str_appendall(t, "{\"id\":");
-        pic_rpc_quote(t, id);
+        pic_rpc_quote(t, canon);
         sqlite3_str_appendall(t, ",\"queued\":true,\"delivery\":");
         pic_rpc_quote(t, intr ? "interrupt" : "queue");
         sqlite3_str_appendall(t, ",\"state\":");
@@ -4751,8 +5888,8 @@ static int sa_rpc_steer(pic_rpc_call *c) {
 static int sa_rpc_stop(pic_rpc_call *c) {
     sqlite3 *mem = NULL;
     char *id = NULL, *act = NULL;
-    char st[24] = "";
-    int rc;
+    char st[24] = "", canon[PIC_SUBAGENT_ID_CAP] = "";
+    int rc = -1;
     sqlite3_str *t;
     if (c->line && sqlite3_open(":memory:", &mem) == SQLITE_OK) {
         id = sa_rpc_subagent_id(mem, c->line);
@@ -4760,12 +5897,14 @@ static int sa_rpc_stop(pic_rpc_call *c) {
                           c->line, NULL, NULL);
         sqlite3_close(mem);
     }
-    rc = pic_subagent_stop(c->db, id, act ? act : "terminate", st, sizeof st, c->err, sizeof c->err);
+    if (sa_resolve_id(c->db, id, NULL, canon, sizeof canon, c->err, sizeof c->err) == 0) {
+        rc = pic_subagent_stop(c->db, canon, act ? act : "terminate", st, sizeof st, c->err, sizeof c->err);
+    }
     if (rc == 0) {
         char *res;
         t = sqlite3_str_new(NULL);
         sqlite3_str_appendall(t, "{\"id\":");
-        pic_rpc_quote(t, id);
+        pic_rpc_quote(t, canon);
         sqlite3_str_appendall(t, ",\"action\":");
         pic_rpc_quote(t, act ? act : "terminate");
         sqlite3_str_appendall(t, ",\"state\":");
@@ -4783,7 +5922,8 @@ static int sa_rpc_stop(pic_rpc_call *c) {
 static int sa_rpc_permission(pic_rpc_call *c) {
     sqlite3 *mem = NULL;
     char *id = NULL, *dec = NULL, *opt = NULL, *by = NULL;
-    int rc;
+    char canon[PIC_SUBAGENT_ID_CAP] = "";
+    int rc = -1;
     sqlite3_str *t;
     if (c->line && sqlite3_open(":memory:", &mem) == SQLITE_OK) {
         id = sa_rpc_subagent_id(mem, c->line);
@@ -4797,12 +5937,14 @@ static int sa_rpc_permission(pic_rpc_call *c) {
                          NULL, NULL);
         sqlite3_close(mem);
     }
-    rc = pic_subagent_permission(c->db, id, dec, opt, by ? by : "rpc", c->err, sizeof c->err);
+    if (sa_resolve_id(c->db, id, NULL, canon, sizeof canon, c->err, sizeof c->err) == 0) {
+        rc = pic_subagent_permission(c->db, canon, dec, opt, by ? by : "rpc", c->err, sizeof c->err);
+    }
     if (rc == 0) {
         char *res;
         t = sqlite3_str_new(NULL);
         sqlite3_str_appendall(t, "{\"id\":");
-        pic_rpc_quote(t, id);
+        pic_rpc_quote(t, canon);
         sqlite3_str_appendall(t, ",\"decision\":");
         pic_rpc_quote(t, dec);
         sqlite3_str_appendall(t, ",\"applied\":true}");
@@ -4817,6 +5959,9 @@ static int sa_rpc_permission(pic_rpc_call *c) {
     return rc == 0 && c->data ? 0 : -1;
 }
 
+const pic_rpc_command pic_spawn_subagent_rpc = {"spawn_subagent",
+                                                "spawn a live subagent or interactive Portal Mode subharness",
+                                                PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, sa_rpc_spawn};
 const pic_rpc_command pic_get_subagents_rpc = {"get_subagents", "list subagents for this conversation (or all: true)",
                                                PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, sa_rpc_get};
 const pic_rpc_command pic_inspect_subagent_rpc = {"inspect_subagent",

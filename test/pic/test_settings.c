@@ -85,6 +85,7 @@ static const struct {
     {"subagents.maxConcurrent", PIC_APPLY_NEXT_USE},
     {"subagents.maxSpend", PIC_APPLY_NEXT_USE},
     {"subagents.terseMode", PIC_APPLY_NEXT_USE},
+    {"subagents.systemPrompt", PIC_APPLY_NEXT_USE},
     {"compaction.enabled", PIC_APPLY_NEXT_REQUEST},
     {"compaction.reserveTokens", PIC_APPLY_NEXT_REQUEST},
     {"compaction.keepRecentTokens", PIC_APPLY_NEXT_REQUEST},

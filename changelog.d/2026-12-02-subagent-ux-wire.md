@@ -1,0 +1,1 @@
+- Subagents and external ACP subharnesses now use readable slug ids (`harness/slug`, `pic-fork/slug`), native ACP spec `systemPrompt` and `usage_update` telemetry, structured live transcripts with incremental `subagent_update` deltas, `spawn_subagent` RPC Portal Mode, and aligned `pic agents list` columns.

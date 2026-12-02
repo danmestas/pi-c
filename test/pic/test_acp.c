@@ -43,6 +43,11 @@ typedef struct {
     int fs_read_calls;
     int fs_write_calls;
     int perm_calls;
+    int usage_calls;
+    long long last_usage_used;
+    long long last_usage_size;
+    double last_usage_cost;
+    int last_usage_has_cost;
     int stop_write_fd; /* if >= 0, written when "STARTING" text chunk arrives */
 } test_cb_ctx;
 
@@ -82,6 +87,17 @@ static void cb_subagent(void *ctx, const pic_acp_subagent_event *ev) {
         if (ev->has_cost) {
             t->subagent_last_cost = ev->cost_usd;
         }
+    }
+}
+
+static void cb_usage(void *ctx, long long used, long long size, double cost_usd, int has_cost) {
+    test_cb_ctx *t = ctx;
+    t->usage_calls++;
+    t->last_usage_used = used;
+    t->last_usage_size = size;
+    if (has_cost) {
+        t->last_usage_cost = cost_usd;
+        t->last_usage_has_cost = 1;
     }
 }
 
@@ -168,6 +184,7 @@ static void run_protocol_suite(const char *label, pic_acp_conn *conn, const char
     cb.on_thought = cb_thought;
     cb.on_tool = cb_tool;
     cb.on_subagent = cb_subagent;
+    cb.on_usage = cb_usage;
     cb.on_permission = cb_perm;
     cb.on_fs_read = cb_fs_read;
     cb.on_fs_write = cb_fs_write;
@@ -180,9 +197,29 @@ static void run_protocol_suite(const char *label, pic_acp_conn *conn, const char
     expect(tctx.subagent_events == 2 && tctx.subagent_seen_running && tctx.subagent_seen_idle,
            "stream received subagent_update running + idle");
     expect(fabs(tctx.subagent_last_cost - 0.004) < 1e-6, "subagent_update costUsd parsed");
+    expect(tctx.usage_calls == 1 && tctx.last_usage_used == 12000 && tctx.last_usage_size == 200000 &&
+               tctx.last_usage_has_cost && fabs(tctx.last_usage_cost - 0.0055) < 1e-6,
+           "stream usage_update callback invoked");
+    expect(res.context_used == 12000 && res.context_size == 200000, "stream context_used/context_size captured");
     expect(res.input_tokens == 42 && res.output_tokens == 17 && res.has_cost && fabs(res.cost_usd - 0.0055) < 1e-6,
            "stream usage and cost parsed");
     expect(strcmp(res.stop_reason, "end_turn") == 0 && !res.cancelled, "stream stopReason end_turn");
+    pic_acp_prompt_result_free(&res);
+
+    /* 1b. usage_update alone (with no usage object in session/prompt result) populates cost and context window. */
+    tctx.usage_calls = 0;
+    tctx.last_usage_used = 0;
+    tctx.last_usage_size = 0;
+    tctx.last_usage_cost = 0.0;
+    tctx.last_usage_has_cost = 0;
+    expect(pic_acp_prompt(conn, sid, "usage-only", &cb, -1, &res, err, sizeof err) == 0, "usage-only prompt succeeds");
+    expect(res.text && strcmp(res.text, "USAGE_ONLY_OK") == 0, "usage-only text");
+    expect(tctx.usage_calls == 1 && tctx.last_usage_used == 48000 && tctx.last_usage_size == 200000 &&
+               tctx.last_usage_has_cost && fabs(tctx.last_usage_cost - 0.0235) < 1e-6,
+           "usage-only callback received used/size/cost");
+    expect(res.context_used == 48000 && res.context_size == 200000 && res.has_cost &&
+               fabs(res.cost_usd - 0.0235) < 1e-6,
+           "usage-only result populated context_used/context_size/cost_usd");
     pic_acp_prompt_result_free(&res);
 
     /* 2. fs/read_text_file inside workspace succeeds. */
@@ -471,6 +508,59 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Native ACP spec sessionCapabilities.systemPrompt: top-level systemPrompt {mode, content}, NO _meta.systemPrompt! */
+    {
+        char speclog[700];
+        const char *argv_spec[] = {fake_acp, "--spec-sysprompt", "--log", speclog, NULL};
+        pic_acp_target t;
+        pic_acp_conn *conn;
+        (void)snprintf(speclog, sizeof speclog, "%s/spec_sys.log", dir);
+        memset(&t, 0, sizeof t);
+        t.name = "stdio-spec";
+        t.argv = argv_spec;
+        t.cwd = ws;
+        t.timeout_ms = 10000;
+        conn = pic_acp_open(&t, err, sizeof err);
+        expect(conn != NULL, "spec-sysprompt fake_acp open succeeds");
+        if (conn) {
+            char sid1[64], sid2[64];
+            pic_acp_session_opts sopts;
+            expect(pic_acp_supports_spec_system_prompt(conn) == 1, "spec systemPrompt capability detected");
+            expect(pic_acp_supports_system_prompt(conn) == 1, "supports_system_prompt true for spec agent");
+
+            memset(&sopts, 0, sizeof sopts);
+            sopts.cwd = ws;
+            sopts.system_prompt = "Append custom note.";
+            expect(pic_acp_session_new(conn, &sopts, sid1, sizeof sid1, err, sizeof err) == 0,
+                   "spec session/new default append succeeds");
+
+            memset(&sopts, 0, sizeof sopts);
+            sopts.cwd = ws;
+            sopts.system_prompt = "Override prompt body.";
+            sopts.system_prompt_mode = "override";
+            expect(pic_acp_session_new(conn, &sopts, sid2, sizeof sid2, err, sizeof err) == 0,
+                   "spec session/new override succeeds");
+
+            pic_acp_close(conn);
+        }
+        f = fopen(speclog, "r");
+        expect(f != NULL, "spec_sys.log created");
+        if (f) {
+            char buf[8192];
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            buf[n] = '\0';
+            fclose(f);
+            expect(strstr(buf, "\"systemPrompt\":{\"mode\":\"append\",\"content\":[{\"type\":\"text\",\"text\":\"Append custom note.\"}]}") !=
+                       NULL,
+                   "spec session/new emitted top-level append systemPrompt");
+            expect(strstr(buf, "\"systemPrompt\":{\"mode\":\"override\",\"content\":[{\"type\":\"text\",\"text\":\"Override prompt body.\"}]}") !=
+                       NULL,
+                   "spec session/new emitted top-level override systemPrompt");
+            expect(strstr(buf, "\"_meta\":{\"systemPrompt\"") == NULL,
+                   "spec session/new omitted legacy _meta.systemPrompt");
+        }
+    }
+
     /* Built-in "pic" harness resolution: noos refusal, self-exe stdio launch, _meta.pic.systemPrompt,
      * and custom saved "pic" override. */
     if (pic_bin && *pic_bin && access(pic_bin, X_OK) == 0) {
@@ -497,7 +587,9 @@ int main(int argc, char **argv) {
             expect(strcmp(pic_acp_agent_name(pconn), "pic") == 0, "built-in pic agent_name == pic");
             expect(pic_acp_protocol_version(pconn) == 1, "built-in pic protocol_version == 1");
             expect(pic_acp_supports_system_prompt(pconn) == 1,
-                   "built-in pic advertises _meta.pic.systemPrompt support");
+                   "built-in pic advertises systemPrompt support");
+            expect(pic_acp_supports_spec_system_prompt(pconn) == 1,
+                   "built-in pic advertises spec sessionCapabilities.systemPrompt support");
             np = pic_acp_prepend_preamble(pconn, "TERSE", "hello");
             expect(np && strcmp(np, "hello") == 0, "prepend_preamble skips prefix when agent supports systemPrompt");
             free(np);
@@ -583,10 +675,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Registry check for stdio harness. */
+    /* Registry check for stdio harness and transport helper. */
     {
         const char *argv_reg[] = {fake_acp, NULL};
+        expect(strcmp(pic_acp_harness_transport("pic"), "stdio") == 0, "built-in pic transport is stdio");
         expect(pic_acp_harness_add_stdio("local", argv_reg, 1, err, sizeof err) == 0, "registry add stdio");
+        expect(strcmp(pic_acp_harness_transport("local"), "stdio") == 0, "saved stdio harness transport is stdio");
         expect(pic_acp_harness_test("local", summary, sizeof summary, err, sizeof err) == 0, "registry test stdio");
         expect(strstr(summary, "fake-acp 1.2.3") != NULL, "registry test summary includes agent name/version");
         expect(pic_acp_harness_remove("local") == 1, "registry remove stdio");
@@ -638,6 +732,8 @@ int main(int argc, char **argv) {
                 (void)snprintf(url, sizeof url, "http://127.0.0.1:%d/v1/acp", port);
                 expect(pic_acp_harness_add_http("rem", url, NULL, NULL, NULL, err, sizeof err) == 0,
                        "registry add http harness in noos");
+                expect(strcmp(pic_acp_harness_transport("rem"), "remote") == 0,
+                       "saved http harness transport is remote");
                 expect(pic_acp_harness_test("rem", summary, sizeof summary, err, sizeof err) == 0,
                        "registry test http harness in noos");
                 expect(strstr(summary, "fake-acp 1.2.3") != NULL, "http test summary has fake-acp");
