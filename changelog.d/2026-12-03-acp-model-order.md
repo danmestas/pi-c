@@ -1,0 +1,1 @@
+- `pic acp` now prioritizes sibling models from the active endpoint in `/model` listings.
