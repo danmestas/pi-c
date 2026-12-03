@@ -1,0 +1,1 @@
+- The standalone build check no longer fails on newer Xcode, which lists a settings file among the headers.

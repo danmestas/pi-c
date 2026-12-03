@@ -34,6 +34,8 @@ posix_headers() {
 	# shellcheck disable=SC2086
 	$CC -std=c11 -H -fsyntax-only $INC "$1" 2>&1 > /dev/null | awk -v main="$1" -v c11="$C11" '
 		BEGIN { n = split(c11, a, " "); for (i = 1; i <= n; i++) ok[a[i] ".h"] = 1; up[0] = main }
+		# Newer Apple clang lists the SDK'"'"'s SDKSettings.json among the includes: not a header.
+		/^\.+ / && $2 !~ /\.h$/ { next }
 		/^\.+ / { d = length($1); up[d] = $2
 			if (up[d - 1] !~ /^\// && $2 ~ /^\//) { h = $2; sub(/.*\/include\//, "", h); sub(/^[^\/]*-[^\/]*\//, "", h); if (!(h in ok)) print h } }' |
 		sort -u | tr '\n' ' '
