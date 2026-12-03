@@ -7438,34 +7438,50 @@ int main(int argc, char **argv) {
         pic_tui_options t;
         const char *resume = NULL, *new_id = NULL;
         memset(&t, 0, sizeof t);
-        if (i < argc && argc - i == 2 && strcmp(argv[i + 1], "-c") == 0) {
-            if (fork_opt) {
-                fputs("pic: --fork cannot be combined with -c\n", stderr);
-                pic_hooks_free(hooks);
-                free(verify_command);
-                return 2;
+        if (i < argc) {
+            for (int j = i + 1; j < argc;) {
+                if (strcmp(argv[j], "-c") == 0) {
+                    if (fork_opt) {
+                        fputs("pic: --fork cannot be combined with -c\n", stderr);
+                        pic_hooks_free(hooks);
+                        free(verify_command);
+                        return 2;
+                    }
+                    resume = "latest";
+                    j++;
+                } else if (strcmp(argv[j], "--session") == 0 && j + 1 < argc) {
+                    if (fork_opt) {
+                        fputs("pic: --fork cannot be combined with --session\n", stderr);
+                        pic_hooks_free(hooks);
+                        free(verify_command);
+                        return 2;
+                    }
+                    resume = argv[j + 1];
+                    j += 2;
+                } else if (strcmp(argv[j], "--harness") == 0 && j + 1 < argc) {
+                    if (!argv[j + 1][0]) {
+                        fputs("pic: --harness requires a harness name\n", stderr);
+                        pic_hooks_free(hooks);
+                        free(verify_command);
+                        return 2;
+                    }
+                    harness_opt = argv[j + 1];
+                    j += 2;
+                } else {
+                    pic_hooks_free(hooks);
+                    free(verify_command);
+                    return usage();
+                }
             }
-            resume = "latest";
-        } else if (i < argc && argc - i == 3 && strcmp(argv[i + 1], "--session") == 0) {
-            if (fork_opt) {
-                fputs("pic: --fork cannot be combined with --session\n", stderr);
-                pic_hooks_free(hooks);
-                free(verify_command);
-                return 2;
-            }
-            resume = argv[i + 2];
-        } else if (i < argc && argc - i != 1) {
-            pic_hooks_free(hooks);
-            free(verify_command);
-            return usage();
-        } else if (fork_opt) {
+        }
+        if (!resume && fork_opt) {
             if (do_fork_opt(db, fork_opt, name_opt, forked_id, sizeof forked_id) != 0) {
                 pic_hooks_free(hooks);
                 free(verify_command);
                 return 1;
             }
             resume = forked_id;
-        } else if (rpc_session) { /* pic -c, pic --session ID */
+        } else if (!resume && rpc_session) { /* pic -c, pic --session ID */
             resume = rpc_session;
         }
         if (session_id) { /* Pi: that conversation, else a new one that takes the id */

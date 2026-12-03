@@ -175,3 +175,20 @@ if printf '%s' "$plain_hud" | grep -q '"outputPreview"'; then
     fail "hud_agents: agent_inspect dumped raw JSON into main transcript"
 fi
 printf 'PASS: compact agent_inspect card, multi-row /agents, Enter -> Portal, /portal suffix, and Esc exit work\n'
+
+# 5. pic tui --harness fake-acp (flag after subcommand) + / menu Esc dismissal inside Portal Mode
+drive tui_subcmd_harness tui --harness fake-acp <<'EOF5'
+expect PORTAL
+expect subharness fake-acp/
+send /po
+expect /portal
+send \x1b
+sleep 150
+send \x15
+send /hotkeys\r
+expect tui.altScreen.bottom
+send /back\r
+expect pic fake/m
+send \x04\x04
+EOF5
+printf 'PASS: pic tui --harness works and / menu Esc + full /hotkeys stay isolated in Portal Mode\n'
