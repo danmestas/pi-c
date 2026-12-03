@@ -1381,7 +1381,7 @@ static void print_usage(FILE *out) {
     fputs("usage: pic [options] [COMMAND]\n"
           "\n"
           "  pic                        the terminal interface in the current directory (tui)\n"
-          "  pic tui [-c | --session ID]   continue the latest conversation, or that one\n"
+          "  pic tui [-c | --session ID | --harness NAME]   continue a session or portal into a harness\n"
           "  pic ask [-c] TEXT          run TEXT and print the answer\n"
           "  pic -p TEXT [@FILE]...     Pi's print mode: one prompt, the answer on stdout\n"
           "  pic chat                   a plain line prompt\n"
@@ -6483,7 +6483,7 @@ static int usage_lapse_all(int json) {
 }
 
 int main(int argc, char **argv) {
-    const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL;
+    const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL, *harness_opt = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX], claude_cwd[PATH_MAX];
     const char *claude_path = NULL, *claude_until = NULL, *claude_url = NULL;
     int claude_count = 0;
@@ -6845,6 +6845,12 @@ int main(int argc, char **argv) {
             tui_mode = argv[i + 1];
         } else if (strcmp(argv[i], "--theme") == 0 || strcmp(argv[i], "--use-theme") == 0) {
             theme = argv[i + 1]; /* a name, or light/dark; a theme nobody defines is reported and system is used */
+        } else if (strcmp(argv[i], "--harness") == 0) {
+            if (!argv[i + 1][0]) {
+                fputs("pic: --harness requires a harness name\n", stderr);
+                return 2;
+            }
+            harness_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--exec-timeout") == 0) {
             char *end = NULL;
             long v = strtol(argv[i + 1], &end, 10);
@@ -7432,34 +7438,50 @@ int main(int argc, char **argv) {
         pic_tui_options t;
         const char *resume = NULL, *new_id = NULL;
         memset(&t, 0, sizeof t);
-        if (i < argc && argc - i == 2 && strcmp(argv[i + 1], "-c") == 0) {
-            if (fork_opt) {
-                fputs("pic: --fork cannot be combined with -c\n", stderr);
-                pic_hooks_free(hooks);
-                free(verify_command);
-                return 2;
+        if (i < argc) {
+            for (int j = i + 1; j < argc;) {
+                if (strcmp(argv[j], "-c") == 0) {
+                    if (fork_opt) {
+                        fputs("pic: --fork cannot be combined with -c\n", stderr);
+                        pic_hooks_free(hooks);
+                        free(verify_command);
+                        return 2;
+                    }
+                    resume = "latest";
+                    j++;
+                } else if (strcmp(argv[j], "--session") == 0 && j + 1 < argc) {
+                    if (fork_opt) {
+                        fputs("pic: --fork cannot be combined with --session\n", stderr);
+                        pic_hooks_free(hooks);
+                        free(verify_command);
+                        return 2;
+                    }
+                    resume = argv[j + 1];
+                    j += 2;
+                } else if (strcmp(argv[j], "--harness") == 0 && j + 1 < argc) {
+                    if (!argv[j + 1][0]) {
+                        fputs("pic: --harness requires a harness name\n", stderr);
+                        pic_hooks_free(hooks);
+                        free(verify_command);
+                        return 2;
+                    }
+                    harness_opt = argv[j + 1];
+                    j += 2;
+                } else {
+                    pic_hooks_free(hooks);
+                    free(verify_command);
+                    return usage();
+                }
             }
-            resume = "latest";
-        } else if (i < argc && argc - i == 3 && strcmp(argv[i + 1], "--session") == 0) {
-            if (fork_opt) {
-                fputs("pic: --fork cannot be combined with --session\n", stderr);
-                pic_hooks_free(hooks);
-                free(verify_command);
-                return 2;
-            }
-            resume = argv[i + 2];
-        } else if (i < argc && argc - i != 1) {
-            pic_hooks_free(hooks);
-            free(verify_command);
-            return usage();
-        } else if (fork_opt) {
+        }
+        if (!resume && fork_opt) {
             if (do_fork_opt(db, fork_opt, name_opt, forked_id, sizeof forked_id) != 0) {
                 pic_hooks_free(hooks);
                 free(verify_command);
                 return 1;
             }
             resume = forked_id;
-        } else if (rpc_session) { /* pic -c, pic --session ID */
+        } else if (!resume && rpc_session) { /* pic -c, pic --session ID */
             resume = rpc_session;
         }
         if (session_id) { /* Pi: that conversation, else a new one that takes the id */
@@ -7513,6 +7535,7 @@ int main(int argc, char **argv) {
         t.scoped_models = models_opt;
         t.nscoped_models = models_n;
         t.name = name_opt;
+        t.harness = harness_opt;
         t.verbose = verbose_opt;
         t.model_named = model_flag != NULL;
         tui_host.db = db;
@@ -7522,18 +7545,26 @@ int main(int argc, char **argv) {
         tui_host.commands = rpc_commands;
         tui_host.ncommands = sizeof rpc_commands / sizeof rpc_commands[0];
         t.ask = tui_ask;
+        t.event_fd = pic_subagent_event_fd;
+        t.drain_events = pic_subagent_event_drain_cb;
         { /* the line under the banner: no key yet, or why this model */
             static char note[512];
             char name[256];
-            if (!model_with_key(model, name, sizeof name)) {
-                (void)snprintf(note, sizeof note,
-                               "No key yet: /login, or export a provider key such as OPENROUTER_API_KEY.");
-            } else if (strcmp(model_why, "from --model") != 0) {
-                (void)snprintf(note, sizeof note, "model %s (%s; /model to change)", name, model_why);
+            if (!harness_opt) {
+                if (!model_with_key(model, name, sizeof name)) {
+                    (void)snprintf(note, sizeof note,
+                                   "No key yet: /login, or export a provider key such as OPENROUTER_API_KEY.");
+                } else if (strcmp(model_why, "from --model") != 0) {
+                    (void)snprintf(note, sizeof note, "model %s (%s; /model to change)", name, model_why);
+                }
             }
             t.model_note = note[0] ? note : NULL;
         }
-        return pic_tui_main(&t);
+        {
+            int tui_rc = pic_tui_main(&t);
+            pic_subagent_shutdown();
+            return tui_rc;
+        }
     }
     if (strcmp(argv[i], "chat") == 0 && argc - i == 1) {
         return repl(db, workspace, model, exec_seconds, NULL);

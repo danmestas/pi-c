@@ -490,7 +490,8 @@ send /agents\r
 expect Subagents
 expect child-1
 send \r
-expect Inspected
+expect PORTAL
+expect Hello from fake-acp!
 send \e
 send /quit\r
 EOF
@@ -499,7 +500,7 @@ EOF
         "$SQLITE3" "$DB" "SELECT id,state,updated_ms,descendants_json FROM pic_subagent ORDER BY updated_ms DESC" >&2
         fail "TUI /agents failed"
     fi
-    printf 'PASS: interactive TUI /agents panel displays subagents, mirrored descendants, and inspect\n'
+    printf 'PASS: interactive TUI /agents panel displays subagents, mirrored descendants, and Portal Mode\n'
 fi
 
 # =============================================================================================

@@ -366,6 +366,12 @@ int tui_codemode_lines(const tui_tool *t, int expanded, size_t cols, tui_lines *
     return rc ? -1 : 0;
 }
 
+static int is_agent_tool(const char *name) {
+    return name && (strcmp(name, "agent") == 0 || strcmp(name, "agent_inspect") == 0 ||
+                    strcmp(name, "agent_steer") == 0 || strcmp(name, "agent_stop") == 0 ||
+                    strcmp(name, "agent_permission") == 0);
+}
+
 int tui_tool_lines(const tui_tool *t, int expanded, size_t cols, tui_lines *out) {
     static const char *const marks[] = {"\xe2\x97\x8f", "\xe2\x9c\x93", "\xe2\x9c\x97"};
     const char *color = t->state == TUI_TOOL_ERROR ? RED : t->state == TUI_TOOL_OK ? GREEN : YELLOW;
@@ -408,6 +414,21 @@ int tui_tool_lines(const tui_tool *t, int expanded, size_t cols, tui_lines *out)
         rc |= tui_lines_add(out, head.lines[i], strlen(head.lines[i]));
     }
     tui_lines_clear(&head);
+    if (is_agent_tool(t->name) && !expanded && t->state != TUI_TOOL_ERROR) {
+        if (t->calls && *t->calls) {
+            rc |= cm_section(out, DIM, t->calls, cols, 2, 1, "lines");
+        }
+        if (t->state != TUI_TOOL_PENDING && t->output && (strlen(t->output) > 120 || strchr(t->output, '\n'))) {
+            rc |= add_wrapped(out, DIM, "ctrl+o to expand", 16, cols, "  ") != 0;
+        }
+        if (t->ms >= 0) {
+            char line[64];
+            tui_fmt_duration(t->ms, dur, sizeof dur);
+            (void)snprintf(line, sizeof line, "%s %s", t->state == TUI_TOOL_PENDING ? "Elapsed" : "Took", dur);
+            rc |= add_wrapped(out, DIM, line, strlen(line), cols, "  ") != 0;
+        }
+        return rc ? -1 : 0;
+    }
     rc |= body_lines(t, cols, &body) != 0;
     limit = t->diff && *t->diff ? DIFF_PREVIEW_LINES : bash ? BASH_PREVIEW_LINES : OUTPUT_PREVIEW_LINES;
     if (!expanded && body.n > limit) {

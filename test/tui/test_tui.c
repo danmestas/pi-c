@@ -1183,6 +1183,32 @@ static void test_view(void)
         plain_line_is("write error: the error", &l, 1, "  permission denied");
         tui_lines_clear(&l);
     }
+    {
+        /* agent_inspect renders as a compact structured card when collapsed (no raw JSON wall),
+         * and expands to the full raw JSON on ctrl+o. */
+        const char *raw_json =
+            "{\"id\":\"claude/acp-exports\",\"kind\":\"subharness\",\"state\":\"done\","
+            "\"toolCount\":3,\"totalBytes\":3174,\"outputPreview\":\"exported symbols\","
+            "\"pendingPermission\":null,\"transcript\":[{\"kind\":\"assistant\",\"text\":\"ok\"}]}";
+        tui_tool ag = {"agent_inspect", "claude/acp-exports \xc2\xb7 done \xc2\xb7 3 tools \xc2\xb7 3.1KB", NULL,
+                       raw_json, TUI_TOOL_OK, 420, NULL, "exported symbols"};
+        char *all;
+        tui_lines_clear(&l);
+        tui_tool_lines(&ag, 0, 80, &l);
+        all = plain_lines(&l);
+        if (!strstr(all, "claude/acp-exports") || !strstr(all, "exported symbols") || !strstr(all, "ctrl+o to expand"))
+            fail("agent_inspect compact", "%s", all);
+        if (strstr(all, "\"outputPreview\"") || strstr(all, "\"pendingPermission\""))
+            fail("agent_inspect leaked raw json", "%s", all);
+        free(all);
+        tui_lines_clear(&l);
+        tui_tool_lines(&ag, 1, 80, &l);
+        all = plain_lines(&l);
+        if (!strstr(all, "\"outputPreview\""))
+            fail("agent_inspect expanded", "%s", all);
+        free(all);
+        tui_lines_clear(&l);
+    }
     pass("view: tool blocks");
 
     {

@@ -140,6 +140,8 @@ void pic_subagent_register_tools(void);
 int pic_subagent_event_fd(void);
 /* Drains queued subagent_update events on the main thread, emitting each via pic_ev_subagent_update. */
 void pic_subagent_event_drain(pic_store *s);
+/* Drains queued subagent_update JSON lines into CB (for TUI or in-process consumers). */
+void pic_subagent_event_drain_cb(void (*cb)(void *ctx, const char *json), void *ctx);
 
 /* Cleanly cancels, closes, and joins all live subagent worker threads and control listener. Safe to
  * call multiple times and registered via atexit on first spawn. */

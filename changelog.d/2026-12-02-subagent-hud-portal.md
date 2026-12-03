@@ -1,0 +1,1 @@
+- Add interactive Portal Mode (`/portal`, `/back`, `pic --harness NAME`, `Ctrl+B`), persistent live Subagents HUD above the editor (`Ctrl+G`), spacious multi-row `/agents` panel, `/to` direct addressing, and compact `agent*` tool cards in the TUI.
