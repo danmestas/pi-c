@@ -303,3 +303,32 @@ expect pic fake/alt
 send \x04\x04
 EOF8
 printf 'PASS: /portal pic inherits parent active --model and advertises selectable models in /model\n'
+
+# 9. Clean pic --harness startup (no parent banner), local /help, /cancel when idle, and /auth + Esc in Portal Mode
+drive portal_local_cmds --harness fake-acp <<'EOF9'
+expect portal
+expect subharness fake-acp/
+send /ca
+expect /cancel
+send \x1b
+sleep 100
+send \x15
+send /help\r
+expect Portal Mode commands:
+expect /cancel, /stop
+send /cancel\r
+expect nothing running
+send /auth\r
+expect Auth
+send \x1b
+expect opus · medium · idle
+send \x04\x04
+EOF9
+plain_local=$(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/portal_local_cmds.tx")
+if printf '%s' "$plain_local" | grep -q 'pic fake/m'; then
+    fail "portal_local_cmds: pic --harness printed parent banner 'pic fake/m'"
+fi
+if printf '%s' "$plain_local" | grep -q 'Echo: /help'; then
+    fail "portal_local_cmds: /help was sent to harness instead of handled locally"
+fi
+printf 'PASS: pic --harness suppresses parent banner; /help, /cancel, and /auth + Esc work locally in Portal Mode\n'
