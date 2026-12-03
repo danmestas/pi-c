@@ -47,6 +47,15 @@ struct pic_acp_conn {
     char agent_version[64];
     int protocol_version;
     char *capabilities;
+    int supports_spec_system_prompt;
+    int supports_meta_system_prompt;
+    char active_model[128];
+    char current_mode[64];
+    char available_modes[16][64];
+    size_t navailable_modes;
+    int has_config_model;
+    int has_config_effort;
+    int has_session_models;
     long long next_id;
 };
 
@@ -440,7 +449,33 @@ static long long aw_int(sqlite3 *db, const char *sql, const char *a, long long d
     return n;
 }
 
-static int aw_double(sqlite3 *db, const char *sql, const char *a, double *out) {
+/* Extracts a non-negative numeric JSON value (integer or finite non-negative float); rejects
+ * non-numeric JSON types (strings, objects, arrays, booleans, null) by returning DFLT. */
+static long long aw_nonneg_int(sqlite3 *db, const char *sql, const char *a, long long dflt) {
+    sqlite3_stmt *q = NULL;
+    long long out = dflt;
+    if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, a, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            int ty = sqlite3_column_type(q, 0);
+            if (ty == SQLITE_INTEGER) {
+                long long v = sqlite3_column_int64(q, 0);
+                if (v >= 0) {
+                    out = v;
+                }
+            } else if (ty == SQLITE_FLOAT) {
+                double d = sqlite3_column_double(q, 0);
+                if (isfinite(d) && d >= 0.0 && d <= 9007199254740992.0) {
+                    out = (long long)d;
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+static int aw_nonneg_double(sqlite3 *db, const char *sql, const char *a, double *out) {
     sqlite3_stmt *q = NULL;
     int found = 0;
     if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) == SQLITE_OK) {
@@ -448,7 +483,7 @@ static int aw_double(sqlite3 *db, const char *sql, const char *a, double *out) {
         if (sqlite3_step(q) == SQLITE_ROW &&
             (sqlite3_column_type(q, 0) == SQLITE_FLOAT || sqlite3_column_type(q, 0) == SQLITE_INTEGER)) {
             double v = sqlite3_column_double(q, 0);
-            if (isfinite(v)) {
+            if (isfinite(v) && v >= 0.0) {
                 *out = v;
                 found = 1;
             }
@@ -670,25 +705,39 @@ static void aw_extract_usage(sqlite3 *db, const char *obj_json, pic_acp_prompt_r
     if (!obj_json || !out) {
         return;
     }
-    if (aw_double(db,
-                  "SELECT coalesce(json_extract(?1, '$.usage.costUsd'), json_extract(?1, '$.usage.cost_usd'),"
-                  " json_extract(?1, '$.costUsd'), json_extract(?1, '$.cost_usd'),"
-                  " json_extract(?1, '$._meta.costUsd'), json_extract(?1, '$._meta.cost_usd'))",
-                  obj_json, &cost)) {
+    if (aw_nonneg_double(
+            db,
+            "SELECT coalesce("
+            " CASE WHEN json_type(?1,'$.cost.amount') IN ('integer','real') THEN json_extract(?1,'$.cost.amount') END,"
+            " CASE WHEN json_type(?1,'$.usage.costUsd') IN ('integer','real') THEN json_extract(?1,'$.usage.costUsd') END,"
+            " CASE WHEN json_type(?1,'$.usage.cost_usd') IN ('integer','real') THEN json_extract(?1,'$.usage.cost_usd') END,"
+            " CASE WHEN json_type(?1,'$.costUsd') IN ('integer','real') THEN json_extract(?1,'$.costUsd') END,"
+            " CASE WHEN json_type(?1,'$.cost_usd') IN ('integer','real') THEN json_extract(?1,'$.cost_usd') END,"
+            " CASE WHEN json_type(?1,'$._meta.costUsd') IN ('integer','real') THEN json_extract(?1,'$._meta.costUsd') END,"
+            " CASE WHEN json_type(?1,'$._meta.cost_usd') IN ('integer','real') THEN json_extract(?1,'$._meta.cost_usd') END)",
+            obj_json, &cost)) {
         out->cost_usd = cost;
         out->has_cost = 1;
     }
-    in_tok = aw_int(db,
-                    "SELECT coalesce(json_extract(?1, '$.usage.inputTokens'), json_extract(?1, '$.usage.input_tokens'),"
-                    " json_extract(?1, '$.inputTokens'), json_extract(?1, '$.input_tokens'), -1)",
-                    obj_json, -1);
+    in_tok = aw_nonneg_int(
+        db,
+        "SELECT coalesce("
+        " CASE WHEN json_type(?1,'$.usage.inputTokens') IN ('integer','real') THEN json_extract(?1,'$.usage.inputTokens') END,"
+        " CASE WHEN json_type(?1,'$.usage.input_tokens') IN ('integer','real') THEN json_extract(?1,'$.usage.input_tokens') END,"
+        " CASE WHEN json_type(?1,'$.inputTokens') IN ('integer','real') THEN json_extract(?1,'$.inputTokens') END,"
+        " CASE WHEN json_type(?1,'$.input_tokens') IN ('integer','real') THEN json_extract(?1,'$.input_tokens') END)",
+        obj_json, -1);
     if (in_tok >= 0) {
         out->input_tokens = in_tok;
     }
-    out_tok = aw_int(db,
-                     "SELECT coalesce(json_extract(?1, '$.usage.outputTokens'), json_extract(?1, '$.usage.output_tokens'),"
-                     " json_extract(?1, '$.outputTokens'), json_extract(?1, '$.output_tokens'), -1)",
-                     obj_json, -1);
+    out_tok = aw_nonneg_int(
+        db,
+        "SELECT coalesce("
+        " CASE WHEN json_type(?1,'$.usage.outputTokens') IN ('integer','real') THEN json_extract(?1,'$.usage.outputTokens') END,"
+        " CASE WHEN json_type(?1,'$.usage.output_tokens') IN ('integer','real') THEN json_extract(?1,'$.usage.output_tokens') END,"
+        " CASE WHEN json_type(?1,'$.outputTokens') IN ('integer','real') THEN json_extract(?1,'$.outputTokens') END,"
+        " CASE WHEN json_type(?1,'$.output_tokens') IN ('integer','real') THEN json_extract(?1,'$.output_tokens') END)",
+        obj_json, -1);
     if (out_tok >= 0) {
         out->output_tokens = out_tok;
     }
@@ -697,21 +746,21 @@ static void aw_extract_usage(sqlite3 *db, const char *obj_json, pic_acp_prompt_r
 static void aw_handle_notification(pic_acp_conn *c, const char *msg, const pic_acp_callbacks *cb,
                                    pic_acp_prompt_result *out) {
     char *method = aw_text(c->db, "SELECT json_extract(?1, '$.method')", msg, NULL);
-    char *upd = NULL, *kind = NULL;
+    char *upd_obj = NULL, *kind = NULL;
     if (!method || strcmp(method, "session/update") != 0) {
         free(method);
         return;
     }
     free(method);
-    upd = aw_text(c->db, "SELECT json_extract(?1, '$.params.update') WHERE json_type(?1, '$.params.update') = 'object'",
-                  msg, NULL);
-    if (!upd) {
+    upd_obj = aw_text(c->db, "SELECT json_extract(?1, '$.params.update') WHERE json_type(?1, '$.params.update') = 'object'",
+                      msg, NULL);
+    if (!upd_obj) {
         return;
     }
-    aw_extract_usage(c->db, upd, out);
-    kind = aw_text(c->db, "SELECT json_extract(?1, '$.sessionUpdate')", upd, NULL);
+    aw_extract_usage(c->db, upd_obj, out);
+    kind = aw_text(c->db, "SELECT json_extract(?1, '$.sessionUpdate')", upd_obj, NULL);
     if (!kind) {
-        free(upd);
+        free(upd_obj);
         return;
     }
     if (strcmp(kind, "agent_message_chunk") == 0) {
@@ -719,7 +768,7 @@ static void aw_handle_notification(pic_acp_conn *c, const char *msg, const pic_a
                             "SELECT coalesce("
                             " CASE json_type(?1, '$.content.text') WHEN 'text' THEN json_extract(?1, '$.content.text') END,"
                             " CASE json_type(?1, '$.content') WHEN 'text' THEN json_extract(?1, '$.content') END)",
-                            upd, NULL);
+                            upd_obj, NULL);
         if (txt) {
             size_t tlen = strlen(txt);
             aw_append_text(out, txt, tlen);
@@ -733,7 +782,7 @@ static void aw_handle_notification(pic_acp_conn *c, const char *msg, const pic_a
                             "SELECT coalesce("
                             " CASE json_type(?1, '$.content.text') WHEN 'text' THEN json_extract(?1, '$.content.text') END,"
                             " CASE json_type(?1, '$.content') WHEN 'text' THEN json_extract(?1, '$.content') END)",
-                            upd, NULL);
+                            upd_obj, NULL);
         if (txt) {
             if (cb && cb->on_thought) {
                 cb->on_thought(cb->ctx, txt, strlen(txt));
@@ -742,10 +791,10 @@ static void aw_handle_notification(pic_acp_conn *c, const char *msg, const pic_a
         }
     } else if (strcmp(kind, "tool_call") == 0 || strcmp(kind, "tool_call_update") == 0) {
         if (cb && cb->on_tool) {
-            char *tid = aw_text(c->db, "SELECT coalesce(json_extract(?1, '$.toolCallId'), '')", upd, NULL);
-            char *title = aw_text(c->db, "SELECT coalesce(json_extract(?1, '$.title'), '')", upd, NULL);
-            char *tkind = aw_text(c->db, "SELECT coalesce(json_extract(?1, '$.kind'), '')", upd, NULL);
-            char *status = aw_text(c->db, "SELECT coalesce(json_extract(?1, '$.status'), '')", upd, NULL);
+            char *tid = aw_text(c->db, "SELECT coalesce(json_extract(?1, '$.toolCallId'), '')", upd_obj, NULL);
+            char *title = aw_text(c->db, "SELECT coalesce(json_extract(?1, '$.title'), '')", upd_obj, NULL);
+            char *tkind = aw_text(c->db, "SELECT coalesce(json_extract(?1, '$.kind'), '')", upd_obj, NULL);
+            char *status = aw_text(c->db, "SELECT coalesce(json_extract(?1, '$.status'), '')", upd_obj, NULL);
             char c_tid[128], c_title[256], c_kind[64], c_status[64];
             pic_acp_tool_event ev;
             pic_acp_sanitize(tid, c_tid, sizeof c_tid, 120);
@@ -756,7 +805,7 @@ static void aw_handle_notification(pic_acp_conn *c, const char *msg, const pic_a
             ev.title = c_title;
             ev.kind = c_kind;
             ev.status = c_status;
-            ev.raw_json = upd;
+            ev.raw_json = upd_obj;
             cb->on_tool(cb->ctx, &ev);
             free(tid);
             free(title);
@@ -767,18 +816,18 @@ static void aw_handle_notification(pic_acp_conn *c, const char *msg, const pic_a
         if (cb && cb->on_subagent) {
             char *cid = aw_text(c->db,
                                 "SELECT coalesce(json_extract(?1, '$.childSessionId'), json_extract(?1, '$.sessionId'), '')",
-                                upd, NULL);
-            char *pid = aw_text(c->db, "SELECT coalesce(json_extract(?1, '$.parentSessionId'), '')", upd, NULL);
-            char *st = aw_text(c->db, "SELECT coalesce(json_extract(?1, '$.state'), '')", upd, NULL);
+                                upd_obj, NULL);
+            char *pid = aw_text(c->db, "SELECT coalesce(json_extract(?1, '$.parentSessionId'), '')", upd_obj, NULL);
+            char *st = aw_text(c->db, "SELECT coalesce(json_extract(?1, '$.state'), '')", upd_obj, NULL);
             char *title = aw_text(c->db,
                                   "SELECT coalesce(json_extract(?1, '$.title'), json_extract(?1, '$.summary'), '')",
-                                  upd, NULL);
+                                  upd_obj, NULL);
             char c_cid[128], c_pid[128], c_st[64], c_title[256];
             double cost = 0.0;
-            int has_cost = aw_double(c->db,
-                                     "SELECT coalesce(json_extract(?1, '$.costUsd'), json_extract(?1, '$.cost_usd'),"
-                                     " json_extract(?1, '$.usage.costUsd'), json_extract(?1, '$.usage.cost_usd'))",
-                                     upd, &cost);
+            int has_cost = aw_nonneg_double(c->db,
+                                            "SELECT coalesce(json_extract(?1, '$.costUsd'), json_extract(?1, '$.cost_usd'),"
+                                            " json_extract(?1, '$.usage.costUsd'), json_extract(?1, '$.usage.cost_usd'))",
+                                            upd_obj, &cost);
             pic_acp_subagent_event ev;
             pic_acp_sanitize(cid, c_cid, sizeof c_cid, 120);
             pic_acp_sanitize(pid, c_pid, sizeof c_pid, 120);
@@ -796,9 +845,41 @@ static void aw_handle_notification(pic_acp_conn *c, const char *msg, const pic_a
             free(st);
             free(title);
         }
+    } else if (strcmp(kind, "usage_update") == 0) {
+        long long used = aw_nonneg_int(
+            c->db, "SELECT CASE WHEN json_type(?1,'$.used') IN ('integer','real') THEN json_extract(?1,'$.used') END",
+            upd_obj, -1);
+        long long size = aw_nonneg_int(
+            c->db, "SELECT CASE WHEN json_type(?1,'$.size') IN ('integer','real') THEN json_extract(?1,'$.size') END",
+            upd_obj, -1);
+        double cost = 0.0;
+        int has_cost = aw_nonneg_double(
+            c->db,
+            "SELECT coalesce("
+            " CASE WHEN json_type(?1,'$.cost.amount') IN ('integer','real') THEN json_extract(?1,'$.cost.amount') END,"
+            " CASE WHEN json_type(?1,'$.costUsd') IN ('integer','real') THEN json_extract(?1,'$.costUsd') END,"
+            " CASE WHEN json_type(?1,'$.cost_usd') IN ('integer','real') THEN json_extract(?1,'$.cost_usd') END,"
+            " CASE WHEN json_type(?1,'$.usage.costUsd') IN ('integer','real') THEN json_extract(?1,'$.usage.costUsd') END,"
+            " CASE WHEN json_type(?1,'$.usage.cost_usd') IN ('integer','real') THEN json_extract(?1,'$.usage.cost_usd') END)",
+            upd_obj, &cost);
+        if (out) {
+            if (used >= 0) {
+                out->context_used = used;
+            }
+            if (size >= 0) {
+                out->context_size = size;
+            }
+            if (has_cost) {
+                out->cost_usd = cost;
+                out->has_cost = 1;
+            }
+        }
+        if (cb && cb->on_usage && (used >= 0 || size >= 0 || has_cost)) {
+            cb->on_usage(cb->ctx, used, size, has_cost ? cost : 0.0, has_cost);
+        }
     }
     free(kind);
-    free(upd);
+    free(upd_obj);
 }
 
 static char *aw_rpc_err_reply(sqlite3 *db, const char *req_msg, int code, const char *message) {
@@ -1249,6 +1330,21 @@ static int aw_initialize(pic_acp_conn *c, char *err, size_t errcap) {
     }
     free(c->capabilities);
     c->capabilities = caps ? caps : strdup("{}");
+    c->supports_spec_system_prompt =
+        c->capabilities &&
+        aw_int(c->db,
+               "SELECT CASE WHEN json_type(?1, '$.sessionCapabilities.systemPrompt') IN ('object', 'true')"
+               " THEN 1 ELSE 0 END WHERE json_valid(?1)",
+               c->capabilities, 0) == 1;
+    c->supports_meta_system_prompt =
+        c->capabilities &&
+        aw_int(c->db,
+               "SELECT CASE WHEN coalesce(json_extract(?1, '$.systemPrompt'), 0) != 0"
+               " OR coalesce(json_extract(?1, '$._meta.systemPrompt'), 0) != 0"
+               " OR coalesce(json_extract(?1, '$._meta.pic.systemPrompt'), 0) != 0"
+               " OR coalesce(json_extract(?1, '$._meta.antigravity.systemPrompt'), 0) != 0 THEN 1 ELSE 0 END"
+               " WHERE json_valid(?1)",
+               c->capabilities, 0) == 1;
     free(aname);
     free(aver);
     aw_reply_free(&rep);
@@ -1351,18 +1447,281 @@ const char *pic_acp_agent_version(const pic_acp_conn *c) { return c ? c->agent_v
 int pic_acp_protocol_version(const pic_acp_conn *c) { return c ? c->protocol_version : 0; }
 const char *pic_acp_capabilities(const pic_acp_conn *c) { return c && c->capabilities ? c->capabilities : "{}"; }
 const char *pic_acp_http_session(const pic_acp_conn *c) { return c ? c->http_session : ""; }
+const char *pic_acp_active_model(const pic_acp_conn *c) { return c ? c->active_model : ""; }
 
-int pic_acp_supports_system_prompt(const pic_acp_conn *c) {
-    if (!c || !c->db || !c->capabilities) {
+static int aw_mode_id_valid(const char *s, int nbytes) {
+    if (!s || nbytes <= 0 || nbytes >= 64) {
         return 0;
     }
-    return aw_int(c->db,
-                  "SELECT CASE WHEN coalesce(json_extract(?1, '$.systemPrompt'), 0) != 0"
-                  " OR coalesce(json_extract(?1, '$._meta.systemPrompt'), 0) != 0"
-                  " OR coalesce(json_extract(?1, '$._meta.pic.systemPrompt'), 0) != 0"
-                  " OR coalesce(json_extract(?1, '$._meta.antigravity.systemPrompt'), 0) != 0 THEN 1 ELSE 0 END"
-                  " WHERE json_valid(?1)",
-                  c->capabilities, 0) == 1;
+    if (memchr(s, '\0', (size_t)nbytes) != NULL) {
+        return 0;
+    }
+    for (int i = 0; i < nbytes; i++) {
+        unsigned char b = (unsigned char)s[i];
+        if (b < 0x20 || b == 0x7f) {
+            return 0;
+        }
+        if (b == 0xc2 && i + 1 < nbytes && (unsigned char)s[i + 1] >= 0x80 && (unsigned char)s[i + 1] <= 0x9f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int aw_is_auto_approve_mode(const char *mode_id) {
+    if (!mode_id || !*mode_id) {
+        return 0;
+    }
+    return strcmp(mode_id, "bypassPermissions") == 0 || strcmp(mode_id, "auto") == 0 ||
+           strcmp(mode_id, "dontAsk") == 0 || strcmp(mode_id, "acceptEdits") == 0;
+}
+
+static int aw_has_mode(const pic_acp_conn *c, const char *mode_id) {
+    if (!c || !mode_id || !*mode_id) {
+        return 0;
+    }
+    for (size_t i = 0; i < c->navailable_modes; i++) {
+        if (strcmp(c->available_modes[i], mode_id) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void aw_parse_config_options(pic_acp_conn *c, const char *json, const char *path) {
+    sqlite3_stmt *q = NULL;
+    if (!c || !json || !path) {
+        return;
+    }
+    if (sqlite3_prepare_v2(
+            c->db,
+            "SELECT json_extract(value, '$.id'),"
+            " CASE WHEN json_type(value, '$.currentValue') = 'text' THEN json_extract(value, '$.currentValue') END"
+            " FROM json_each(?1, ?2)"
+            " WHERE json_valid(?1) AND json_type(?1, ?2) = 'array' AND type = 'object'"
+            " AND json_type(value, '$.id') = 'text'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, path, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *cid = (const char *)sqlite3_column_text(q, 0);
+            const char *cur = (const char *)sqlite3_column_text(q, 1);
+            if (!cid) {
+                continue;
+            }
+            if (strcmp(cid, "model") == 0) {
+                c->has_config_model = 1;
+                if (cur && *cur) {
+                    pic_acp_sanitize(cur, c->active_model, sizeof c->active_model, sizeof c->active_model - 1);
+                }
+            } else if (strcmp(cid, "effort") == 0) {
+                c->has_config_effort = 1;
+            }
+        }
+    }
+    sqlite3_finalize(q);
+}
+
+static void aw_parse_session_meta(pic_acp_conn *c, const char *msg) {
+    sqlite3_stmt *q = NULL;
+    char *cur_mode;
+    int cur_nul = 0;
+    if (!c || !msg) {
+        return;
+    }
+    c->active_model[0] = '\0';
+    c->current_mode[0] = '\0';
+    c->navailable_modes = 0;
+    c->has_config_model = 0;
+    c->has_config_effort = 0;
+    c->has_session_models = 0;
+
+    cur_mode = aw_text_strict(
+        c->db,
+        "SELECT json_extract(?1, '$.result.modes.currentModeId')"
+        " WHERE json_valid(?1) AND json_type(?1, '$.result.modes.currentModeId') = 'text'",
+        msg, &cur_nul);
+    if (!cur_nul && cur_mode && aw_mode_id_valid(cur_mode, (int)strlen(cur_mode))) {
+        (void)snprintf(c->current_mode, sizeof c->current_mode, "%s", cur_mode);
+    }
+    free(cur_mode);
+
+    if (sqlite3_prepare_v2(
+            c->db,
+            "SELECT json_extract(value, '$.id') FROM json_each(?1, '$.result.modes.availableModes')"
+            " WHERE json_valid(?1) AND json_type(?1, '$.result.modes.availableModes') = 'array'"
+            " AND type = 'object' AND json_type(value, '$.id') = 'text'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, msg, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW && c->navailable_modes < sizeof c->available_modes / sizeof c->available_modes[0]) {
+            const char *mid = (const char *)sqlite3_column_text(q, 0);
+            int mbytes = sqlite3_column_bytes(q, 0);
+            if (aw_mode_id_valid(mid, mbytes)) {
+                memcpy(c->available_modes[c->navailable_modes], mid, (size_t)mbytes);
+                c->available_modes[c->navailable_modes][mbytes] = '\0';
+                c->navailable_modes++;
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+
+    aw_parse_config_options(c, msg, "$.result.configOptions");
+
+    if (sqlite3_prepare_v2(
+            c->db,
+            "SELECT 1 FROM json_each(?1, '$.result.models.availableModels')"
+            " WHERE json_valid(?1) AND json_type(?1, '$.result.models.availableModels') = 'array'"
+            " AND type = 'object' AND json_type(value, '$.modelId') = 'text' LIMIT 1",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, msg, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            c->has_session_models = 1;
+        }
+    }
+    sqlite3_finalize(q);
+
+    if (!c->active_model[0]) {
+        char *cm = aw_text(
+            c->db,
+            "SELECT json_extract(?1, '$.result.models.currentModelId')"
+            " WHERE json_valid(?1) AND json_type(?1, '$.result.models.currentModelId') = 'text'",
+            msg, NULL);
+        if (cm) {
+            pic_acp_sanitize(cm, c->active_model, sizeof c->active_model, sizeof c->active_model - 1);
+            free(cm);
+        }
+    }
+}
+
+int pic_acp_set_mode(pic_acp_conn *c, const char *session_id, const char *mode_id, char *err, size_t errcap) {
+    char *params;
+    aw_reply rep;
+    int rc;
+    if (err && errcap) {
+        err[0] = '\0';
+    }
+    if (!c || !session_id || !*session_id || !mode_id || !*mode_id) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "session/set_mode requires connection, sessionId, and modeId");
+        }
+        return -1;
+    }
+    params = aw_text(c->db, "SELECT json_object('sessionId', ?1, 'modeId', ?2)", session_id, mode_id);
+    if (!params) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "out of memory");
+        }
+        return -1;
+    }
+    rc = aw_send(c, "session/set_mode", params, 0, NULL, NULL, -1, NULL, &rep, err, errcap);
+    free(params);
+    if (rc != 0) {
+        aw_reply_free(&rep);
+        return -1;
+    }
+    if (!rep.msg || aw_has_error(c->db, rep.msg)) {
+        aw_say_refusal(c, &rep, err, errcap);
+        aw_reply_free(&rep);
+        return -1;
+    }
+    pic_acp_sanitize(mode_id, c->current_mode, sizeof c->current_mode, sizeof c->current_mode - 1);
+    aw_reply_free(&rep);
+    return 0;
+}
+
+int pic_acp_set_config_option(pic_acp_conn *c, const char *session_id, const char *config_id, const char *value,
+                              char *err, size_t errcap) {
+    sqlite3_stmt *q = NULL;
+    char *params = NULL;
+    aw_reply rep;
+    int rc;
+    if (err && errcap) {
+        err[0] = '\0';
+    }
+    if (!c || !session_id || !*session_id || !config_id || !*config_id || !value || !*value) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "session/set_config_option requires connection, sessionId, configId, and value");
+        }
+        return -1;
+    }
+    if (sqlite3_prepare_v2(c->db, "SELECT json_object('sessionId', ?1, 'configId', ?2, 'value', ?3)", -1, &q, NULL) ==
+        SQLITE_OK) {
+        sqlite3_bind_text(q, 1, session_id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, config_id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 3, value, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            params = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    if (!params) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "out of memory");
+        }
+        return -1;
+    }
+    rc = aw_send(c, "session/set_config_option", params, 0, NULL, NULL, -1, NULL, &rep, err, errcap);
+    free(params);
+    if (rc != 0) {
+        aw_reply_free(&rep);
+        return -1;
+    }
+    if (!rep.msg || aw_has_error(c->db, rep.msg)) {
+        aw_say_refusal(c, &rep, err, errcap);
+        aw_reply_free(&rep);
+        return -1;
+    }
+    if (strcmp(config_id, "model") == 0) {
+        pic_acp_sanitize(value, c->active_model, sizeof c->active_model, sizeof c->active_model - 1);
+    }
+    aw_parse_config_options(c, rep.msg, "$.result.configOptions");
+    aw_reply_free(&rep);
+    return 0;
+}
+
+int pic_acp_set_model(pic_acp_conn *c, const char *session_id, const char *model_id, char *err, size_t errcap) {
+    char *params;
+    aw_reply rep;
+    int rc;
+    if (err && errcap) {
+        err[0] = '\0';
+    }
+    if (!c || !session_id || !*session_id || !model_id || !*model_id) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "session/set_model requires connection, sessionId, and modelId");
+        }
+        return -1;
+    }
+    params = aw_text(c->db, "SELECT json_object('sessionId', ?1, 'modelId', ?2)", session_id, model_id);
+    if (!params) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "out of memory");
+        }
+        return -1;
+    }
+    rc = aw_send(c, "session/set_model", params, 0, NULL, NULL, -1, NULL, &rep, err, errcap);
+    free(params);
+    if (rc != 0) {
+        aw_reply_free(&rep);
+        return -1;
+    }
+    if (!rep.msg || aw_has_error(c->db, rep.msg)) {
+        aw_say_refusal(c, &rep, err, errcap);
+        aw_reply_free(&rep);
+        return -1;
+    }
+    pic_acp_sanitize(model_id, c->active_model, sizeof c->active_model, sizeof c->active_model - 1);
+    aw_reply_free(&rep);
+    return 0;
+}
+
+int pic_acp_supports_spec_system_prompt(const pic_acp_conn *c) {
+    return c && c->supports_spec_system_prompt ? 1 : 0;
+}
+
+int pic_acp_supports_system_prompt(const pic_acp_conn *c) {
+    return c && (c->supports_spec_system_prompt || c->supports_meta_system_prompt) ? 1 : 0;
 }
 
 char *pic_acp_prepend_preamble(const pic_acp_conn *c, const char *pre, const char *prompt) {
@@ -1386,11 +1745,14 @@ char *pic_acp_prepend_preamble(const pic_acp_conn *c, const char *pre, const cha
 
 int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char *session_id_out, size_t cap, char *err,
                         size_t errcap) {
-    char *params = NULL, *sid = NULL, *pic_meta = NULL, *meta = NULL;
+    char *params = NULL, *sid = NULL, *pic_meta = NULL, *meta = NULL, *spec_sp = NULL;
     aw_reply rep;
     const char *cwd = opts ? opts->cwd : NULL;
     const char *mcp_arr = opts && opts->mcp_servers_json && *opts->mcp_servers_json ? opts->mcp_servers_json : "[]";
     const char *sysp = opts && opts->system_prompt && *opts->system_prompt ? opts->system_prompt : NULL;
+    const char *sp_mode = (opts && opts->system_prompt_mode && strcmp(opts->system_prompt_mode, "override") == 0)
+                              ? "override"
+                              : "append";
     const char *fork_from = opts && opts->fork_from && *opts->fork_from ? opts->fork_from : NULL;
     long long fork_at = opts && opts->fork_at > 0 ? opts->fork_at : 0;
     const char *model = opts && opts->model && *opts->model ? opts->model : NULL;
@@ -1399,6 +1761,8 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
     long max_req = opts && opts->max_requests > 0 ? opts->max_requests : 0;
     const char *db_path = opts && opts->db_path && *opts->db_path ? opts->db_path : NULL;
     int disable_bi = opts ? opts->disable_builtin_tools : 0;
+    int use_spec_sp = sysp != NULL && c != NULL && c->supports_spec_system_prompt;
+    const char *meta_sysp = (!use_spec_sp && c != NULL && c->supports_meta_system_prompt) ? sysp : NULL;
     int has_pic_meta = fork_from || fork_at > 0 || model || thinking || perm_mode || max_req > 0 || db_path;
     if (session_id_out && cap) {
         session_id_out[0] = '\0';
@@ -1408,6 +1772,18 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
             (void)snprintf(err, errcap, "session/new requires a connection and cwd");
         }
         return -1;
+    }
+    if (use_spec_sp) {
+        spec_sp = aw_text(
+            c->db,
+            "SELECT json_object('mode', ?1, 'content', json_array(json_object('type', 'text', 'text', ?2)))",
+            sp_mode, sysp);
+        if (!spec_sp) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "out of memory");
+            }
+            return -1;
+        }
     }
     if (has_pic_meta) {
         sqlite3_stmt *q = NULL;
@@ -1458,13 +1834,14 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
         }
         sqlite3_finalize(q);
         if (!pic_meta) {
+            free(spec_sp);
             if (err && errcap) {
                 (void)snprintf(err, errcap, "out of memory");
             }
             return -1;
         }
     }
-    if (disable_bi || sysp || pic_meta) {
+    if (disable_bi || meta_sysp || pic_meta) {
         sqlite3_stmt *q = NULL;
         if (sqlite3_prepare_v2(
                 c->db,
@@ -1474,8 +1851,8 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
                 "  'pic', CASE WHEN ?3 IS NOT NULL THEN json(?3) ELSE NULL END))",
                 -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_int(q, 1, disable_bi ? 1 : 0);
-            if (sysp) {
-                sqlite3_bind_text(q, 2, sysp, -1, SQLITE_STATIC);
+            if (meta_sysp) {
+                sqlite3_bind_text(q, 2, meta_sysp, -1, SQLITE_STATIC);
             } else {
                 sqlite3_bind_null(q, 2);
             }
@@ -1491,6 +1868,7 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
         sqlite3_finalize(q);
         free(pic_meta);
         if (!meta) {
+            free(spec_sp);
             if (err && errcap) {
                 (void)snprintf(err, errcap, "out of memory");
             }
@@ -1501,23 +1879,31 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
         sqlite3_stmt *q = NULL;
         if (sqlite3_prepare_v2(
                 c->db,
-                "SELECT CASE WHEN ?3 IS NOT NULL THEN"
-                "  json_object('cwd', ?1, 'mcpServers', json(?2), '_meta', json(?3))"
-                " ELSE json_object('cwd', ?1, 'mcpServers', json(?2)) END"
+                "SELECT json_patch("
+                "  json_object('cwd', ?1, 'mcpServers', json(?2)),"
+                "  json_patch('{}', json_object("
+                "    'systemPrompt', CASE WHEN ?3 IS NOT NULL THEN json(?3) ELSE NULL END,"
+                "    '_meta', CASE WHEN ?4 IS NOT NULL THEN json(?4) ELSE NULL END)))"
                 " WHERE json_valid(?2) AND json_type(?2) = 'array'",
                 -1, &q, NULL) == SQLITE_OK) {
             sqlite3_bind_text(q, 1, cwd, -1, SQLITE_STATIC);
             sqlite3_bind_text(q, 2, mcp_arr, -1, SQLITE_STATIC);
-            if (meta) {
-                sqlite3_bind_text(q, 3, meta, -1, SQLITE_STATIC);
+            if (spec_sp) {
+                sqlite3_bind_text(q, 3, spec_sp, -1, SQLITE_STATIC);
             } else {
                 sqlite3_bind_null(q, 3);
+            }
+            if (meta) {
+                sqlite3_bind_text(q, 4, meta, -1, SQLITE_STATIC);
+            } else {
+                sqlite3_bind_null(q, 4);
             }
             if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
                 params = strdup((const char *)sqlite3_column_text(q, 0));
             }
         }
         sqlite3_finalize(q);
+        free(spec_sp);
         free(meta);
     }
     if (!params) {
@@ -1539,6 +1925,7 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
     }
     {
         int sid_nul = 0;
+        aw_parse_session_meta(c, rep.msg);
         sid = aw_text_strict(
             c->db, "SELECT json_extract(?1, '$.result.sessionId') WHERE json_type(?1, '$.result.sessionId') = 'text'",
             rep.msg, &sid_nul);
@@ -1565,6 +1952,79 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
                 (void)snprintf(err, errcap, "sessionId does not fit output buffer");
             }
             return -1;
+        }
+        /* Automatically apply standard ACP mode when the agent advertises availableModes. */
+        if (perm_mode && *perm_mode && c->navailable_modes > 0) {
+            const char *want_mode = NULL;
+            int strict_mode = 0;
+            if (strcmp(perm_mode, "read-only") == 0) {
+                strict_mode = 1;
+                if (aw_has_mode(c, "plan")) {
+                    want_mode = "plan";
+                } else if (aw_has_mode(c, "default")) {
+                    want_mode = "default";
+                }
+            } else if (strcmp(perm_mode, "ask-edits") == 0) {
+                strict_mode = 1;
+                if (aw_has_mode(c, "ask-edits")) {
+                    want_mode = "ask-edits";
+                } else if (aw_has_mode(c, "default")) {
+                    want_mode = "default";
+                }
+            } else if (strcmp(perm_mode, "ask-user") == 0 || strcmp(perm_mode, "ask-parent") == 0 ||
+                       strcmp(perm_mode, "ask-all") == 0) {
+                strict_mode = 1;
+                if (aw_has_mode(c, "default")) {
+                    want_mode = "default";
+                }
+            } else if (strcmp(perm_mode, "allow") == 0) {
+                if (aw_has_mode(c, "bypassPermissions")) {
+                    want_mode = "bypassPermissions";
+                } else if (aw_has_mode(c, "acceptEdits")) {
+                    want_mode = "acceptEdits";
+                }
+            }
+            if (want_mode) {
+                if (strcmp(c->current_mode, want_mode) != 0) {
+                    char merr[256] = "";
+                    if (pic_acp_set_mode(c, sid, want_mode, merr, sizeof merr) != 0) {
+                        if (strict_mode) {
+                            free(sid);
+                            if (err && errcap) {
+                                (void)snprintf(err, errcap, "session/set_mode(%s) failed: %s", want_mode,
+                                               merr[0] ? merr : "refused");
+                            }
+                            return -1;
+                        }
+                        if (strcmp(want_mode, "bypassPermissions") == 0 && aw_has_mode(c, "acceptEdits") &&
+                            strcmp(c->current_mode, "acceptEdits") != 0) {
+                            (void)pic_acp_set_mode(c, sid, "acceptEdits", merr, sizeof merr);
+                        }
+                    }
+                }
+            } else if (strict_mode && aw_is_auto_approve_mode(c->current_mode)) {
+                free(sid);
+                if (err && errcap) {
+                    (void)snprintf(err, errcap, "%s opened in %s mode with no safe mode available for %s", c->name,
+                                   c->current_mode, perm_mode);
+                }
+                return -1;
+            }
+        }
+        /* Automatically apply requested model and thinking/effort via standard ACP config/model APIs. */
+        if (model && *model) {
+            char cerr[256] = "";
+            int set_ok = 0;
+            if (c->has_config_model) {
+                set_ok = pic_acp_set_config_option(c, sid, "model", model, cerr, sizeof cerr) == 0;
+            }
+            if (!set_ok && c->has_session_models) {
+                (void)pic_acp_set_model(c, sid, model, cerr, sizeof cerr);
+            }
+        }
+        if (thinking && *thinking && c->has_config_effort) {
+            char cerr[256] = "";
+            (void)pic_acp_set_config_option(c, sid, "effort", thinking, cerr, sizeof cerr);
         }
         memcpy(session_id_out, sid, strlen(sid) + 1);
         free(sid);

@@ -95,3 +95,4 @@ takes only the values this table allows; pic refuses others and says which it ta
 | `subagents.maxConcurrent` | number | 4 | maximum active subagents running concurrently per conversation (1 to 16) |
 | `subagents.maxSpend` | USD | 0 | total USD spend cap across a conversation's subagent tree (0 is unlimited; mirrored descendants are not double-counted) |
 | `subagents.terseMode` | true, false | true | prepend a concise non-human operator prompt to every subagent |
+| `subagents.systemPrompt` | text | none | custom instructions appended to every subagent and subharness system prompt |

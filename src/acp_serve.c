@@ -1129,7 +1129,8 @@ static void asv_handle_initialize(asv_server *srv, const char *id_json, const ch
         " 'agentInfo', json_object('name', 'pic', 'version', ?1),"
         " 'agentCapabilities', json_object("
         "   'loadSession', json('true'),"
-        "   'sessionCapabilities', json_object('list', json_object(), 'resume', json_object(), 'close', json_object()),"
+        "   'sessionCapabilities', json_object('list', json_object(), 'resume', json_object(), 'close', json_object(),"
+        "     'systemPrompt', json_object('mode', json_object('override', json_object()))),"
         "   '_meta', json_object('pic', json_object("
         "     'systemPrompt', json('true'),"
         "     'forkFrom', json('true'),"
@@ -1142,6 +1143,72 @@ static void asv_handle_initialize(asv_server *srv, const char *id_json, const ch
     } else {
         asv_send_error(srv, srv->db, id_json, -32603, "out of memory");
     }
+}
+
+static char *asv_text_strict(sqlite3 *db, const char *sql, const char *a, int *has_nul) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (has_nul) {
+        *has_nul = 0;
+    }
+    if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) == SQLITE_OK) {
+        if (a) {
+            sqlite3_bind_text(q, 1, a, -1, SQLITE_STATIC);
+        } else {
+            sqlite3_bind_null(q, 1);
+        }
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) == SQLITE_TEXT) {
+            const char *s = (const char *)sqlite3_column_text(q, 0);
+            int nbytes = sqlite3_column_bytes(q, 0);
+            if (s && nbytes >= 0) {
+                if (memchr(s, '\0', (size_t)nbytes) != NULL) {
+                    if (has_nul) {
+                        *has_nul = 1;
+                    }
+                } else {
+                    out = malloc((size_t)nbytes + 1);
+                    if (out) {
+                        memcpy(out, s, (size_t)nbytes);
+                        out[nbytes] = '\0';
+                    }
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
+static const char *asv_perm_to_acp_mode(const char *pm) {
+    if (!pm || strcmp(pm, "allow") == 0) {
+        return "bypassPermissions";
+    }
+    if (strcmp(pm, "read-only") == 0) {
+        return "plan";
+    }
+    if (strcmp(pm, "ask-edits") == 0) {
+        return "ask-edits";
+    }
+    return "default";
+}
+
+static const char *asv_acp_mode_to_perm(const char *mode_id) {
+    if (!mode_id) {
+        return NULL;
+    }
+    if (strcmp(mode_id, "plan") == 0) {
+        return "read-only";
+    }
+    if (strcmp(mode_id, "default") == 0) {
+        return "ask-all";
+    }
+    if (strcmp(mode_id, "ask-edits") == 0) {
+        return "ask-edits";
+    }
+    if (strcmp(mode_id, "bypassPermissions") == 0) {
+        return "allow";
+    }
+    return NULL;
 }
 
 static void asv_handle_session_new(asv_server *srv, const char *id_json, const char *params) {
@@ -1165,22 +1232,130 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
         asv_send_error(srv, srv->db, id_json, -32602, "session/new cwd must be an existing directory");
         return;
     }
-    /* _meta.systemPrompt: string (append) or object {"replace":..., "append":...}. */
+    /* Spec top-level systemPrompt: {"mode":"append"|"override", "content":[{"type":"text","text":"..."}]}.
+     * Always treated strictly as literal text (never read as local file paths). Falls back to
+     * _meta.systemPrompt when params.systemPrompt is absent. */
     {
-        char *sty = asv_text(srv->db, "SELECT json_type(?1, '$._meta.systemPrompt')", params, NULL, NULL);
-        if (sty && strcmp(sty, "text") == 0) {
-            sys_append = asv_text(srv->db, "SELECT json_extract(?1, '$._meta.systemPrompt')", params, NULL, NULL);
-        } else if (sty && strcmp(sty, "object") == 0) {
-            sys_replace = asv_text(
-                srv->db,
-                "SELECT json_extract(?1, '$._meta.systemPrompt.replace') WHERE json_type(?1, '$._meta.systemPrompt.replace') = 'text'",
-                params, NULL, NULL);
-            sys_append = asv_text(
-                srv->db,
-                "SELECT json_extract(?1, '$._meta.systemPrompt.append') WHERE json_type(?1, '$._meta.systemPrompt.append') = 'text'",
-                params, NULL, NULL);
+        char *top_ty = asv_text(srv->db, "SELECT json_type(?1, '$.systemPrompt')", params, NULL, NULL);
+        if (top_ty && strcmp(top_ty, "null") != 0) {
+            if (strcmp(top_ty, "object") != 0) {
+                free(top_ty);
+                asv_send_error(srv, srv->db, id_json, -32602, "systemPrompt must be an object");
+                goto cleanup;
+            }
+            free(top_ty);
+            char *mty = asv_text(srv->db, "SELECT json_type(?1, '$.systemPrompt.mode')", params, NULL, NULL);
+            int is_override = 0;
+            if (mty && strcmp(mty, "null") != 0) {
+                sqlite3_stmt *mq = NULL;
+                int mode_ok = 0;
+                if (strcmp(mty, "text") != 0) {
+                    free(mty);
+                    asv_send_error(srv, srv->db, id_json, -32602, "invalid systemPrompt.mode");
+                    goto cleanup;
+                }
+                if (sqlite3_prepare_v2(srv->db, "SELECT json_extract(?1, '$.systemPrompt.mode')", -1, &mq, NULL) ==
+                    SQLITE_OK) {
+                    sqlite3_bind_text(mq, 1, params, -1, SQLITE_STATIC);
+                    if (sqlite3_step(mq) == SQLITE_ROW && sqlite3_column_type(mq, 0) == SQLITE_TEXT) {
+                        const char *mval = (const char *)sqlite3_column_text(mq, 0);
+                        int mbytes = sqlite3_column_bytes(mq, 0);
+                        if (mval && mbytes == (int)strlen(mval) &&
+                            (strcmp(mval, "append") == 0 || strcmp(mval, "override") == 0)) {
+                            is_override = strcmp(mval, "override") == 0;
+                            mode_ok = 1;
+                        }
+                    }
+                }
+                sqlite3_finalize(mq);
+                if (!mode_ok) {
+                    free(mty);
+                    asv_send_error(srv, srv->db, id_json, -32602,
+                                   "unsupported systemPrompt.mode (expected append or override)");
+                    goto cleanup;
+                }
+            }
+            free(mty);
+            {
+                char *cty = asv_text(srv->db, "SELECT json_type(?1, '$.systemPrompt.content')", params, NULL, NULL);
+                if (!cty || strcmp(cty, "array") != 0) {
+                    free(cty);
+                    asv_send_error(srv, srv->db, id_json, -32602,
+                                   "systemPrompt.content must be a non-empty array of text blocks");
+                    goto cleanup;
+                }
+                free(cty);
+            }
+            {
+                sqlite3_stmt *cq = NULL;
+                sqlite3_str *cb = sqlite3_str_new(NULL);
+                int cnt = 0, bad_block = 0;
+                if (sqlite3_prepare_v2(
+                        srv->db,
+                        "SELECT json_type(value), json_extract(value, '$.type'),"
+                        " json_type(value, '$.text'), json_extract(value, '$.text')"
+                        " FROM json_each(?1, '$.systemPrompt.content')",
+                        -1, &cq, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(cq, 1, params, -1, SQLITE_STATIC);
+                    while (sqlite3_step(cq) == SQLITE_ROW) {
+                        const char *vty = (const char *)sqlite3_column_text(cq, 0);
+                        const char *btype = (const char *)sqlite3_column_text(cq, 1);
+                        int btype_bytes = sqlite3_column_bytes(cq, 1);
+                        const char *tty = (const char *)sqlite3_column_text(cq, 2);
+                        const char *btxt = (const char *)sqlite3_column_text(cq, 3);
+                        int btxt_bytes = sqlite3_column_bytes(cq, 3);
+                        if (!vty || strcmp(vty, "object") != 0 || !btype || btype_bytes != (int)strlen(btype) ||
+                            strcmp(btype, "text") != 0 || !tty || strcmp(tty, "text") != 0 || !btxt || btxt_bytes <= 0 ||
+                            btxt_bytes != (int)strlen(btxt)) {
+                            bad_block = 1;
+                            break;
+                        }
+                        if (cnt > 0) {
+                            sqlite3_str_appendall(cb, "\n");
+                        }
+                        sqlite3_str_appendall(cb, btxt);
+                        cnt++;
+                    }
+                } else {
+                    bad_block = 1;
+                }
+                sqlite3_finalize(cq);
+                char *raw = sqlite3_str_finish(cb);
+                if (bad_block || cnt == 0 || !raw || !*raw) {
+                    sqlite3_free(raw);
+                    asv_send_error(srv, srv->db, id_json, -32602,
+                                   "systemPrompt.content must contain only non-empty text blocks");
+                    goto cleanup;
+                }
+                if (is_override) {
+                    sys_replace = strdup(raw);
+                } else {
+                    sys_append = strdup(raw);
+                }
+                sqlite3_free(raw);
+                if ((is_override && !sys_replace) || (!is_override && !sys_append)) {
+                    asv_send_error(srv, srv->db, id_json, -32603, "out of memory");
+                    goto cleanup;
+                }
+            }
+        } else {
+            free(top_ty);
+            /* Legacy _meta.systemPrompt: string (append) or object {"replace":..., "append":...}. */
+            char *sty = asv_text(srv->db, "SELECT json_type(?1, '$._meta.systemPrompt')", params, NULL, NULL);
+            if (sty && strcmp(sty, "text") == 0) {
+                sys_append = asv_text(srv->db, "SELECT json_extract(?1, '$._meta.systemPrompt')", params, NULL, NULL);
+            } else if (sty && strcmp(sty, "object") == 0) {
+                sys_replace = asv_text(
+                    srv->db,
+                    "SELECT json_extract(?1, '$._meta.systemPrompt.replace') WHERE json_type(?1, '$._meta.systemPrompt.replace') = 'text'",
+                    params, NULL, NULL);
+                sys_append = asv_text(
+                    srv->db,
+                    "SELECT json_extract(?1, '$._meta.systemPrompt.append') WHERE json_type(?1, '$._meta.systemPrompt.append') = 'text'",
+                    params, NULL, NULL);
+            }
+            free(sty);
         }
-        free(sty);
     }
     fork_from = asv_text(
         srv->db, "SELECT json_extract(?1, '$._meta.pic.forkFrom') WHERE json_type(?1, '$._meta.pic.forkFrom') = 'text'",
@@ -1324,6 +1499,7 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
         }
     }
 
+    char cur_pm[32] = "allow";
     {
         const char *pm = perm_mode && *perm_mode ? perm_mode
                          : (srv->opts->permission_mode && srv->opts->permission_mode[0]) ? srv->opts->permission_mode
@@ -1335,6 +1511,7 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
             asv_send_error(srv, srv->db, id_json, -32000, err);
             goto cleanup;
         }
+        (void)pic_perm_get(&s, sid, cur_pm, sizeof cur_pm);
     }
     pic_close(&s);
 
@@ -1358,7 +1535,16 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
     sys_replace = NULL;
     sys_append = NULL;
 
-    res = asv_text(srv->db, "SELECT json_object('sessionId', ?1)", sid, NULL, NULL);
+    res = asv_text(
+        srv->db,
+        "SELECT json_object('sessionId', ?1, 'modes', json_object("
+        " 'currentModeId', ?2,"
+        " 'availableModes', json_array("
+        "   json_object('id', 'default', 'name', 'Ask before tools'),"
+        "   json_object('id', 'ask-edits', 'name', 'Ask before edits'),"
+        "   json_object('id', 'plan', 'name', 'Read-only'),"
+        "   json_object('id', 'bypassPermissions', 'name', 'Allow all'))))",
+        sid, asv_perm_to_acp_mode(cur_pm), NULL);
     if (res) {
         asv_send_result(srv, srv->db, id_json, res);
         free(res);
@@ -1450,6 +1636,59 @@ cleanup:
     free(req_sid);
     free(cwd);
     free(meta_db);
+}
+
+static void asv_handle_session_set_mode(asv_server *srv, const char *id_json, const char *params) {
+    char *req_sid = NULL, *mode_id = NULL;
+    const char *pm;
+    asv_session *slot;
+    pic_store s;
+    char err[PIC_ERR_CAP] = "";
+    int sid_nul = 0, mode_nul = 0;
+    if (!params || asv_int(srv->db, "SELECT 1 WHERE json_valid(?1) AND json_type(?1) = 'object'", params, 0) != 1) {
+        asv_send_error(srv, srv->db, id_json, -32602, "params must be an object");
+        return;
+    }
+    req_sid = asv_text_strict(
+        srv->db, "SELECT json_extract(?1, '$.sessionId') WHERE json_type(?1, '$.sessionId') = 'text'", params,
+        &sid_nul);
+    mode_id = asv_text_strict(srv->db, "SELECT json_extract(?1, '$.modeId') WHERE json_type(?1, '$.modeId') = 'text'",
+                              params, &mode_nul);
+    if (sid_nul || mode_nul || !req_sid || !*req_sid || !mode_id || !*mode_id) {
+        free(req_sid);
+        free(mode_id);
+        asv_send_error(srv, srv->db, id_json, -32602,
+                       (sid_nul || mode_nul) ? "session/set_mode parameters cannot contain NUL bytes"
+                                             : "session/set_mode requires sessionId and modeId");
+        return;
+    }
+    slot = asv_session_find(srv, req_sid);
+    pm = asv_acp_mode_to_perm(mode_id);
+    free(req_sid);
+    free(mode_id);
+    if (!slot) {
+        asv_send_error(srv, srv->db, id_json, -32602, "unknown sessionId");
+        return;
+    }
+    if (!pm) {
+        asv_send_error(srv, srv->db, id_json, -32602,
+                       "unsupported modeId (expected default, ask-edits, plan, or bypassPermissions)");
+        return;
+    }
+    if (asv_open_store(srv->opts, &s, slot->db_path) != 0) {
+        (void)snprintf(err, sizeof err, "%s", s.err[0] ? s.err : "cannot open journal");
+        pic_close(&s);
+        asv_send_error(srv, srv->db, id_json, -32000, err);
+        return;
+    }
+    if (pic_perm_set(&s, slot->id, pm) != 0) {
+        (void)snprintf(err, sizeof err, "%s", s.err[0] ? s.err : "cannot set permission mode");
+        pic_close(&s);
+        asv_send_error(srv, srv->db, id_json, -32000, err);
+        return;
+    }
+    pic_close(&s);
+    asv_send_result(srv, srv->db, id_json, "{}");
 }
 
 static void asv_handle_session_close(asv_server *srv, const char *id_json, const char *params) {
@@ -1811,6 +2050,8 @@ static void asv_dispatch_line(asv_server *srv, asv_reader *reader, const char *l
         asv_handle_session_load(srv, id_json, params);
     } else if (strcmp(method, "session/close") == 0) {
         asv_handle_session_close(srv, id_json, params);
+    } else if (strcmp(method, "session/set_mode") == 0) {
+        asv_handle_session_set_mode(srv, id_json, params);
     } else if (strcmp(method, "session/list") == 0) {
         asv_handle_session_list(srv, id_json, params);
     } else if (strcmp(method, "session/prompt") == 0) {

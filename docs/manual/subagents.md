@@ -8,13 +8,20 @@ parent model and the person at the terminal control every subharness uniformly.
 
 When `subagents.enabled` is true (the default), conversations offer five tools:
 
-- `agent`: start a subagent with `task`, optional role definition `as`, `harness` (default
+- `agent`: start a subagent (`pic`, fresh or forked) or subharness (any saved external ACP harness)
+  with `task`, optional slug hint `name`, role definition `as`, `harness` (default
   `subagents.defaultHarness`, usually `pic`), `model`, `thinking`, `context` (`fresh` or `fork`),
   `permissionMode` (`read-only` default, `ask-parent`, `ask-user`, `allow`), `mode` (`follow_up`
-  default, `steer`, `wait`), `maxTurns`, `maxSpend`, and `title`.
-- `agent_inspect`: inspect one subagent by `id` (state, live streamed output with optional `offset`
-  and `limit` byte pagination, tool summary, mirrored descendants, pending permission request,
-  tokens, and cost), or omit `id` to list every subagent in the conversation.
+  default, `steer`, `wait`), inline `systemPrompt` and `systemPromptMode` (`append` default or
+  `override`), `maxTurns`, `maxSpend`, and `title`. Each child gets a readable slug id such as
+  `claude/acp-exports`, `pic/audit-tests`, or `pic-fork/debug-loop` (deduplicated with `-2`, `-3`,
+  and so on).
+- `agent_inspect`: inspect one subagent or subharness by `id` (exact id or unique suffix/prefix;
+  includes live state, structured `transcript` items, `activeTool`, `toolCount`, context usage,
+  streamed output with optional `offset` and `limit` byte pagination, tool summary, mirrored
+  descendants, pending permission request, tokens, and cost), or omit `id` to list every child in
+  the conversation. Do not poll `agent_inspect` to wait for completion — reports arrive
+  automatically as queued follow-ups.
 - `agent_steer`: send a new `message` to a live subagent on its existing session with `delivery`
   (`interrupt`, default, cancels any running turn and runs immediately; `queue` appends to the
   subagent's FIFO queue so the current turn finishes and reports first).
@@ -25,6 +32,52 @@ When `subagents.enabled` is true (the default), conversations offer five tools:
 
 Outputs larger than 50 KB are truncated inline when returned or delivered to the inbox; the full
 output stays available through `agent_inspect` with `offset` and `limit`.
+
+## Portal Mode
+
+Portal Mode lets you step directly into any live or completed subagent or ACP subharness (`claude`,
+`agy`, `codex`, `pic`, or a remote `noos` HTTP+SSE sidecar) using pic's own full-height scrollable
+transcript, markdown/tool rendering, and bottom editor — kept completely separate from the parent
+conversation's transcript:
+
+- Enter via `Enter` on any row in `/agents`, `/portal SLUG` (exact id, unique suffix, or unique
+  prefix), `/portal HARNESS [allow|ask-user|read-only]` (spawns a fresh interactive ACP session
+  immediately), `Ctrl+G` from an empty prompt when a subagent is active or needs permission, or
+  `pic --harness NAME` on startup.
+- Inside Portal Mode:
+  - A one-line header and two-line telemetry footer show the kind (`subagent`, `subagent (fork)`,
+    `subharness`, `subharness (remote)`), slug, permission mode, tool count, context usage, cost,
+    active model, and live state.
+  - `Enter` sends a prompt immediately when idle or queues it cleanly when running (`Queued:` row
+    above the editor); `Alt+Enter` (or `/interrupt MSG` / `/steer MSG`) cancels the current turn
+    and steers immediately on the same live ACP session.
+  - `Esc` cancels a running turn while keeping you in the portal, or exits Portal Mode when idle
+    (when launched via `pic --harness`, `Esc` reminds you to use `Ctrl+D` twice to exit).
+  - `Ctrl+B` or `/back` (alias `/exit-portal`) returns immediately to the parent conversation with
+    its transcript untouched.
+  - When a portaled subharness runs under `ask-user` or `ask-parent` and enters `requires_action`,
+    an inline permission bar appears right above the editor; press `a` (allow), `A` (allow always),
+    or `d` (deny) when the editor is empty, or type `/allow`, `/allow-always`, or `/deny`.
+
+Clients can also open Portal Mode programmatically via the `spawn_subagent` RPC command with
+`portal: true` (or `mode: "portal"`, with `task` optional). Portal sessions start idle ready for
+human turns, default to `permissionMode: "allow"` (or your configured `permissionMode` setting,
+with explicit `ask-user` or `read-only` always available), skip the non-human operator preamble,
+auto-title from your first prompt, never post completion banners into the parent conversation's
+inbox, and stream live `subagent_update` deltas and durable structured `transcript` items over pure
+RPC.
+
+## Live Subagents HUD
+
+Outside Portal Mode, whenever one or more subagents in the current conversation are `running` or
+`requires_action`, pic renders a compact live HUD strip right above the editor (up to 4 active rows
+plus `+N more`, collapsing to zero rows as soon as all settle). Each row shows its kind, slug,
+active tool or permission prompt, tool count, elapsed time, and cost or context usage — updated
+purely from pushed `subagent_update` events with zero polling. Press `Ctrl+G` on an empty prompt to
+jump straight into a waiting permission portal, the sole active subagent, or `/agents`.
+
+Tool calls for `agent`, `agent_inspect`, `agent_steer`, `agent_stop`, and `agent_permission` render
+as compact structured cards in the main transcript; press `Ctrl+O` to expand full raw details.
 
 ## Event-driven delivery in both directions
 
@@ -45,10 +98,13 @@ All agent and subagent communication is purely event-driven with no polling loop
 
 ## Non-human operator prompt and roles
 
-When `subagents.terseMode` is true (the default), pic gives every subagent a concise non-human
-operator prompt so it omits pleasantries and narration and reports concrete findings and an explicit
-status line (`DONE`, `BLOCKED`, or `NEEDS_DECISION`). Harnesses that advertise native system prompt
-support receive it via session metadata; others receive it prepended to the opening prompt.
+When `subagents.terseMode` is true (the default), pic gives every non-portal subagent a concise
+non-human operator prompt so it omits pleasantries and narration and reports concrete findings and
+an explicit status line (`DONE`, `BLOCKED`, or `NEEDS_DECISION`). Custom instructions compose in
+order: terse preamble, global `subagents.systemPrompt`, role body, and inline `systemPrompt` (or
+only the caller's prompt when `systemPromptMode` is `"override"`). Harnesses advertising ACP spec
+`sessionCapabilities.systemPrompt` receive top-level `systemPrompt: {"mode", "content"}`; legacy
+harnesses receive `_meta.systemPrompt` or a prompt preamble fallback.
 
 Named agent definitions (`as`) are loaded from `.pic/agents/NAME.md` and `.claude/agents/NAME.md`
 in trusted workspaces, then `~/.pic/agents/NAME.md`. Optional YAML frontmatter sets defaults for
@@ -72,14 +128,15 @@ conversation's inbox.
 Type `/agents` in the terminal interface to watch live and recent subagents, including indented
 rows for mirrored descendant subagents reported over ACP:
 
-- `Enter`: inspect the selected subagent's output, tools, and pending permissions.
+- `Enter`: open Portal Mode for the selected subagent or subharness.
 - `s`: type and send an interrupting steering message inline.
 - `q`: type and queue a follow-up message in FIFO order inline.
 - `x` / `X`: cancel a running turn (or stop an idle subagent) / terminate permanently.
 - `a` / `A` / `d`: allow once, allow always, or deny a pending permission request.
 - `r`: refresh the list.
 
-Direct commands work from both the terminal and the command line: `/agents inspect ID`,
+Direct commands work from both the terminal and the command line: `/portal [SLUG|HARNESS]`,
+`/back`, `/to SLUG [--interrupt] MSG`, `/agents inspect ID`,
 `/agents steer ID [--queue|--interrupt] MSG`, `/agents stop ID [--cancel]`,
 `/agents allow ID [--always]`, `/agents deny ID`, and `pic agents [list] [--json]`,
 `pic agents inspect ID`, `pic agents steer ID [--queue|--interrupt] MSG`,

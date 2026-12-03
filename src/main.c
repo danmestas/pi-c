@@ -314,18 +314,18 @@ typedef struct {
 } main_listing;
 
 /* Case-insensitive glob (* and ?) match. */
-static int main_glob_match(const char *pat, const char *str) {
+static int main_glob_match(const char *pat, const char *cand) {
     const char *star = NULL, *ss = NULL;
-    while (*str) {
+    while (*cand) {
         if (*pat == '*') {
             star = ++pat;
-            ss = str;
-        } else if (*pat == '?' || tolower((unsigned char)*pat) == tolower((unsigned char)*str)) {
+            ss = cand;
+        } else if (*pat == '?' || tolower((unsigned char)*pat) == tolower((unsigned char)*cand)) {
             pat++;
-            str++;
+            cand++;
         } else if (star) {
             pat = star;
-            str = ++ss;
+            cand = ++ss;
         } else {
             return 0;
         }
@@ -992,10 +992,28 @@ static int print_harness(void *ctx, const pic_acp_harness *h) {
     return 0;
 }
 
+/* Strips any leading "pic: " prefix so error printers never emit "pic: pic: ...". */
+static const char *strip_pic_prefix(const char *s) {
+    return (s && strncmp(s, "pic: ", 5) == 0) ? s + 5 : (s ? s : "");
+}
+
+static int harnesses_usage(FILE *out, int rc) {
+    fputs("usage: pic harnesses [list [--json]]\n"
+          "       pic harnesses add NAME -- COMMAND [ARGS...]\n"
+          "       pic harnesses add NAME URL [--key | --basic] [--ca PATH]\n"
+          "       pic harnesses test NAME\n"
+          "       pic harnesses remove NAME\n",
+          out);
+    return rc;
+}
+
 /* pic harnesses [list [--json]] | add NAME -- CMD [ARGS...] | add NAME URL [--key|--basic] [--ca PATH] |
  * remove NAME | test NAME. */
 static int harnesses_command(int argc, char **argv) {
     char err[PIC_ERR_CAP];
+    if (argc >= 1 && (strcmp(argv[0], "-h") == 0 || strcmp(argv[0], "--help") == 0)) {
+        return harnesses_usage(stdout, 0);
+    }
     int list_mode = argc == 0 || strcmp(argv[0], "list") == 0 || (argc == 1 && strcmp(argv[0], "--json") == 0);
     if (list_mode) {
         int as_json = 0;
@@ -1004,13 +1022,13 @@ static int harnesses_command(int argc, char **argv) {
         } else if (argc == 2 && strcmp(argv[0], "list") == 0 && strcmp(argv[1], "--json") == 0) {
             as_json = 1;
         } else if (argc > 1) {
-            return usage();
+            return harnesses_usage(stderr, 2);
         }
         if (as_json) {
             pic_rpc_call call;
             memset(&call, 0, sizeof call);
             if (pic_get_harnesses_rpc.answer(&call) != 0) {
-                fprintf(stderr, "pic: %s\n", call.err[0] ? call.err : "cannot read ~/.pic/pic.sqlite");
+                fprintf(stderr, "pic: %s\n", call.err[0] ? strip_pic_prefix(call.err) : "cannot read ~/.pic/pic.sqlite");
                 return 1;
             }
             puts(call.data);
@@ -1037,7 +1055,7 @@ static int harnesses_command(int argc, char **argv) {
             }
             if (pic_acp_harness_add_stdio(argv[1], (const char *const *)(void *)(argv + 3), (size_t)(argc - 3), err,
                                           sizeof err) != 0) {
-                fprintf(stderr, "pic: %s\n", err);
+                fprintf(stderr, "pic: %s\n", strip_pic_prefix(err));
                 return 2;
             }
             printf("Saved the ACP harness %s (stdio: %s).\n", argv[1], argv[3]);
@@ -1077,21 +1095,21 @@ static int harnesses_command(int argc, char **argv) {
                     }
                     ca = argv[++j];
                 } else {
-                    return usage();
+                    return harnesses_usage(stderr, 2);
                 }
             }
             clear_ca = ca && strcmp(ca, "none") == 0;
             if (pic_acp_name_check(argv[1], err, sizeof err) != 0 ||
                 pic_endpoint_url_check(argv[2], norm, sizeof norm, err, sizeof err) != 0 ||
                 (ca && !clear_ca && pic_endpoint_ca_check(ca, ca_norm, sizeof ca_norm, err, sizeof err) != 0)) {
-                fprintf(stderr, "pic: %s\n", err);
+                fprintf(stderr, "pic: %s\n", strip_pic_prefix(err));
                 return 2;
             }
             key[0] = user[0] = '\0';
             if (basic) {
                 (void)snprintf(prompt, sizeof prompt, "User for %s: ", argv[1]);
                 if (read_key(prompt, user, sizeof user, err, sizeof err) < 0) {
-                    fprintf(stderr, "pic: %s\n", err);
+                    fprintf(stderr, "pic: %s\n", strip_pic_prefix(err));
                     return 1;
                 }
                 (void)snprintf(prompt, sizeof prompt, "Password for %s: ", argv[1]);
@@ -1101,7 +1119,7 @@ static int harnesses_command(int argc, char **argv) {
             if ((want_key || basic) && read_key(prompt, key, sizeof key, err, sizeof err) < 0) {
                 pic_cred_wipe(key, sizeof key);
                 pic_cred_wipe(user, sizeof user);
-                fprintf(stderr, "pic: %s\n", err);
+                fprintf(stderr, "pic: %s\n", strip_pic_prefix(err));
                 return 1;
             }
             rc = pic_acp_harness_add_http(argv[1], norm, clear_ca ? "" : ca ? ca_norm : NULL, basic ? user : NULL,
@@ -1109,7 +1127,7 @@ static int harnesses_command(int argc, char **argv) {
             pic_cred_wipe(key, sizeof key);
             pic_cred_wipe(user, sizeof user);
             if (rc != 0) {
-                fprintf(stderr, "pic: %s\n", err);
+                fprintf(stderr, "pic: %s\n", strip_pic_prefix(err));
                 return 1;
             }
             printf("Saved the ACP harness %s (%s%s%s)%s.\n", argv[1], norm, ca_norm[0] ? ", ca " : "",
@@ -1135,19 +1153,38 @@ static int harnesses_command(int argc, char **argv) {
     if (strcmp(argv[0], "test") == 0 && argc == 2) {
         char summary[256] = "";
         if (pic_acp_harness_test(argv[1], summary, sizeof summary, err, sizeof err) != 0) {
-            fprintf(stderr, "pic: %s: %s\n", argv[1], err);
+            const char *e = strip_pic_prefix(err);
+            if (strcmp(argv[1], "pic") == 0) {
+                fprintf(stderr, "pic: harness %s: %s\n", argv[1], e);
+            } else {
+                fprintf(stderr, "pic: %s: %s\n", argv[1], e);
+            }
             return 1;
         }
         printf("%s: %s\n", argv[1], summary);
         return 0;
     }
-    return usage();
+    return harnesses_usage(stderr, 2);
 }
 
 /* ---- pic agents: list, inspect, steer, stop, allow, deny subagents (subagent.h) ------------ */
 
+static int agents_usage(FILE *out, int rc) {
+    fputs("usage: pic agents [list [--json]]\n"
+          "       pic agents inspect ID\n"
+          "       pic agents steer ID [--queue | --interrupt] MESSAGE...\n"
+          "       pic agents stop ID [--cancel]\n"
+          "       pic agents allow ID [--always]\n"
+          "       pic agents deny ID\n",
+          out);
+    return rc;
+}
+
 static int agents_command(const char *db_path, int argc, char **argv) {
     char err[PIC_ERR_CAP] = "";
+    if (argc >= 1 && (strcmp(argv[0], "-h") == 0 || strcmp(argv[0], "--help") == 0)) {
+        return agents_usage(stdout, 0);
+    }
     int list_mode = argc == 0 || strcmp(argv[0], "list") == 0 || (argc == 1 && strcmp(argv[0], "--json") == 0);
     if (list_mode) {
         int as_json = 0;
@@ -1157,11 +1194,11 @@ static int agents_command(const char *db_path, int argc, char **argv) {
         } else if (argc == 2 && strcmp(argv[0], "list") == 0 && strcmp(argv[1], "--json") == 0) {
             as_json = 1;
         } else if (argc > 1) {
-            return usage();
+            return agents_usage(stderr, 2);
         }
         arr = pic_subagent_list_json(db_path, NULL, 1, err, sizeof err);
         if (!arr) {
-            fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot read subagents");
+            fprintf(stderr, "pic: %s\n", err[0] ? strip_pic_prefix(err) : "cannot read subagents");
             return 1;
         }
         if (as_json) {
@@ -1176,8 +1213,10 @@ static int agents_command(const char *db_path, int argc, char **argv) {
             if (sqlite3_open(":memory:", &mem) == SQLITE_OK &&
                 sqlite3_prepare_v2(
                     mem,
-                    "SELECT json_extract(value,'$.id'), json_extract(value,'$.harness'),"
-                    " json_extract(value,'$.state'), coalesce(json_extract(value,'$.title'),''),"
+                    "SELECT json_extract(value,'$.id'), coalesce(json_extract(value,'$.kind'),''),"
+                    " coalesce(json_extract(value,'$.harness'),'pic'), coalesce(json_extract(value,'$.transport'),'stdio'),"
+                    " coalesce(json_extract(value,'$.contextMode'),'fresh'), json_extract(value,'$.state'),"
+                    " coalesce(json_extract(value,'$.activeTool'),''), coalesce(json_extract(value,'$.title'),''),"
                     " coalesce(json_extract(value,'$.costUsd'), 0.0), coalesce(json_extract(value,'$.hasCost'), 0),"
                     " coalesce(json_extract(value,'$.descendants'), '[]')"
                     " FROM json_each(?1)",
@@ -1185,21 +1224,65 @@ static int agents_command(const char *db_path, int argc, char **argv) {
                 sqlite3_bind_text(q, 1, arr, -1, SQLITE_STATIC);
                 while (sqlite3_step(q) == SQLITE_ROW) {
                     const char *id = (const char *)sqlite3_column_text(q, 0);
-                    const char *har = (const char *)sqlite3_column_text(q, 1);
-                    const char *st = (const char *)sqlite3_column_text(q, 2);
-                    const char *title = (const char *)sqlite3_column_text(q, 3);
-                    double cost = sqlite3_column_double(q, 4);
-                    int has_cost = sqlite3_column_int(q, 5);
-                    const char *desc = (const char *)sqlite3_column_text(q, 6);
-                    char c_id[64], c_har[64], c_st[32], c_title[256], cbuf[32] = "";
+                    const char *kind = (const char *)sqlite3_column_text(q, 1);
+                    const char *har = (const char *)sqlite3_column_text(q, 2);
+                    const char *trans = (const char *)sqlite3_column_text(q, 3);
+                    const char *ctxm = (const char *)sqlite3_column_text(q, 4);
+                    const char *st = (const char *)sqlite3_column_text(q, 5);
+                    const char *atool = (const char *)sqlite3_column_text(q, 6);
+                    const char *title = (const char *)sqlite3_column_text(q, 7);
+                    double cost = sqlite3_column_double(q, 8);
+                    int has_cost = sqlite3_column_int(q, 9);
+                    const char *desc = (const char *)sqlite3_column_text(q, 10);
+                    char c_id[72], c_st[32], c_atool[180], c_title[256], kbuf[32], actbuf[260], cbuf[32];
+                    char col_id[32], col_act[40];
+                    int is_sub = (kind && *kind) ? (strcmp(kind, "subagent") == 0) : (har && strcmp(har, "pic") == 0);
+                    int is_fork = is_sub && ctxm && strcmp(ctxm, "fork") == 0;
+                    int is_rem = trans && strcmp(trans, "remote") == 0;
                     pic_acp_sanitize(id ? id : "", c_id, sizeof c_id, sizeof c_id - 1);
-                    pic_acp_sanitize(har ? har : "", c_har, sizeof c_har, sizeof c_har - 1);
                     pic_acp_sanitize(st ? st : "", c_st, sizeof c_st, sizeof c_st - 1);
+                    pic_acp_sanitize(atool ? atool : "", c_atool, sizeof c_atool, sizeof c_atool - 1);
                     pic_acp_sanitize(title ? title : "", c_title, sizeof c_title, sizeof c_title - 1);
-                    if (has_cost) {
-                        (void)snprintf(cbuf, sizeof cbuf, "  $%.4f", cost);
+                    if (is_sub) {
+                        if (is_fork && is_rem) {
+                            (void)snprintf(kbuf, sizeof kbuf, "subagent (fork, remote)");
+                        } else if (is_fork) {
+                            (void)snprintf(kbuf, sizeof kbuf, "subagent (fork)");
+                        } else if (is_rem) {
+                            (void)snprintf(kbuf, sizeof kbuf, "subagent (remote)");
+                        } else {
+                            (void)snprintf(kbuf, sizeof kbuf, "subagent");
+                        }
+                    } else {
+                        (void)snprintf(kbuf, sizeof kbuf, "%s", is_rem ? "subharness (remote)" : "subharness");
                     }
-                    printf("%-12s %-10s %-15s %s%s\n", c_id, c_har, c_st, c_title, cbuf);
+                    if (strcmp(c_st, "running") == 0 && c_atool[0]) {
+                        (void)snprintf(actbuf, sizeof actbuf, "%s", c_atool);
+                    } else {
+                        (void)snprintf(actbuf, sizeof actbuf, "%s", c_title);
+                    }
+                    if (strlen(c_id) > 28) {
+                        size_t clip = pic_utf8_clip(c_id, 25);
+                        (void)snprintf(col_id, sizeof col_id, "%.*s...", (int)clip, c_id);
+                    } else {
+                        (void)snprintf(col_id, sizeof col_id, "%s", c_id);
+                    }
+                    if (strlen(actbuf) > 32) {
+                        size_t clip = pic_utf8_clip(actbuf, 29);
+                        (void)snprintf(col_act, sizeof col_act, "%.*s...", (int)clip, actbuf);
+                    } else {
+                        (void)snprintf(col_act, sizeof col_act, "%s", actbuf);
+                    }
+                    if (has_cost) {
+                        (void)snprintf(cbuf, sizeof cbuf, "$%.4f", cost);
+                    } else {
+                        (void)snprintf(cbuf, sizeof cbuf, "-");
+                    }
+                    if (n == 0) {
+                        printf("%-28.28s %-24.24s %-16.16s %-32.32s %s\n", "NAME", "KIND", "STATE", "ACTIVITY / TITLE",
+                               "COST");
+                    }
+                    printf("%-28.28s %-24.24s %-16.16s %-32.32s %s\n", col_id, kbuf, c_st, col_act, cbuf);
                     if (desc && *desc == '[' && strcmp(desc, "[]") != 0) {
                         sqlite3_stmt *dq = NULL;
                         if (sqlite3_prepare_v2(
@@ -1213,12 +1296,25 @@ static int agents_command(const char *db_path, int argc, char **argv) {
                                 const char *cid = (const char *)sqlite3_column_text(dq, 0);
                                 const char *cst = (const char *)sqlite3_column_text(dq, 1);
                                 const char *ctitle = (const char *)sqlite3_column_text(dq, 2);
-                                char c_cid[64], c_cst[32], c_ctitle[256];
+                                char c_cid[64], c_cst[32], c_ctitle[256], col_cid[28], col_ctitle[40];
                                 pic_acp_sanitize(cid ? cid : "", c_cid, sizeof c_cid, sizeof c_cid - 1);
                                 pic_acp_sanitize(cst ? cst : "", c_cst, sizeof c_cst, sizeof c_cst - 1);
                                 pic_acp_sanitize(ctitle ? ctitle : "", c_ctitle, sizeof c_ctitle,
                                                  sizeof c_ctitle - 1);
-                                printf("  `- %-12s %-15s %s\n", c_cid, c_cst, c_ctitle);
+                                if (strlen(c_cid) > 23) {
+                                    size_t clip = pic_utf8_clip(c_cid, 20);
+                                    (void)snprintf(col_cid, sizeof col_cid, "%.*s...", (int)clip, c_cid);
+                                } else {
+                                    (void)snprintf(col_cid, sizeof col_cid, "%s", c_cid);
+                                }
+                                if (strlen(c_ctitle) > 32) {
+                                    size_t clip = pic_utf8_clip(c_ctitle, 29);
+                                    (void)snprintf(col_ctitle, sizeof col_ctitle, "%.*s...", (int)clip, c_ctitle);
+                                } else {
+                                    (void)snprintf(col_ctitle, sizeof col_ctitle, "%s", c_ctitle);
+                                }
+                                printf("  `- %-23.23s %-24.24s %-16.16s %-32.32s -\n", col_cid, "descendant", c_cst,
+                                       col_ctitle);
                             }
                         }
                         sqlite3_finalize(dq);
@@ -1238,7 +1334,7 @@ static int agents_command(const char *db_path, int argc, char **argv) {
     if (strcmp(argv[0], "inspect") == 0 && argc == 2) {
         char *obj = pic_subagent_inspect_json(db_path, argv[1], 0, PIC_SUBAGENT_INLINE_CAP, err, sizeof err);
         if (!obj) {
-            fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot inspect subagent");
+            fprintf(stderr, "pic: %s\n", err[0] ? strip_pic_prefix(err) : "cannot inspect subagent");
             return 1;
         }
         puts(obj);
@@ -1258,7 +1354,7 @@ static int agents_command(const char *db_path, int argc, char **argv) {
         }
         if (first_msg >= argc) {
             sqlite3_free(sqlite3_str_finish(ms));
-            return usage();
+            return agents_usage(stderr, 2);
         }
         for (int k = first_msg; k < argc; k++) {
             if (k > first_msg) {
@@ -1270,7 +1366,7 @@ static int agents_command(const char *db_path, int argc, char **argv) {
         rc = msg ? pic_subagent_steer(db_path, argv[1], msg, intr, 0, st, sizeof st, err, sizeof err) : -1;
         sqlite3_free(msg);
         if (rc != 0) {
-            fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot steer subagent");
+            fprintf(stderr, "pic: %s\n", err[0] ? strip_pic_prefix(err) : "cannot steer subagent");
             return 1;
         }
         printf("%s subagent %s (%s).\n", intr ? "Steered" : "Queued message for", argv[1], st[0] ? st : "running");
@@ -1280,7 +1376,7 @@ static int agents_command(const char *db_path, int argc, char **argv) {
         const char *act = (argc == 3) ? "cancel" : "terminate";
         char st[24] = "";
         if (pic_subagent_stop(db_path, argv[1], act, st, sizeof st, err, sizeof err) != 0) {
-            fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot stop subagent");
+            fprintf(stderr, "pic: %s\n", err[0] ? strip_pic_prefix(err) : "cannot stop subagent");
             return 1;
         }
         printf("Subagent %s %s (%s).\n", argv[1], argc == 3 ? "cancelled" : "terminated", st);
@@ -1289,7 +1385,7 @@ static int agents_command(const char *db_path, int argc, char **argv) {
     if (strcmp(argv[0], "allow") == 0 && (argc == 2 || (argc == 3 && strcmp(argv[2], "--always") == 0))) {
         const char *dec = (argc == 3) ? "allow_always" : "allow";
         if (pic_subagent_permission(db_path, argv[1], dec, NULL, "terminal", err, sizeof err) != 0) {
-            fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot approve subagent permission");
+            fprintf(stderr, "pic: %s\n", err[0] ? strip_pic_prefix(err) : "cannot approve subagent permission");
             return 1;
         }
         printf("Approved permission for subagent %s (%s).\n", argv[1], dec);
@@ -1297,13 +1393,13 @@ static int agents_command(const char *db_path, int argc, char **argv) {
     }
     if (strcmp(argv[0], "deny") == 0 && argc == 2) {
         if (pic_subagent_permission(db_path, argv[1], "deny", NULL, "terminal", err, sizeof err) != 0) {
-            fprintf(stderr, "pic: %s\n", err[0] ? err : "cannot deny subagent permission");
+            fprintf(stderr, "pic: %s\n", err[0] ? strip_pic_prefix(err) : "cannot deny subagent permission");
             return 1;
         }
         printf("Denied permission for subagent %s.\n", argv[1]);
         return 0;
     }
-    return usage();
+    return agents_usage(stderr, 2);
 }
 
 /* This executable's path, for the TUI's child processes. */
@@ -1322,7 +1418,7 @@ static void print_usage(FILE *out) {
     fputs("usage: pic [options] [COMMAND]\n"
           "\n"
           "  pic                        the terminal interface in the current directory (tui)\n"
-          "  pic tui [-c | --session ID]   continue the latest conversation, or that one\n"
+          "  pic tui [-c | --session ID | --harness NAME]   continue a session or portal into a harness\n"
           "  pic ask [-c] TEXT          run TEXT and print the answer\n"
           "  pic -p TEXT [@FILE]...     Pi's print mode: one prompt, the answer on stdout\n"
           "  pic chat                   a plain line prompt\n"
@@ -6115,8 +6211,8 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_remove_mcp_server_rpc, &pic_refresh_mcp_servers_rpc, &pic_set_mcp_server_enabled_rpc,
     &pic_set_mcp_tool_exposure_rpc, &pic_logout_mcp_server_rpc,
     &pic_get_harnesses_rpc, &pic_add_harness_rpc, &pic_remove_harness_rpc, &pic_test_harness_rpc,
-    &pic_get_subagents_rpc, &pic_inspect_subagent_rpc, &pic_steer_subagent_rpc, &pic_stop_subagent_rpc,
-    &pic_decide_subagent_permission_rpc,
+    &pic_spawn_subagent_rpc, &pic_get_subagents_rpc, &pic_inspect_subagent_rpc, &pic_steer_subagent_rpc,
+    &pic_stop_subagent_rpc, &pic_decide_subagent_permission_rpc,
     &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
     &pic_stop_wake_rpc, &pic_pause_wakes_rpc, &pic_approve_wake_rpc, &pic_decline_wake_rpc, &pic_set_codemode_rpc,
     &pic_get_asks_rpc, &pic_answer_ask_rpc, &pic_get_permission_mode_rpc, &pic_set_permission_mode_rpc};
@@ -6424,7 +6520,7 @@ static int usage_lapse_all(int json) {
 }
 
 int main(int argc, char **argv) {
-    const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL;
+    const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL, *harness_opt = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX], claude_cwd[PATH_MAX];
     const char *claude_path = NULL, *claude_until = NULL, *claude_url = NULL;
     int claude_count = 0;
@@ -6786,6 +6882,12 @@ int main(int argc, char **argv) {
             tui_mode = argv[i + 1];
         } else if (strcmp(argv[i], "--theme") == 0 || strcmp(argv[i], "--use-theme") == 0) {
             theme = argv[i + 1]; /* a name, or light/dark; a theme nobody defines is reported and system is used */
+        } else if (strcmp(argv[i], "--harness") == 0) {
+            if (!argv[i + 1][0]) {
+                fputs("pic: --harness requires a harness name\n", stderr);
+                return 2;
+            }
+            harness_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--exec-timeout") == 0) {
             char *end = NULL;
             long v = strtol(argv[i + 1], &end, 10);
@@ -7169,6 +7271,10 @@ int main(int argc, char **argv) {
     }
     /* No command: the line mode, when a person is at a terminal. */
     if (i >= argc && !rpc_mode && !(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
+        if (harness_opt) {
+            fputs("pic: --harness requires a terminal\n", stderr);
+            return 2;
+        }
         return usage();
     }
     /* import --claude: the transcript's cwd is the workspace unless one is named. */
@@ -7373,34 +7479,56 @@ int main(int argc, char **argv) {
         pic_tui_options t;
         const char *resume = NULL, *new_id = NULL;
         memset(&t, 0, sizeof t);
-        if (i < argc && argc - i == 2 && strcmp(argv[i + 1], "-c") == 0) {
-            if (fork_opt) {
-                fputs("pic: --fork cannot be combined with -c\n", stderr);
-                pic_hooks_free(hooks);
-                free(verify_command);
-                return 2;
+        if (i < argc) {
+            for (int j = i + 1; j < argc;) {
+                if (strcmp(argv[j], "-c") == 0) {
+                    if (fork_opt) {
+                        fputs("pic: --fork cannot be combined with -c\n", stderr);
+                        pic_hooks_free(hooks);
+                        free(verify_command);
+                        return 2;
+                    }
+                    resume = "latest";
+                    j++;
+                } else if (strcmp(argv[j], "--session") == 0 && j + 1 < argc) {
+                    if (fork_opt) {
+                        fputs("pic: --fork cannot be combined with --session\n", stderr);
+                        pic_hooks_free(hooks);
+                        free(verify_command);
+                        return 2;
+                    }
+                    resume = argv[j + 1];
+                    j += 2;
+                } else if (strcmp(argv[j], "--harness") == 0 && j + 1 < argc) {
+                    if (!argv[j + 1][0]) {
+                        fputs("pic: --harness requires a harness name\n", stderr);
+                        pic_hooks_free(hooks);
+                        free(verify_command);
+                        return 2;
+                    }
+                    harness_opt = argv[j + 1];
+                    j += 2;
+                } else {
+                    pic_hooks_free(hooks);
+                    free(verify_command);
+                    return usage();
+                }
             }
-            resume = "latest";
-        } else if (i < argc && argc - i == 3 && strcmp(argv[i + 1], "--session") == 0) {
-            if (fork_opt) {
-                fputs("pic: --fork cannot be combined with --session\n", stderr);
-                pic_hooks_free(hooks);
-                free(verify_command);
-                return 2;
-            }
-            resume = argv[i + 2];
-        } else if (i < argc && argc - i != 1) {
+        }
+        if (harness_opt && !(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
+            fputs("pic: --harness requires a terminal\n", stderr);
             pic_hooks_free(hooks);
             free(verify_command);
-            return usage();
-        } else if (fork_opt) {
+            return 2;
+        }
+        if (!resume && fork_opt) {
             if (do_fork_opt(db, fork_opt, name_opt, forked_id, sizeof forked_id) != 0) {
                 pic_hooks_free(hooks);
                 free(verify_command);
                 return 1;
             }
             resume = forked_id;
-        } else if (rpc_session) { /* pic -c, pic --session ID */
+        } else if (!resume && rpc_session) { /* pic -c, pic --session ID */
             resume = rpc_session;
         }
         if (session_id) { /* Pi: that conversation, else a new one that takes the id */
@@ -7454,6 +7582,7 @@ int main(int argc, char **argv) {
         t.scoped_models = models_opt;
         t.nscoped_models = models_n;
         t.name = name_opt;
+        t.harness = harness_opt;
         t.verbose = verbose_opt;
         t.model_named = model_flag != NULL;
         tui_host.db = db;
@@ -7463,18 +7592,26 @@ int main(int argc, char **argv) {
         tui_host.commands = rpc_commands;
         tui_host.ncommands = sizeof rpc_commands / sizeof rpc_commands[0];
         t.ask = tui_ask;
+        t.event_fd = pic_subagent_event_fd;
+        t.drain_events = pic_subagent_event_drain_cb;
         { /* the line under the banner: no key yet, or why this model */
             static char note[512];
             char name[256];
-            if (!model_with_key(model, name, sizeof name)) {
-                (void)snprintf(note, sizeof note,
-                               "No key yet: /login, or export a provider key such as OPENROUTER_API_KEY.");
-            } else if (strcmp(model_why, "from --model") != 0) {
-                (void)snprintf(note, sizeof note, "model %s (%s; /model to change)", name, model_why);
+            if (!harness_opt) {
+                if (!model_with_key(model, name, sizeof name)) {
+                    (void)snprintf(note, sizeof note,
+                                   "No key yet: /login, or export a provider key such as OPENROUTER_API_KEY.");
+                } else if (strcmp(model_why, "from --model") != 0) {
+                    (void)snprintf(note, sizeof note, "model %s (%s; /model to change)", name, model_why);
+                }
             }
             t.model_note = note[0] ? note : NULL;
         }
-        return pic_tui_main(&t);
+        {
+            int tui_rc = pic_tui_main(&t);
+            pic_subagent_shutdown();
+            return tui_rc;
+        }
     }
     if (strcmp(argv[i], "chat") == 0 && argc - i == 1) {
         return repl(db, workspace, model, exec_seconds, NULL);

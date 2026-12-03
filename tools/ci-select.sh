@@ -21,7 +21,7 @@ test-mcp-oauth test-acp test-subagent test-sqlite3 test-smoke-run run-amal-print
 TUI_DEV_TARGETS="run-tui_session-dev run-tui_editor-dev run-tui_screen-dev run-tui_recovery-dev \
 run-paste-dev run-tui_images-dev run-themes-dev run-search-dev run-settings-dev run-replies-dev run-mouse-dev \
 run-links-dev run-share-dev run-footerclick-dev run-keyprompt-dev run-auth-dev run-mcptui-dev \
-run-keyprobe-dev run-modelpick-dev run-lastmodel-dev run-rc-dev run-permtui-dev run-loop-dev \
+run-keyprobe-dev run-modelpick-dev run-lastmodel-dev run-rc-dev run-permtui-dev run-agentsportal-dev run-loop-dev \
 run-update-dev run-ergo-dev"
 
 REMOTE_DEV_TARGETS="run-remote_pair-dev run-remote_session-dev run-remote_fork-dev \
@@ -148,7 +148,7 @@ analyze() {
         case "$p" in
             src/acp*|src/subagent*|test/pic/acp*|test/pic/fake_acp*|test/pic/test_acp*|test/pic/subagents*|test/pic/test_subagent*|tools/pic-acp-sidecar.py)
                 matched=1
-                add_targets run-acp-dev run-acp-serve-dev run-subagents-dev
+                add_targets run-acp-dev run-acp-serve-dev run-subagents-dev run-agentsportal-dev
                 ;;
         esac
         case "$p" in

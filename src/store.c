@@ -368,7 +368,15 @@ static const char subagent_sql[] =
     "  ctrl_action TEXT,"
     "  ctrl_message TEXT,"
     "  ctrl_interrupt INTEGER NOT NULL DEFAULT 1,"
-    "  ctrl_ack_seq INTEGER NOT NULL DEFAULT 0);"
+    "  ctrl_ack_seq INTEGER NOT NULL DEFAULT 0,"
+    "  kind TEXT NOT NULL DEFAULT '',"
+    "  transport TEXT NOT NULL DEFAULT 'stdio',"
+    "  active_tool TEXT,"
+    "  tool_count INTEGER NOT NULL DEFAULT 0,"
+    "  started_ms INTEGER NOT NULL DEFAULT 0,"
+    "  context_used INTEGER NOT NULL DEFAULT 0,"
+    "  context_size INTEGER NOT NULL DEFAULT 0,"
+    "  transcript_json TEXT);"
     "CREATE INDEX IF NOT EXISTS pic_subagent_parent_idx ON pic_subagent(parent_session, created_ms);";
 
 /* The file history (filelog.c). */
@@ -1772,6 +1780,51 @@ static void journal_private(const char *db_path, int create) {
     }
 }
 
+/* Ensures existing pic_subagent tables carry Slice A columns inside pic_open's write transaction. */
+static int migrate_subagent_cols(pic_store *s) {
+    static const struct {
+        const char *name;
+        const char *ddl;
+    } cols[] = {
+        {"kind", "ALTER TABLE pic_subagent ADD COLUMN kind TEXT NOT NULL DEFAULT ''"},
+        {"transport", "ALTER TABLE pic_subagent ADD COLUMN transport TEXT NOT NULL DEFAULT 'stdio'"},
+        {"active_tool", "ALTER TABLE pic_subagent ADD COLUMN active_tool TEXT"},
+        {"tool_count", "ALTER TABLE pic_subagent ADD COLUMN tool_count INTEGER NOT NULL DEFAULT 0"},
+        {"started_ms", "ALTER TABLE pic_subagent ADD COLUMN started_ms INTEGER NOT NULL DEFAULT 0"},
+        {"context_used", "ALTER TABLE pic_subagent ADD COLUMN context_used INTEGER NOT NULL DEFAULT 0"},
+        {"context_size", "ALTER TABLE pic_subagent ADD COLUMN context_size INTEGER NOT NULL DEFAULT 0"},
+        {"transcript_json", "ALTER TABLE pic_subagent ADD COLUMN transcript_json TEXT"},
+    };
+    unsigned mask = 0;
+    sqlite3_stmt *q = NULL;
+    if (sqlite3_prepare_v2(s->db, "PRAGMA table_info(pic_subagent)", -1, &q, NULL) != SQLITE_OK) {
+        return st_fail(s, "sql: %s", sqlite3_errmsg(s->db));
+    }
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *cname = (const char *)sqlite3_column_text(q, 1);
+        if (!cname) {
+            continue;
+        }
+        for (size_t i = 0; i < sizeof cols / sizeof cols[0]; i++) {
+            if (strcmp(cname, cols[i].name) == 0) {
+                mask |= (1u << i);
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    for (size_t i = 0; i < sizeof cols / sizeof cols[0]; i++) {
+        if (!(mask & (1u << i))) {
+            if (sqlite3_exec(s->db, cols[i].ddl, NULL, NULL, NULL) != SQLITE_OK) {
+                const char *msg = sqlite3_errmsg(s->db);
+                if (!msg || !strstr(msg, "duplicate column name")) {
+                    return st_fail(s, "sql: %s", msg ? msg : "cannot migrate pic_subagent");
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int pic_open(pic_store *s, const char *db_path) {
     char *msg = NULL;
     int rc, alone = 0;
@@ -1866,7 +1919,7 @@ int pic_open(pic_store *s, const char *db_path) {
     if (pic_begin(s) != 0) {
         return -1;
     }
-    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, subagent_sql) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, reveal_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 || pic_exec(s, usage_sql) != 0 || pic_exec(s, usage_trim_sql) != 0 || pic_exec(s, usage_trim_new_sql) != 0 || pic_exec(s, path_usage_sql) != 0 || pic_exec(s, path_usage_new_sql) != 0 || pic_exec(s, nested_sql) != 0 || pic_exec(s, ask_sql) != 0 || pic_exec(s, pic_perm_sql) != 0 ||
+    if (pic_exec(s, schema_sql) != 0 || pic_exec(s, files_sql) != 0 || pic_exec(s, inbox_sql) != 0 || pic_exec(s, subagent_sql) != 0 || migrate_subagent_cols(s) != 0 || pic_exec(s, verdict_sql) != 0 || pic_exec(s, reveal_sql) != 0 || pic_exec(s, trash_sql) != 0 || pic_exec(s, wake_sql) != 0 || st_migrate(s) != 0 || pic_exec(s, link_sql) != 0 || pic_exec(s, index_sql) != 0 || pic_exec(s, usage_sql) != 0 || pic_exec(s, usage_trim_sql) != 0 || pic_exec(s, usage_trim_new_sql) != 0 || pic_exec(s, path_usage_sql) != 0 || pic_exec(s, path_usage_new_sql) != 0 || pic_exec(s, nested_sql) != 0 || pic_exec(s, ask_sql) != 0 || pic_exec(s, pic_perm_sql) != 0 ||
         pic_exec(s, "INSERT OR IGNORE INTO pic_meta(key,value) VALUES('schema_version','" PIC_SCHEMA_VERSION "')") != 0 ||
         /* the journal's identity, for a peer's sender and keys (docs/design/grapevine.md): random,
          * so a copied file is told apart only by where it is, and never changed */

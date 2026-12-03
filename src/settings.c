@@ -244,6 +244,9 @@ static const pic_setting_def pst_rows[] = {
     {"subagents.terseMode", "true", "subagents.terseMode", NULL, G_BEHAVIOUR, "Terse subagent prompt", PIC_SET_CHOICE,
      TRUE_FALSE, {NULL}, 0, 0, NULL, NULL, "Prepend a concise non-human operator prompt to every subagent.",
      PIC_APPLY_NEXT_USE},
+    {"subagents.systemPrompt", "", "subagents.systemPrompt", NULL, G_BEHAVIOUR, "Subagent system prompt", PIC_SET_TEXT,
+     {NULL}, {NULL}, 0, 0, T_LINE, "none", "Custom instructions appended to every subagent's system prompt.",
+     PIC_APPLY_NEXT_USE},
 
     /* compact.c pic_compaction_settings_get: only false turns it off */
     {"compaction.enabled", "true", "compaction", "enabled", G_CONTEXT, "Auto-compact", PIC_SET_CHOICE, TRUE_FALSE, {NULL},

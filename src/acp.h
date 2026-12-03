@@ -55,6 +55,12 @@ int pic_acp_harness_remove(const char *name);
  * [self_exe, "acp", ...] when no custom "pic" row is saved in picu_harness. */
 void pic_acp_set_self_exe(const char *path);
 
+/* Returns "remote" if NAME is saved as an HTTP+SSE harness in picu_harness, else "stdio". */
+const char *pic_acp_harness_transport(const char *name);
+
+/* Returns 1 if NAME is built-in "pic" or a saved row in picu_harness, else 0. */
+int pic_acp_harness_exists(const char *name);
+
 /* Opens a live ACP connection to saved harness NAME (cwd optional, env optional NULL-ended
  * "NAME=VALUE" additions for stdio harnesses, db_path optional journal path forwarded to built-in
  * "pic" via --db, timeout_ms <= 0 defaults to 30000). When NAME is "pic" and no custom row is
