@@ -845,6 +845,101 @@ int main(int argc, char **argv) {
                 expect(strstr(lbuf, "\"modelId\":\"gemini-4-flash\"") != NULL, "applied modelId via set_model");
             }
         }
+
+        /* 3. Negative tests: set_mode failure fails closed on read-only/ask-user; allow falls back
+         *    from bypassPermissions to acceptEdits; auto-only harness fails closed on restrictive modes;
+         *    failed set_config_option("model") falls back to session/set_model. */
+        {
+            const char *argv_rej[] = {fake_acp, "--modes", "--reject-set-mode", NULL};
+            const char *argv_fb[] = {fake_acp, "--modes", "--reject-bypass", "--log", mlog, NULL};
+            const char *argv_auto[] = {fake_acp, "--modes-auto-only", NULL};
+            const char *argv_mfb[] = {fake_acp, "--modes", "--session-models", "--reject-config-model", "--log", mlog,
+                                      NULL};
+
+            memset(&mt, 0, sizeof mt);
+            mt.name = "fake-rej";
+            mt.argv = argv_rej;
+            mt.cwd = ws;
+            mt.timeout_ms = 5000;
+            mc = pic_acp_open(&mt, err, sizeof err);
+            expect(mc != NULL, "open fake_acp --reject-set-mode");
+            if (mc) {
+                memset(&msopts, 0, sizeof msopts);
+                msopts.cwd = ws;
+                msopts.permission_mode = "read-only";
+                expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == -1,
+                       "read-only fails closed when session/set_mode returns error");
+                msopts.permission_mode = "ask-user";
+                expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == -1,
+                       "ask-user fails closed when session/set_mode returns error");
+                pic_acp_close(mc);
+            }
+
+            (void)snprintf(mlog, sizeof mlog, "%s/modes-fb.log", dir);
+            memset(&mt, 0, sizeof mt);
+            mt.name = "fake-fb";
+            mt.argv = argv_fb;
+            mt.cwd = ws;
+            mt.timeout_ms = 5000;
+            mc = pic_acp_open(&mt, err, sizeof err);
+            expect(mc != NULL, "open fake_acp --reject-bypass");
+            if (mc) {
+                memset(&msopts, 0, sizeof msopts);
+                msopts.cwd = ws;
+                msopts.permission_mode = "allow";
+                expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == 0,
+                       "allow falls back from bypassPermissions to acceptEdits");
+                pic_acp_close(mc);
+                lf = fopen(mlog, "rb");
+                expect(lf != NULL, "fallback log exists");
+                if (lf) {
+                    ln = fread(lbuf, 1, sizeof lbuf - 1, lf);
+                    lbuf[ln] = '\0';
+                    fclose(lf);
+                    expect(strstr(lbuf, "\"modeId\":\"bypassPermissions\"") != NULL, "tried bypassPermissions first");
+                    expect(strstr(lbuf, "\"modeId\":\"acceptEdits\"") != NULL, "fell back to acceptEdits");
+                }
+            }
+
+            memset(&mt, 0, sizeof mt);
+            mt.name = "fake-auto-only";
+            mt.argv = argv_auto;
+            mt.cwd = ws;
+            mt.timeout_ms = 5000;
+            mc = pic_acp_open(&mt, err, sizeof err);
+            expect(mc != NULL, "open fake_acp --modes-auto-only");
+            if (mc) {
+                memset(&msopts, 0, sizeof msopts);
+                msopts.cwd = ws;
+                msopts.permission_mode = "read-only";
+                expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == -1,
+                       "read-only fails closed on auto-only harness");
+                msopts.permission_mode = "ask-user";
+                expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == -1,
+                       "ask-user fails closed on auto-only harness");
+                pic_acp_close(mc);
+            }
+
+            (void)snprintf(mlog, sizeof mlog, "%s/modes-mfb.log", dir);
+            memset(&mt, 0, sizeof mt);
+            mt.name = "fake-mfb";
+            mt.argv = argv_mfb;
+            mt.cwd = ws;
+            mt.timeout_ms = 5000;
+            mc = pic_acp_open(&mt, err, sizeof err);
+            expect(mc != NULL, "open fake_acp --reject-config-model");
+            if (mc) {
+                memset(&msopts, 0, sizeof msopts);
+                msopts.cwd = ws;
+                msopts.permission_mode = "allow";
+                msopts.model = "fallback-model";
+                expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == 0,
+                       "session/new falls back from set_config_option(model) to set_model");
+                expect(strcmp(pic_acp_active_model(mc), "fallback-model") == 0,
+                       "active_model updated via set_model fallback");
+                pic_acp_close(mc);
+            }
+        }
     }
 
     /* Remote HTTP+SSE check via tools/pic-acp-sidecar.py WITH pic_acp_pipe_register(NULL) (noos proof!). */

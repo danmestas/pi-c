@@ -241,12 +241,14 @@ assert parent_sid, r
 modes = r["result"].get("modes", {})
 assert modes.get("currentModeId") == "bypassPermissions", modes
 avail_ids = {m["id"] for m in modes.get("availableModes", [])}
-assert {"default", "acceptEdits", "plan", "bypassPermissions"}.issubset(avail_ids), avail_ids
+assert {"default", "ask-edits", "plan", "bypassPermissions"}.issubset(avail_ids), avail_ids
+assert "acceptEdits" not in avail_ids, avail_ids
 
-# Standard ACP session/set_mode updates pic_permission and rejects unsupported modes.
-r_bad_mode, _ = call(201, "session/set_mode", {"sessionId": parent_sid, "modeId": "bogus"})
-assert r_bad_mode["error"]["code"] == -32602, r_bad_mode
-for mid in ("plan", "default", "acceptEdits", "bypassPermissions"):
+# Standard ACP session/set_mode updates pic_permission and rejects unsupported or NUL-tainted modes.
+for bad_mid in ("bogus", "acceptEdits", "plan\x00x"):
+    r_bad_mode, _ = call(201, "session/set_mode", {"sessionId": parent_sid, "modeId": bad_mid})
+    assert r_bad_mode["error"]["code"] == -32602, (bad_mid, r_bad_mode)
+for mid in ("plan", "default", "ask-edits", "bypassPermissions"):
     rm, _ = call(202, "session/set_mode", {"sessionId": parent_sid, "modeId": mid})
     assert "result" in rm and "error" not in rm, rm
 

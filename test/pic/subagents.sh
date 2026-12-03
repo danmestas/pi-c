@@ -920,7 +920,7 @@ assert sub0["id"] == "ext-spec/portal-live", sub0
 assert sub0["state"] == "idle", sub0
 assert sub0["kind"] == "subharness", sub0
 assert sub0["transport"] == "stdio", sub0
-assert sub0["permissionMode"] == "ask-user", sub0
+assert sub0["permissionMode"] == "allow", sub0
 
 # Steer via unique suffix ("portal-live") with "stream" -> live streaming deltas + usage_update + return to idle!
 events.clear()
@@ -1045,13 +1045,22 @@ send({"id": "gtypo", "type": "get_subagents", "all": True})
 g = wait_for(lambda e: e.get("id") == "gtypo")
 assert all(s.get("harness") != "no-such-harness" for s in g["data"]["subagents"]), g
 
-# Portal with fake_acp --modes: sets default mode, learns opus model, auto-titles on first prompt,
-# and deduplicates progressive tool_call_update cleanly.
+# Portal with fake_acp --modes: defaults to allow (bypassPermissions), learns opus model,
+# auto-titles on first prompt, and deduplicates progressive tool_call_update cleanly.
 send({"id": "sp", "type": "spawn_subagent", "harness": "ext-modes", "portal": True})
 r = wait_for(lambda e: e.get("id") == "sp")
 assert r.get("success"), r
 sid = r["data"]["id"]
 assert r["data"]["subagent"].get("model") == "opus", r["data"]["subagent"]
+assert r["data"]["subagent"].get("permissionMode") == "allow", r["data"]["subagent"]
+
+# Explicit ask-user portal sets modeId "default".
+send({"id": "sp2", "type": "spawn_subagent", "harness": "ext-modes", "portal": True, "permissionMode": "ask-user"})
+r2 = wait_for(lambda e: e.get("id") == "sp2")
+assert r2.get("success") and r2["data"]["subagent"].get("permissionMode") == "ask-user", r2
+sid2 = r2["data"]["id"]
+send({"id": "stp2", "type": "stop_subagent", "subagentId": sid2, "action": "terminate"})
+assert wait_for(lambda e: e.get("id") == "stp2").get("success")
 
 events.clear()
 send({"id": "st", "type": "steer_subagent", "subagentId": sid, "message": "progressive-tool"})
@@ -1073,7 +1082,8 @@ p.stdin.close()
 p.wait(timeout=10)
 
 log_txt = open(mlog, "r").read()
-assert '"method":"session/set_mode"' in log_txt and '"modeId":"default"' in log_txt, log_txt
+assert '"method":"session/set_mode"' in log_txt and '"modeId":"bypassPermissions"' in log_txt, log_txt
+assert '"modeId":"default"' in log_txt, log_txt
 print("RPC_POLISH_PASS")
 PYEOF
 "$PY" "$T/rpc_polish.py" "$PIC" "$DB" "$WS" "$T/ext-modes.log" | grep -q 'RPC_POLISH_PASS' || fail "RPC polish test failed"

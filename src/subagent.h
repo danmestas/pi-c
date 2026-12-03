@@ -92,7 +92,7 @@ typedef struct {
     const char *model;              /* optional */
     const char *thinking;           /* optional */
     const char *context_mode;       /* "fresh" (default) or "fork" */
-    const char *permission_mode;    /* "read-only" (default; "ask-user" for portal), "ask-parent", "ask-user", "allow" */
+    const char *permission_mode;    /* "read-only" (default; "allow" or permissionMode setting for portal), "ask-parent", "ask-user", "allow" */
     const char *deliver_mode;       /* "follow_up" (default), "steer", "wait", or "portal" */
     const char *title;              /* optional display title */
     const char *system_prompt;      /* optional inline custom instructions */

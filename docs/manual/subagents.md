@@ -41,12 +41,13 @@ transcript, markdown/tool rendering, and bottom editor — kept completely separ
 conversation's transcript:
 
 - Enter via `Enter` on any row in `/agents`, `/portal SLUG` (exact id, unique suffix, or unique
-  prefix), `/portal HARNESS` (spawns a fresh interactive ACP session immediately), `Ctrl+G` from an
-  empty prompt when a subagent is active or needs permission, or `pic --harness NAME` on startup.
+  prefix), `/portal HARNESS [allow|ask-user|read-only]` (spawns a fresh interactive ACP session
+  immediately), `Ctrl+G` from an empty prompt when a subagent is active or needs permission, or
+  `pic --harness NAME` on startup.
 - Inside Portal Mode:
-  - A breadcrumb bar (`PORTAL · subharness claude/acp-exports (ask-user)`) and telemetry footer
-    show the kind (`subagent`, `subagent (fork)`, `subharness`, `subharness (remote)`), live state,
-    active tool, tool count, context usage, and cost.
+  - A one-line header and two-line telemetry footer show the kind (`subagent`, `subagent (fork)`,
+    `subharness`, `subharness (remote)`), slug, permission mode, tool count, context usage, cost,
+    active model, and live state.
   - `Enter` sends a prompt immediately when idle or queues it cleanly when running (`Queued:` row
     above the editor); `Alt+Enter` (or `/interrupt MSG` / `/steer MSG`) cancels the current turn
     and steers immediately on the same live ACP session.
@@ -54,15 +55,17 @@ conversation's transcript:
     (when launched via `pic --harness`, `Esc` reminds you to use `Ctrl+D` twice to exit).
   - `Ctrl+B` or `/back` (alias `/exit-portal`) returns immediately to the parent conversation with
     its transcript untouched.
-  - When the portaled subharness enters `requires_action`, an inline permission bar appears right
-    above the editor; press `a` (allow), `A` (allow always), or `d` (deny) when the editor is empty,
-    or type `/allow`, `/allow-always`, or `/deny`.
+  - When a portaled subharness runs under `ask-user` or `ask-parent` and enters `requires_action`,
+    an inline permission bar appears right above the editor; press `a` (allow), `A` (allow always),
+    or `d` (deny) when the editor is empty, or type `/allow`, `/allow-always`, or `/deny`.
 
 Clients can also open Portal Mode programmatically via the `spawn_subagent` RPC command with
 `portal: true` (or `mode: "portal"`, with `task` optional). Portal sessions start idle ready for
-human turns, default to `permissionMode: "ask-user"`, skip the non-human operator preamble, never
-post completion banners into the parent conversation's inbox, and stream live `subagent_update`
-deltas and durable structured `transcript` items over pure RPC.
+human turns, default to `permissionMode: "allow"` (or your configured `permissionMode` setting,
+with explicit `ask-user` or `read-only` always available), skip the non-human operator preamble,
+auto-title from your first prompt, never post completion banners into the parent conversation's
+inbox, and stream live `subagent_update` deltas and durable structured `transcript` items over pure
+RPC.
 
 ## Live Subagents HUD
 

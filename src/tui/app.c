@@ -575,7 +575,7 @@ static int ag_has_running(const app *a);
 static void ag_hud_lines(app *a, tui_lines *tail, const char *spinner);
 static void ag_on_update(app *a, const char *ev);
 static int portal_open(app *a, const char *id, int in_panel);
-static int portal_spawn_and_open(app *a, const char *harness, int standalone);
+static int portal_spawn_and_open(app *a, const char *harness, const char *perm_override, int standalone);
 static void portal_close(app *a);
 static void portal_command(app *a, const char *arg);
 static void ag_to_command(app *a, const char *arg);
@@ -13187,16 +13187,17 @@ static void pt_flush_live(app *a) {
 }
 
 static void pt_header_line(const app *a, char *out, size_t cap) {
-    char badge[32], ws_short[256];
+    char badge[32], ws_raw[256], ws_short[256];
     const char *ws = a->o && a->o->workspace && a->o->workspace[0] ? a->o->workspace : ".";
     const char *home = getenv("HOME");
     size_t hl = home ? strlen(home) : 0;
     int under = hl > 0 && strncmp(ws, home, hl) == 0 && (ws[hl] == '/' || !ws[hl]);
-    (void)snprintf(ws_short, sizeof ws_short, "%s%s", under ? "~" : "", under ? ws + hl : ws);
+    (void)snprintf(ws_raw, sizeof ws_raw, "%s%s", under ? "~" : "", under ? ws + hl : ws);
+    ag_sanitize_impl(ws_raw, ws_short, sizeof ws_short, sizeof ws_short - 1, 0);
     ag_kind_badge(a->pt.kind, a->pt.transport, a->pt.context_mode, badge, sizeof badge);
     (void)snprintf(out, cap, "\xe2\xac\xa1 %s \xc2\xb7 %s (%s) \xc2\xb7 %s",
                    a->pt.harness[0] ? a->pt.harness : "pic", badge,
-                   a->pt.perm_mode[0] ? a->pt.perm_mode : "ask-user", ws_short);
+                   a->pt.perm_mode[0] ? a->pt.perm_mode : "allow", ws_short);
 }
 
 static void pt_hydrate(app *a, const char *data) {
@@ -13210,7 +13211,7 @@ static void pt_hydrate(app *a, const char *data) {
     char *tc_s = cl_get(data, "$.subagent.toolCount"), *hc_s = cl_get(data, "$.subagent.hasCost"),
          *cu_s = cl_get(data, "$.subagent.contextUsed"), *cs_s = cl_get(data, "$.subagent.contextSize"),
          *sm_s = cl_get(data, "$.subagent.startedMs");
-    char hdr[384];
+    char hdr[512];
     int tx_count = 0;
 
     ag_sanitize_impl(id ? id : "", a->pt.id, sizeof a->pt.id, sizeof a->pt.id - 1, 0);
@@ -13422,13 +13423,39 @@ static int portal_open(app *a, const char *id, int in_panel) {
     return 0;
 }
 
-static int portal_spawn_and_open(app *a, const char *harness, int standalone) {
+static const char *pt_map_perm(const char *raw) {
+    if (!raw || !*raw) {
+        return NULL;
+    }
+    if (strcmp(raw, "read-only") == 0) {
+        return "read-only";
+    }
+    if (strcmp(raw, "ask-user") == 0 || strcmp(raw, "ask-all") == 0 || strcmp(raw, "ask-edits") == 0) {
+        return "ask-user";
+    }
+    if (strcmp(raw, "allow") == 0) {
+        return "allow";
+    }
+    return NULL;
+}
+
+static int portal_spawn_and_open(app *a, const char *harness, const char *perm_override, int standalone) {
     char err[PIC_ERR_CAP] = "";
     sqlite3_str *t = sqlite3_str_new(NULL);
     char *m, *data, *sid;
+    const char *raw_pm = (perm_override && *perm_override)                                              ? perm_override
+                         : a->perm_next[0]                                                              ? a->perm_next
+                         : (a->o && a->o->permission_mode && a->o->permission_mode[0])                  ? a->o->permission_mode
+                         : (a->perm[0] && (!a->perm_conv[0] || strcmp(a->perm_conv, a->conversation) == 0)) ? a->perm
+                                                                                                            : NULL;
+    const char *pm = pt_map_perm(raw_pm);
     sqlite3_str_appendall(t, "\"harness\":");
     cl_quote_to(t, harness);
     sqlite3_str_appendall(t, ",\"portal\":true");
+    if (pm) {
+        sqlite3_str_appendall(t, ",\"permissionMode\":");
+        cl_quote_to(t, pm);
+    }
     m = sqlite3_str_finish(t);
     data = m ? cl_ask("spawn_subagent", m, err, sizeof err) : NULL;
     sqlite3_free(m);
@@ -13470,6 +13497,7 @@ static void portal_close(app *a) {
     a->pt.standalone = 0;
     a->pt.id[0] = '\0';
     a->pt.live_tool_on = 0;
+    a->pt.live_tool_title[0] = '\0';
     text_clear(&a->pt.stream);
     text_clear(&a->pt.thinking);
     pt_qfree(a);
@@ -13537,6 +13565,7 @@ static void portal_on_update(app *a, const char *ev) {
     if (dk && strcmp(dk, "user") == 0) {
         pt_flush_live(a);
         a->pt.live_tool_on = 0;
+        a->pt.live_tool_title[0] = '\0';
         if (delta && *delta) {
             char *clean = ag_sanitize_ml_alloc(delta);
             if (a->pt.nqueued > 0 && a->pt.queued[0]) {
@@ -13618,6 +13647,7 @@ static void portal_on_update(app *a, const char *ev) {
             pt_flush_live(a);
             if (settled) {
                 a->pt.live_tool_on = 0;
+                a->pt.live_tool_title[0] = '\0';
                 pt_qfree(a);
             }
         }
@@ -13797,7 +13827,7 @@ static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, cons
 
         ag_kind_badge(a->pt.kind, a->pt.transport, a->pt.context_mode, badge, sizeof badge);
         (void)snprintf(f1l, sizeof f1l, "\xe2\xac\xa1 portal \xc2\xb7 %s %s (%s)", badge, a->pt.id,
-                       a->pt.perm_mode[0] ? a->pt.perm_mode : "ask-user");
+                       a->pt.perm_mode[0] ? a->pt.perm_mode : "allow");
         pt_footer_row(tail, f1l, f1r, a->cols);
 
         f2l[0] = '\0';
@@ -14076,27 +14106,33 @@ static void portal_command(app *a, const char *arg) {
         return;
     }
     ag_scan_tok(&p, target, sizeof target);
+    char mode_tok[32] = "";
     if (*p) {
+        ag_scan_tok(&p, mode_tok, sizeof mode_tok);
+    }
+    if (*p || (mode_tok[0] && !pt_map_perm(mode_tok))) {
         if (a->pt.on) {
-            pt_notice(a, DIM, "usage: /portal [SLUG|HARNESS]");
+            pt_notice(a, DIM, "usage: /portal [SLUG|HARNESS [allow|ask-user|read-only]]");
         } else {
-            notice(a, DIM, "usage: /portal [SLUG|HARNESS]");
+            notice(a, DIM, "usage: /portal [SLUG|HARNESS [allow|ask-user|read-only]]");
         }
         return;
     }
     /* First try opening an existing subagent by exact id, unique suffix, or unique prefix. */
     {
         char err[PIC_ERR_CAP] = "";
-        char *m = cl_member("subagentId", target);
-        char *data = m ? cl_ask("inspect_subagent", m, err, sizeof err) : NULL;
-        free(m);
-        if (data) {
-            portal_enter_data(a, data, 0);
-            free(data);
-            return;
+        if (!mode_tok[0]) {
+            char *m = cl_member("subagentId", target);
+            char *data = m ? cl_ask("inspect_subagent", m, err, sizeof err) : NULL;
+            free(m);
+            if (data) {
+                portal_enter_data(a, data, 0);
+                free(data);
+                return;
+            }
         }
         if (ag_harness_known(target)) {
-            (void)portal_spawn_and_open(a, target, 0);
+            (void)portal_spawn_and_open(a, target, mode_tok[0] ? mode_tok : NULL, 0);
             return;
         }
         if (a->pt.on) {
@@ -17055,7 +17091,7 @@ int pic_tui_main(const pic_tui_options *o) {
         open_picker(&a);
     }
     if (o->harness && *o->harness) {
-        (void)portal_spawn_and_open(&a, o->harness, 1);
+        (void)portal_spawn_and_open(&a, o->harness, NULL, 1);
     }
     keychk_startup(&a);
     up_start(&a);

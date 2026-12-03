@@ -79,12 +79,12 @@ drive() {
     "$DRIVE" "$T/$name.tx" 120 34 "$PIC" --tui-mode fullscreen --db "$T/$name.j" --workspace "$T/ws" "$@" || fail "$name: $(screen "$T/$name.tx")"
 }
 
-# 1. pic --harness fake-acp: calm Portal Mode launch, active model in footer, progressive tool_call_update,
-#    live streaming, inline permission, Esc cancel & hint, /back
+# 1. pic --harness fake-acp: calm Portal Mode launch (default allow mode: does not block on permissions),
+#    active model in footer, progressive tool_call_update, live streaming, Esc cancel & hint, /back
 drive cli_harness --harness fake-acp <<'EOF1'
 expect portal
 expect subharness fake-acp/
-expect ask-user
+expect (allow)
 expect opus
 send progressive-tool\r
 expect Read src/acp_wire.h (1 - 20)
@@ -94,10 +94,10 @@ expect Inspect code
 expect Hello from fake-acp!
 expect 6.0%/200k
 send ask-perm\r
-expect Permission required: Edit file
-send a
 expect PERM:selected:allow-once
+expect opus · idle
 send slow-cancel\r
+expect STARTING
 expect Working
 send \x1b
 expect Cancelled turn
@@ -122,7 +122,18 @@ if printf '%s' "$plain_cli" | grep -qE '✓ tool([[:space:]]|$)'; then
 fi
 "$PIC" --db "$T/cli_harness.j" --workspace "$T/ws" agents list --json | grep -q '"title":"progressive-tool"' ||
     fail "cli_harness: portal session was not auto-titled from first prompt"
-printf 'PASS: pic --harness launches calm Portal Mode with model footer, progressive tool titles, auto-title, permissions, Esc, and /back\n'
+
+# 1b. Explicit --permission-mode ask-all --harness fake-acp: inline [a]/[A]/[d] permission prompt works!
+drive cli_harness_ask --permission-mode ask-all --harness fake-acp <<'EOF1B'
+expect portal
+expect (ask-user)
+send ask-perm\r
+expect Permission required: Edit file
+send a
+expect PERM:selected:allow-once
+send \x04\x04
+EOF1B
+printf 'PASS: pic --harness launches calm Portal Mode (allow by default, explicit ask-all inline permission, model footer, progressive tool titles, auto-title, Esc, /back)\n'
 
 # 2. /portal fake-acp: queue while running, /interrupt steer, Ctrl+B return, and typo /portal leaves zero ghost rows
 drive slash_portal <<'EOF2'
@@ -157,7 +168,7 @@ printf 'PASS: /portal queues prompts, interrupts via /interrupt, Ctrl+B returns 
 # 3. Live HUD strip above editor, Ctrl+G jump straight into waiting permission portal, inline deny, HUD auto-collapse
 drive hud_ctrl_g <<'EOF3'
 expect pic fake/m
-send /portal fake-acp\r
+send /portal fake-acp ask-user\r
 expect portal
 send ask-perm-slow\r
 expect Permission required: Deploy change

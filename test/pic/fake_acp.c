@@ -448,7 +448,11 @@ int main(int argc, char **argv) {
     int meta_sysprompt = 0;
     int with_modes = (modes_env && *modes_env) ? 1 : 0;
     int with_smodels = (smodels_env && *smodels_env) ? 1 : 0;
-    char cur_model[128] = "opus", cur_effort[64] = "medium";
+    int modes_auto_only = 0;
+    int reject_set_mode = 0;
+    int reject_bypass = 0;
+    int reject_config_model = 0;
+    char cur_model[128] = "opus", cur_effort[128] = "medium";
     char line[16384], out[2048];
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
@@ -461,6 +465,14 @@ int main(int argc, char **argv) {
             with_modes = 1;
         } else if (strcmp(argv[i], "--session-models") == 0) {
             with_smodels = 1;
+        } else if (strcmp(argv[i], "--modes-auto-only") == 0) {
+            modes_auto_only = 1;
+        } else if (strcmp(argv[i], "--reject-set-mode") == 0) {
+            reject_set_mode = 1;
+        } else if (strcmp(argv[i], "--reject-bypass") == 0) {
+            reject_bypass = 1;
+        } else if (strcmp(argv[i], "--reject-config-model") == 0) {
+            reject_config_model = 1;
         }
     }
     (void)alarm(60);
@@ -512,7 +524,22 @@ int main(int argc, char **argv) {
             }
             emit(out);
         } else if (strcmp(method, "session/new") == 0 && has_id) {
-            if (with_modes) {
+            if (modes_auto_only) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
+                    "\"modes\":{\"currentModeId\":\"auto\",\"availableModes\":[{\"id\":\"auto\",\"name\":\"Auto\"}]}}}",
+                    id);
+            } else if (with_modes && with_smodels) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
+                    "\"modes\":{\"currentModeId\":\"auto\",\"availableModes\":["
+                    "{\"id\":\"default\"},{\"id\":\"plan\"},{\"id\":\"auto\"},{\"id\":\"bypassPermissions\"}]},"
+                    "\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"%s\"}],"
+                    "\"models\":{\"currentModelId\":\"%s\",\"availableModels\":[{\"modelId\":\"%s\"},{\"modelId\":\"fallback-model\"}]}}}",
+                    id, cur_model, cur_model, cur_model);
+            } else if (with_modes) {
                 (void)snprintf(
                     out, sizeof out,
                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
@@ -538,12 +565,28 @@ int main(int argc, char **argv) {
             }
             emit(out);
         } else if (strcmp(method, "session/set_mode") == 0 && has_id) {
-            (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{}}", id);
+            char mid[64] = "";
+            (void)extract_str_field(line, "modeId", mid, sizeof mid);
+            if (reject_set_mode || (reject_bypass && strcmp(mid, "bypassPermissions") == 0)) {
+                (void)snprintf(out, sizeof out,
+                               "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32000,\"message\":\"mode refused\"}}",
+                               id);
+            } else {
+                (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{}}", id);
+            }
             emit(out);
         } else if (strcmp(method, "session/set_config_option") == 0 && has_id) {
             char cid[64] = "", val[128] = "";
             if (extract_str_field(line, "configId", cid, sizeof cid) &&
                 extract_str_field(line, "value", val, sizeof val)) {
+                if (reject_config_model && strcmp(cid, "model") == 0) {
+                    (void)snprintf(
+                        out, sizeof out,
+                        "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32601,\"message\":\"config model unsupported\"}}",
+                        id);
+                    emit(out);
+                    continue;
+                }
                 if (strcmp(cid, "model") == 0) {
                     (void)snprintf(cur_model, sizeof cur_model, "%s", val);
                 } else if (strcmp(cid, "effort") == 0) {

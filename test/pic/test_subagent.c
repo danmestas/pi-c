@@ -1495,7 +1495,7 @@ static void test_slice_a_ux_wire(const char *tmp) {
     assert(pic_subagent_inspect_json(db, "debug-tests", 0, 4096, err, sizeof err) == NULL);
     assert(strstr(err, "ambiguous") != NULL);
 
-    /* 4. Portal Mode: opens idle with no task, default permissionMode="ask-user", skips terse preamble,
+    /* 4. Portal Mode: opens idle with no task, default permissionMode="allow", skips terse preamble,
      *    steered turn returns to "idle", and inserts ZERO rows into parent pic_inbox! */
     pic_subagent_shutdown();
     assert(mock_cfg.opens == mock_cfg.closes);
@@ -1520,7 +1520,7 @@ static void test_slice_a_ux_wire(const char *tmp) {
     assert(insp != NULL);
     assert(strstr(insp, "\"state\":\"idle\"") != NULL);
     assert(strstr(insp, "\"deliverMode\":\"portal\"") != NULL);
-    assert(strstr(insp, "\"permissionMode\":\"ask-user\"") != NULL);
+    assert(strstr(insp, "\"permissionMode\":\"allow\"") != NULL);
     free(insp);
     {
         char st[32] = "";

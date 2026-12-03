@@ -1377,7 +1377,7 @@ static void sa_tool_summary_rebuild_locked(sa_live *h) {
         size_t cur = 0;
         for (size_t i = first_idx; i < h->tx_count; i++) {
             const sa_tx_item *it = &h->tx_items[i];
-            char entry[256];
+            char entry[320];
             int n;
             if (strcmp(it->kind, "tool") != 0) {
                 continue;
@@ -2167,6 +2167,20 @@ static int sa_valid_deliver_mode(const char *s) {
 
 static int sa_valid_sysprompt_mode(const char *s) {
     return !s || !*s || strcmp(s, "append") == 0 || strcmp(s, "override") == 0;
+}
+
+static const char *sa_portal_default_perm(void) {
+    char *v = pic_setting("permissionMode");
+    const char *res = "allow";
+    if (v && *v) {
+        if (strcmp(v, "read-only") == 0) {
+            res = "read-only";
+        } else if (strcmp(v, "ask-all") == 0 || strcmp(v, "ask-edits") == 0 || strcmp(v, "ask-user") == 0) {
+            res = "ask-user";
+        }
+    }
+    free(v);
+    return res;
 }
 
 static const char *sa_acp_perm_for_sub(const char *sub_perm) {
@@ -4379,7 +4393,7 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
     ctx_mode = (opts->context_mode && opts->context_mode[0]) ? opts->context_mode : "fresh";
     perm_mode = (opts->permission_mode && opts->permission_mode[0]) ? opts->permission_mode
                 : (role.permission_mode && role.permission_mode[0]) ? role.permission_mode
-                : is_portal                                         ? "ask-user"
+                : is_portal                                         ? sa_portal_default_perm()
                                                                     : "read-only";
     deliv_mode = (opts->deliver_mode && opts->deliver_mode[0]) ? opts->deliver_mode
                  : is_portal                                   ? "portal"
@@ -5310,7 +5324,7 @@ static int sa_steer_ex(const char *db_path, const char *id, const char *message,
                 sqlite3_prepare_v2(
                     s.db,
                     "UPDATE pic_subagent SET updated_ms = ?2,"
-                    " title = CASE WHEN deliver_mode = 'portal' AND (coalesce(title, '') = '' OR title LIKE 'Portal (%')"
+                    " title = CASE WHEN deliver_mode = 'portal' AND (coalesce(title, '') = '' OR substr(title, 1, 8) = 'Portal (')"
                     "              AND NULLIF(?3, '') IS NOT NULL THEN ?3 ELSE title END"
                     " WHERE id = ?1",
                     -1, &q, NULL) == SQLITE_OK) {
