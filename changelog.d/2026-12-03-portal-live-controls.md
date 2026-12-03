@@ -1,0 +1,1 @@
+- Portal Mode now supports live /model, /thinking, and /permissions over ACP (configure_subagent).

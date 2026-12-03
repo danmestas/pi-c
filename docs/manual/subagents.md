@@ -47,7 +47,11 @@ conversation's transcript:
 - Inside Portal Mode:
   - A one-line header and two-line telemetry footer show the kind (`subagent`, `subagent (fork)`,
     `subharness`, `subharness (remote)`), slug, permission mode, tool count, context usage, cost,
-    active model, and live state.
+    active model (and thinking/effort level when set), and live state.
+  - `/model [NAME]`, `/thinking [LEVEL]`, and `/permissions [allow|ask-user|ask-edits|read-only]`
+    inspect or change the live idle subagent's model, effort level, and permission mode over ACP
+    without restarting the session. Without arguments, `/model` and `/thinking` list the options
+    the harness advertised.
   - `Enter` sends a prompt immediately when idle or queues it cleanly when running (`Queued:` row
     above the editor); `Alt+Enter` (or `/interrupt MSG` / `/steer MSG`) cancels the current turn
     and steers immediately on the same live ACP session.
