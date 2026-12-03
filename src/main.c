@@ -3321,76 +3321,81 @@ static int user_command(int argc, char **argv, const char *workspace) {
     if (strcmp(argv[0], "logout") == 0 && argc == 2) {
         return logout_command(argv[1]);
     }
-    if (strcmp(argv[0], "auth") == 0 && argc == 1) {
+    if (strcmp(argv[0], "auth") == 0) {
+        if (argc >= 2 && is_help_flag(argv[1])) {
+            fputs("usage: pic auth [status] [--check | --refresh] [--active] [--expiring DAYS] [--json] [PROVIDER[:LABEL]]\n"
+                  "       pic auth login PROVIDER [--api-key] [--as LABEL] [--command CMD] [--expires WHEN] [--no-browser] [--json]\n"
+                  "       pic auth use PROVIDER LABEL [--for PATTERN] [--json] | PROVIDER --for PATTERN --clear [--json]\n"
+                  "       pic auth logout PROVIDER[:LABEL] [--json]\n"
+                  "       pic auth import VAR [PROVIDER] [--as LABEL] [--force]\n"
+                  "       pic auth expires PROVIDER[:LABEL] DATE|Nd|never [--json]\n"
+                  "       pic auth budget PROVIDER[:LABEL] AMOUNT|none [--period monthly|total] [--json]\n"
+                  "       pic auth rekey keychain|file|passphrase | reset [--yes]\n",
+                  stdout);
+            return 0;
+        }
+        if (argc >= 2 && strcmp(argv[1], "login") == 0) {
+            return auth_login(argc - 2, argv + 2);
+        }
+        if (argc >= 2 && strcmp(argv[1], "logout") == 0) {
+            if (argc == 3 || (argc == 4 && strcmp(argv[3], "--json") == 0)) {
+                auth_json = argc == 4;
+                return logout_command(argv[2]);
+            }
+            return usage();
+        }
+        if (argc >= 2 && strcmp(argv[1], "reset") == 0) {
+            return reset_command(argc - 2, argv + 2);
+        }
+        if (argc >= 2 && strcmp(argv[1], "use") == 0) {
+            if (argc < 4) {
+                return usage();
+            }
+            /* PROVIDER LABEL [--for PATTERN] [--json] | PROVIDER --for PATTERN --clear [--json] */
+            const char *label = NULL, *pattern = NULL;
+            int clear = 0, bad = 0;
+            for (int k = 3; k < argc; k++) {
+                if (strcmp(argv[k], "--json") == 0) {
+                    auth_json = 1;
+                } else if (strcmp(argv[k], "--clear") == 0) {
+                    clear = 1;
+                } else if (strcmp(argv[k], "--for") == 0 && k + 1 < argc) {
+                    pattern = argv[++k];
+                } else if (k == 3 && argv[k][0] != '-') {
+                    label = argv[k];
+                } else {
+                    bad = 1;
+                }
+            }
+            if (bad || (clear && (label || !pattern)) || (!clear && !label)) {
+                fputs("usage: pic auth use PROVIDER LABEL [--for PATTERN] [--json] | PROVIDER --for PATTERN --clear [--json]\n",
+                      stderr);
+                return 2;
+            }
+            return pattern ? rule_command(argv[2], label, pattern) : use_command(argv[2], label);
+        }
+        if (argc >= 2 && strcmp(argv[1], "expires") == 0) {
+            return argc >= 3 ? expires_command(argc - 2, argv + 2) : usage();
+        }
+        if (argc >= 2 && strcmp(argv[1], "budget") == 0) {
+            return budget_command(argc - 2, argv + 2);
+        }
+        if (argc >= 2 && strcmp(argv[1], "import") == 0) {
+            return argc >= 3 ? import_command(argc - 2, argv + 2) : usage();
+        }
+        if (argc >= 2 && strcmp(argv[1], "status") == 0) {
+            if (json_events) {
+                auth_json = 1;
+            }
+            return auth_status(argc - 2, argv + 2);
+        }
+        if (argc >= 2 && strcmp(argv[1], "rekey") == 0) {
+            return argc == 3 ? rekey_command(argv[2]) : usage();
+        }
         if (json_events) {
             auth_json = 1;
         }
-        return auth_status(0, NULL);
-    }
-    if (strcmp(argv[0], "auth") == 0 && argc >= 2 && is_help_flag(argv[1])) {
-        fputs("usage: pic auth [status [--check | --refresh] [--active] [--expiring DAYS] [--json] [PROVIDER[:LABEL]]]\n"
-              "       pic auth login PROVIDER [--api-key] [--as LABEL] [--command CMD] [--expires WHEN] [--no-browser] [--json]\n"
-              "       pic auth use PROVIDER LABEL [--for PATTERN] [--json] | PROVIDER --for PATTERN --clear [--json]\n"
-              "       pic auth logout PROVIDER[:LABEL] [--json]\n"
-              "       pic auth import VAR [PROVIDER] [--as LABEL] [--force]\n"
-              "       pic auth expires PROVIDER[:LABEL] DATE|Nd|never [--json]\n"
-              "       pic auth budget PROVIDER[:LABEL] AMOUNT|none [--period monthly|total] [--json]\n"
-              "       pic auth rekey keychain|file|passphrase | reset [--yes]\n",
-              stdout);
-        return 0;
-    }
-    if (strcmp(argv[0], "auth") == 0 && argc == 2 && strcmp(argv[1], "--json") == 0) {
-        return auth_status(1, argv + 1);
-    }
-    if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "login") == 0) {
-        return auth_login(argc - 2, argv + 2);
-    }
-    if (strcmp(argv[0], "auth") == 0 && (argc == 3 || (argc == 4 && strcmp(argv[3], "--json") == 0)) &&
-        strcmp(argv[1], "logout") == 0) {
-        auth_json = argc == 4;
-        return logout_command(argv[2]);
-    }
-    if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "reset") == 0) {
-        return reset_command(argc - 2, argv + 2);
-    }
-    if (strcmp(argv[0], "auth") == 0 && argc >= 4 && strcmp(argv[1], "use") == 0) {
-        /* PROVIDER LABEL [--for PATTERN] [--json] | PROVIDER --for PATTERN --clear [--json] */
-        const char *label = NULL, *pattern = NULL;
-        int clear = 0, bad = 0;
-        for (int k = 3; k < argc; k++) {
-            if (strcmp(argv[k], "--json") == 0) {
-                auth_json = 1;
-            } else if (strcmp(argv[k], "--clear") == 0) {
-                clear = 1;
-            } else if (strcmp(argv[k], "--for") == 0 && k + 1 < argc) {
-                pattern = argv[++k];
-            } else if (k == 3 && argv[k][0] != '-') {
-                label = argv[k];
-            } else {
-                bad = 1;
-            }
-        }
-        if (bad || (clear && (label || !pattern)) || (!clear && !label)) {
-            fputs("usage: pic auth use PROVIDER LABEL [--for PATTERN] [--json] | PROVIDER --for PATTERN --clear [--json]\n",
-                  stderr);
-            return 2;
-        }
-        return pattern ? rule_command(argv[2], label, pattern) : use_command(argv[2], label);
-    }
-    if (strcmp(argv[0], "auth") == 0 && argc >= 3 && strcmp(argv[1], "expires") == 0) {
-        return expires_command(argc - 2, argv + 2);
-    }
-    if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "budget") == 0) {
-        return budget_command(argc - 2, argv + 2);
-    }
-    if (strcmp(argv[0], "auth") == 0 && argc >= 3 && strcmp(argv[1], "import") == 0) {
-        return import_command(argc - 2, argv + 2);
-    }
-    if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "status") == 0) {
-        return auth_status(argc - 2, argv + 2);
-    }
-    if (strcmp(argv[0], "auth") == 0 && argc == 3 && strcmp(argv[1], "rekey") == 0) {
-        return rekey_command(argv[2]);
+        return auth_status(argc - 1, argv + 1);
     }
     if (strcmp(argv[0], "keys") == 0) {
         if (argc >= 2 && is_help_flag(argv[1])) {

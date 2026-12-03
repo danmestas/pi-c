@@ -76,6 +76,9 @@ typedef struct pic_rpc_host {
  * The process's exit status. */
 int pic_rpc_main(const pic_rpc_host *h, const char *model, const char *session);
 
+/* Nonzero while RPC mode is running a request, bash, compaction, or pumping stdin. */
+int pic_rpc_is_running(void);
+
 /* Answers LINE (a command, a JSON object) in this process with H's registry, as
  * pic --mode rpc answers a component's command: Pi's response object (its id,
  * type, command, success, and data or error), malloc'd; NULL when out of

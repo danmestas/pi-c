@@ -347,11 +347,12 @@ for sub in auth endpoints mcp models settings keys sessions prompts skills hooks
 done
 [ ! -e "$T/help-ws/.pic" ] || fail "subcommand --help created .pic/ directory"
 
-# Bare `pic auth` runs `pic auth status` cleanly (exit 0)
+# Bare `pic auth` and optional-status flags (`pic auth --json`, `--refresh --active --json`, `--active --json`)
 "$PIC" auth > "$T/auth-bare.out" 2> "$T/auth-bare.err" || fail "bare pic auth failed: $(cat "$T/auth-bare.err")"
 [ ! -s "$T/auth-bare.err" ] || fail "bare pic auth wrote to stderr: $(cat "$T/auth-bare.err")"
+"$PIC" auth --help | grep -q '^usage: pic auth \[status\]' || fail "pic auth --help missing [status] syntax"
 
-# Uniform --json on endpoints, settings, mcp, keys (all exit 0 and emit valid JSON)
+# Uniform --json on endpoints, settings, mcp, keys, and optional-status auth (all exit 0 and emit valid JSON)
 check_json_cmd() {
     label=$1
     want=$2
@@ -362,6 +363,12 @@ check_json_cmd() {
         fail "$label emitted invalid JSON: $(cat "$T/j.out")"
     grep -qF "$want" "$T/j.out" || fail "$label missing $want: $(cat "$T/j.out")"
 }
+check_json_cmd "auth --json" '"credentials":[' auth --json
+check_json_cmd "auth --refresh --active --json" '"credentials":[' auth --refresh --active --json
+rc=0
+"$PIC" auth --active --json > /dev/null 2> "$T/err" || rc=$?
+[ "$rc" = 2 ] && grep -qF -- '--active needs --check or --refresh' "$T/err" ||
+    fail "pic auth --active --json should route to auth_status (rc=$rc): $(cat "$T/err")"
 check_json_cmd "endpoints --json" '"endpoints":[' endpoints --json
 check_json_cmd "endpoints list --json" '"endpoints":[' endpoints list --json
 check_json_cmd "settings --json" '"settings":[' settings --json

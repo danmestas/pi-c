@@ -1136,7 +1136,23 @@ assert cfg2.get("success") and cfg2["data"]["model"] == "opus" and cfg2["data"][
 # steer_subagent with wait=true blocks until the steered turn completes and returns settled idle state.
 send({"id": "st_wait", "type": "steer_subagent", "subagentId": sid, "message": "progressive-tool", "wait": True})
 st_wait = wait_for(lambda e: e.get("id") == "st_wait")
-assert st_wait.get("success") and st_wait["data"].get("state") == "idle", st_wait
+assert st_wait.get("success") and st_wait["data"].get("state") == "idle" and st_wait["data"].get("queued") is False and st_wait["data"].get("waited") is True, st_wait
+
+# Non-boolean wait is rejected cleanly.
+send({"id": "st_bad_wait", "type": "steer_subagent", "subagentId": sid, "message": "progressive-tool", "wait": "yes"})
+st_bad = wait_for(lambda e: e.get("id") == "st_bad_wait")
+assert not st_bad.get("success") and "boolean" in st_bad.get("error", ""), st_bad
+
+# steer_subagent with wait=true wakes cleanly on permission pause (requires_action) without deadlocking.
+send({"id": "cfg_ask", "type": "configure_subagent", "subagentId": sid, "permissionMode": "ask-user"})
+assert wait_for(lambda e: e.get("id") == "cfg_ask").get("success")
+events.clear()
+send({"id": "st_perm_wait", "type": "steer_subagent", "subagentId": sid, "message": "ask-perm", "wait": True})
+st_pw = wait_for(lambda e: e.get("id") == "st_perm_wait")
+assert st_pw.get("success") and st_pw["data"].get("state") == "requires_action" and st_pw["data"].get("waited") is True, st_pw
+send({"id": "dec_perm", "type": "decide_subagent_permission", "subagentId": sid, "decision": "allow"})
+assert wait_for(lambda e: e.get("id") == "dec_perm").get("success")
+wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sid and e.get("state") == "idle")
 
 send({"id": "stp", "type": "stop_subagent", "subagentId": sid, "action": "terminate"})
 assert wait_for(lambda e: e.get("id") == "stp").get("success")

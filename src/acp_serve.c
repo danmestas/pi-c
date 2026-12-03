@@ -1360,13 +1360,18 @@ static char *asv_model_array_json(sqlite3 *db, const asv_model_list *l, const ch
     return res;
 }
 
-static char *asv_config_options_json(sqlite3 *db, const asv_server *srv, const asv_session *slot) {
+static char *asv_config_options_json(sqlite3 *db, const asv_server *srv, const asv_session *slot,
+                                     const asv_model_list *models) {
     const char *cur_model = asv_session_model(srv, slot);
     const char *cur_effort = asv_session_effort(srv, slot);
-    asv_model_list ml;
+    asv_model_list local;
+    const asv_model_list *ml = models;
     char *model_opts, *res;
-    asv_collect_models(db, srv, slot, &ml);
-    model_opts = asv_model_array_json(db, &ml, "value");
+    if (!ml) {
+        asv_collect_models(db, srv, slot, &local);
+        ml = &local;
+    }
+    model_opts = asv_model_array_json(db, ml, "value");
     if (!model_opts) {
         return NULL;
     }
@@ -1714,11 +1719,11 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
     sys_append = NULL;
 
     {
-        char *cfg_opts = asv_config_options_json(srv->db, srv, slot);
-        const char *cur_model = asv_session_model(srv, slot);
         asv_model_list ml;
-        char *avail_models;
+        char *cfg_opts, *avail_models;
+        const char *cur_model = asv_session_model(srv, slot);
         asv_collect_models(srv->db, srv, slot, &ml);
+        cfg_opts = asv_config_options_json(srv->db, srv, slot, &ml);
         avail_models = asv_model_array_json(srv->db, &ml, "modelId");
         if (cfg_opts && avail_models) {
             sqlite3_stmt *rq = NULL;
@@ -1953,7 +1958,7 @@ static void asv_handle_session_set_config_option(asv_server *srv, const char *id
     }
     free(cfg_id);
     free(val);
-    cfg_opts = asv_config_options_json(srv->db, srv, slot);
+    cfg_opts = asv_config_options_json(srv->db, srv, slot, NULL);
     if (cfg_opts) {
         res = asv_text(srv->db, "SELECT json_object('configOptions', json(?1))", cfg_opts, NULL, NULL);
         free(cfg_opts);

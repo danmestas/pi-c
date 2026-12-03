@@ -36,7 +36,7 @@
 
 #define LINE_CAP (16u << 20) /* a longer line is answered with a parse error and dropped */
 
-enum phase { IDLE, RUN, BASH, COMPACT };
+enum phase { IDLE, RUN, BASH, COMPACT, WAIT };
 
 typedef struct {
     char **v;
@@ -1587,7 +1587,7 @@ static int busy(const char *line, const char *type) {
     }
     /* A compaction or a session change ends a request or compaction first, as
      * Pi's abort does: journaled as Ctrl-C's cancel. */
-    if ((replaces && R.phase != BASH) || (strcmp(type, "abort") == 0 && R.phase == COMPACT)) {
+    if ((replaces && R.phase != BASH && R.phase != WAIT) || (strcmp(type, "abort") == 0 && R.phase == COMPACT)) {
         if (!pic_interrupted) {
             pic_interrupted = 2;
             pic_interrupt_notify();
@@ -2180,8 +2180,18 @@ static int component_call(const pic_rpc_command *c, pic_store *s, const char *li
     return -1;
 }
 
+int pic_rpc_is_running(void) {
+    return R.pumping != 0 || (R.phase != IDLE && R.phase != WAIT);
+}
+
 static void component_answer(pic_store *s, const char *line, const char *type, const pic_rpc_command *c) {
     pic_rpc_call call;
+    int armed = 0;
+    if (R.mem && R.phase == IDLE && !R.pumping && !pic_side_ready) {
+        R.phase = WAIT;
+        side_on();
+        armed = 1;
+    }
     if (component_call(c, s, line, &call) != 0) {
         fail(line, type, call.err);
     } else {
@@ -2194,6 +2204,10 @@ static void component_answer(pic_store *s, const char *line, const char *type, c
             }
         }
         ok(line, type, call.data);
+    }
+    if (armed) {
+        side_off();
+        R.phase = IDLE;
     }
     free(call.data);
 }

@@ -269,6 +269,7 @@ typedef struct {
     int told_remember; /* the line saying new conversations start on the model has been shown */
     int told_model;    /* the line under the banner saying why this model has been shown */
     int header_shown;  /* startup_header + warn_flush have been shown in the parent transcript */
+    int quiet_commit;  /* buffer commits into a->tr without rendering to screen yet */
     int kp_model; /* m at the swap prompt: the model chosen next takes the refused message */
     char *last_msg; /* the last message sent, for a refused one to go to another model */
     char mp_filter[128], default_model[160];
@@ -1070,7 +1071,7 @@ static char *cl_help_topics(const char *sep) {
 
 static void commit_lines(app *a, tui_lines *l) {
     (void)tui_transcript_lines(a->tr, (const char *const *)l->lines, l->n);
-    if (!a->pt.on) {
+    if (!a->pt.on && !a->quiet_commit) {
         (void)tui_render_commit(a->r, (const char *const *)l->lines, l->n);
     }
     if (l->n) {
@@ -1082,7 +1083,7 @@ static void commit_lines(app *a, tui_lines *l) {
 /* Commits a tool call, a "!" command or thinking as an item Ctrl+O and Ctrl+T
  * draw again: its lines as they look now go to the screen. */
 static void commit_drawn(app *a, tui_lines *l) {
-    if (!a->pt.on) {
+    if (!a->pt.on && !a->quiet_commit) {
         (void)tui_render_commit(a->r, (const char *const *)l->lines, l->n);
     }
     if (l->n) {
@@ -13654,8 +13655,12 @@ static int portal_spawn_and_open(app *a, const char *harness, const char *perm_o
         if (a->pt.on) {
             pt_notice(a, RED, "portal: %s", err[0] ? err : "failed to start harness");
         } else {
+            int had_hdr = a->header_shown;
             ensure_header(a);
             notice(a, RED, "portal: %s", err[0] ? err : "failed to start harness");
+            if (had_hdr && standalone) {
+                redraw_transcript(a);
+            }
         }
         return -1;
     }
@@ -13666,8 +13671,12 @@ static int portal_spawn_and_open(app *a, const char *harness, const char *perm_o
         if (a->pt.on) {
             pt_notice(a, RED, "portal: spawn_subagent returned no id");
         } else {
+            int had_hdr = a->header_shown;
             ensure_header(a);
             notice(a, RED, "portal: spawn_subagent returned no id");
+            if (had_hdr && standalone) {
+                redraw_transcript(a);
+            }
         }
         return -1;
     }
@@ -13677,7 +13686,11 @@ static int portal_spawn_and_open(app *a, const char *harness, const char *perm_o
         if (rc == 0) {
             a->pt.standalone = standalone;
         } else if (!a->pt.on) {
+            int had_hdr = a->header_shown;
             ensure_header(a);
+            if (had_hdr && standalone) {
+                redraw_transcript(a);
+            }
         }
         free(sid);
         return rc;
@@ -13688,6 +13701,8 @@ static void portal_close(app *a) {
     if (!a->pt.on) {
         return;
     }
+    /* Populate header into a->tr silently while a->pt.on is still 1 so redraw_transcript renders once. */
+    ensure_header(a);
     a->pt.on = 0;
     a->pt.standalone = 0;
     a->pt.id[0] = '\0';
@@ -13708,7 +13723,6 @@ static void portal_close(app *a) {
         free(a->pt.saved_draft);
         a->pt.saved_draft = NULL;
     }
-    ensure_header(a);
     redraw_transcript(a);
     (void)tui_render_edge(a->r, 1);
 }
@@ -17453,6 +17467,10 @@ int pic_tui_main(const pic_tui_options *o) {
                    "the wheel and drag-to-copy. pic settings mouse on keeps it.");
         }
         free(told);
+    } else if (o->resume) {
+        /* Keep header above resumed lines in a.tr without rendering before Portal Mode opens. */
+        a.quiet_commit = 1;
+        ensure_header(&a);
     }
     if (o->resume) {
         const char *args[] = {"sessions", "--json", NULL};
@@ -17476,6 +17494,7 @@ int pic_tui_main(const pic_tui_options *o) {
     } else {
         history_seed(&a);
     }
+    a.quiet_commit = 0;
     if (o->name && *o->name) {
         if (a.conversation[0]) {
             const char *nargs[] = {"name", a.conversation, o->name, NULL};
