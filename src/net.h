@@ -72,6 +72,12 @@ void pic_net_stop_fd(pic_net *n, int fd);
  * deadline_seconds overall (the deadline also covers later reads and
  * writes). tls 0 is allowed only for loopback hosts. 0 or -1. */
 int pic_net_connect(pic_net *n, const char *host, int port, int tls, int idle_seconds, int deadline_seconds);
+/* Changes the idle limit for N's waits from the next one on: a stream that allowed a few seconds
+ * to connect and answer allows longer once it is open. */
+void pic_net_set_idle(pic_net *n, int idle_seconds);
+/* The last connect's steps in ms, each from the one before (-1: not reached): looking up the name,
+ * the TCP connect, the TLS handshake (0 without TLS). */
+void pic_net_phases(const pic_net *n, long ms[3]);
 /* Sends all n bytes (buffered by TLS until the first read). 0 or -1. */
 int pic_net_write(pic_net *n, const void *bytes, size_t len);
 /* > 0 bytes read, 0 at a clean end of stream, -1 on error. */

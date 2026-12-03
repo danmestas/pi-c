@@ -105,7 +105,7 @@ static held hold[MAX_HELD];
 static conn conns[MAX_CONN];
 static unsigned long long next_id = 1, first_id = 1;
 static const char *invite;
-static int drop_down, dup_up, lost_armed, lose_post;
+static int drop_down, dup_up, lost_armed, lose_post, hang_up, rate_429_s;
 static long long beat_ms = 15000, down_until, mute_until, life_ms, slow_bps;
 static const char *state_file;
 
@@ -571,6 +571,12 @@ static void handle(conn *c, const char *method, const char *path, const char *he
         } else if (strncmp(act, "mute?", 5) == 0) {
             mute_until = now_ms() + atoll(act + 5);
             reply(c, 204, "No Content", NULL, NULL);
+        } else if (strncmp(act, "hang?", 5) == 0) {
+            hang_up = atoi(act + 5);
+            reply(c, 204, "No Content", NULL, NULL);
+        } else if (strncmp(act, "429?", 4) == 0) {
+            rate_429_s = atoi(act + 4);
+            reply(c, 204, "No Content", NULL, NULL);
         } else if (strncmp(act, "channel?", 8) == 0) {
             int found = 0;
             if (pic_b64u_dec(act + 8, strlen(act + 8), cid, sizeof cid) == 16) {
@@ -718,6 +724,18 @@ static void handle(conn *c, const char *method, const char *path, const char *he
         return;
     }
     if (ns == 2 && segn[1] == 2 && strncmp(seg[1], "up", 2) == 0 && strcmp(method, "GET") == 0) {
+        if (hang_up > 0) {
+            hang_up--;
+            c->inlen = 0; /* /_test/hang: accept and send no headers until client gives up */
+            return;
+        }
+        if (rate_429_s > 0) {
+            char extra[64];
+            (void)snprintf(extra, sizeof extra, "Retry-After: %d\r\n", rate_429_s);
+            rate_429_s = 0;
+            reply(c, 429, "Too Many Requests", extra, "{\"error\":\"rate\"}");
+            return;
+        }
         start_stream(c, ST_MAILBOX_UP, mb, NULL, header(head, "Last-Event-ID", last, sizeof last));
         return;
     }

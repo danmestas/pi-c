@@ -83,7 +83,8 @@ grep -qF 'the stream ended' "$RO" && fail "recycle: logged: $(grep -F 'the strea
 [ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/recycle.json'), '\$.attempts')")" = 0 ] || fail "recycle: attempts: $(cat "$T/recycle.json")"
 await "$HOME/.pic/remote.status" '"state":"connected"'
 "$PIC" remote status --json | grep -qE '"streamOpenedAt":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"' || fail "recycle: opened: $("$PIC" remote status --json)"
-"$PIC" remote status | grep -qE 'connected to .*, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, [0-9]+ recycles, last heard from it [0-9]+ s ago, (last record [0-9]+ s ago|no record yet);' || fail "recycle: status: $("$PIC" remote status)"
+"$PIC" remote status --verbose | grep -qE 'connected to .*, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, [0-9]+ recycles, last heard from it [0-9]+ s ago, (last record [0-9]+ s ago|no record yet);' || fail "recycle: status --verbose: $("$PIC" remote status --verbose)"
+"$PIC" remote status | grep -qE 'recycles|no record yet|stream open since' && fail "recycle: default status should hide internals: $("$PIC" remote status)"
 script "$T/ph1" <<EOS
 send {"type":"sessions"}
 expect "session":"$SESS"
@@ -112,7 +113,7 @@ EOS
 done_ok $PR "ghost: a ping first"
 ctl deaf
 i=0
-until "$PIC" remote status > "$T/ghost.out" && grep -qE 'connected to .*, last heard from it [0-5] s ago, last record ([7-9]|[1-9][0-9]) s ago;' "$T/ghost.out"; do
+until "$PIC" remote status --verbose > "$T/ghost.out" && grep -qE 'connected to .*, last heard from it [0-5] s ago, last record ([7-9]|[1-9][0-9]) s ago;' "$T/ghost.out"; do
     i=$((i + 1)); [ "$i" -lt 300 ] || fail "ghost: status: $(cat "$T/ghost.out")"; sleep 0.1
 done
 "$PIC" remote status --json > "$T/ghost.json"
@@ -130,7 +131,7 @@ export PIC_TEST_RC_QUIET_MS=1500
 remote
 unset PIC_TEST_RC_QUIET_MS
 i=0
-until "$PIC" remote status > "$T/heard.out" && grep -qE 'connected to .*, last heard from it [0-9]+ s ago, no record yet;' "$T/heard.out"; do
+until "$PIC" remote status --verbose > "$T/heard.out" && grep -qE 'connected to .*, last heard from it [0-9]+ s ago, no record yet;' "$T/heard.out"; do
     i=$((i + 1)); [ "$i" -lt 300 ] || fail "heard: status: $(cat "$T/heard.out")"; sleep 0.1
 done
 "$PIC" remote status --json | grep -qE '"heardAt":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"' || fail "heard: json: $("$PIC" remote status --json)"
@@ -323,3 +324,41 @@ done_ok $PR "long: no poster"
 [ "$(grep -c 'no poster thread would start; posting to the relay on the loop' "$RO")" = 1 ] ||
     fail "long: no poster: not said once: $(cat "$RO")"
 printf 'PASS: paging back 5,000 entries: each earlier page at most 200 entries before the phone'"'"'s first, ended with whether more is left, about 2 MiB at most, never without its key; with no poster, posted on the loop; another phone answered within a second throughout (slowest %s ms)\n' "$slowest"
+
+# Stalled setup timeout recovery: a relay that accepts TCP and sends no headers times out in
+# RMT_SETUP_S (2 s here), NOT RMT_IDLE_S (20 s here), retries immediately with phase breakdown,
+# and recovers in seconds. Also verify HTTP 429 Retry-After handling and phase logging.
+kill "$RP"
+gone "$RP"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_SETUP=2 PIC_TEST_RC_IDLE=20 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+t0=$(date +%s)
+ctl 'hang?1'
+ctl cut
+await "$RO" 'the stream did not open ('
+grep -qE 'the stream did not open \(.*DNS [0-9.]+ s, TCP [0-9.]+ s, TLS [0-9.]+ s, answer [0-9.]+ s\); trying again now' "$RO" ||
+    fail "setup: missing phase breakdown: $(grep -F 'did not open' "$RO")"
+script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "setup: ping after stalled handshake"
+t1=$(date +%s)
+[ $((t1 - t0)) -lt 10 ] || fail "setup: recovery took $((t1 - t0)) s (expected ~2 s, not 20 s idle)"
+printf 'PASS: stalled setup recovered in %d s (setup_s=2, idle_s=20) with phase breakdown\n' "$((t1 - t0))"
+
+ctl '429?2'
+ctl cut
+await "$RO" 'HTTP 429 (Retry-After: 2)'
+grep -qE 'HTTP 429 \(Retry-After: 2\), too many connections; DNS [0-9.]+ s, TCP [0-9.]+ s, TLS [0-9.]+ s, answer [0-9.]+ s\); reconnecting in 2\.0 s' "$RO" ||
+    fail "429: missing status/retry-after/phases: $(grep -F '429' "$RO")"
+script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "429: ping after Retry-After"
+printf 'PASS: HTTP 429 logs Retry-After and phase breakdown, waits, and reconnects cleanly\n'
