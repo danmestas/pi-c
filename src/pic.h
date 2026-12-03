@@ -23,11 +23,12 @@ struct pic_provider;
 struct pic_context_policy;
 struct pic_stop_policy;
 
-/* A call that ran, whose tool_execution_end waits for the submission's PostToolUse hooks (loop.c):
- * so the event carries the result the model sees, and not the one a hook replaced. */
+/* A call that ran, for a tool a PostToolUse hook matches, whose tool_execution_end waits for the
+ * submission's PostToolUse hooks (loop.c): so the event carries the result the model sees, read
+ * from the journal then, and not the one a hook replaced. */
 typedef struct pic_pending_end {
-    char *call_id, *tool, *raw, *images; /* raw: the tool's own result; images: JSON blocks, or NULL */
-    long long effect;                    /* the pic_effect row a hook may replace */
+    char *call_id, *tool, *images; /* images: JSON blocks, or NULL; sent only if the journal kept them */
+    long long effect;              /* the pic_effect row a hook may replace */
     int is_error;
 } pic_pending_end;
 
@@ -45,9 +46,10 @@ typedef struct pic_store {
     pic_pending_end *ends;
     size_t nends, cap_ends;
     /* The entry_appended event those ends wait with: the journal entries of the calls that ran,
-     * emitted after the hooks too, so the tool_result entry is the replaced one. */
+     * emitted after the hooks too, so the tool_result entry is the replaced one. pend_withheld:
+     * an end went out withheld, so those entries are not sent. */
     long long pend_entries_sub, pend_entries_before;
-    int pend_entries;
+    int pend_entries, pend_withheld;
     int64_t running;           /* the request pic_run drives, or last drove (0: none yet) */
     int64_t inbox_seen;        /* the last inbox row of its conversation the delivery looked at (inbox.c) */
     int64_t run_since;         /* the journal's last entry when pic_run took that request up */

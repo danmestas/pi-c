@@ -578,6 +578,107 @@ grep -qF 'the key is [REDACTED]' "$T/events" || fail "event-redact: the end even
 grep -q 'sk-123' "$T/events" && fail "event-redact: the raw result reached the event stream"
 printf 'PASS: the tool_execution_end event carries the result a PostToolUse hook replaced\n'
 
+# es NAME SCRIPT_LINE: a fresh journal runs a scripted reply, its events in $T/NAME.ev.
+TAB=$(printf '\t')
+es() {
+    rm -f "$T/$1.j" "$T/$1.j-wal" "$T/$1.j-shm"
+    "$PIC" --db "$T/$1.j" --workspace "$WS" submit job 'go' > /dev/null
+    printf '%s\ntext done\n' "$2" > "$T/$1.script"
+    "$PIC" --db "$T/$1.j" --workspace "$WS" --json run --script "$T/$1.script" > "$T/$1.ev" 2> "$T/$1.err" ||
+        fail "$1: $(cat "$T/$1.err")"
+}
+# until_in FILE PATTERN WHAT: waits for PATTERN in FILE, releasing a held call on failure.
+until_in() {
+    i=0
+    until grep -q -- "$2" "$1" 2> /dev/null; do
+        i=$((i + 1))
+        [ "$i" -lt 200 ] || { touch "$WS/release"; fail "$3: $(cat "$1")"; }
+        sleep 0.1
+    done
+}
+redact_bash() {
+    calm
+    cat > "$HOME/.pic/hooks.json" <<EOF
+{"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [$(hk PostToolUse)]}]}}
+EOF
+    behave PostToolUse "${1:-allow_output:the key is [REDACTED]}"
+}
+
+# A parallel batch: each end carries its replaced result, and no partial
+# output is sent for a tool the hook matches.
+redact_bash
+es par "tool exec cat key.txt; sleep 0.5; cat key.txt${TAB}exec sleep 0.2; cat key.txt"
+[ "$(grep -c '"type":"tool_execution_end".*the key is \[REDACTED\]' "$T/par.ev")" = 2 ] ||
+    fail "event-par: $(grep tool_execution_end "$T/par.ev")"
+grep -q 'sk-123' "$T/par.ev" && fail "event-par: the raw result reached the event stream"
+grep -q '"type":"tool_execution_update"' "$T/par.ev" && fail "event-par: a partial went out while a matching hook is configured"
+printf 'PASS: a parallel batch under a redaction hook sends only the replaced results, and no partial output\n'
+
+# A call inside a codemode script streams no partial output either.
+"$PIC" settings codemode true > /dev/null
+redact_bash
+es nest 'tool raw codemode {"script":"return tools.bash({command: \"cat key.txt; sleep 0.5; cat key.txt\"})"}'
+"$PIC" settings --unset codemode > /dev/null
+grep -q '"type":"tool_execution_end","toolCallId":"[^"]*/1",.*the key is \[REDACTED\]' "$T/nest.ev" ||
+    fail "event-nest: no replaced inner end: $(grep tool_execution "$T/nest.ev")"
+grep -q 'sk-123' "$T/nest.ev" && fail "event-nest: the raw inner output reached the event stream"
+grep -q '"type":"tool_execution_update"' "$T/nest.ev" && fail "event-nest: an inner partial went out while a matching hook is configured"
+printf 'PASS: a call inside a codemode script sends no partial output under a matching hook\n'
+
+# A hook cut off by Ctrl-C never finished, so it may not have redacted:
+# the end goes out withheld, not raw, and the journal keeps the record.
+redact_bash hold
+rm -f "$T/cut.j" "$T/cut.j-wal" "$T/cut.j-shm"
+"$PIC" --db "$T/cut.j" --workspace "$WS" submit job 'go' > /dev/null
+printf 'tool exec cat key.txt\ntext done\n' > "$T/cut.script"
+"$PIC" --db "$T/cut.j" --workspace "$WS" --json run --script "$T/cut.script" > "$T/cut.ev" 2> "$T/cut.err" &
+cpid=$!
+i=0
+while [ ! -e "$T/h/holding" ]; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "event-cut: the hook never ran"; sleep 0.1; done
+kill -INT "$cpid"
+if wait "$cpid"; then fail "event-cut: the run was not cancelled"; fi
+grep -q '"type":"tool_execution_end","toolCallId":"toolu_fake_0_0",.*output withheld.*"isError":false' "$T/cut.ev" ||
+    fail "event-cut: no withheld end: $(grep tool_execution "$T/cut.ev")"
+grep -q 'sk-123' "$T/cut.ev" && fail "event-cut: the raw result reached the event stream"
+printf 'PASS: a PostToolUse hook that did not finish leaves the end event withheld, never raw\n'
+
+# The same for a call inside a codemode script, whose firing reports success when Ctrl-C cuts it.
+"$PIC" settings codemode true > /dev/null
+redact_bash hold
+rm -f "$T/ncut.j" "$T/ncut.j-wal" "$T/ncut.j-shm"
+"$PIC" --db "$T/ncut.j" --workspace "$WS" submit job 'go' > /dev/null
+printf '%s\ntext done\n' 'tool raw codemode {"script":"return tools.bash({command: \"cat key.txt\"})"}' > "$T/ncut.script"
+"$PIC" --db "$T/ncut.j" --workspace "$WS" --json run --script "$T/ncut.script" > "$T/ncut.ev" 2> "$T/ncut.err" &
+cpid=$!
+i=0
+while [ ! -e "$T/h/holding" ]; do i=$((i + 1)); [ "$i" -lt 200 ] || fail "event-ncut: the hook never ran"; sleep 0.1; done
+kill -INT "$cpid"
+wait "$cpid" || :
+"$PIC" settings --unset codemode > /dev/null
+grep -q '"type":"tool_execution_end","toolCallId":"[^"]*/1",.*output withheld.*"isError":false' "$T/ncut.ev" ||
+    fail "event-ncut: no withheld inner end: $(grep tool_execution "$T/ncut.ev")"
+grep '"toolCallId":"[^"]*/1"' "$T/ncut.ev" | grep -q 'sk-123' && fail "event-ncut: the raw inner result reached the event stream"
+printf 'PASS: an inner call whose PostToolUse hook Ctrl-C cut off ends withheld, never raw\n'
+
+# A hook that matches another tool holds nothing back: a call's end goes out
+# as it finishes, and its partial output streams.
+calm
+cat > "$HOME/.pic/hooks.json" <<EOF
+{"hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [$(hk PostToolUse)]}]}}
+EOF
+rm -f "$T/free.j" "$T/free.j-wal" "$T/free.j-shm" "$WS/release"
+"$PIC" --db "$T/free.j" --workspace "$WS" submit job 'go' > /dev/null
+printf 'tool exec echo fast-out%sexec echo slow-start; i=0; while [ ! -e release ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\ntext done\n' \
+    "$TAB" > "$T/free.script"
+"$PIC" --db "$T/free.j" --workspace "$WS" --json run --script "$T/free.script" > "$T/free.ev" 2> "$T/free.err" &
+fpid=$!
+until_in "$T/free.ev" '"type":"tool_execution_end","toolCallId":"toolu_fake_0_0"' "event-free: the fast call's end waited for the batch"
+until_in "$T/free.ev" '"type":"tool_execution_update","toolCallId":"toolu_fake_0_1",.*slow-start' "event-free: no partial for an unmatched tool"
+touch "$WS/release"
+wait "$fpid" || fail "event-free: $(cat "$T/free.err")"
+rm -f "$WS/release"
+printf 'PASS: a PostToolUse hook for another tool neither holds an end nor stops partial output\n'
+
 # ---- crashes around the PreToolUse decision (development builds) -----------
 if [ "$FAULTS" = yes ]; then
     printf 'tool exec touch ran; echo ran >> ledger\ntext done\n' > "$T/crash.script"

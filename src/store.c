@@ -1914,7 +1914,6 @@ void pic_close(pic_store *s) {
     for (size_t i = 0; i < s->nends; i++) {
         free(s->ends[i].call_id);
         free(s->ends[i].tool);
-        free(s->ends[i].raw);
         free(s->ends[i].images);
     }
     free(s->ends);
