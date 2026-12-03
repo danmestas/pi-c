@@ -290,7 +290,7 @@ See [remote control](../manual/remote-control.md) for the relay.
   provider's keys and a thinking level, taken by `--model NAME` and `/model NAME`
   ([profiles](../manual/models.md#profiles)).
 - `pic scoped-models [--clear | --set PATTERN...]`: the models Ctrl+P cycles.
-- `pic endpoints [list]`, `pic endpoints add NAME URL [--api API] [--key | --basic] [--ca PATH]
+- `pic endpoints [list] [--json]`, `pic endpoints add NAME URL [--api API] [--key | --basic] [--ca PATH]
   [--mgmt-key [none]]`, `pic endpoints remove NAME`, `pic endpoints refresh [NAME]`: saved model
   servers and proxies, whose models are listed as `NAME/MODEL`
   ([saved endpoints](../manual/models.md#saved-endpoints)). `--api` chooses the default wire API
@@ -311,8 +311,8 @@ See [remote control](../manual/remote-control.md) for the relay.
   `mcpServers` snippet), `pic mcp add-json NAME JSON`: save an MCP server, sealing its headers,
   environment and OAuth client secret, and list its tools ([MCP servers](../manual/mcp.md)). `pic
   mcp login NAME [--no-browser] [--timeout S]` signs in to an OAuth-protected HTTP server and
-  refreshes its tools; `pic mcp logout NAME` removes its stored OAuth tokens. `pic mcp list`
-  connects to each and exits 1 when one is not connected; `pic mcp get NAME`, `pic mcp remove
+  refreshes its tools; `pic mcp logout NAME` removes its stored OAuth tokens. `pic mcp list [--json]`
+  connects to each and exits 1 when one is not connected (`--json` prints the saved list); `pic mcp get NAME`, `pic mcp remove
   NAME`, `pic mcp call SERVER TOOL [JSON]`; `pic mcp add-from-claude-desktop [NAME...]` adds Claude
   Desktop's servers (the named ones, or all), a name you have already taken getting `_1`; `pic mcp
   serve` offers pic's own tools to an MCP client over stdio.
@@ -363,7 +363,7 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic auth reset [--yes]`: forget the store's passphrase and every key, sign-in and paired phone
   sealed under it, keeping settings, sessions and trust; asks first (with no terminal, only with
   `--yes`). See [a forgotten passphrase](../manual/credentials.md#a-forgotten-passphrase).
-  `pic auth status [--check | --refresh] [--active] [--expiring DAYS] [--json] [PROVIDER[:LABEL]]`:
+  `pic auth [status] [--check | --refresh] [--active] [--expiring DAYS] [--json] [PROVIDER[:LABEL]]`:
   every key of every provider
   (stored, the variable, the models file's), the active one marked `*`, and what pic last learnt of
   each (`$4.12 left`, `valid, checked 2 min ago`, `out of credit since 14:02 (HTTP 402)`,
@@ -382,10 +382,10 @@ See [remote control](../manual/remote-control.md) for the relay.
 - `pic auth rekey keychain|file|passphrase`: move the credential store's key to the Keychain (or
   keyring), `~/.pic/master.key` or a passphrase, sealing every stored row again in one step; on a
   new store, make it there.
-- `pic logout PROVIDER[:LABEL]`: remove the stored key or sign-in, or the key LABEL. `pic keys`: the stored keys' names and
-  dates, never values.
-- `pic settings [KEY [VALUE] | --unset KEY]`: the settings kept in `~/.pic/pic.sqlite`; see
-  [settings](settings.md).
+- `pic logout PROVIDER[:LABEL]`: remove the stored key or sign-in, or the key LABEL. `pic keys
+  [--json]`: the stored keys' names and dates, never values.
+- `pic settings [--json | KEY [VALUE] | --unset KEY]`: the settings kept in `~/.pic/pic.sqlite`;
+  see [settings](settings.md).
 - `pic trust [yes | no]`: the workspace's trust.
 - `pic share [--to URL] [--yes]`: publishes the HTML page on stdin to the artifact publisher (`artifactsUrl`, else
   `HTML_PUBLISHER_URL`; `--to` verifies that the configured publisher has the same origin and refuses otherwise)

@@ -11324,6 +11324,13 @@ int pic_remote_main(const pic_remote_options *o, int argc, char **argv) {
     if (argc == 0) {
         return rmt_serve(o, RMT_TERMINAL);
     }
+    if (argc >= 1 && (strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0)) {
+        fputs("usage: pic remote [pair | devices [--json] | status [--json]]\n"
+              "       pic remote stop | restart | install | uninstall\n"
+              "       pic remote unpair ID | unpair --all | reset\n",
+              stdout);
+        return 0;
+    }
     if (argc == 1 && strcmp(argv[0], "--detached") == 0) { /* /rc's: the key on an inherited pipe */
         return rmt_serve(o, RMT_DETACHED);
     }

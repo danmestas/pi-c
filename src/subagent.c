@@ -3032,6 +3032,11 @@ static pic_acp_perm_decision sa_on_permission(void *ctx, const char *params_json
     }
 
     sa_db_set_pending_perm(h, perm_json, ask_id, "requires_action");
+    /* Wake any waiter that stops on permission pause (e.g. steer_subagent with wait:true). */
+    pthread_mutex_lock(&h->mu);
+    pthread_cond_broadcast(&h->turn_cond);
+    sa_pipe_signal(h->turn_pipe[1]);
+    pthread_mutex_unlock(&h->mu);
 
     /* Notify parent LLM via inbox when permissionMode is ask-parent (never in portal mode). */
     if (!h->is_portal && strcmp(pmode, "ask-parent") == 0) {
@@ -4410,10 +4415,11 @@ static sa_live *sa_find_live_locked(const char *id) {
  * On the main thread with an active JSON sink, multiplexes turn_pipe with pic_push_fd,
  * pic_side_fd, pic_watch_fd, and pic_interrupt_fd so live subagent_update events and RPC
  * commands continue flowing with ZERO polling and ZERO timedwait! */
-static void sa_wait_for_turn(sa_live *h, int target_turn) {
+static void sa_wait_for_turn(sa_live *h, int target_turn, int stop_on_perm) {
     if (!pic_events_is_main_thread()) {
         pthread_mutex_lock(&h->mu);
-        while (h->completed_turns < target_turn && !h->terminated) {
+        while (h->completed_turns < target_turn && !h->terminated &&
+               !(stop_on_perm && !h->cancel_for_steer && h->perm_waiting && strcmp(h->state, "requires_action") == 0)) {
             if (pic_interrupted) {
                 h->cancel_requested = 1;
                 sa_pipe_signal(h->stop_pipe[1]);
@@ -4432,7 +4438,8 @@ static void sa_wait_for_turn(sa_live *h, int target_turn) {
             int done = 0, intr = 0;
             pthread_mutex_lock(&h->mu);
             sa_pipe_drain(h->turn_pipe[0]);
-            if (h->completed_turns >= target_turn || h->terminated) {
+            if (h->completed_turns >= target_turn || h->terminated ||
+                (stop_on_perm && !h->cancel_for_steer && h->perm_waiting && strcmp(h->state, "requires_action") == 0)) {
                 done = 1;
             } else if (pic_interrupted) {
                 h->cancel_requested = 1;
@@ -5056,7 +5063,7 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
 
     /* For mode "wait", block event-driven until first turn completes or pic_interrupted fires. */
     if (has_task && strcmp(deliv_mode, "wait") == 0) {
-        sa_wait_for_turn(h, 1);
+        sa_wait_for_turn(h, 1, 0);
     }
 
     sa_release(h); /* release caller ref */
@@ -5402,8 +5409,8 @@ char *pic_subagent_inspect_json(const char *db_path, const char *id, size_t offs
 }
 
 static int sa_steer_ex(const char *db_path, const char *id, const char *message, int interrupt, int wait,
-                       char *state_out, size_t state_cap, char *canon_out, size_t canon_cap, char *err,
-                       size_t errcap) {
+                       int stop_on_perm, char *state_out, size_t state_cap, char *canon_out, size_t canon_cap,
+                       char *err, size_t errcap) {
     sa_live *h;
     int target_turn = 0;
     char resolved[PIC_SUBAGENT_ID_CAP] = "";
@@ -5493,7 +5500,7 @@ static int sa_steer_ex(const char *db_path, const char *id, const char *message,
         pthread_mutex_unlock(&sa_reg_mu);
 
         if (wait) {
-            sa_wait_for_turn(h, target_turn);
+            sa_wait_for_turn(h, target_turn, stop_on_perm);
             if (state_out && state_cap) {
                 pthread_mutex_lock(&h->mu);
                 (void)snprintf(state_out, state_cap, "%s", h->state);
@@ -5504,6 +5511,11 @@ static int sa_steer_ex(const char *db_path, const char *id, const char *message,
         return 0;
     }
     pthread_mutex_unlock(&sa_reg_mu);
+
+    if (wait) {
+        sa_errf(err, errcap, "cannot wait on a subagent owned by another process; omit wait and inspect its state");
+        return -1;
+    }
 
     /* Cross-process steer/queue via pic_subagent_ctrl + OS-watched bell (e.g. CLI or TUI). */
     {
@@ -5608,7 +5620,7 @@ static int sa_steer_ex(const char *db_path, const char *id, const char *message,
 
 int pic_subagent_steer(const char *db_path, const char *id, const char *message, int interrupt, int wait,
                        char *state_out, size_t state_cap, char *err, size_t errcap) {
-    return sa_steer_ex(db_path, id, message, interrupt, wait, state_out, state_cap, NULL, 0, err, errcap);
+    return sa_steer_ex(db_path, id, message, interrupt, wait, 0, state_out, state_cap, NULL, 0, err, errcap);
 }
 
 static int sa_stop_ex(const char *db_path, const char *id, const char *action, char *state_out, size_t state_cap,
@@ -6739,8 +6751,8 @@ static int sa_rpc_inspect(pic_rpc_call *c) {
 
 static int sa_rpc_steer(pic_rpc_call *c) {
     sqlite3 *mem = NULL;
-    char *id = NULL, *msg = NULL, *deliv = NULL, *intr_s = NULL;
-    int intr = 1, rc = -1;
+    char *id = NULL, *msg = NULL, *deliv = NULL, *intr_s = NULL, *wait_ty = NULL;
+    int intr = 1, wait_flag = 0, rc = -1;
     char st[24] = "", canon[PIC_SUBAGENT_ID_CAP] = "";
     sqlite3_str *t;
     if (c->line && sqlite3_open(":memory:", &mem) == SQLITE_OK) {
@@ -6751,6 +6763,7 @@ static int sa_rpc_steer(pic_rpc_call *c) {
             mem, "SELECT CASE json_type(?1,'$.delivery') WHEN 'text' THEN json_extract(?1,'$.delivery') END", c->line,
             NULL, NULL);
         intr_s = sa_sql_text(mem, "SELECT json_extract(?1,'$.interrupt')", c->line, NULL, NULL);
+        wait_ty = sa_sql_text(mem, "SELECT json_type(?1,'$.wait')", c->line, NULL, NULL);
         sqlite3_close(mem);
     }
     if (deliv && *deliv) {
@@ -6760,22 +6773,40 @@ static int sa_rpc_steer(pic_rpc_call *c) {
             intr = 1;
         } else {
             sa_errf(c->err, sizeof c->err, "invalid delivery '%s' (expected queue or interrupt)", deliv);
-            free(id);
-            free(msg);
-            free(deliv);
-            free(intr_s);
-            return -1;
+            goto done;
         }
     } else if (intr_s && (strcmp(intr_s, "0") == 0 || strcmp(intr_s, "false") == 0)) {
         intr = 0;
     }
-    rc = sa_steer_ex(c->db, id, msg, intr, 0, st, sizeof st, canon, sizeof canon, c->err, sizeof c->err);
+    if (wait_ty && strcmp(wait_ty, "null") != 0) {
+        if (strcmp(wait_ty, "true") == 0) {
+            wait_flag = 1;
+        } else if (strcmp(wait_ty, "false") == 0) {
+            wait_flag = 0;
+        } else {
+            sa_errf(c->err, sizeof c->err, "wait must be a boolean");
+            goto done;
+        }
+    }
+    if (wait_flag && pic_rpc_is_running()) {
+        sa_errf(c->err, sizeof c->err,
+                "wait:true is only allowed when idle; omit wait and listen for subagent_update events");
+        goto done;
+    }
+    rc = sa_steer_ex(c->db, id, msg, intr, wait_flag, wait_flag, st, sizeof st, canon, sizeof canon, c->err,
+                     sizeof c->err);
     if (rc == 0) {
+        int settled = wait_flag && (strcmp(st, "idle") == 0 || strcmp(st, "done") == 0 ||
+                                    strcmp(st, "stopped") == 0 || strcmp(st, "failed") == 0);
         char *res;
         t = sqlite3_str_new(NULL);
         sqlite3_str_appendall(t, "{\"id\":");
         pic_rpc_quote(t, canon);
-        sqlite3_str_appendall(t, ",\"queued\":true,\"delivery\":");
+        sqlite3_str_appendf(t, ",\"queued\":%s", settled ? "false" : "true");
+        if (wait_flag) {
+            sqlite3_str_appendall(t, ",\"waited\":true");
+        }
+        sqlite3_str_appendall(t, ",\"delivery\":");
         pic_rpc_quote(t, intr ? "interrupt" : "queue");
         sqlite3_str_appendall(t, ",\"state\":");
         pic_rpc_quote(t, st[0] ? st : "running");
@@ -6784,10 +6815,12 @@ static int sa_rpc_steer(pic_rpc_call *c) {
         c->data = res ? strdup(res) : NULL;
         sqlite3_free(res);
     }
+done:
     free(id);
     free(msg);
     free(deliv);
     free(intr_s);
+    free(wait_ty);
     return rc == 0 && c->data ? 0 : -1;
 }
 

@@ -326,3 +326,25 @@ send \x04\x04
 EOFV
 grep -aq '52;c;YWJj' "$T/valet_tui.tx" && fail "valet_tui: OSC 52 payload reached the terminal"
 printf 'PASS: /auth shows Valet grants/meters/notices/detail drawer, read-only guards, and CLIProxyAPI degraded accounts\n'
+
+# Custom saved endpoint without mgmt_kind status rows: /auth row shows URL, model count, and wire API.
+"$SQLITE3" "$HOME/.pic/pic.sqlite" <<SQL
+INSERT INTO picu_endpoint(name, url, api, models, added_ms, fetched_ms)
+VALUES(
+  'myproxy', 'http://127.0.0.1:19999/v1', 'anthropic-messages',
+  '[{"id":"m1","owned_by":"p"},{"id":"m2","owned_by":"p"}]',
+  $now_ms, $now_ms
+);
+SQL
+printf '%s\n' "sk-myproxy-test-key" | "$PIC" --db "$T/j" --workspace "$T/ws" auth login myproxy --api-key > /dev/null 2> "$T/myproxy.err" ||
+    fail "auth login myproxy: $(cat "$T/myproxy.err")"
+drive custom_ep regular --model myproxy/m1 <<'EOFC'
+expect pic myproxy/m1
+send /auth\r
+expect Auth
+expect For myproxy's models (http://127.0.0.1:19999/v1, 2 models, anthropic-messages).
+send \e
+wait 200
+send \x04\x04
+EOFC
+printf 'PASS: /auth shows URL, model count, and wire API for custom saved endpoints without managed status rows\n'

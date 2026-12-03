@@ -1,0 +1,1 @@
+- Focused --help and --json across CLI commands, steer_subagent wait, and /portal pic models.

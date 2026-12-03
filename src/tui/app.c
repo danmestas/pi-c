@@ -268,6 +268,8 @@ typedef struct {
     int ep_basic; /* the credential is a user (ep_user) and password (ep_key) for HTTP Basic */
     int told_remember; /* the line saying new conversations start on the model has been shown */
     int told_model;    /* the line under the banner saying why this model has been shown */
+    int header_shown;  /* startup_header + warn_flush have been shown in the parent transcript */
+    int quiet_commit;  /* buffer commits into a->tr without rendering to screen yet */
     int kp_model; /* m at the swap prompt: the model chosen next takes the refused message */
     char *last_msg; /* the last message sent, for a refused one to go to another model */
     char mp_filter[128], default_model[160];
@@ -578,6 +580,17 @@ static int ag_has_running(const app *a);
 static void ag_hud_lines(app *a, tui_lines *tail, const char *spinner);
 static void ag_on_update(app *a, const char *ev);
 static int portal_open(app *a, const char *id, int in_panel);
+static void startup_header(app *a);
+static void warn_flush(app *a);
+
+static void ensure_header(app *a) {
+    if (!a->header_shown) {
+        a->header_shown = 1;
+        startup_header(a);
+        warn_flush(a);
+    }
+}
+
 static int portal_spawn_and_open(app *a, const char *harness, const char *perm_override, int standalone);
 static void portal_close(app *a);
 static void portal_command(app *a, const char *arg);
@@ -1058,7 +1071,7 @@ static char *cl_help_topics(const char *sep) {
 
 static void commit_lines(app *a, tui_lines *l) {
     (void)tui_transcript_lines(a->tr, (const char *const *)l->lines, l->n);
-    if (!a->pt.on) {
+    if (!a->pt.on && !a->quiet_commit) {
         (void)tui_render_commit(a->r, (const char *const *)l->lines, l->n);
     }
     if (l->n) {
@@ -1070,7 +1083,7 @@ static void commit_lines(app *a, tui_lines *l) {
 /* Commits a tool call, a "!" command or thinking as an item Ctrl+O and Ctrl+T
  * draw again: its lines as they look now go to the screen. */
 static void commit_drawn(app *a, tui_lines *l) {
-    if (!a->pt.on) {
+    if (!a->pt.on && !a->quiet_commit) {
         (void)tui_render_commit(a->r, (const char *const *)l->lines, l->n);
     }
     if (l->n) {
@@ -1771,7 +1784,7 @@ static void draw(app *a) {
             mark = all;
         }
         int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
-        int rcw = rc_show ? 4 : 0;
+        int rcw = rc_show ? 5 : 0;
         tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conv_title[0] ? a->conv_title : a->conversation[0] ? a->conversation : "new conversation",
                          a->cols - room - rcw > 0 ? (size_t)(a->cols - room - rcw) : 1, line, sizeof line);
         if (room) {
@@ -1781,7 +1794,7 @@ static void draw(app *a) {
         a->rc_x = -1;
         if (rc_show) { /* "/rc" at the right edge of this row */
             app_text t = {NULL, 0, 0};
-            size_t fit = tui_fit(line, strlen(line), (size_t)a->cols - 4), w = tui_width(line, fit);
+            size_t fit = tui_fit(line, strlen(line), (size_t)a->cols - 5), w = tui_width(line, fit);
             (void)text_add(&t, DIM, strlen(DIM));
             (void)text_add(&t, line, fit);
             for (size_t i = w; i + 3 < (size_t)a->cols; i++) {
@@ -9560,6 +9573,47 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         return 0;
     }
     if (!strpbrk(s, " \t")) {
+        if (a->pt.on) {
+            static const struct {
+                const char *name, *hint, *what;
+            } pt_commands[] = {
+                {"help", "", "show Portal Mode commands and keys"},
+                {"model", "[NAME]", "show or switch the harness model"},
+                {"thinking", "[LEVEL]", "show or switch thinking effort"},
+                {"permissions", "[MODE]", "show or switch permission mode (allow, ask-user, ask-edits, read-only)"},
+                {"interrupt", "MSG", "cancel current turn and send MSG immediately (alt+enter)"},
+                {"cancel", "", "cancel the running turn (esc)"},
+                {"stop", "", "cancel the running turn (alias for /cancel)"},
+                {"agents", "[...]", "open the subagents panel"},
+                {"portal", "[TARGET]", "switch to another subagent or ACP harness"},
+                {"back", "", "exit Portal Mode and return to parent conversation (ctrl+b)"},
+                {"auth", "", "open the Auth panel (keys, sign-ins, endpoints)"},
+                {"settings", "", "open the Settings panel"},
+                {"copy", "", "copy the last reply"},
+                {"hotkeys", "", "show keyboard shortcuts"},
+                {"quit", "", "quit pic"},
+            };
+            enum { NPTCMDS = sizeof pt_commands / sizeof pt_commands[0] };
+            const char *names[NPTCMDS];
+            size_t ord[NPTCMDS];
+            char query[128];
+            size_t shown = 0;
+            (void)snprintf(query, sizeof query, "%s", s + 1);
+            for (size_t i = 0; i < NPTCMDS; i++) {
+                names[i] = pt_commands[i].name;
+            }
+            n = tui_fuzzy_filter(query, names, NPTCMDS, ord);
+            for (size_t i = 0; i < n && shown < cap; i++) {
+                const char *name = pt_commands[ord[i]].name;
+                const char *hint = pt_commands[ord[i]].hint;
+                const char *what = pt_commands[ord[i]].what;
+                (void)snprintf(labels[shown], 256, "/%-13s %s%s%s", name, hint, *hint && *what ? " \xe2\x80\x94 " : "", what);
+                (void)snprintf(values[shown], 256, "/%s", name);
+                shown++;
+            }
+            *is_command = 1;
+            return shown;
+        }
         size_t skl_n = a->skill_commands ? a->skl.n : 0;
         size_t total = NCOMMANDS + a->tpl.n + skl_n;
         const char **names = malloc(total * sizeof *names);
@@ -10222,7 +10276,53 @@ typedef struct {
     size_t cap;
     long long now;
     const char *mprov; /* the model's provider */
+    const char *ep_data; /* get_endpoints JSON for custom endpoint details */
 } au_rows;
+
+static void au_sanitize(const char *src, char *out, size_t cap, size_t max_bytes);
+
+/* Formats " (URL, N models, API)" into OUT when PROVIDER matches a saved endpoint in EP_DATA
+ * that does not already have managed valet/cliproxy status rows. Never touches secrets. */
+static int au_ep_detail(const char *ep_data, const char *provider, char *out, size_t cap) {
+    sqlite3_stmt *q = NULL;
+    int found = 0;
+    if (!cl_db || !ep_data || !provider || !*provider || !out || !cap) {
+        return 0;
+    }
+    out[0] = '\0';
+    if (sqlite3_prepare_v2(
+            cl_db,
+            "SELECT coalesce(json_extract(value, '$.url'), ''),"
+            " coalesce(json_array_length(value, '$.models'), 0),"
+            " coalesce(json_extract(value, '$.api'), ''),"
+            " coalesce(json_extract(value, '$.mgmtKind'), ''),"
+            " coalesce(json_extract(value, '$.status'), '')"
+            " FROM json_each(?1, '$.endpoints')"
+            " WHERE json_valid(?1) AND json_extract(value, '$.name') = ?2 LIMIT 1",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, ep_data, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, provider, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            const char *mkind = (const char *)sqlite3_column_text(q, 3);
+            const char *sjson = (const char *)sqlite3_column_text(q, 4);
+            int has_mgmt_rows = mkind && sjson && *sjson &&
+                                (strcmp(mkind, "valet") == 0 || strcmp(mkind, "cliproxy") == 0);
+            if (!has_mgmt_rows) {
+                char url[160] = "", api[48] = "";
+                int nmodels = sqlite3_column_int(q, 1);
+                au_sanitize((const char *)sqlite3_column_text(q, 0), url, sizeof url, 120);
+                au_sanitize((const char *)sqlite3_column_text(q, 2), api, sizeof api, 40);
+                if (url[0]) {
+                    (void)snprintf(out, cap, " (%s, %d model%s%s%s)", url, nmodels, nmodels == 1 ? "" : "s",
+                                   api[0] ? ", " : "", api);
+                    found = 1;
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    return found;
+}
 
 static tui_setting *au_row(au_rows *r) {
     tui_setting *row;
@@ -10387,8 +10487,10 @@ static int au_entry(void *ctx, const pic_cred_entry *e) {
         }
         if (!row->description) {
             if (e->active) {
-                (void)snprintf(buf, sizeof buf, "%s%sFor %s's models.", h.reason[0] && bad ? h.reason : "",
-                               h.reason[0] && bad ? " " : "", e->provider);
+                char ep_info[260] = "";
+                (void)au_ep_detail(r->ep_data, e->provider, ep_info, sizeof ep_info);
+                (void)snprintf(buf, sizeof buf, "%s%sFor %s's models%s.", h.reason[0] && bad ? h.reason : "",
+                               h.reason[0] && bad ? " " : "", e->provider, ep_info);
             } else {
                 (void)snprintf(buf, sizeof buf, "%s%sNot used: %s's requests use \"%s\".", h.reason[0] && bad ? h.reason : "",
                                h.reason[0] && bad ? " " : "", e->provider, active_label[0] ? active_label : "another");
@@ -10911,7 +11013,7 @@ static int au_endpoints_for(au_rows *r, const char *ep_data, const char *mprov, 
 
 /* The rows and the line above them again, from what pic knows now; the selected row stays. */
 static void au_build(app *a) {
-    au_rows r = {a, &a->au.l, 0, key_wall_ms(), ""};
+    au_rows r = {a, &a->au.l, 0, key_wall_ms(), "", NULL};
     char mprov[PIC_CRED_PROVIDER_CAP] = "", key[PIC_CRED_LABEL_CAP] = "", *ep_data;
     pic_model m;
     size_t before;
@@ -10931,6 +11033,7 @@ static void au_build(app *a) {
         a->au.spend_at = now_ms();
     }
     ep_data = cl_ask("get_endpoints", "", NULL, 0);
+    r.ep_data = ep_data;
     pic_cred_model(a->model); /* the model's key follows its rule */
     if (key_model_provider(a->model, mprov, sizeof mprov, &m) == 0) {
         int managed = 0;
@@ -13537,6 +13640,10 @@ static int portal_spawn_and_open(app *a, const char *harness, const char *perm_o
     sqlite3_str_appendall(t, "\"harness\":");
     cl_quote_to(t, harness);
     sqlite3_str_appendall(t, ",\"portal\":true");
+    if (strcmp(harness, "pic") == 0 && a->model[0]) {
+        sqlite3_str_appendall(t, ",\"model\":");
+        cl_quote_to(t, a->model);
+    }
     if (pm) {
         sqlite3_str_appendall(t, ",\"permissionMode\":");
         cl_quote_to(t, pm);
@@ -13548,7 +13655,12 @@ static int portal_spawn_and_open(app *a, const char *harness, const char *perm_o
         if (a->pt.on) {
             pt_notice(a, RED, "portal: %s", err[0] ? err : "failed to start harness");
         } else {
+            int had_hdr = a->header_shown;
+            ensure_header(a);
             notice(a, RED, "portal: %s", err[0] ? err : "failed to start harness");
+            if (had_hdr && standalone) {
+                redraw_transcript(a);
+            }
         }
         return -1;
     }
@@ -13559,7 +13671,12 @@ static int portal_spawn_and_open(app *a, const char *harness, const char *perm_o
         if (a->pt.on) {
             pt_notice(a, RED, "portal: spawn_subagent returned no id");
         } else {
+            int had_hdr = a->header_shown;
+            ensure_header(a);
             notice(a, RED, "portal: spawn_subagent returned no id");
+            if (had_hdr && standalone) {
+                redraw_transcript(a);
+            }
         }
         return -1;
     }
@@ -13568,6 +13685,12 @@ static int portal_spawn_and_open(app *a, const char *harness, const char *perm_o
         int rc = portal_open(a, sid, 0);
         if (rc == 0) {
             a->pt.standalone = standalone;
+        } else if (!a->pt.on) {
+            int had_hdr = a->header_shown;
+            ensure_header(a);
+            if (had_hdr && standalone) {
+                redraw_transcript(a);
+            }
         }
         free(sid);
         return rc;
@@ -13578,6 +13701,8 @@ static void portal_close(app *a) {
     if (!a->pt.on) {
         return;
     }
+    /* Populate header into a->tr silently while a->pt.on is still 1 so redraw_transcript renders once. */
+    ensure_header(a);
     a->pt.on = 0;
     a->pt.standalone = 0;
     a->pt.id[0] = '\0';
@@ -14301,6 +14426,35 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
             } else {
                 pt_notice(a, DIM, "usage: %s MESSAGE", pcmd);
             }
+            return;
+        }
+        if (strcmp(pcmd, "/help") == 0) {
+            pt_commit_text(
+                a, DIM,
+                "Portal Mode commands:\n"
+                "  /model [NAME]        show or switch model\n"
+                "  /thinking [LEVEL]    show or switch thinking effort\n"
+                "  /permissions [MODE]  show or switch permission mode (allow, ask-user, ask-edits, read-only)\n"
+                "  /interrupt MSG       cancel current turn and send MSG now (alt+enter)\n"
+                "  /cancel, /stop       cancel the running turn (esc)\n"
+                "  /agents              open the subagents panel\n"
+                "  /portal [TARGET]     switch to another subagent or harness\n"
+                "  /back                return to parent conversation (ctrl+b)\n"
+                "  /auth, /settings     open Auth or Settings panel\n"
+                "  /copy, /hotkeys      copy last reply or show keyboard shortcuts\n"
+                "  /quit                quit pic");
+            return;
+        }
+        if (strcmp(pcmd, "/cancel") == 0 || strcmp(pcmd, "/stop") == 0) {
+            if (strcmp(a->pt.state, "running") == 0 || strcmp(a->pt.state, "requires_action") == 0) {
+                portal_cancel_turn(a, "Cancelled turn");
+            } else {
+                pt_notice(a, DIM, "nothing running");
+            }
+            return;
+        }
+        if (strcmp(pcmd, "/auth") == 0 || strcmp(pcmd, "/key") == 0) {
+            au_open(a, NULL);
             return;
         }
         if (strcmp(pcmd, "/agents") == 0) {
@@ -17304,15 +17458,20 @@ int pic_tui_main(const pic_tui_options *o) {
     sync_image_opts(&a);
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
     launch_model(&a);
-    startup_header(&a);
-    warn_flush(&a);
-    char *told = full && mouse_left ? cl_setting("mouseNoticeShown") : NULL;
-    if (full && mouse_left && !(told && strcmp(told, "true") == 0) && cl_setting_set("mouseNoticeShown", "true") == 0) {
-        notice(&a, DIM,
-               "Terminal.app: the mouse is left to the terminal, so its selection and Cmd-C work; /mouse on gives pic "
-               "the wheel and drag-to-copy. pic settings mouse on keeps it.");
+    if (!(o->harness && *o->harness)) {
+        ensure_header(&a);
+        char *told = full && mouse_left ? cl_setting("mouseNoticeShown") : NULL;
+        if (full && mouse_left && !(told && strcmp(told, "true") == 0) && cl_setting_set("mouseNoticeShown", "true") == 0) {
+            notice(&a, DIM,
+                   "Terminal.app: the mouse is left to the terminal, so its selection and Cmd-C work; /mouse on gives pic "
+                   "the wheel and drag-to-copy. pic settings mouse on keeps it.");
+        }
+        free(told);
+    } else if (o->resume) {
+        /* Keep header above resumed lines in a.tr without rendering before Portal Mode opens. */
+        a.quiet_commit = 1;
+        ensure_header(&a);
     }
-    free(told);
     if (o->resume) {
         const char *args[] = {"sessions", "--json", NULL};
         char *out = NULL;
@@ -17335,6 +17494,7 @@ int pic_tui_main(const pic_tui_options *o) {
     } else {
         history_seed(&a);
     }
+    a.quiet_commit = 0;
     if (o->name && *o->name) {
         if (a.conversation[0]) {
             const char *nargs[] = {"name", a.conversation, o->name, NULL};
