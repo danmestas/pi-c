@@ -70,7 +70,7 @@ EOM
 export FAKE_API_KEY=pic-portal-fake
 "$PIC" settings defaultModel fake/m > /dev/null
 "$PIC" settings cacheRetention none > /dev/null
-"$PIC" harnesses add fake-acp -- "$FAKE_ACP" > /dev/null
+"$PIC" harnesses add fake-acp -- "$FAKE_ACP" --modes > /dev/null
 
 screen() { perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$1" | grep -v '^\s*$' | tail -20; }
 drive() {
@@ -79,11 +79,16 @@ drive() {
     "$DRIVE" "$T/$name.tx" 120 34 "$PIC" --tui-mode fullscreen --db "$T/$name.j" --workspace "$T/ws" "$@" || fail "$name: $(screen "$T/$name.tx")"
 }
 
-# 1. pic --harness fake-acp: direct Portal Mode launch, live streaming, inline permission, Esc cancel & hint, /back
+# 1. pic --harness fake-acp: calm Portal Mode launch, active model in footer, progressive tool_call_update,
+#    live streaming, inline permission, Esc cancel & hint, /back
 drive cli_harness --harness fake-acp <<'EOF1'
-expect PORTAL
+expect portal
 expect subharness fake-acp/
 expect ask-user
+expect opus
+send progressive-tool\r
+expect Read src/acp_wire.h (1 - 20)
+expect PROGRESSIVE_TOOL_OK
 send stream\r
 expect Inspect code
 expect Hello from fake-acp!
@@ -102,13 +107,30 @@ send /back\r
 expect pic fake/m
 send \x04\x04
 EOF1
-printf 'PASS: pic --harness launches live Portal Mode with streaming, inline permissions, Esc cancel, and /back\n'
+plain_cli=$(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/cli_harness.tx")
+if printf '%s' "$plain_cli" | grep -q 'PORTAL'; then
+    fail "cli_harness: duplicate uppercase PORTAL banner still rendered"
+fi
+if printf '%s' "$plain_cli" | grep -q 'Task: Portal ('; then
+    fail "cli_harness: boilerplate Task: Portal (...) still rendered"
+fi
+if printf '%s' "$plain_cli" | grep -q 'Live interactive ACP session ready'; then
+    fail "cli_harness: boilerplate Live interactive ACP session ready still rendered"
+fi
+if printf '%s' "$plain_cli" | grep -qE '✓ tool([[:space:]]|$)'; then
+    fail "cli_harness: rendered placeholder '✓ tool' instead of resolved tool title"
+fi
+"$PIC" --db "$T/cli_harness.j" --workspace "$T/ws" agents list --json | grep -q '"title":"progressive-tool"' ||
+    fail "cli_harness: portal session was not auto-titled from first prompt"
+printf 'PASS: pic --harness launches calm Portal Mode with model footer, progressive tool titles, auto-title, permissions, Esc, and /back\n'
 
-# 2. /portal fake-acp: queue while running, /interrupt steer, Ctrl+B return without parent pollution
+# 2. /portal fake-acp: queue while running, /interrupt steer, Ctrl+B return, and typo /portal leaves zero ghost rows
 drive slash_portal <<'EOF2'
 expect pic fake/m
+send /portal nonexistent-typo\r
+expect no subagent or harness matching 'nonexistent-typo'
 send /portal fake-acp\r
-expect PORTAL
+expect portal
 expect subharness fake-acp/
 send slow-steer\r
 expect Analyze repo
@@ -120,13 +142,23 @@ send \x02
 expect pic fake/m
 send \x04\x04
 EOF2
-printf 'PASS: /portal queues prompts, interrupts via /interrupt, and Ctrl+B returns cleanly\n'
+if "$PIC" --db "$T/slash_portal.j" --workspace "$T/ws" agents list --json | grep -q 'nonexistent-typo'; then
+    fail "slash_portal: typo /portal left a ghost row in pic agents list"
+fi
+drive typo_harness --harness nonexistent-typo <<'EOF2B'
+expect no harness is saved as nonexistent-typo
+send \x04\x04
+EOF2B
+if "$PIC" --db "$T/typo_harness.j" --workspace "$T/ws" agents list --json | grep -q 'nonexistent-typo'; then
+    fail "typo_harness: pic --harness nonexistent-typo left a ghost row in pic agents list"
+fi
+printf 'PASS: /portal queues prompts, interrupts via /interrupt, Ctrl+B returns cleanly, and typo /portal & --harness leave zero ghost rows\n'
 
 # 3. Live HUD strip above editor, Ctrl+G jump straight into waiting permission portal, inline deny, HUD auto-collapse
 drive hud_ctrl_g <<'EOF3'
 expect pic fake/m
 send /portal fake-acp\r
-expect PORTAL
+expect portal
 send ask-perm-slow\r
 expect Permission required: Deploy change
 send \x02
@@ -134,7 +166,7 @@ expect pic fake/m
 expect subharness
 expect Permission: Deploy change
 send \x07
-expect PORTAL
+expect portal
 expect Permission required: Deploy change
 send d
 expect Permission denied
@@ -157,14 +189,14 @@ expect fake-acp/worker-a
 expect fake-acp/worker-b
 expect enter: portal
 send \r
-expect PORTAL
+expect portal
 expect fake-acp/
 send \x02
 expect PARENT_DONE_MARKER
 send /portal worker-b\r
-expect PORTAL
-expect fake-acp/worker-b
 expect hello two
+expect portal
+expect fake-acp/worker-b
 send \x1b
 expect PARENT_DONE_MARKER
 send \x04\x04
@@ -178,7 +210,7 @@ printf 'PASS: compact agent_inspect card, multi-row /agents, Enter -> Portal, /p
 
 # 5. pic tui --harness fake-acp (flag after subcommand) + / menu Esc dismissal inside Portal Mode
 drive tui_subcmd_harness tui --harness fake-acp <<'EOF5'
-expect PORTAL
+expect portal
 expect subharness fake-acp/
 send /po
 expect /portal

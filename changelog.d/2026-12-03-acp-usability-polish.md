@@ -1,0 +1,1 @@
+- Apply standard ACP `session/set_mode`, `session/set_config_option`, and `session/set_model` automatically after `session/new`, preserve progressive tool titles without duplicates, streamline Portal Mode chrome with auto-titling and active model telemetry, validate harness names before creating rows, and add focused `--help` for `pic harnesses` and `pic agents`.

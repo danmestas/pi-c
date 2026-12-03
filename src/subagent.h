@@ -36,6 +36,7 @@ typedef struct {
     char *(*prepend_preamble)(const void *conn, const char *pre, const char *prompt);
     const char *(*agent_name)(const void *conn);
     const char *(*agent_version)(const void *conn);
+    const char *(*active_model)(const void *conn);
     const char *(*transport)(const char *harness);
 } pic_sub_driver;
 

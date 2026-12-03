@@ -396,6 +396,7 @@ typedef struct {
         char transport[16];
         char context_mode[16];
         char perm_mode[24];
+        char model[160];
         char title[160];
         char state[24];
         char active_tool[180];
@@ -13185,25 +13186,31 @@ static void pt_flush_live(app *a) {
     }
 }
 
-static void pt_breadcrumb(const app *a, char *out, size_t cap) {
-    char badge[32];
+static void pt_header_line(const app *a, char *out, size_t cap) {
+    char badge[32], ws_short[256];
+    const char *ws = a->o && a->o->workspace && a->o->workspace[0] ? a->o->workspace : ".";
+    const char *home = getenv("HOME");
+    size_t hl = home ? strlen(home) : 0;
+    int under = hl > 0 && strncmp(ws, home, hl) == 0 && (ws[hl] == '/' || !ws[hl]);
+    (void)snprintf(ws_short, sizeof ws_short, "%s%s", under ? "~" : "", under ? ws + hl : ws);
     ag_kind_badge(a->pt.kind, a->pt.transport, a->pt.context_mode, badge, sizeof badge);
-    (void)snprintf(out, cap, "\xe2\xac\xa1 PORTAL \xc2\xb7 %s %s (%s) \xc2\xb7 Ctrl+B or /back to return", badge,
-                   a->pt.id, a->pt.perm_mode[0] ? a->pt.perm_mode : "ask-user");
+    (void)snprintf(out, cap, "\xe2\xac\xa1 %s \xc2\xb7 %s (%s) \xc2\xb7 %s",
+                   a->pt.harness[0] ? a->pt.harness : "pic", badge,
+                   a->pt.perm_mode[0] ? a->pt.perm_mode : "ask-user", ws_short);
 }
 
 static void pt_hydrate(app *a, const char *data) {
     char *id = cl_get(data, "$.subagent.id"), *kind = cl_get(data, "$.subagent.kind"),
          *har = cl_get(data, "$.subagent.harness"), *trans = cl_get(data, "$.subagent.transport"),
          *ctxm = cl_get(data, "$.subagent.contextMode"), *pmode = cl_get(data, "$.subagent.permissionMode"),
-         *title = cl_get(data, "$.subagent.title"), *st = cl_get(data, "$.subagent.state"),
-         *atool = cl_get(data, "$.subagent.activeTool"), *ptitle = cl_get(data, "$.subagent.pendingPermission.title"),
-         *emsg = cl_get(data, "$.subagent.error"), *out_txt = cl_get(data, "$.subagent.output"),
-         *cost_s = cl_get(data, "$.subagent.costUsd");
+         *mdl = cl_get(data, "$.subagent.model"), *title = cl_get(data, "$.subagent.title"),
+         *st = cl_get(data, "$.subagent.state"), *atool = cl_get(data, "$.subagent.activeTool"),
+         *ptitle = cl_get(data, "$.subagent.pendingPermission.title"), *emsg = cl_get(data, "$.subagent.error"),
+         *out_txt = cl_get(data, "$.subagent.output"), *cost_s = cl_get(data, "$.subagent.costUsd");
     char *tc_s = cl_get(data, "$.subagent.toolCount"), *hc_s = cl_get(data, "$.subagent.hasCost"),
          *cu_s = cl_get(data, "$.subagent.contextUsed"), *cs_s = cl_get(data, "$.subagent.contextSize"),
          *sm_s = cl_get(data, "$.subagent.startedMs");
-    char bc[320];
+    char hdr[384];
     int tx_count = 0;
 
     ag_sanitize_impl(id ? id : "", a->pt.id, sizeof a->pt.id, sizeof a->pt.id - 1, 0);
@@ -13212,6 +13219,7 @@ static void pt_hydrate(app *a, const char *data) {
     ag_sanitize_impl(trans ? trans : "stdio", a->pt.transport, sizeof a->pt.transport, sizeof a->pt.transport - 1, 0);
     ag_sanitize_impl(ctxm ? ctxm : "fresh", a->pt.context_mode, sizeof a->pt.context_mode, sizeof a->pt.context_mode - 1, 0);
     ag_sanitize_impl(pmode ? pmode : "read-only", a->pt.perm_mode, sizeof a->pt.perm_mode, sizeof a->pt.perm_mode - 1, 0);
+    ag_sanitize_impl(mdl ? mdl : "", a->pt.model, sizeof a->pt.model, sizeof a->pt.model - 1, 0);
     ag_sanitize_impl(title ? title : "", a->pt.title, sizeof a->pt.title, sizeof a->pt.title - 1, 0);
     ag_sanitize_impl(st ? st : "idle", a->pt.state, sizeof a->pt.state, sizeof a->pt.state - 1, 0);
     ag_sanitize_impl(atool ? atool : "", a->pt.active_tool, sizeof a->pt.active_tool, sizeof a->pt.active_tool - 1, 0);
@@ -13239,11 +13247,8 @@ static void pt_hydrate(app *a, const char *data) {
 
     /* Hydrate with a->pt.on = 0 so everything is rendered in one single flicker-free replace. */
     a->pt.on = 0;
-    pt_breadcrumb(a, bc, sizeof bc);
-    pt_commit_text(a, CYAN, bc);
-    if (a->pt.title[0]) {
-        pt_notice(a, DIM, "Task: %s", a->pt.title);
-    }
+    pt_header_line(a, hdr, sizeof hdr);
+    pt_commit_text(a, CYAN, hdr);
     {
         tui_lines sp = {NULL, 0, 0};
         (void)tui_lines_add(&sp, "", 0);
@@ -13339,16 +13344,12 @@ static void pt_hydrate(app *a, const char *data) {
         sqlite3_finalize(q);
     }
 
-    if (tx_count == 0) {
-        if (out_txt && *out_txt) {
-            char *clean = ag_sanitize_ml_alloc(out_txt);
-            if (clean && *clean) {
-                pt_commit_md(a, clean);
-            }
-            free(clean);
-        } else if (strcmp(a->pt.state, "idle") == 0) {
-            pt_notice(a, DIM, "Live interactive ACP session ready. Type a message below (Ctrl+B or /back to return).");
+    if (tx_count == 0 && out_txt && *out_txt) {
+        char *clean = ag_sanitize_ml_alloc(out_txt);
+        if (clean && *clean) {
+            pt_commit_md(a, clean);
         }
+        free(clean);
     }
     if (a->pt.error[0] && strcmp(a->pt.state, "failed") == 0 && tx_count == 0) {
         pt_notice(a, RED, "Error: %s", a->pt.error);
@@ -13360,6 +13361,7 @@ static void pt_hydrate(app *a, const char *data) {
     free(trans);
     free(ctxm);
     free(pmode);
+    free(mdl);
     free(title);
     free(st);
     free(atool);
@@ -13500,7 +13502,8 @@ static void portal_free(app *a) {
 static void portal_on_update(app *a, const char *ev) {
     char *st = jget(a, ev, "$.state"), *atool = jget(a, ev, "$.activeTool"),
          *ptitle = jget(a, ev, "$.pendingPermTitle"), *dk = jget(a, ev, "$.deltaKind"),
-         *delta = jget(a, ev, "$.delta"), *cost_s = jget(a, ev, "$.costUsd");
+         *delta = jget(a, ev, "$.delta"), *cost_s = jget(a, ev, "$.costUsd"),
+         *mdl = jget(a, ev, "$.model"), *tit = jget(a, ev, "$.title");
     long long tc = jnum(a, ev, "$.toolCount"), cu = jnum(a, ev, "$.contextUsed"), cs = jnum(a, ev, "$.contextSize");
     int hc = (int)jnum(a, ev, "$.hasCost");
     char prev_state[24];
@@ -13508,6 +13511,12 @@ static void portal_on_update(app *a, const char *ev) {
 
     if (st && *st) {
         ag_sanitize_impl(st, a->pt.state, sizeof a->pt.state, sizeof a->pt.state - 1, 0);
+    }
+    if (mdl && *mdl) {
+        ag_sanitize_impl(mdl, a->pt.model, sizeof a->pt.model, sizeof a->pt.model - 1, 0);
+    }
+    if (tit && *tit) {
+        ag_sanitize_impl(tit, a->pt.title, sizeof a->pt.title, sizeof a->pt.title - 1, 0);
     }
     ag_sanitize_impl(atool ? atool : "", a->pt.active_tool, sizeof a->pt.active_tool, sizeof a->pt.active_tool - 1, 0);
     ag_sanitize_impl(ptitle ? ptitle : "", a->pt.perm_title, sizeof a->pt.perm_title, sizeof a->pt.perm_title - 1, 0);
@@ -13587,12 +13596,18 @@ static void portal_on_update(app *a, const char *ev) {
                 }
             }
             if (is_done) {
+                const char *show = clean;
+                if ((!show[0] || strcmp(show, "tool") == 0) && a->pt.live_tool_title[0]) {
+                    show = a->pt.live_tool_title;
+                }
                 a->pt.live_tool_on = 0;
+                pt_commit_tool(a, show, is_err ? TUI_TOOL_ERROR : TUI_TOOL_OK);
                 a->pt.live_tool_title[0] = '\0';
-                pt_commit_tool(a, clean, is_err ? TUI_TOOL_ERROR : TUI_TOOL_OK);
             } else {
                 a->pt.live_tool_on = 1;
-                (void)snprintf(a->pt.live_tool_title, sizeof a->pt.live_tool_title, "%s", clean);
+                if (clean[0] && (strcmp(clean, "tool") != 0 || !a->pt.live_tool_title[0])) {
+                    (void)snprintf(a->pt.live_tool_title, sizeof a->pt.live_tool_title, "%s", clean);
+                }
             }
         }
     } else {
@@ -13628,6 +13643,8 @@ static void portal_on_update(app *a, const char *ev) {
     free(dk);
     free(delta);
     free(cost_s);
+    free(mdl);
+    free(tit);
 }
 
 static void ag_on_update(app *a, const char *ev) {
@@ -13689,9 +13706,35 @@ static void ag_on_update(app *a, const char *ev) {
     free(st);
 }
 
+static void pt_footer_row(tui_lines *tail, const char *left, const char *right, int cols) {
+    size_t c = cols > 1 ? (size_t)cols : 1;
+    size_t rw = right ? tui_width(right, strlen(right)) : 0;
+    app_text t = {NULL, 0, 0};
+    (void)text_add(&t, DIM, strlen(DIM));
+    if (right && *right && rw + 2 < c) {
+        size_t maxl = c - rw - 2;
+        size_t lfit = left ? tui_fit(left, strlen(left), maxl) : 0;
+        size_t lfw = left ? tui_width(left, lfit) : 0;
+        if (lfit > 0) {
+            (void)text_add(&t, left, lfit);
+        }
+        for (size_t i = lfw + rw; i < c; i++) {
+            (void)text_add(&t, " ", 1);
+        }
+        (void)text_add(&t, right, strlen(right));
+    } else {
+        const char *s = (left && *left) ? left : (right ? right : "");
+        size_t fit = tui_fit(s, strlen(s), c);
+        (void)text_add(&t, s, fit);
+    }
+    (void)text_add(&t, RESET, strlen(RESET));
+    (void)tui_lines_add(tail, t.buf ? t.buf : "", t.len);
+    free(t.buf);
+}
+
 static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, const char *spinner) {
-    char bc[320], bst_buf[320], line[512];
-    const char *bsgr = DIM, *bst = "";
+    char bst_buf[320], line[512];
+    const char *bsgr = DIM, *bst = "", *rule_title = a->pt.id;
     int is_run = strcmp(a->pt.state, "running") == 0;
     int is_perm = strcmp(a->pt.state, "requires_action") == 0;
     size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
@@ -13714,28 +13757,28 @@ static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, cons
             add_fit(tail, DIM, line, a->cols);
         }
     }
-    pt_breadcrumb(a, bc, sizeof bc);
-    add_fit(tail, CYAN, bc, a->cols);
 
     if (a->flash[0] && now_ms() < a->flash_until) {
         bst = a->flash;
     } else if (a->mouse_released) {
         bst = a->released_why ? a->released_why : MOUSE_RELEASED;
     } else if (is_run) {
-        (void)snprintf(bst_buf, sizeof bst_buf, "%s %s (esc to cancel)", spinner,
-                       a->pt.active_tool[0] ? a->pt.active_tool : "Working\xe2\x80\xa6");
+        (void)snprintf(bst_buf, sizeof bst_buf, "%s Working\xe2\x80\xa6 (esc to cancel)", spinner);
         bst = bst_buf;
+        if (a->pt.active_tool[0]) {
+            rule_title = a->pt.active_tool;
+        }
     } else if (is_perm) {
         bst = "\xe2\x9a\xa0 Waiting for permission (a / A / d, or esc to cancel)";
         bsgr = YELLOW;
     } else if (strcmp(a->pt.state, "idle") == 0 || strcmp(a->pt.state, "done") == 0) {
-        bst = "enter: send \xc2\xb7 alt+enter: interrupt \xc2\xb7 ctrl+b or /back: return";
+        bst = "";
     } else {
         bst = a->pt.state;
         bsgr = strcmp(a->pt.state, "failed") == 0 ? RED : DIM;
     }
 
-    (void)tui_border_line_titled(CYAN, bsgr, bst, a->pt.id, cols, tail);
+    (void)tui_border_line_titled(CYAN, bsgr, bst, rule_title, cols, tail);
     before = tail->n;
     if (tui_editor_render(a->ed, cols, tail, &er, &ec) == 0) {
         *crow = (int)before + er;
@@ -13744,37 +13787,35 @@ static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, cons
     (void)tui_border_line_in(CYAN, NULL, "", cols, tail);
     menu_lines(a, tail);
 
-    /* Portal telemetry footer (2 lines matching main pic footer height). */
+    /* Calm 2-line Portal footer matching native pic's 2-line layout. */
     {
-        char badge[32], f1[512];
-        size_t n;
+        char badge[32], f1l[320], f2l[256], f2r[224];
+        const char *f1r = a->pt.standalone ? "ctrl+d exit \xc2\xb7 ctrl+b pic" : "ctrl+b back";
+        const char *mdl = a->pt.model[0] ? a->pt.model : (a->pt.harness[0] ? a->pt.harness : "pic");
+        const char *st = a->pt.state[0] ? a->pt.state : "idle";
+        size_t n = 0;
+
         ag_kind_badge(a->pt.kind, a->pt.transport, a->pt.context_mode, badge, sizeof badge);
-        n = (size_t)snprintf(f1, sizeof f1, "\xe2\xac\xa1 portal \xc2\xb7 %s %s \xc2\xb7 %s", badge, a->pt.id,
-                             a->pt.state[0] ? a->pt.state : "idle");
-        if (is_run && a->pt.active_tool[0] && n < sizeof f1) {
-            char tclip[128];
-            ag_sanitize_1line(a->pt.active_tool, tclip, sizeof tclip, 36);
-            n += (size_t)snprintf(f1 + n, sizeof f1 - n, " \xc2\xb7 %s", tclip);
-        }
-        if (a->pt.tool_count > 0 && n < sizeof f1) {
-            n += (size_t)snprintf(f1 + n, sizeof f1 - n, " \xc2\xb7 %d tool%s", a->pt.tool_count,
+        (void)snprintf(f1l, sizeof f1l, "\xe2\xac\xa1 portal \xc2\xb7 %s %s (%s)", badge, a->pt.id,
+                       a->pt.perm_mode[0] ? a->pt.perm_mode : "ask-user");
+        pt_footer_row(tail, f1l, f1r, a->cols);
+
+        f2l[0] = '\0';
+        if (a->pt.tool_count > 0 && n < sizeof f2l) {
+            n += (size_t)snprintf(f2l + n, sizeof f2l - n, "%s%d tool%s", n ? " \xc2\xb7 " : "", a->pt.tool_count,
                                   a->pt.tool_count == 1 ? "" : "s");
         }
-        if (a->pt.ctx_size > 0 && a->pt.ctx_used > 0 && n < sizeof f1) {
+        if (a->pt.ctx_size > 0 && a->pt.ctx_used > 0 && n < sizeof f2l) {
             char csz[24];
             tui_fmt_tokens(a->pt.ctx_size, csz, sizeof csz);
-            n += (size_t)snprintf(f1 + n, sizeof f1 - n, " \xc2\xb7 %.1f%%/%s",
+            n += (size_t)snprintf(f2l + n, sizeof f2l - n, "%s%.1f%%/%s", n ? " \xc2\xb7 " : "",
                                   100.0 * (double)a->pt.ctx_used / (double)a->pt.ctx_size, csz);
         }
-        if (a->pt.has_cost && n < sizeof f1) {
-            (void)snprintf(f1 + n, sizeof f1 - n, " \xc2\xb7 $%.3f", a->pt.cost_usd);
+        if (a->pt.has_cost && n < sizeof f2l) {
+            (void)snprintf(f2l + n, sizeof f2l - n, "%s$%.3f", n ? " \xc2\xb7 " : "", a->pt.cost_usd);
         }
-        add_fit(tail, DIM, f1, a->cols);
-        add_fit(tail, DIM,
-                a->pt.standalone
-                    ? "ctrl+d twice to exit \xc2\xb7 ctrl+b or /back for pic \xc2\xb7 alt+enter: interrupt"
-                    : "ctrl+b or /back to return \xc2\xb7 enter: send/queue \xc2\xb7 alt+enter: interrupt \xc2\xb7 esc: cancel/back",
-                a->cols);
+        (void)snprintf(f2r, sizeof f2r, "%s \xc2\xb7 %s", mdl, st);
+        pt_footer_row(tail, f2l, f2r, a->cols);
     }
 }
 

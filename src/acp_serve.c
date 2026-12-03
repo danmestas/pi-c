@@ -1145,6 +1145,38 @@ static void asv_handle_initialize(asv_server *srv, const char *id_json, const ch
     }
 }
 
+static const char *asv_perm_to_acp_mode(const char *pm) {
+    if (!pm || strcmp(pm, "allow") == 0) {
+        return "bypassPermissions";
+    }
+    if (strcmp(pm, "read-only") == 0) {
+        return "plan";
+    }
+    if (strcmp(pm, "ask-edits") == 0) {
+        return "acceptEdits";
+    }
+    return "default";
+}
+
+static const char *asv_acp_mode_to_perm(const char *mode_id) {
+    if (!mode_id) {
+        return NULL;
+    }
+    if (strcmp(mode_id, "plan") == 0) {
+        return "read-only";
+    }
+    if (strcmp(mode_id, "default") == 0) {
+        return "ask-all";
+    }
+    if (strcmp(mode_id, "acceptEdits") == 0) {
+        return "ask-edits";
+    }
+    if (strcmp(mode_id, "bypassPermissions") == 0) {
+        return "allow";
+    }
+    return NULL;
+}
+
 static void asv_handle_session_new(asv_server *srv, const char *id_json, const char *params) {
     char *cwd = NULL, *meta_db = NULL, *fork_from = NULL, *model = NULL, *thinking = NULL, *perm_mode = NULL;
     char *sys_replace = NULL, *sys_append = NULL, *res = NULL;
@@ -1433,6 +1465,7 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
         }
     }
 
+    char cur_pm[32] = "allow";
     {
         const char *pm = perm_mode && *perm_mode ? perm_mode
                          : (srv->opts->permission_mode && srv->opts->permission_mode[0]) ? srv->opts->permission_mode
@@ -1444,6 +1477,7 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
             asv_send_error(srv, srv->db, id_json, -32000, err);
             goto cleanup;
         }
+        (void)pic_perm_get(&s, sid, cur_pm, sizeof cur_pm);
     }
     pic_close(&s);
 
@@ -1467,7 +1501,16 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
     sys_replace = NULL;
     sys_append = NULL;
 
-    res = asv_text(srv->db, "SELECT json_object('sessionId', ?1)", sid, NULL, NULL);
+    res = asv_text(
+        srv->db,
+        "SELECT json_object('sessionId', ?1, 'modes', json_object("
+        " 'currentModeId', ?2,"
+        " 'availableModes', json_array("
+        "   json_object('id', 'default', 'name', 'Ask before tools'),"
+        "   json_object('id', 'acceptEdits', 'name', 'Ask before edits'),"
+        "   json_object('id', 'plan', 'name', 'Read-only'),"
+        "   json_object('id', 'bypassPermissions', 'name', 'Allow all'))))",
+        sid, asv_perm_to_acp_mode(cur_pm), NULL);
     if (res) {
         asv_send_result(srv, srv->db, id_json, res);
         free(res);
@@ -1559,6 +1602,55 @@ cleanup:
     free(req_sid);
     free(cwd);
     free(meta_db);
+}
+
+static void asv_handle_session_set_mode(asv_server *srv, const char *id_json, const char *params) {
+    char *req_sid = NULL, *mode_id = NULL;
+    const char *pm;
+    asv_session *slot;
+    pic_store s;
+    char err[PIC_ERR_CAP] = "";
+    if (!params || asv_int(srv->db, "SELECT 1 WHERE json_valid(?1) AND json_type(?1) = 'object'", params, 0) != 1) {
+        asv_send_error(srv, srv->db, id_json, -32602, "params must be an object");
+        return;
+    }
+    req_sid = asv_text(srv->db, "SELECT json_extract(?1, '$.sessionId') WHERE json_type(?1, '$.sessionId') = 'text'",
+                       params, NULL, NULL);
+    mode_id = asv_text(srv->db, "SELECT json_extract(?1, '$.modeId') WHERE json_type(?1, '$.modeId') = 'text'", params,
+                       NULL, NULL);
+    if (!req_sid || !*req_sid || !mode_id || !*mode_id) {
+        free(req_sid);
+        free(mode_id);
+        asv_send_error(srv, srv->db, id_json, -32602, "session/set_mode requires sessionId and modeId");
+        return;
+    }
+    slot = asv_session_find(srv, req_sid);
+    pm = asv_acp_mode_to_perm(mode_id);
+    free(req_sid);
+    free(mode_id);
+    if (!slot) {
+        asv_send_error(srv, srv->db, id_json, -32602, "unknown sessionId");
+        return;
+    }
+    if (!pm) {
+        asv_send_error(srv, srv->db, id_json, -32602,
+                       "unsupported modeId (expected default, acceptEdits, plan, or bypassPermissions)");
+        return;
+    }
+    if (asv_open_store(srv->opts, &s, slot->db_path) != 0) {
+        (void)snprintf(err, sizeof err, "%s", s.err[0] ? s.err : "cannot open journal");
+        pic_close(&s);
+        asv_send_error(srv, srv->db, id_json, -32000, err);
+        return;
+    }
+    if (pic_perm_set(&s, slot->id, pm) != 0) {
+        (void)snprintf(err, sizeof err, "%s", s.err[0] ? s.err : "cannot set permission mode");
+        pic_close(&s);
+        asv_send_error(srv, srv->db, id_json, -32000, err);
+        return;
+    }
+    pic_close(&s);
+    asv_send_result(srv, srv->db, id_json, "{}");
 }
 
 static void asv_handle_session_close(asv_server *srv, const char *id_json, const char *params) {
@@ -1920,6 +2012,8 @@ static void asv_dispatch_line(asv_server *srv, asv_reader *reader, const char *l
         asv_handle_session_load(srv, id_json, params);
     } else if (strcmp(method, "session/close") == 0) {
         asv_handle_session_close(srv, id_json, params);
+    } else if (strcmp(method, "session/set_mode") == 0) {
+        asv_handle_session_set_mode(srv, id_json, params);
     } else if (strcmp(method, "session/list") == 0) {
         asv_handle_session_list(srv, id_json, params);
     } else if (strcmp(method, "session/prompt") == 0) {
