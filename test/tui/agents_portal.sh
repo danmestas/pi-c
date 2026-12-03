@@ -321,7 +321,9 @@ expect nothing running
 send /auth\r
 expect Auth
 send \x1b
-expect opus · medium · idle
+sleep 100
+send /permissions\r
+expect permissions: allow
 send \x04\x04
 EOF9
 plain_local=$(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/portal_local_cmds.tx")

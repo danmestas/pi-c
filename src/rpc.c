@@ -2187,7 +2187,7 @@ int pic_rpc_is_running(void) {
 static void component_answer(pic_store *s, const char *line, const char *type, const pic_rpc_command *c) {
     pic_rpc_call call;
     int armed = 0;
-    if (R.mem && R.phase == IDLE && !R.pumping && !pic_side_ready) {
+    if (R.mem && R.phase == IDLE && !R.pumping && !pic_side_ready && strcmp(type, "steer_subagent") == 0) {
         R.phase = WAIT;
         side_on();
         armed = 1;
