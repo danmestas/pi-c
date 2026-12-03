@@ -1,0 +1,1 @@
+- Live events now carry PostToolUse hook redactions and withhold unredacted results on interrupt.

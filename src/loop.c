@@ -1067,6 +1067,11 @@ static int store_reveals(pic_store *s, sqlite3_int64 effect, const char *names) 
 
 static void emit_partial(void *p, const char *text) {
     partial_ctx *c = p;
+    /* A PostToolUse hook may replace the result, and a stream cannot wait for it: for a tool one
+     * matches, the output goes out once, as the end event's replaced text. */
+    if (pic_hooks_matches(c->s->hooks, "PostToolUse", c->tool)) {
+        return;
+    }
     pic_ev_tool_update(c->s, c->call_id, c->tool, c->input, text);
 }
 
@@ -1083,6 +1088,116 @@ typedef struct {
 } nest_ctx;
 
 static int nested_call(void *ctx, pic_nested_call *calls, size_t n);
+
+/* What a client is sent in place of a result whose PostToolUse hooks did not finish: they may
+ * have been about to redact it, so its text must not go out. The journal keeps the record. */
+#define WITHHELD_EVENT "[output withheld: the PostToolUse hooks that may redact it did not finish]"
+
+/* A call that ran, for a tool a PostToolUse hook matches: its tool_execution_end is held until the
+ * submission's PostToolUse hooks have run, so the event carries the result the model sees — a
+ * hook's updatedToolOutput replaces the journaled result, and the event must not arrive first
+ * carrying the raw text. A call no hook matches is not held: its end goes out as it finishes, as
+ * before there were hooks. 1 when held (out of memory: its end went out withheld at once), 0 when
+ * the caller emits the end now. */
+static int pend_tool_end(pic_store *s, const char *call_id, const char *tool, sqlite3_int64 effect, const char *images,
+                         int is_error) {
+    pic_pending_end *end;
+    if (!s->events || !s->events->json || !pic_hooks_matches(s->hooks, "PostToolUse", tool)) {
+        return 0;
+    }
+    if (s->nends == s->cap_ends) {
+        size_t cap = s->cap_ends ? s->cap_ends * 2 : 8;
+        pic_pending_end *grown = realloc(s->ends, cap * sizeof *grown);
+        if (!grown) {
+            goto withheld;
+        }
+        s->ends = grown;
+        s->cap_ends = cap;
+    }
+    end = &s->ends[s->nends];
+    end->call_id = strdup(call_id ? call_id : "");
+    end->tool = strdup(tool ? tool : "");
+    end->images = images ? strdup(images) : NULL;
+    end->effect = (long long)effect;
+    end->is_error = is_error;
+    if (!end->call_id || !end->tool || (images && !end->images)) {
+        free(end->call_id);
+        free(end->tool);
+        free(end->images);
+        goto withheld;
+    }
+    s->nends++;
+    return 1;
+withheld: /* not the raw text, which the hooks have not seen yet; nor its entries (flush_tool_ends) */
+    pic_ev_tool_end(s, call_id ? call_id : "", tool ? tool : "", WITHHELD_EVENT, NULL, 0);
+    s->pend_withheld = 1;
+    return 1;
+}
+
+/* The entry_appended event for the entries the calls that ran committed after BEFORE: held while
+ * any end is, since a held call's tool_result entry is the one a PostToolUse hook writes over, else
+ * emitted now. Held, they go out after the hooks from the earliest BEFORE. */
+static void pend_entries_after(pic_store *s, sqlite3_int64 submission, sqlite3_int64 before) {
+    if (!s->nends && !s->pend_entries && !s->pend_withheld) {
+        pic_ev_entries_after(s, submission, before);
+        return;
+    }
+    if (!s->pend_entries || before < s->pend_entries_before) {
+        s->pend_entries_before = (long long)before;
+    }
+    s->pend_entries_sub = (long long)submission;
+    s->pend_entries = 1;
+}
+
+/* The ends pend_tool_end held back, each as the journal holds it after the submission's
+ * PostToolUse hooks: the replaced text where a hook replaced it, and the images only while the
+ * tool_result entry still has them (a replacement drops them). A call whose firing has no end —
+ * the run failed before the hooks, an earlier call's hooks failed, Ctrl-C — may not be redacted:
+ * it goes out withheld, and so do the held entries, which carry the same text. 0, or -1 on a
+ * store error (s->err), its ends withheld. */
+static int flush_tool_ends(pic_store *s) {
+    sqlite3_stmt *q = NULL;
+    int rc = 0, withheld = s->pend_withheld;
+    if (s->nends &&
+        sqlite3_prepare_v2(s->db,
+                           "SELECT f.result, EXISTS (SELECT 1 FROM pic_hook_run h WHERE h.event = 'PostToolUse'"
+                           "   AND h.ref = f.id AND h.command IS NULL),"
+                           " EXISTS (SELECT 1 FROM pic_attachment a JOIN pic_entry e ON e.seq = a.entry_seq"
+                           "   WHERE e.kind = 'tool_result' AND e.effect_id = f.id)"
+                           " FROM pic_effect f WHERE f.id = ?",
+                           -1, &q, NULL) != SQLITE_OK) {
+        rc = sql_fail(s);
+    }
+    for (size_t i = 0; i < s->nends; i++) {
+        pic_pending_end *end = &s->ends[i];
+        int step = SQLITE_DONE;
+        if (q) {
+            sqlite3_reset(q);
+            sqlite3_bind_int64(q, 1, end->effect);
+            step = sqlite3_step(q);
+        }
+        if (step != SQLITE_ROW && step != SQLITE_DONE && rc == 0) {
+            rc = sql_fail(s);
+        }
+        if (step == SQLITE_ROW && sqlite3_column_int(q, 1) && sqlite3_column_text(q, 0)) {
+            pic_ev_tool_end(s, end->call_id, end->tool, (const char *)sqlite3_column_text(q, 0),
+                            sqlite3_column_int(q, 2) ? end->images : NULL, end->is_error);
+        } else {
+            pic_ev_tool_end(s, end->call_id, end->tool, WITHHELD_EVENT, NULL, 0);
+            withheld = 1;
+        }
+        free(end->call_id);
+        free(end->tool);
+        free(end->images);
+    }
+    sqlite3_finalize(q);
+    s->nends = 0;
+    if (s->pend_entries && !withheld) {
+        pic_ev_entries_after(s, s->pend_entries_sub, s->pend_entries_before);
+    }
+    s->pend_entries = s->pend_withheld = 0;
+    return rc;
+}
 
 static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sqlite3_int64 effect,
                       sqlite3_int64 submission, const char *tool, const pic_tool_args *args, const char *plan,
@@ -1170,8 +1285,10 @@ static int run_effect(pic_store *s, const char *workspace, int exec_seconds, sql
         }
         free_tool_images(&image, &extra_images);
         if (!failed) {
-            pic_ev_tool_end(s, call_id, tool, result, images, is_error);
-            pic_ev_entries_after(s, submission, before);
+            if (!pend_tool_end(s, call_id, tool, effect, images, is_error)) {
+                pic_ev_tool_end(s, call_id, tool, result, images, is_error);
+            }
+            pend_entries_after(s, submission, before);
         }
     }
     free(images);
@@ -1816,6 +1933,9 @@ static int nested_started(void *ctx, const char *plan, size_t plan_len) {
 
 static void nested_partial(void *ctx, const char *text) {
     nest_item *it = ctx;
+    if (pic_hooks_matches(it->nc->s->hooks, "PostToolUse", it->p.tool)) { /* as emit_partial */
+        return;
+    }
     pic_ev_nested_update(it->nc->s, it->call_id, it->p.tool, it->input, text, it->nc->parent_call);
 }
 
@@ -2060,8 +2180,10 @@ static int nested_call(void *ctx, pic_nested_call *calls, size_t n) {
             rc = -1;
         } else if (it->runnable && it->ended) {
             char *before = strdup(it->result);
+            int withhold = 0;
             if (!before || pic_hooks_post_nested(s, nc->submission, it->id, it->p.tool, it->input, it->call_id,
                                                  nc->parent_call, &it->result, it->is_error) != 0) {
+                withhold = 1;
                 rc = -1;
             } else if (strcmp(before, it->result) != 0 &&
                        (pic_begin(s) != 0 ||
@@ -2071,7 +2193,13 @@ static int nested_call(void *ctx, pic_nested_call *calls, size_t n) {
                 rc = -1;
             }
             free(before);
-            pic_ev_nested_end(s, it->call_id, it->p.tool, it->result, it->is_error, nc->parent_call);
+            /* Hooks that failed, a Ctrl-C cut off (the firing reports success then), or a required
+             * PostToolUse hook skipped for a nested call (which runs on the script's output alone)
+             * may not have redacted it: withheld, as flush_tool_ends does. */
+            withhold = ((withhold || pic_interrupted) && pic_hooks_matches(s->hooks, "PostToolUse", it->p.tool)) ||
+                       pic_hooks_required(s->hooks, "PostToolUse", it->p.tool);
+            pic_ev_nested_end(s, it->call_id, it->p.tool, withhold ? WITHHELD_EVENT : it->result, withhold ? 0 : it->is_error,
+                              nc->parent_call);
         }
     }
     /* What a Ctrl-C kept from running is skipped, so nothing is left under way. */
@@ -2387,8 +2515,8 @@ static void par_done(void *ctx, char *result, int is_error) {
             }
             return;
         }
-        /* Pi's tool_execution_end as each call finishes; an image result's once
-         * it is journaled. */
+        /* Pi's tool_execution_end as each call finishes, an image result's once
+         * it is journaled; one a PostToolUse hook matches after the hooks. */
         for (size_t i = 0; i < b->n; i++) {
             par_item *r = &b->items[i];
             pic_image attached[PIC_REQUEST_IMAGES + 1];
@@ -2402,11 +2530,13 @@ static void par_done(void *ctx, char *result, int is_error) {
             if (nattached > 0 && s->events && s->events->json) {
                 images = image_blocks(s, attached, nattached);
             }
-            pic_ev_tool_end(s, r->p.call_id ? r->p.call_id : "", r->p.tool, r->result, images, r->is_error);
+            if (!pend_tool_end(s, r->p.call_id ? r->p.call_id : "", r->p.tool, r->p.effect, images, r->is_error)) {
+                pic_ev_tool_end(s, r->p.call_id ? r->p.call_id : "", r->p.tool, r->result, images, r->is_error);
+            }
             free(images);
             par_free_result(r);
         }
-        pic_ev_entries_after(s, b->submission, before);
+        pend_entries_after(s, b->submission, before);
     }
     pic_fault("after-result");
 }
@@ -4628,7 +4758,12 @@ static int run_requests(pic_store *s, const char *workspace, pic_provider *provi
             pic_interrupt_reset();
             pic_fault("before-cancel");
             if (submission) {
-                sqlite3_int64 before = max_entry_seq(s);
+                sqlite3_int64 before;
+                /* A guard: the flush after run_pending below leaves nothing held, so as a rule this
+                 * finds nothing. Were an end held, it goes out here, before the cancel's entries,
+                 * as its hooks left it or withheld. */
+                (void)flush_tool_ends(s);
+                before = max_entry_seq(s);
                 if (pic_begin(s) != 0 || cancel_submission(s, submission) != 0 || pic_commit(s) != 0) {
                     pic_rollback(s);
                     return -1;
@@ -4659,6 +4794,12 @@ static int run_requests(pic_store *s, const char *workspace, pic_provider *provi
             rc = pic_hooks_post_tools(s, submission);
         } else if (rc == 1 && (rc = pic_hooks_post_tools(s, submission)) == 0) {
             rc = stop_gate(s, submission, workspace, exec_seconds);
+        }
+        /* The tool ends the hooks have been waiting for, now that a replaced result is what the
+         * journal holds: the event carries what the model sees. Runs whatever rc says, so every
+         * start has its end; a call whose hooks did not finish goes out withheld. */
+        if (flush_tool_ends(s) != 0) {
+            rc = -1;
         }
         if (rc == 1) {
             rc = generate(s, workspace, provider, submission);

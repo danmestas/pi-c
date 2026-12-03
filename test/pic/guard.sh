@@ -4,9 +4,9 @@
 # that is not JSON or is cut off by a crash, the model sees a notice and never
 # the output. The same holds for a command the user runs (pic bash, the
 # terminal's !). A required PreToolUse hook that fails blocks the call. The
-# live event stream may carry the raw output (display only); the journal, the
-# requests and the hook's transcript_path rows never do. --no-faults skips the
-# crash cases (release has no crash points).
+# live event stream, the journal, the requests and the hook's transcript_path
+# rows carry only the redacted or withheld text, never the raw output.
+# --no-faults skips the crash cases (release has no crash points).
 set -eu
 PIC=${PIC:?set PIC to the pic binary}
 SERVER=${SERVER:?set SERVER to the fake_server binary}
@@ -118,11 +118,12 @@ no_secret redact
 pic check > /dev/null || fail "redact: check"
 printf 'PASS: a required PostToolUse hook that redacts: only the redacted text reaches the model\n'
 
-# Display only: the live tool_execution_end carries what the tool printed,
-# as the terminal, pic attach and a phone may show it while the call runs.
-grep '"type":"tool_execution_end"' "$T/ev" | grep -q "$SECRET" ||
-    fail "live: the event stream lacks the raw output: $(grep tool_execution_end "$T/ev")"
-printf 'PASS: the live event stream shows the raw output; requests and the journal never do\n'
+# Live events wait for PostToolUse hooks too: tool_execution_end carries the
+# redacted text and never the raw secret.
+grep '"type":"tool_execution_end"' "$T/ev" | grep -qF 'the key is [REDACTED]' ||
+    fail "live: the event stream lacks the redacted output: $(grep tool_execution_end "$T/ev")"
+grep -q "$SECRET" "$T/ev" && fail "live: the raw output reached the event stream: $(grep "$SECRET" "$T/ev")"
+printf 'PASS: the live event stream, requests and the journal carry only the redacted output\n'
 
 # A required hook that finishes and says nothing keeps the output.
 behave quiet
