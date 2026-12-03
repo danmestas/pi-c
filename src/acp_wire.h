@@ -120,8 +120,12 @@ const char *pic_acp_agent_version(const pic_acp_conn *c);
 int pic_acp_protocol_version(const pic_acp_conn *c);
 const char *pic_acp_capabilities(const pic_acp_conn *c);
 const char *pic_acp_http_session(const pic_acp_conn *c);
-/* Active model learned from session/new or set_config_option/set_model (sanitized, never NULL). */
+/* Active model/effort and advertised selectable lists learned from session/new or
+ * set_config_option/set_model (sanitized, never NULL). */
 const char *pic_acp_active_model(const pic_acp_conn *c);
+const char *pic_acp_active_effort(const pic_acp_conn *c);
+const char *pic_acp_available_models(const pic_acp_conn *c);
+const char *pic_acp_available_efforts(const pic_acp_conn *c);
 /* 1 when agentCapabilities advertises spec sessionCapabilities.systemPrompt support, else 0. */
 int pic_acp_supports_spec_system_prompt(const pic_acp_conn *c);
 /* 1 when agentCapabilities advertises native systemPrompt / _meta.systemPrompt support, else 0. */
@@ -146,6 +150,12 @@ int pic_acp_set_config_option(pic_acp_conn *c, const char *session_id, const cha
 
 /* Runs session/set_model for session_id. 0, or -1 with err. */
 int pic_acp_set_model(pic_acp_conn *c, const char *session_id, const char *model_id, char *err, size_t errcap);
+
+/* Live reconfiguration of model, thinking/effort, and/or permission_mode on an active session
+ * (NULL/empty fields are skipped). Fails closed on restrictive mode errors and returns -1 with
+ * err if the harness refuses or does not support a requested change. */
+int pic_acp_configure(pic_acp_conn *c, const char *session_id, const char *model, const char *thinking,
+                      const char *permission_mode, char *err, size_t errcap);
 
 /* Runs session/prompt on session_id, streaming session/update notifications and answering
  * server-to-client requests until the matching response arrives or stop_fd fires. 0, or -1 with err. */

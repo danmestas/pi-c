@@ -6212,7 +6212,7 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_set_mcp_tool_exposure_rpc, &pic_logout_mcp_server_rpc,
     &pic_get_harnesses_rpc, &pic_add_harness_rpc, &pic_remove_harness_rpc, &pic_test_harness_rpc,
     &pic_spawn_subagent_rpc, &pic_get_subagents_rpc, &pic_inspect_subagent_rpc, &pic_steer_subagent_rpc,
-    &pic_stop_subagent_rpc, &pic_decide_subagent_permission_rpc,
+    &pic_stop_subagent_rpc, &pic_decide_subagent_permission_rpc, &pic_configure_subagent_rpc,
     &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
     &pic_stop_wake_rpc, &pic_pause_wakes_rpc, &pic_approve_wake_rpc, &pic_decline_wake_rpc, &pic_set_codemode_rpc,
     &pic_get_asks_rpc, &pic_answer_ask_rpc, &pic_get_permission_mode_rpc, &pic_set_permission_mode_rpc};

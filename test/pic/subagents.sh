@@ -1072,9 +1072,48 @@ wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") ==
 send({"id": "ins", "type": "inspect_subagent", "subagentId": sid})
 ins = wait_for(lambda e: e.get("id") == "ins")["data"]["subagent"]
 assert ins.get("model") == "opus", ins
+assert ins.get("thinking") == "medium", ins
+assert ins.get("availableModels") == "opus, sonnet", ins
+assert ins.get("availableEfforts") == "low, medium, high", ins
 assert ins.get("title") == "progressive-tool", ins
 assert ins.get("toolSummary") == "Read src/acp_wire.h (1 - 20) (completed)", ins
 assert ins.get("toolCount") == 1, ins
+
+# Live configure_subagent RPC: switch model, effort, permissionMode + push events + error + busy guard.
+events.clear()
+send({"id": "cfg1", "type": "configure_subagent", "subagentId": sid, "model": "sonnet", "thinking": "high", "permissionMode": "ask-user"})
+cfg1 = wait_for(lambda e: e.get("id") == "cfg1")
+assert cfg1.get("success"), cfg1
+assert cfg1["data"]["model"] == "sonnet", cfg1["data"]
+assert cfg1["data"]["thinking"] == "high", cfg1["data"]
+assert cfg1["data"]["permissionMode"] == "ask-user", cfg1["data"]
+assert cfg1["data"]["availableModels"] == "opus, sonnet", cfg1["data"]
+assert cfg1["data"]["availableEfforts"] == "low, medium, high", cfg1["data"]
+upd_cfg = wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sid and e.get("model") == "sonnet" and e.get("thinking") == "high" and e.get("permissionMode") == "ask-user")
+assert upd_cfg, events
+
+send({"id": "ins2", "type": "inspect_subagent", "subagentId": sid})
+ins2 = wait_for(lambda e: e.get("id") == "ins2")["data"]["subagent"]
+assert ins2.get("model") == "sonnet" and ins2.get("thinking") == "high" and ins2.get("permissionMode") == "ask-user", ins2
+
+# Harness refusal error propagates cleanly.
+send({"id": "cfg_bad", "type": "configure_subagent", "subagentId": sid, "model": "bad-model"})
+cfg_bad = wait_for(lambda e: e.get("id") == "cfg_bad")
+assert not cfg_bad.get("success") and "bad-model" in cfg_bad.get("error", ""), cfg_bad
+
+# Busy rejection while a turn is running; succeeds again right after cancel.
+events.clear()
+send({"id": "st_slow", "type": "steer_subagent", "subagentId": sid, "message": "slow-steer"})
+assert wait_for(lambda e: e.get("id") == "st_slow").get("success")
+wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sid and e.get("deltaKind") == "text")
+send({"id": "cfg_busy", "type": "configure_subagent", "subagentId": sid, "model": "opus"})
+cfg_busy = wait_for(lambda e: e.get("id") == "cfg_busy")
+assert not cfg_busy.get("success") and "busy" in cfg_busy.get("error", ""), cfg_busy
+send({"id": "can1", "type": "stop_subagent", "subagentId": sid, "action": "cancel"})
+assert wait_for(lambda e: e.get("id") == "can1").get("success")
+send({"id": "cfg2", "type": "configure_subagent", "subagentId": sid, "model": "opus", "permissionMode": "read-only"})
+cfg2 = wait_for(lambda e: e.get("id") == "cfg2")
+assert cfg2.get("success") and cfg2["data"]["model"] == "opus" and cfg2["data"]["permissionMode"] == "read-only", cfg2
 
 send({"id": "stp", "type": "stop_subagent", "subagentId": sid, "action": "terminate"})
 assert wait_for(lambda e: e.get("id") == "stp").get("success")

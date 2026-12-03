@@ -37,6 +37,11 @@ typedef struct {
     const char *(*agent_name)(const void *conn);
     const char *(*agent_version)(const void *conn);
     const char *(*active_model)(const void *conn);
+    int (*configure)(void *conn, const char *session_id, const char *model, const char *thinking,
+                     const char *permission_mode, char *err, size_t errcap);
+    const char *(*active_effort)(const void *conn);
+    const char *(*available_models)(const void *conn);
+    const char *(*available_efforts)(const void *conn);
     const char *(*transport)(const char *harness);
 } pic_sub_driver;
 
@@ -133,6 +138,21 @@ int pic_subagent_stop(const char *db_path, const char *id, const char *action, c
 int pic_subagent_permission(const char *db_path, const char *id, const char *decision, const char *option_id,
                             const char *by, char *err, size_t errcap);
 
+typedef struct {
+    char id[PIC_SUBAGENT_ID_CAP];
+    char model[160];
+    char thinking[64];
+    char permission_mode[24];
+    char available_models[1024];
+    char available_efforts[256];
+} pic_sub_config_out;
+
+/* Reconfigures a live idle subagent's model, thinking/effort, and/or permission_mode over its
+ * protocol driver (NULL/empty fields are left unchanged). Writes updated values into OUT when
+ * non-NULL. Rejects if the subagent is not live or is currently busy. Returns 0, or -1 with ERR. */
+int pic_subagent_configure(const char *db_path, const char *id, const char *model, const char *thinking,
+                           const char *permission_mode, pic_sub_config_out *out, char *err, size_t errcap);
+
 /* Registers the 5 parent-operator tools (agent, agent_inspect, agent_steer, agent_stop,
  * agent_permission) in pic's tool registry. */
 void pic_subagent_register_tools(void);
@@ -148,8 +168,8 @@ void pic_subagent_event_drain_cb(void (*cb)(void *ctx, const char *json), void *
  * call multiple times and registered via atexit on first spawn. */
 void pic_subagent_shutdown(void);
 
-/* The 6 RPC commands (all PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE). */
+/* The 7 RPC commands (all PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE). */
 extern const pic_rpc_command pic_spawn_subagent_rpc, pic_get_subagents_rpc, pic_inspect_subagent_rpc,
-    pic_steer_subagent_rpc, pic_stop_subagent_rpc, pic_decide_subagent_permission_rpc;
+    pic_steer_subagent_rpc, pic_stop_subagent_rpc, pic_decide_subagent_permission_rpc, pic_configure_subagent_rpc;
 
 #endif

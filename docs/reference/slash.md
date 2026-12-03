@@ -8,9 +8,9 @@ and Enter runs it; `/login opnrouter` opens the provider list filtered by the wo
 |---|---|---|
 | `/settings` | | open the [settings panel](../manual/settings-panel.md), even while a reply runs |
 | `/config` | | the same, by Claude Code's name |
-| `/model` | [provider/model] | select a model |
+| `/model` | [provider/model] | select a model (in Portal Mode, inspect or switch the harness model) |
 | `/scoped-models` | | choose the models Ctrl+P cycles |
-| `/thinking` | [level] | set the thinking level |
+| `/thinking` | [level] | set the thinking level (in Portal Mode, inspect or switch the harness effort) |
 | `/tree` | | navigate the conversation tree (switch branches) |
 | `/new` | | start a new conversation |
 | `/resume` | [ID] | resume another conversation (an id, the start of one, or a name; else the list searched for it); in its picker `/` searches, Tab shows every folder, `d` deletes, Space marks, `u` undoes, `a` archives |
@@ -44,7 +44,7 @@ and Enter runs it; `/login opnrouter` opens the provider list filtered by the wo
 | `/logout` | [PROVIDER] | remove PROVIDER's stored sign-in or API key; without one, `/auth` |
 | `/auth` | | every key and sign-in with what pic knows of each and which the model uses; Enter fixes the selected one, `a` adds, `d` removes, `c` checks, `m` opens the models ([/auth](../manual/auth.md)) |
 | `/key` | | the same as `/auth` |
-| `/permissions` | [MODE] | the conversation's [permission mode](../manual/permissions.md) and the tools allowed for it; with MODE (`allow`, `ask-edits`, `ask-all`, `read-only`) it changes it |
+| `/permissions` | [MODE] | the conversation's [permission mode](../manual/permissions.md) and the tools allowed for it; with MODE (`allow`, `ask-edits`, `ask-all`, `read-only`) it changes it (in Portal Mode, changes the live harness permission mode) |
 | `/codemode` | [on\|off] | switch the codemode tool for this session, the open conversation included ([codemode](../manual/codemode.md)) |
 | `/mcp` | [add ARGS \| login NAME \| logout NAME] | the MCP servers, those needing sign-in or attention first, with their tools and revision; Enter lists a server's tools, `l` signs in, `o` signs out, `r` reconnects, `e` turns one off or on, `d` removes, `a` adds; `/mcp add` takes `pic mcp add`'s arguments, `/mcp login` and `/mcp logout` manage OAuth sign-in ([MCP servers](../manual/mcp.md)) |
 | `/agents` | [inspect\|steer\|stop\|allow\|deny ID ...] | live and recent subagents pushed via `subagent_update` events; Enter opens Portal Mode, `s` steers (interrupt), `q` queues, `x` cancels or stops, `X` terminates, `a`/`A`/`d` allow, allow always or deny pending permission requests, `r` refreshes ([subagents](../manual/subagents.md)) |

@@ -95,7 +95,7 @@ expect Hello from fake-acp!
 expect 6.0%/200k
 send ask-perm\r
 expect PERM:selected:allow-once
-expect opus · idle
+expect opus · medium · idle
 send slow-cancel\r
 expect STARTING
 expect Working
@@ -235,3 +235,55 @@ expect pic fake/m
 send \x04\x04
 EOF5
 printf 'PASS: pic tui --harness works and / menu Esc + full /hotkeys stay isolated in Portal Mode\n'
+
+# 6. Live Portal Mode /model, /thinking, /permissions controls (listing, switching, footer updates, live enforcement)
+drive live_controls --harness fake-acp <<'EOF6'
+expect portal
+expect (allow)
+expect opus · medium · idle
+send /model\r
+expect model: opus · available: opus, sonnet
+send /model sonnet\r
+expect model: sonnet
+expect sonnet · medium · idle
+send /thinking\r
+expect thinking: medium · available: low, medium, high
+send /thinking high\r
+expect thinking: high
+expect sonnet · high · idle
+send /permissions\r
+expect permissions: allow
+send /permissions ask-user\r
+expect permissions: ask-user
+expect (ask-user)
+send ask-perm\r
+expect Permission required: Edit file
+send a
+expect PERM:selected:allow-once
+expect sonnet · high · idle
+send /permissions read-only\r
+expect permissions: read-only
+expect (read-only)
+send ask-perm\r
+expect PERM:cancelled
+send \x04\x04
+EOF6
+printf 'PASS: live Portal Mode /model, /thinking, and /permissions switch cleanly and enforce immediately\n'
+
+# 7. Permission precedence bug fix: mid-session /permissions overrides startup --permission-mode for /portal spawns
+drive perm_override --permission-mode read-only <<'EOF7'
+expect pic fake/m
+send hello parent\r
+expect Hello
+send /permissions allow\r
+expect permission mode allow
+send /portal fake-acp\r
+expect portal
+expect (allow)
+send ask-perm\r
+expect PERM:selected:allow-once
+send /back\r
+expect pic fake/m
+send \x04\x04
+EOF7
+printf 'PASS: /permissions overrides startup --permission-mode for subsequent /portal spawns\n'

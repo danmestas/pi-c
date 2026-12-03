@@ -695,6 +695,17 @@ static const char *sa_acp_aver(const void *ac) { return pic_acp_agent_version((c
 
 static const char *sa_acp_active_model(const void *ac) { return pic_acp_active_model((const pic_acp_conn *)ac); }
 
+static int sa_acp_configure(void *ac, const char *session_id, const char *model, const char *thinking,
+                            const char *permission_mode, char *err, size_t errcap) {
+    return pic_acp_configure((pic_acp_conn *)ac, session_id, model, thinking, permission_mode, err, errcap);
+}
+
+static const char *sa_acp_active_effort(const void *ac) { return pic_acp_active_effort((const pic_acp_conn *)ac); }
+
+static const char *sa_acp_avail_models(const void *ac) { return pic_acp_available_models((const pic_acp_conn *)ac); }
+
+static const char *sa_acp_avail_efforts(const void *ac) { return pic_acp_available_efforts((const pic_acp_conn *)ac); }
+
 static const pic_sub_driver sa_default_acp_driver = {
     .name = "acp",
     .open = sa_acp_open,
@@ -707,6 +718,10 @@ static const pic_sub_driver sa_default_acp_driver = {
     .agent_name = sa_acp_aname,
     .agent_version = sa_acp_aver,
     .active_model = sa_acp_active_model,
+    .configure = sa_acp_configure,
+    .active_effort = sa_acp_active_effort,
+    .available_models = sa_acp_avail_models,
+    .available_efforts = sa_acp_avail_efforts,
     .transport = pic_acp_harness_transport,
 };
 
@@ -1034,9 +1049,11 @@ typedef struct {
     char protocol[32];
     char role_name[68];
     char model[160];
-    char thinking[32];
+    char thinking[64];
+    char available_models[1024];
+    char available_efforts[256];
     char context_mode[16];
-    char permission_mode[16];
+    char permission_mode[24];
     char deliver_mode[16];
     char system_prompt_mode[16];
     int is_portal;
@@ -1058,6 +1075,7 @@ typedef struct {
     pthread_cond_t cmd_cond;
     pthread_cond_t turn_cond;
     pthread_cond_t perm_cond;
+    pthread_cond_t cfg_cond;
     pthread_t thread;
     int thread_started;   /* guarded by sa_reg_mu */
     int joined;           /* guarded by sa_reg_mu */
@@ -1087,6 +1105,16 @@ typedef struct {
     int ctrl_backlog;
     int completed_turns;
     int total_turns;
+
+    /* Live reconfiguration handshake (protected by mu) */
+    int cfg_active;
+    int cfg_pending;
+    int cfg_done;
+    int cfg_rc;
+    char cfg_model[160];
+    char cfg_thinking[64];
+    char cfg_perm[24];
+    char cfg_err[PIC_ERR_CAP];
 
     /* Live permission wait state (protected by mu) */
     int perm_waiting;
@@ -1917,7 +1945,7 @@ static void sa_wire_push_event(void) {
 /* Must NEVER be called while holding sa_reg_mu or h->mu. */
 static void sa_ev_emit_ex(sa_live *h, const char *state_override, const char *delta_kind, const char *delta_text) {
     char id[PIC_SUBAGENT_ID_CAP], psess[64], kind[16], harness[64], transport[16], ctxm[16];
-    char title[160], model[160], st[24], active_tool[180], pperm_title[256];
+    char title[160], model[160], thinking[64], pmode[24], st[24], active_tool[180], pperm_title[256];
     int running = 0, pending_perm = 0, tool_count = 0, has_cost = 0;
     long long started_ms = 0, updated_ms = 0, ctx_used = 0, ctx_size = 0;
     double cost_usd = 0.0;
@@ -1936,6 +1964,8 @@ static void sa_ev_emit_ex(sa_live *h, const char *state_override, const char *de
     (void)snprintf(ctxm, sizeof ctxm, "%s", h->context_mode[0] ? h->context_mode : "fresh");
     (void)snprintf(title, sizeof title, "%s", h->title);
     (void)snprintf(model, sizeof model, "%s", h->model);
+    (void)snprintf(thinking, sizeof thinking, "%s", h->thinking);
+    (void)snprintf(pmode, sizeof pmode, "%s", h->permission_mode[0] ? h->permission_mode : "read-only");
     (void)snprintf(st, sizeof st, "%s", (state_override && *state_override) ? state_override : h->state);
     (void)snprintf(active_tool, sizeof active_tool, "%s", h->active_tool);
     (void)snprintf(pperm_title, sizeof pperm_title, "%s", h->pending_perm_title);
@@ -1986,6 +2016,14 @@ static void sa_ev_emit_ex(sa_live *h, const char *state_override, const char *de
     } else {
         sqlite3_str_appendall(t, "null");
     }
+    sqlite3_str_appendall(t, ",\"thinking\":");
+    if (thinking[0]) {
+        pic_rpc_quote(t, thinking);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
+    sqlite3_str_appendall(t, ",\"permissionMode\":");
+    pic_rpc_quote(t, pmode);
     sqlite3_str_appendall(t, ",\"state\":");
     pic_rpc_quote(t, st);
     sqlite3_str_appendf(t, ",\"running\":%d,\"pendingPerm\":%d,\"activeTool\":", running, pending_perm);
@@ -2157,7 +2195,7 @@ static int sa_valid_context(const char *s) { return !s || !*s || strcmp(s, "fres
 
 static int sa_valid_perm_mode(const char *s) {
     return !s || !*s || strcmp(s, "read-only") == 0 || strcmp(s, "ask-parent") == 0 || strcmp(s, "ask-user") == 0 ||
-           strcmp(s, "allow") == 0;
+           strcmp(s, "ask-edits") == 0 || strcmp(s, "allow") == 0;
 }
 
 static int sa_valid_deliver_mode(const char *s) {
@@ -2190,6 +2228,9 @@ static const char *sa_acp_perm_for_sub(const char *sub_perm) {
     if (strcmp(sub_perm, "allow") == 0) {
         return "allow";
     }
+    if (strcmp(sub_perm, "ask-edits") == 0) {
+        return "ask-edits";
+    }
     return "ask-all";
 }
 
@@ -2200,7 +2241,7 @@ static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_
     pic_store s;
     sqlite3_stmt *q = NULL;
     char *out_copy = NULL, *desc_json = NULL, *tx_json = NULL, tool_copy[SA_TOOLS_SUMMARY_CAP];
-    char active_tool[180], title_copy[160], model_copy[160];
+    char active_tool[180], title_copy[160], model_copy[160], pmode_copy[24];
     int out_trunc = 0, turns = 0, has_cost = 0, tool_count = 0;
     long long in_tok = 0, out_tok = 0, ctx_used = 0, ctx_size = 0, now = sa_now_ms();
     double cost = 0.0;
@@ -2217,6 +2258,7 @@ static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_
     (void)snprintf(aname, sizeof aname, "%s", h->agent_name);
     (void)snprintf(title_copy, sizeof title_copy, "%s", h->title);
     (void)snprintf(model_copy, sizeof model_copy, "%s", h->model);
+    (void)snprintf(pmode_copy, sizeof pmode_copy, "%s", h->permission_mode);
     (void)snprintf(tool_copy, sizeof tool_copy, "%s", h->tool_summary);
     (void)snprintf(active_tool, sizeof active_tool, "%s", h->active_tool);
     tool_count = h->tool_count;
@@ -2265,7 +2307,8 @@ static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_
                     " updated_ms = ?15, finished_ms = CASE WHEN ?16 != 0 THEN ?15 ELSE finished_ms END,"
                     " active_tool = ?17, tool_count = ?18, context_used = ?19, context_size = ?20,"
                     " transcript_json = ?21, title = COALESCE(NULLIF(?22,''), title),"
-                    " model = COALESCE(NULLIF(?23,''), model) WHERE id = ?1",
+                    " model = COALESCE(NULLIF(?23,''), model),"
+                    " permission_mode = COALESCE(NULLIF(?24,''), permission_mode) WHERE id = ?1",
                     -1, &q, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(q, 1, h->id, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 2, aname, -1, SQLITE_STATIC);
@@ -2300,6 +2343,7 @@ static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_
                 sqlite3_bind_text(q, 21, tx_json ? tx_json : "[]", -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 22, title_copy, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 23, model_copy, -1, SQLITE_STATIC);
+                sqlite3_bind_text(q, 24, pmode_copy, -1, SQLITE_STATIC);
                 (void)sqlite3_step(q);
             }
             sqlite3_finalize(q);
@@ -2904,7 +2948,7 @@ static pic_acp_perm_decision sa_on_permission(void *ctx, const char *params_json
     sqlite3 *mem = NULL;
     char title[256] = "Permission request", ask_id[PIC_ASK_ID_LEN + 1] = "", ask_key[128];
     char *perm_json = NULL;
-    char decision[24] = "deny", explicit_opt[128] = "", by[24] = "rpc";
+    char decision[24] = "deny", explicit_opt[128] = "", by[24] = "rpc", pmode[24] = "";
     int decided_in_mem = 0;
     long long seq = 0;
     pic_acp_perm_decision outcome = PIC_ACP_PERM_CANCEL;
@@ -2912,14 +2956,17 @@ static pic_acp_perm_decision sa_on_permission(void *ctx, const char *params_json
     if (!h) {
         return PIC_ACP_PERM_CANCEL;
     }
+    pthread_mutex_lock(&h->mu);
+    (void)snprintf(pmode, sizeof pmode, "%s", h->permission_mode);
+    pthread_mutex_unlock(&h->mu);
     if (sqlite3_open(":memory:", &mem) != SQLITE_OK) {
         return PIC_ACP_PERM_CANCEL;
     }
-    if (strcmp(h->permission_mode, "read-only") == 0) {
+    if (strcmp(pmode, "read-only") == 0) {
         sqlite3_close(mem);
         return PIC_ACP_PERM_CANCEL;
     }
-    if (strcmp(h->permission_mode, "allow") == 0) {
+    if (strcmp(pmode, "allow") == 0) {
         outcome = sa_pick_option(mem, params_json, "allow", NULL, option_id_out, option_cap);
         sqlite3_close(mem);
         return outcome;
@@ -2987,7 +3034,7 @@ static pic_acp_perm_decision sa_on_permission(void *ctx, const char *params_json
     sa_db_set_pending_perm(h, perm_json, ask_id, "requires_action");
 
     /* Notify parent LLM via inbox when permissionMode is ask-parent (never in portal mode). */
-    if (!h->is_portal && strcmp(h->permission_mode, "ask-parent") == 0) {
+    if (!h->is_portal && strcmp(pmode, "ask-parent") == 0) {
         char c_title[256], msg[768];
         const char *klabel = h->kind[0] ? h->kind : sa_kind_for(h->harness);
         pic_acp_sanitize(title, c_title, sizeof c_title, sizeof c_title - 1);
@@ -3261,6 +3308,25 @@ static void *sa_worker(void *arg) {
                 pic_acp_sanitize(am, h->model, sizeof h->model, sizeof h->model - 1);
             }
         }
+        if (!h->thinking[0] && h->drv->active_effort) {
+            const char *ae = h->drv->active_effort(ac);
+            if (ae && *ae) {
+                pic_acp_sanitize(ae, h->thinking, sizeof h->thinking, sizeof h->thinking - 1);
+            }
+        }
+        if (h->drv->available_models) {
+            const char *avm = h->drv->available_models(ac);
+            if (avm && *avm) {
+                pic_acp_sanitize(avm, h->available_models, sizeof h->available_models, sizeof h->available_models - 1);
+            }
+        }
+        if (h->drv->available_efforts) {
+            const char *ave = h->drv->available_efforts(ac);
+            if (ave && *ave) {
+                pic_acp_sanitize(ave, h->available_efforts, sizeof h->available_efforts,
+                                 sizeof h->available_efforts - 1);
+            }
+        }
         /* Queue initial task for the turn loop (NULL in idle Portal Mode). */
         int has_init = 0;
         if (h->initial_task) {
@@ -3289,13 +3355,96 @@ static void *sa_worker(void *arg) {
         int rc;
 
         pthread_mutex_lock(&h->mu);
-        while (!h->terminate_requested && !h->shutdown_requested && h->prompt_q_count == 0) {
+        while (!h->terminate_requested && !h->shutdown_requested && !h->cfg_pending && h->prompt_q_count == 0) {
             pthread_cond_wait(&h->cmd_cond, &h->mu);
         }
         if (h->terminate_requested || h->shutdown_requested) {
             sa_q_clear_locked(h);
+            h->cfg_pending = 0;
+            h->cfg_rc = -1;
+            h->cfg_done = 1;
+            pthread_cond_broadcast(&h->cfg_cond);
             pthread_mutex_unlock(&h->mu);
             break;
+        }
+        if (h->cfg_pending) {
+            char req_model[160], req_think[64], req_perm[24], csid[128], cerr[PIC_ERR_CAP] = "";
+            const char *acp_perm = NULL;
+            int crc = -1;
+            (void)snprintf(req_model, sizeof req_model, "%s", h->cfg_model);
+            (void)snprintf(req_think, sizeof req_think, "%s", h->cfg_thinking);
+            (void)snprintf(req_perm, sizeof req_perm, "%s", h->cfg_perm);
+            (void)snprintf(csid, sizeof csid, "%s", h->child_session_id);
+            h->cfg_pending = 0;
+            pthread_mutex_unlock(&h->mu);
+
+            if (req_perm[0]) {
+                acp_perm = sa_acp_perm_for_sub(req_perm);
+            }
+            if (!h->drv->configure) {
+                sa_errf(cerr, sizeof cerr, "protocol driver '%s' does not support live reconfiguration", h->protocol);
+            } else {
+                crc = h->drv->configure(ac, csid, req_model[0] ? req_model : NULL, req_think[0] ? req_think : NULL,
+                                        acp_perm, cerr, sizeof cerr);
+            }
+            if (crc == 0) {
+                pthread_mutex_lock(&h->mu);
+                if (req_model[0]) {
+                    const char *am = h->drv->active_model ? h->drv->active_model(ac) : NULL;
+                    pic_acp_sanitize((am && *am) ? am : req_model, h->model, sizeof h->model, sizeof h->model - 1);
+                } else if (h->drv->active_model) {
+                    const char *am = h->drv->active_model(ac);
+                    if (am && *am) {
+                        pic_acp_sanitize(am, h->model, sizeof h->model, sizeof h->model - 1);
+                    }
+                }
+                if (req_think[0]) {
+                    const char *ae = h->drv->active_effort ? h->drv->active_effort(ac) : NULL;
+                    pic_acp_sanitize((ae && *ae) ? ae : req_think, h->thinking, sizeof h->thinking,
+                                     sizeof h->thinking - 1);
+                } else if (h->drv->active_effort) {
+                    const char *ae = h->drv->active_effort(ac);
+                    if (ae && *ae) {
+                        pic_acp_sanitize(ae, h->thinking, sizeof h->thinking, sizeof h->thinking - 1);
+                    }
+                }
+                if (req_perm[0]) {
+                    (void)snprintf(h->permission_mode, sizeof h->permission_mode, "%s", req_perm);
+                }
+                if (h->drv->available_models) {
+                    const char *avm = h->drv->available_models(ac);
+                    if (avm && *avm) {
+                        pic_acp_sanitize(avm, h->available_models, sizeof h->available_models,
+                                         sizeof h->available_models - 1);
+                    }
+                }
+                if (h->drv->available_efforts) {
+                    const char *ave = h->drv->available_efforts(ac);
+                    if (ave && *ave) {
+                        pic_acp_sanitize(ave, h->available_efforts, sizeof h->available_efforts,
+                                         sizeof h->available_efforts - 1);
+                    }
+                }
+                pthread_mutex_unlock(&h->mu);
+                sa_db_update_live(h, NULL, NULL, 0);
+                pthread_mutex_lock(&h->mu);
+                h->cfg_rc = 0;
+                h->cfg_err[0] = '\0';
+                h->cfg_done = 1;
+                pthread_cond_broadcast(&h->cfg_cond);
+                pthread_mutex_unlock(&h->mu);
+            } else {
+                char clean_err[PIC_ERR_CAP];
+                pic_acp_sanitize(cerr[0] ? cerr : "harness refused configuration change", clean_err, sizeof clean_err,
+                                 sizeof clean_err - 1);
+                pthread_mutex_lock(&h->mu);
+                h->cfg_rc = -1;
+                (void)snprintf(h->cfg_err, sizeof h->cfg_err, "%s", clean_err);
+                h->cfg_done = 1;
+                pthread_cond_broadcast(&h->cfg_cond);
+                pthread_mutex_unlock(&h->mu);
+            }
+            continue;
         }
         int had_backlog = 0;
         prompt_raw = sa_q_pop_front_locked(h);
@@ -3379,7 +3528,9 @@ static void *sa_worker(void *arg) {
 
         memset(&cb, 0, sizeof cb);
         cb.ctx = h;
+        pthread_mutex_lock(&h->mu);
         cb.read_only = strcmp(h->permission_mode, "read-only") == 0 ? 1 : 0;
+        pthread_mutex_unlock(&h->mu);
         cb.workspace = h->workspace;
         cb.on_text = sa_on_text;
         cb.on_thought = sa_on_thought;
@@ -3637,8 +3788,11 @@ static void *sa_worker(void *arg) {
         h->terminated = 1;
         h->busy = 0;
         h->turn_finishing = 0;
+        h->cfg_pending = 0;
+        h->cfg_done = 1;
         sa_q_clear_locked(h);
         pthread_cond_broadcast(&h->turn_cond);
+        pthread_cond_broadcast(&h->cfg_cond);
         sa_pipe_signal(h->turn_pipe[1]);
         pthread_mutex_unlock(&h->mu);
         if (mark_stopped) {
@@ -3707,6 +3861,7 @@ static int sa_apply_ctrl(sa_live *h, const char *action, const char *msg, int in
         h->perm_wake_gen++;
         pthread_cond_broadcast(&h->perm_cond);
         pthread_cond_broadcast(&h->cmd_cond);
+        pthread_cond_broadcast(&h->cfg_cond);
     }
     pthread_mutex_unlock(&h->mu);
     return 1;
@@ -4139,6 +4294,7 @@ static void sa_free_live(sa_live *h) {
     pthread_cond_destroy(&h->cmd_cond);
     pthread_cond_destroy(&h->turn_cond);
     pthread_cond_destroy(&h->perm_cond);
+    pthread_cond_destroy(&h->cfg_cond);
     pthread_mutex_destroy(&h->mu);
     free(h);
 }
@@ -4302,6 +4458,7 @@ void pic_subagent_shutdown(void) {
         h->perm_wake_gen++;
         pthread_cond_broadcast(&h->perm_cond);
         pthread_cond_broadcast(&h->cmd_cond);
+        pthread_cond_broadcast(&h->cfg_cond);
         pthread_mutex_unlock(&h->mu);
         to_join[n++] = h;
     }
@@ -4548,6 +4705,7 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
         pthread_cond_init(&h->cmd_cond, NULL);
         pthread_cond_init(&h->turn_cond, NULL);
         pthread_cond_init(&h->perm_cond, NULL);
+        pthread_cond_init(&h->cfg_cond, NULL);
 
         started_ms = sa_now_ms();
         h->used = 1;
@@ -4858,7 +5016,14 @@ fail:
     return -1;
 }
 
-static void sa_append_row_json(sqlite3_str *t, sqlite3_stmt *q, int include_full, size_t offset, size_t limit) {
+typedef struct {
+    char thinking[64];
+    char available_models[1024];
+    char available_efforts[256];
+} sa_live_meta;
+
+static void sa_append_row_json(sqlite3_str *t, sqlite3_stmt *q, int include_full, size_t offset, size_t limit,
+                               const sa_live_meta *meta) {
     const char *id = (const char *)sqlite3_column_text(q, 0);
     const char *psess = (const char *)sqlite3_column_text(q, 1);
     const char *harness = (const char *)sqlite3_column_text(q, 2);
@@ -4935,6 +5100,18 @@ static void sa_append_row_json(sqlite3_str *t, sqlite3_stmt *q, int include_full
         pic_rpc_quote(t, model);
     } else {
         sqlite3_str_appendall(t, "null");
+    }
+    if (include_full) {
+        sqlite3_str_appendall(t, ",\"thinking\":");
+        if (meta && meta->thinking[0]) {
+            pic_rpc_quote(t, meta->thinking);
+        } else {
+            sqlite3_str_appendall(t, "null");
+        }
+        sqlite3_str_appendall(t, ",\"availableModels\":");
+        pic_rpc_quote(t, meta ? meta->available_models : "");
+        sqlite3_str_appendall(t, ",\"availableEfforts\":");
+        pic_rpc_quote(t, meta ? meta->available_efforts : "");
     }
     sqlite3_str_appendall(t, ",\"contextMode\":");
     pic_rpc_quote(t, ctxm ? ctxm : "fresh");
@@ -5079,7 +5256,7 @@ char *pic_subagent_list_json(const char *db_path, const char *session, int all, 
                     sqlite3_str_appendall(t, ",");
                 }
                 first = 0;
-                sa_append_row_json(t, q, 0, 0, 0);
+                sa_append_row_json(t, q, 0, 0, 0, NULL);
             }
         }
     } else {
@@ -5093,7 +5270,7 @@ char *pic_subagent_list_json(const char *db_path, const char *session, int all, 
                     sqlite3_str_appendall(t, ",");
                 }
                 first = 0;
-                sa_append_row_json(t, q, 0, 0, 0);
+                sa_append_row_json(t, q, 0, 0, 0, NULL);
             }
         }
     }
@@ -5131,15 +5308,30 @@ char *pic_subagent_inspect_json(const char *db_path, const char *id, size_t offs
         return NULL;
     }
     t = sqlite3_str_new(NULL);
-    sql = has_new ? SA_SELECT_FULL_COLS " WHERE id = ?1" : SA_SELECT_FULL_COLS_LEGACY " WHERE id = ?1";
-    if (sqlite3_prepare_v2(s.db, sql, -1, &q, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, resolved, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW) {
-            sa_append_row_json(t, q, 1, offset, limit);
-            res = sqlite3_str_finish(t);
-            out = res ? strdup(res) : NULL;
-            sqlite3_free(res);
-            t = NULL;
+    {
+        sa_live_meta meta;
+        sa_live *h;
+        memset(&meta, 0, sizeof meta);
+        pthread_mutex_lock(&sa_reg_mu);
+        h = sa_find_live_locked(resolved);
+        if (h) {
+            pthread_mutex_lock(&h->mu);
+            (void)snprintf(meta.thinking, sizeof meta.thinking, "%s", h->thinking);
+            (void)snprintf(meta.available_models, sizeof meta.available_models, "%s", h->available_models);
+            (void)snprintf(meta.available_efforts, sizeof meta.available_efforts, "%s", h->available_efforts);
+            pthread_mutex_unlock(&h->mu);
+        }
+        pthread_mutex_unlock(&sa_reg_mu);
+        sql = has_new ? SA_SELECT_FULL_COLS " WHERE id = ?1" : SA_SELECT_FULL_COLS_LEGACY " WHERE id = ?1";
+        if (sqlite3_prepare_v2(s.db, sql, -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, resolved, -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW) {
+                sa_append_row_json(t, q, 1, offset, limit, &meta);
+                res = sqlite3_str_finish(t);
+                out = res ? strdup(res) : NULL;
+                sqlite3_free(res);
+                t = NULL;
+            }
         }
     }
     sqlite3_finalize(q);
@@ -5439,6 +5631,7 @@ static int sa_stop_ex(const char *db_path, const char *id, const char *action, c
         h->perm_wake_gen++;
         pthread_cond_broadcast(&h->perm_cond);
         pthread_cond_broadcast(&h->cmd_cond);
+        pthread_cond_broadcast(&h->cfg_cond);
         pthread_mutex_unlock(&h->mu);
         pthread_mutex_unlock(&sa_reg_mu);
 
@@ -5700,6 +5893,131 @@ static int sa_permission_ex(const char *db_path, const char *id, const char *dec
 int pic_subagent_permission(const char *db_path, const char *id, const char *decision, const char *option_id,
                             const char *by, char *err, size_t errcap) {
     return sa_permission_ex(db_path, id, decision, option_id, by, NULL, 0, err, errcap);
+}
+
+static int sa_cfg_text_ok(const char *s, size_t max_len) {
+    size_t n = strlen(s);
+    if (n == 0 || n >= max_len) {
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int pic_subagent_configure(const char *db_path, const char *id, const char *model, const char *thinking,
+                           const char *permission_mode, pic_sub_config_out *out, char *err, size_t errcap) {
+    char resolved[PIC_SUBAGENT_ID_CAP] = "";
+    const char *norm_perm = NULL;
+    sa_live *h;
+    int done, crc;
+    if (err && errcap) {
+        err[0] = '\0';
+    }
+    if (out) {
+        memset(out, 0, sizeof *out);
+    }
+    if (!id || !*id) {
+        sa_errf(err, errcap, "configure_subagent requires subagentId");
+        return -1;
+    }
+    if ((!model || !*model) && (!thinking || !*thinking) && (!permission_mode || !*permission_mode)) {
+        sa_errf(err, errcap, "configure_subagent requires at least one of model, thinking, or permissionMode");
+        return -1;
+    }
+    if (model && *model && !sa_cfg_text_ok(model, sizeof h->cfg_model)) {
+        sa_errf(err, errcap, "invalid model");
+        return -1;
+    }
+    if (thinking && *thinking && !sa_cfg_text_ok(thinking, sizeof h->cfg_thinking)) {
+        sa_errf(err, errcap, "invalid thinking level");
+        return -1;
+    }
+    if (permission_mode && *permission_mode) {
+        if (strcmp(permission_mode, "ask-all") == 0) {
+            norm_perm = "ask-user";
+        } else if (strcmp(permission_mode, "allow") == 0 || strcmp(permission_mode, "ask-user") == 0 ||
+                   strcmp(permission_mode, "ask-edits") == 0 || strcmp(permission_mode, "ask-parent") == 0 ||
+                   strcmp(permission_mode, "read-only") == 0) {
+            norm_perm = permission_mode;
+        } else {
+            sa_errf(err, errcap,
+                    "invalid permissionMode '%s' (expected allow, ask-user, ask-edits, ask-parent, or read-only)",
+                    permission_mode);
+            return -1;
+        }
+    }
+    if (sa_resolve_id(db_path, id, NULL, resolved, sizeof resolved, err, errcap) != 0) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&sa_reg_mu);
+    h = sa_find_live_locked(resolved);
+    if (!h) {
+        pthread_mutex_unlock(&sa_reg_mu);
+        sa_errf(err, errcap, "subagent %s is not live in this process", resolved);
+        return -1;
+    }
+    sa_retain_locked(h);
+    pthread_mutex_lock(&h->mu);
+    pthread_mutex_unlock(&sa_reg_mu);
+
+    if (h->terminated || h->terminate_requested || h->shutdown_requested) {
+        pthread_mutex_unlock(&h->mu);
+        sa_release(h);
+        sa_errf(err, errcap, "subagent %s has terminated", resolved);
+        return -1;
+    }
+    if (h->busy) {
+        pthread_mutex_unlock(&h->mu);
+        sa_release(h);
+        sa_errf(err, errcap, "subagent is busy; wait for the turn to finish or cancel first");
+        return -1;
+    }
+    if (h->cfg_active) {
+        pthread_mutex_unlock(&h->mu);
+        sa_release(h);
+        sa_errf(err, errcap, "configuration change already in progress");
+        return -1;
+    }
+
+    h->cfg_active = 1;
+    h->cfg_done = 0;
+    h->cfg_rc = -1;
+    h->cfg_err[0] = '\0';
+    (void)snprintf(h->cfg_model, sizeof h->cfg_model, "%s", model ? model : "");
+    (void)snprintf(h->cfg_thinking, sizeof h->cfg_thinking, "%s", thinking ? thinking : "");
+    (void)snprintf(h->cfg_perm, sizeof h->cfg_perm, "%s", norm_perm ? norm_perm : "");
+    h->cfg_pending = 1;
+    pthread_cond_signal(&h->cmd_cond);
+
+    while (!h->cfg_done && !h->terminated) {
+        pthread_cond_wait(&h->cfg_cond, &h->mu);
+    }
+    done = h->cfg_done;
+    crc = h->cfg_rc;
+    if (!done || h->terminated) {
+        sa_errf(err, errcap, "subagent %s terminated before configuration completed", resolved);
+        crc = -1;
+    } else if (crc != 0) {
+        sa_errf(err, errcap, "%s", h->cfg_err[0] ? h->cfg_err : "harness refused configuration change");
+    } else if (out) {
+        (void)snprintf(out->id, sizeof out->id, "%s", h->id);
+        (void)snprintf(out->model, sizeof out->model, "%s", h->model);
+        (void)snprintf(out->thinking, sizeof out->thinking, "%s", h->thinking);
+        (void)snprintf(out->permission_mode, sizeof out->permission_mode, "%s", h->permission_mode);
+        (void)snprintf(out->available_models, sizeof out->available_models, "%s", h->available_models);
+        (void)snprintf(out->available_efforts, sizeof out->available_efforts, "%s", h->available_efforts);
+    }
+    h->cfg_active = 0;
+    h->cfg_done = 0;
+    pthread_mutex_unlock(&h->mu);
+    sa_release(h);
+    return crc == 0 ? 0 : -1;
 }
 
 /* ---- 5 parent-operator tools --------------------------------------------------------------- */
@@ -6478,6 +6796,60 @@ static int sa_rpc_permission(pic_rpc_call *c) {
     return rc == 0 && c->data ? 0 : -1;
 }
 
+static int sa_rpc_configure(pic_rpc_call *c) {
+    sqlite3 *mem = NULL;
+    char *id = NULL, *model = NULL, *thinking = NULL, *pmode = NULL;
+    pic_sub_config_out out;
+    int rc = -1;
+    if (c->line && sqlite3_open(":memory:", &mem) == SQLITE_OK) {
+        id = sa_rpc_subagent_id(mem, c->line);
+        model = sa_sql_text(mem, "SELECT CASE json_type(?1,'$.model') WHEN 'text' THEN json_extract(?1,'$.model') END",
+                            c->line, NULL, NULL);
+        thinking = sa_sql_text(
+            mem, "SELECT CASE json_type(?1,'$.thinking') WHEN 'text' THEN json_extract(?1,'$.thinking') END", c->line,
+            NULL, NULL);
+        pmode = sa_sql_text(
+            mem,
+            "SELECT CASE json_type(?1,'$.permissionMode') WHEN 'text' THEN json_extract(?1,'$.permissionMode') END",
+            c->line, NULL, NULL);
+        sqlite3_close(mem);
+    }
+    rc = pic_subagent_configure(c->db, id, model, thinking, pmode, &out, c->err, sizeof c->err);
+    if (rc == 0) {
+        sqlite3_str *t = sqlite3_str_new(NULL);
+        char *res;
+        sqlite3_str_appendall(t, "{\"id\":");
+        pic_rpc_quote(t, out.id);
+        sqlite3_str_appendall(t, ",\"model\":");
+        if (out.model[0]) {
+            pic_rpc_quote(t, out.model);
+        } else {
+            sqlite3_str_appendall(t, "null");
+        }
+        sqlite3_str_appendall(t, ",\"thinking\":");
+        if (out.thinking[0]) {
+            pic_rpc_quote(t, out.thinking);
+        } else {
+            sqlite3_str_appendall(t, "null");
+        }
+        sqlite3_str_appendall(t, ",\"permissionMode\":");
+        pic_rpc_quote(t, out.permission_mode[0] ? out.permission_mode : "read-only");
+        sqlite3_str_appendall(t, ",\"availableModels\":");
+        pic_rpc_quote(t, out.available_models);
+        sqlite3_str_appendall(t, ",\"availableEfforts\":");
+        pic_rpc_quote(t, out.available_efforts);
+        sqlite3_str_appendall(t, "}");
+        res = sqlite3_str_finish(t);
+        c->data = res ? strdup(res) : NULL;
+        sqlite3_free(res);
+    }
+    free(id);
+    free(model);
+    free(thinking);
+    free(pmode);
+    return rc == 0 && c->data ? 0 : -1;
+}
+
 const pic_rpc_command pic_spawn_subagent_rpc = {"spawn_subagent",
                                                 "spawn a live subagent or interactive Portal Mode subharness",
                                                 PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, sa_rpc_spawn};
@@ -6495,3 +6867,6 @@ const pic_rpc_command pic_decide_subagent_permission_rpc = {"decide_subagent_per
                                                             "approve or deny a subagent's pending permission request",
                                                             PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE,
                                                             sa_rpc_permission};
+const pic_rpc_command pic_configure_subagent_rpc = {"configure_subagent",
+                                                    "change model, thinking level, or permission mode on a live idle subagent",
+                                                    PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE, sa_rpc_configure};

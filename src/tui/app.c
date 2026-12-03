@@ -397,6 +397,9 @@ typedef struct {
         char context_mode[16];
         char perm_mode[24];
         char model[160];
+        char effort[64];
+        char available_models[1024];
+        char available_efforts[256];
         char title[160];
         char state[24];
         char active_tool[180];
@@ -9496,6 +9499,49 @@ static void at_accept(app *a, size_t sel) {
     a->menu_sel = 0;
 }
 
+static size_t pt_csv_menu(const char *csv, const char *prefix, const char *q, char labels[][256], char values[][256],
+                          size_t cap) {
+    char copy[1024];
+    const char *items[64];
+    size_t ord[64], count = 0, n;
+    char *p;
+    if (!csv || !*csv || cap == 0) {
+        return 0;
+    }
+    (void)snprintf(copy, sizeof copy, "%s", csv);
+    p = copy;
+    while (*p && count < sizeof items / sizeof items[0]) {
+        char *comma = strchr(p, ',');
+        char *end;
+        if (comma) {
+            *comma = '\0';
+        }
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        end = p + strlen(p);
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t')) {
+            *--end = '\0';
+        }
+        if (*p) {
+            items[count++] = p;
+        }
+        if (!comma) {
+            break;
+        }
+        p = comma + 1;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    n = tui_fuzzy_filter(q, items, count, ord);
+    for (size_t i = 0; i < n && i < cap; i++) {
+        (void)snprintf(labels[i], 256, "%.255s", items[ord[i]]);
+        (void)snprintf(values[i], 256, "%s %.235s", prefix, items[ord[i]]);
+    }
+    return n < cap ? n : cap;
+}
+
 /* The menu for what is typed: commands while the first word is typed after
  * "/", model names after "/model ". Fills labels (display) and values (what
  * is inserted); returns how many, and whether they are commands. */
@@ -9560,6 +9606,30 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
         free(skill_names);
         *is_command = 1;
         return shown;
+    }
+    if (a->pt.on) {
+        if (strncmp(s, "/model ", 7) == 0) {
+            const char *q = s + 7;
+            while (*q == ' ') {
+                q++;
+            }
+            return pt_csv_menu(a->pt.available_models, "/model", q, labels, values, cap);
+        }
+        if (strncmp(s, "/thinking ", 10) == 0) {
+            const char *q = s + 10;
+            while (*q == ' ') {
+                q++;
+            }
+            return pt_csv_menu(a->pt.available_efforts, "/thinking", q, labels, values, cap);
+        }
+        if (strncmp(s, "/permissions ", 13) == 0) {
+            const char *q = s + 13;
+            while (*q == ' ') {
+                q++;
+            }
+            return pt_csv_menu("allow, ask-user, ask-edits, read-only", "/permissions", q, labels, values, cap);
+        }
+        return 0;
     }
     if (strncmp(s, "/model ", 7) == 0 && !a->mp_open) { /* the open picker's rows are the models' arrays */
         const char *q = s + 7;
@@ -9676,7 +9746,9 @@ static int menu_key(app *a, const tui_key *k) {
                 }
             }
             free(v);
-        } else if (strncmp(values[a->menu_sel], "/model ", 7) == 0) {
+        } else if (strncmp(values[a->menu_sel], "/model ", 7) == 0 ||
+                   (a->pt.on && (strncmp(values[a->menu_sel], "/thinking ", 10) == 0 ||
+                                 strncmp(values[a->menu_sel], "/permissions ", 13) == 0))) {
             /* one Enter: the only model offered, or one chosen with the arrows; else what is typed, which
              * switches on one clear match and otherwise opens the picker on the matches */
             const char *typed = tui_editor_text(a->ed);
@@ -13204,10 +13276,12 @@ static void pt_hydrate(app *a, const char *data) {
     char *id = cl_get(data, "$.subagent.id"), *kind = cl_get(data, "$.subagent.kind"),
          *har = cl_get(data, "$.subagent.harness"), *trans = cl_get(data, "$.subagent.transport"),
          *ctxm = cl_get(data, "$.subagent.contextMode"), *pmode = cl_get(data, "$.subagent.permissionMode"),
-         *mdl = cl_get(data, "$.subagent.model"), *title = cl_get(data, "$.subagent.title"),
-         *st = cl_get(data, "$.subagent.state"), *atool = cl_get(data, "$.subagent.activeTool"),
-         *ptitle = cl_get(data, "$.subagent.pendingPermission.title"), *emsg = cl_get(data, "$.subagent.error"),
-         *out_txt = cl_get(data, "$.subagent.output"), *cost_s = cl_get(data, "$.subagent.costUsd");
+         *mdl = cl_get(data, "$.subagent.model"), *eff = cl_get(data, "$.subagent.thinking"),
+         *avm = cl_get(data, "$.subagent.availableModels"), *ave = cl_get(data, "$.subagent.availableEfforts"),
+         *title = cl_get(data, "$.subagent.title"), *st = cl_get(data, "$.subagent.state"),
+         *atool = cl_get(data, "$.subagent.activeTool"), *ptitle = cl_get(data, "$.subagent.pendingPermission.title"),
+         *emsg = cl_get(data, "$.subagent.error"), *out_txt = cl_get(data, "$.subagent.output"),
+         *cost_s = cl_get(data, "$.subagent.costUsd");
     char *tc_s = cl_get(data, "$.subagent.toolCount"), *hc_s = cl_get(data, "$.subagent.hasCost"),
          *cu_s = cl_get(data, "$.subagent.contextUsed"), *cs_s = cl_get(data, "$.subagent.contextSize"),
          *sm_s = cl_get(data, "$.subagent.startedMs");
@@ -13221,6 +13295,11 @@ static void pt_hydrate(app *a, const char *data) {
     ag_sanitize_impl(ctxm ? ctxm : "fresh", a->pt.context_mode, sizeof a->pt.context_mode, sizeof a->pt.context_mode - 1, 0);
     ag_sanitize_impl(pmode ? pmode : "read-only", a->pt.perm_mode, sizeof a->pt.perm_mode, sizeof a->pt.perm_mode - 1, 0);
     ag_sanitize_impl(mdl ? mdl : "", a->pt.model, sizeof a->pt.model, sizeof a->pt.model - 1, 0);
+    ag_sanitize_impl(eff ? eff : "", a->pt.effort, sizeof a->pt.effort, sizeof a->pt.effort - 1, 0);
+    ag_sanitize_impl(avm ? avm : "", a->pt.available_models, sizeof a->pt.available_models,
+                     sizeof a->pt.available_models - 1, 0);
+    ag_sanitize_impl(ave ? ave : "", a->pt.available_efforts, sizeof a->pt.available_efforts,
+                     sizeof a->pt.available_efforts - 1, 0);
     ag_sanitize_impl(title ? title : "", a->pt.title, sizeof a->pt.title, sizeof a->pt.title - 1, 0);
     ag_sanitize_impl(st ? st : "idle", a->pt.state, sizeof a->pt.state, sizeof a->pt.state - 1, 0);
     ag_sanitize_impl(atool ? atool : "", a->pt.active_tool, sizeof a->pt.active_tool, sizeof a->pt.active_tool - 1, 0);
@@ -13363,6 +13442,9 @@ static void pt_hydrate(app *a, const char *data) {
     free(ctxm);
     free(pmode);
     free(mdl);
+    free(eff);
+    free(avm);
+    free(ave);
     free(title);
     free(st);
     free(atool);
@@ -13430,7 +13512,10 @@ static const char *pt_map_perm(const char *raw) {
     if (strcmp(raw, "read-only") == 0) {
         return "read-only";
     }
-    if (strcmp(raw, "ask-user") == 0 || strcmp(raw, "ask-all") == 0 || strcmp(raw, "ask-edits") == 0) {
+    if (strcmp(raw, "ask-edits") == 0) {
+        return "ask-edits";
+    }
+    if (strcmp(raw, "ask-user") == 0 || strcmp(raw, "ask-all") == 0) {
         return "ask-user";
     }
     if (strcmp(raw, "allow") == 0) {
@@ -13443,11 +13528,11 @@ static int portal_spawn_and_open(app *a, const char *harness, const char *perm_o
     char err[PIC_ERR_CAP] = "";
     sqlite3_str *t = sqlite3_str_new(NULL);
     char *m, *data, *sid;
-    const char *raw_pm = (perm_override && *perm_override)                                              ? perm_override
-                         : a->perm_next[0]                                                              ? a->perm_next
-                         : (a->o && a->o->permission_mode && a->o->permission_mode[0])                  ? a->o->permission_mode
+    const char *raw_pm = (perm_override && *perm_override)                                                ? perm_override
+                         : a->perm_next[0]                                                                ? a->perm_next
                          : (a->perm[0] && (!a->perm_conv[0] || strcmp(a->perm_conv, a->conversation) == 0)) ? a->perm
-                                                                                                            : NULL;
+                         : (a->o && a->o->permission_mode && a->o->permission_mode[0])                    ? a->o->permission_mode
+                                                                                                          : NULL;
     const char *pm = pt_map_perm(raw_pm);
     sqlite3_str_appendall(t, "\"harness\":");
     cl_quote_to(t, harness);
@@ -13496,6 +13581,9 @@ static void portal_close(app *a) {
     a->pt.on = 0;
     a->pt.standalone = 0;
     a->pt.id[0] = '\0';
+    a->pt.effort[0] = '\0';
+    a->pt.available_models[0] = '\0';
+    a->pt.available_efforts[0] = '\0';
     a->pt.live_tool_on = 0;
     a->pt.live_tool_title[0] = '\0';
     text_clear(&a->pt.stream);
@@ -13531,7 +13619,8 @@ static void portal_on_update(app *a, const char *ev) {
     char *st = jget(a, ev, "$.state"), *atool = jget(a, ev, "$.activeTool"),
          *ptitle = jget(a, ev, "$.pendingPermTitle"), *dk = jget(a, ev, "$.deltaKind"),
          *delta = jget(a, ev, "$.delta"), *cost_s = jget(a, ev, "$.costUsd"),
-         *mdl = jget(a, ev, "$.model"), *tit = jget(a, ev, "$.title");
+         *mdl = jget(a, ev, "$.model"), *eff = jget(a, ev, "$.thinking"),
+         *pm = jget(a, ev, "$.permissionMode"), *tit = jget(a, ev, "$.title");
     long long tc = jnum(a, ev, "$.toolCount"), cu = jnum(a, ev, "$.contextUsed"), cs = jnum(a, ev, "$.contextSize");
     int hc = (int)jnum(a, ev, "$.hasCost");
     char prev_state[24];
@@ -13542,6 +13631,12 @@ static void portal_on_update(app *a, const char *ev) {
     }
     if (mdl && *mdl) {
         ag_sanitize_impl(mdl, a->pt.model, sizeof a->pt.model, sizeof a->pt.model - 1, 0);
+    }
+    if (eff && *eff) {
+        ag_sanitize_impl(eff, a->pt.effort, sizeof a->pt.effort, sizeof a->pt.effort - 1, 0);
+    }
+    if (pm && *pm) {
+        ag_sanitize_impl(pm, a->pt.perm_mode, sizeof a->pt.perm_mode, sizeof a->pt.perm_mode - 1, 0);
     }
     if (tit && *tit) {
         ag_sanitize_impl(tit, a->pt.title, sizeof a->pt.title, sizeof a->pt.title - 1, 0);
@@ -13674,6 +13769,8 @@ static void portal_on_update(app *a, const char *ev) {
     free(delta);
     free(cost_s);
     free(mdl);
+    free(eff);
+    free(pm);
     free(tit);
 }
 
@@ -13819,7 +13916,7 @@ static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, cons
 
     /* Calm 2-line Portal footer matching native pic's 2-line layout. */
     {
-        char badge[32], f1l[320], f2l[256], f2r[224];
+        char badge[32], f1l[320], f2l[256], f2r[288];
         const char *f1r = a->pt.standalone ? "ctrl+d exit \xc2\xb7 ctrl+b pic" : "ctrl+b back";
         const char *mdl = a->pt.model[0] ? a->pt.model : (a->pt.harness[0] ? a->pt.harness : "pic");
         const char *st = a->pt.state[0] ? a->pt.state : "idle";
@@ -13844,7 +13941,11 @@ static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, cons
         if (a->pt.has_cost && n < sizeof f2l) {
             (void)snprintf(f2l + n, sizeof f2l - n, "%s$%.3f", n ? " \xc2\xb7 " : "", a->pt.cost_usd);
         }
-        (void)snprintf(f2r, sizeof f2r, "%s \xc2\xb7 %s", mdl, st);
+        if (a->pt.effort[0]) {
+            (void)snprintf(f2r, sizeof f2r, "%s \xc2\xb7 %s \xc2\xb7 %s", mdl, a->pt.effort, st);
+        } else {
+            (void)snprintf(f2r, sizeof f2r, "%s \xc2\xb7 %s", mdl, st);
+        }
         pt_footer_row(tail, f2l, f2r, a->cols);
     }
 }
@@ -14002,6 +14103,63 @@ static int portal_handle_key(app *a, const tui_key *k) {
     return 0;
 }
 
+static int portal_configure(app *a, const char *model, const char *thinking, const char *perm_mode) {
+    char err[PIC_ERR_CAP] = "";
+    sqlite3_str *t = sqlite3_str_new(NULL);
+    char *m, *data;
+    sqlite3_str_appendall(t, "\"subagentId\":");
+    cl_quote_to(t, a->pt.id);
+    if (model && *model) {
+        sqlite3_str_appendall(t, ",\"model\":");
+        cl_quote_to(t, model);
+    }
+    if (thinking && *thinking) {
+        sqlite3_str_appendall(t, ",\"thinking\":");
+        cl_quote_to(t, thinking);
+    }
+    if (perm_mode && *perm_mode) {
+        sqlite3_str_appendall(t, ",\"permissionMode\":");
+        cl_quote_to(t, perm_mode);
+    }
+    m = sqlite3_str_finish(t);
+    data = m ? cl_ask("configure_subagent", m, err, sizeof err) : NULL;
+    sqlite3_free(m);
+    if (!data) {
+        pt_notice(a, RED, "%s", err[0] ? err : "cannot reconfigure subagent");
+        return -1;
+    }
+    {
+        char *rmdl = cl_get(data, "$.model"), *reff = cl_get(data, "$.thinking"),
+             *rpm = cl_get(data, "$.permissionMode"), *ravm = cl_get(data, "$.availableModels"),
+             *rave = cl_get(data, "$.availableEfforts");
+        if (rmdl && *rmdl) {
+            ag_sanitize_impl(rmdl, a->pt.model, sizeof a->pt.model, sizeof a->pt.model - 1, 0);
+        }
+        if (reff && *reff) {
+            ag_sanitize_impl(reff, a->pt.effort, sizeof a->pt.effort, sizeof a->pt.effort - 1, 0);
+        }
+        if (rpm && *rpm) {
+            ag_sanitize_impl(rpm, a->pt.perm_mode, sizeof a->pt.perm_mode, sizeof a->pt.perm_mode - 1, 0);
+        }
+        if (ravm && *ravm) {
+            ag_sanitize_impl(ravm, a->pt.available_models, sizeof a->pt.available_models,
+                             sizeof a->pt.available_models - 1, 0);
+        }
+        if (rave && *rave) {
+            ag_sanitize_impl(rave, a->pt.available_efforts, sizeof a->pt.available_efforts,
+                             sizeof a->pt.available_efforts - 1, 0);
+        }
+        free(rmdl);
+        free(reff);
+        free(rpm);
+        free(ravm);
+        free(rave);
+    }
+    free(data);
+    ag_drain_push(a);
+    return 0;
+}
+
 static void portal_submit(app *a, const char *msg, int interrupt) {
     const char *p = msg ? msg : "";
     while (*p == ' ' || *p == '\t' || *p == '\n') {
@@ -14020,6 +14178,66 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
         }
         if (strcmp(pcmd, "/quit") == 0 || strcmp(pcmd, "/exit") == 0) {
             a->quit = 1;
+            return;
+        }
+        if (strcmp(pcmd, "/model") == 0) {
+            char arg[160] = "";
+            if (*rest) {
+                ag_scan_tok(&rest, arg, sizeof arg);
+            }
+            if (!arg[0]) {
+                const char *cur = a->pt.model[0] ? a->pt.model : "(default)";
+                if (a->pt.available_models[0]) {
+                    pt_notice(a, DIM, "model: %s \xc2\xb7 available: %s \xe2\x80\x94 /model NAME", cur,
+                              a->pt.available_models);
+                } else {
+                    pt_notice(a, DIM, "model: %s (harness lists no selectable models)", cur);
+                }
+            } else if (*rest) {
+                pt_notice(a, DIM, "usage: /model [NAME]");
+            } else if (portal_configure(a, arg, NULL, NULL) == 0) {
+                pt_notice(a, DIM, "model: %s", a->pt.model[0] ? a->pt.model : arg);
+            }
+            return;
+        }
+        if (strcmp(pcmd, "/thinking") == 0) {
+            char arg[64] = "";
+            if (*rest) {
+                ag_scan_tok(&rest, arg, sizeof arg);
+            }
+            if (!arg[0]) {
+                const char *cur = a->pt.effort[0] ? a->pt.effort : "default";
+                if (a->pt.available_efforts[0]) {
+                    pt_notice(a, DIM, "thinking: %s \xc2\xb7 available: %s \xe2\x80\x94 /thinking LEVEL", cur,
+                              a->pt.available_efforts);
+                } else {
+                    pt_notice(a, DIM, "thinking: %s (harness lists no selectable levels)", cur);
+                }
+            } else if (*rest) {
+                pt_notice(a, DIM, "usage: /thinking [LEVEL]");
+            } else if (portal_configure(a, NULL, arg, NULL) == 0) {
+                pt_notice(a, DIM, "thinking: %s", a->pt.effort[0] ? a->pt.effort : arg);
+            }
+            return;
+        }
+        if (strcmp(pcmd, "/permissions") == 0) {
+            char arg[32] = "";
+            if (*rest) {
+                ag_scan_tok(&rest, arg, sizeof arg);
+            }
+            if (!arg[0]) {
+                pt_notice(a, DIM, "permissions: %s \xe2\x80\x94 /permissions allow|ask-user|ask-edits|read-only",
+                          a->pt.perm_mode[0] ? a->pt.perm_mode : "allow");
+            } else if (*rest) {
+                pt_notice(a, DIM, "usage: /permissions [allow|ask-user|ask-edits|read-only]");
+            } else {
+                const char *mapped = pt_map_perm(arg);
+                if (!mapped) {
+                    pt_notice(a, RED, "/permissions takes allow, ask-user, ask-edits, or read-only");
+                } else if (portal_configure(a, NULL, NULL, mapped) == 0) {
+                    pt_notice(a, DIM, "permissions: %s", a->pt.perm_mode[0] ? a->pt.perm_mode : mapped);
+                }
+            }
             return;
         }
         if (strcmp(pcmd, "/allow") == 0) {

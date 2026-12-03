@@ -775,6 +775,25 @@ int main(int argc, char **argv) {
             expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == 0,
                    "session/new read-only maps to plan");
             expect(strcmp(pic_acp_active_model(mc), "opus") == 0, "learned active_model 'opus' from configOptions");
+            expect(strcmp(pic_acp_active_effort(mc), "medium") == 0, "learned active_effort 'medium' from configOptions");
+            expect(strcmp(pic_acp_available_models(mc), "opus, sonnet") == 0,
+                   "learned available_models from configOptions");
+            expect(strcmp(pic_acp_available_efforts(mc), "low, medium, high") == 0,
+                   "learned available_efforts from configOptions");
+
+            /* Live pic_acp_configure: model, effort, permission_mode + refusal propagation. */
+            expect(pic_acp_configure(mc, msid, "sonnet", "high", "ask-user", err, sizeof err) == 0,
+                   "live pic_acp_configure switches model, effort, and permission mode");
+            expect(strcmp(pic_acp_active_model(mc), "sonnet") == 0, "configure updated active_model to sonnet");
+            expect(strcmp(pic_acp_active_effort(mc), "high") == 0, "configure updated active_effort to high");
+            expect(strcmp(pic_acp_available_models(mc), "opus, sonnet") == 0,
+                   "available_models preserved after set_config_option reply without options array");
+            expect(pic_acp_configure(mc, msid, "bad-model", NULL, NULL, err, sizeof err) == -1 &&
+                       strstr(err, "bad-model") != NULL,
+                   "live configure propagates model refusal error");
+            expect(pic_acp_configure(mc, msid, NULL, "bad-effort", NULL, err, sizeof err) == -1 &&
+                       strstr(err, "bad-effort") != NULL,
+                   "live configure propagates effort refusal error");
 
             /* Explicit model & thinking trigger session/set_config_option. */
             msopts.permission_mode = "ask-user";
@@ -827,6 +846,12 @@ int main(int argc, char **argv) {
                    "session/new with models.currentModelId");
             expect(strcmp(pic_acp_active_model(mc), "gemini-4-neon-high") == 0,
                    "learned active_model 'gemini-4-neon-high' from models.currentModelId");
+            expect(strcmp(pic_acp_available_models(mc), "gemini-4-neon-high, gemini-4-flash") == 0,
+                   "learned available_models from models.availableModels");
+            expect(pic_acp_configure(mc, msid, "gemini-4-flash", NULL, NULL, err, sizeof err) == 0,
+                   "live configure uses session/set_model when models.availableModels advertised");
+            expect(strcmp(pic_acp_active_model(mc), "gemini-4-flash") == 0,
+                   "active_model updated via live configure set_model");
 
             msopts.model = "gemini-4-flash";
             expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == 0,
@@ -937,7 +962,51 @@ int main(int argc, char **argv) {
                        "session/new falls back from set_config_option(model) to set_model");
                 expect(strcmp(pic_acp_active_model(mc), "fallback-model") == 0,
                        "active_model updated via set_model fallback");
+                expect(pic_acp_configure(mc, msid, "opus", NULL, NULL, err, sizeof err) == 0,
+                       "live configure falls back from set_config_option(model) to set_model");
+                expect(strcmp(pic_acp_active_model(mc), "opus") == 0,
+                       "live configure updated active_model via set_model fallback");
                 pic_acp_close(mc);
+            }
+
+            /* Grouped configOptions[id="model"].options + live fail-closed mode rejection. */
+            {
+                const char *argv_grp[] = {fake_acp, "--grouped-models", NULL};
+                memset(&mt, 0, sizeof mt);
+                mt.name = "fake-grouped";
+                mt.argv = argv_grp;
+                mt.cwd = ws;
+                mt.timeout_ms = 5000;
+                mc = pic_acp_open(&mt, err, sizeof err);
+                expect(mc != NULL, "open fake_acp --grouped-models");
+                if (mc) {
+                    memset(&msopts, 0, sizeof msopts);
+                    msopts.cwd = ws;
+                    expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == 0,
+                           "session/new with grouped configOptions succeeds");
+                    expect(strcmp(pic_acp_available_models(mc), "opus, sonnet, haiku") == 0,
+                           "parsed grouped and flat model options while ignoring non-object entries");
+                    expect(strcmp(pic_acp_available_efforts(mc), "low, high") == 0,
+                           "parsed effort options from grouped-models response");
+                    pic_acp_close(mc);
+                }
+
+                memset(&mt, 0, sizeof mt);
+                mt.name = "fake-live-rej";
+                mt.argv = argv_rej;
+                mt.cwd = ws;
+                mt.timeout_ms = 5000;
+                mc = pic_acp_open(&mt, err, sizeof err);
+                expect(mc != NULL, "open fake_acp --reject-set-mode for live configure");
+                if (mc) {
+                    memset(&msopts, 0, sizeof msopts);
+                    msopts.cwd = ws;
+                    expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == 0,
+                           "session/new without mode succeeds on reject-set-mode");
+                    expect(pic_acp_configure(mc, msid, NULL, NULL, "read-only", err, sizeof err) == -1,
+                           "live configure fails closed when session/set_mode(plan) is refused");
+                    pic_acp_close(mc);
+                }
             }
         }
     }
