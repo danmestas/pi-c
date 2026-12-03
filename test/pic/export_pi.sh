@@ -85,7 +85,13 @@ grep -q '^{"type":"compaction","id":"[0-9]*","parentId":"[0-9]*","timestamp":"[^
     fail "compaction: $(grep compaction "$h" | cut -c1-300)"
 printf 'PASS: instruction updates and compactions use Pi'"'"'s entry types\n'
 
-if command -v ctx > /dev/null && ctx extract "$f" > "$T/ctx.txt" 2>&1; then
+# A ctx that reads no Pi file (an older build) prints nothing for a minimal one: skip it.
+printf '%s\n' '{"type":"session","version":3,"id":"p","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/"}' \
+    '{"type":"message","id":"1","parentId":null,"timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"probe words"}],"timestamp":1767225600000}}' \
+    > "$T/probe.jsonl"
+if command -v ctx > /dev/null && ! { ctx extract "$T/probe.jsonl" 2>&1 | grep -q 'probe words'; }; then
+    printf 'skip: ctx here reads no Pi session file\n'
+elif command -v ctx > /dev/null && ctx extract "$f" > "$T/ctx.txt" 2>&1; then
     grep -q 'make notes' "$T/ctx.txt" && grep -q 'Session name: renamed\|renamed' "$T/ctx.txt" || fail "ctx: $(head -20 "$T/ctx.txt")"
     printf 'PASS: ctx reads the exported file\n'
 fi
