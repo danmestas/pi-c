@@ -136,7 +136,7 @@ static int read_reply_line(char *buf, size_t cap, int timeout_ms) {
 }
 
 static void handle_prompt(long long id, const char *line) {
-    char prompt[8192] = "", rep[8192], msg[8192], esc[8192], out[9000];
+    char prompt[8192] = "", rep[8192], msg[8300], esc[8192], out[9000];
     const char *cmd;
     (void)extract_str_field(line, "text", prompt, sizeof prompt);
     cmd = prompt;
@@ -175,6 +175,25 @@ static void handle_prompt(long long id, const char *line) {
                        "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\","
                        "\"usage\":{\"inputTokens\":42,\"outputTokens\":17,\"costUsd\":0.0055}}}",
                        id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(cmd, "progressive-tool") == 0) {
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-prog\",\"title\":\"Read File\","
+             "\"kind\":\"read\",\"status\":\"pending\"}}}");
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-prog\","
+             "\"title\":\"Read src/acp_wire.h (1 - 20)\",\"status\":\"in_progress\"}}}");
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-prog\","
+             "\"title\":null,\"status\":\"in_progress\"}}}");
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-prog\","
+             "\"title\":null,\"status\":\"completed\"}}}");
+        emit_text_chunk("PROGRESSIVE_TOOL_OK");
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
         emit(out);
         return;
     }
@@ -423,8 +442,17 @@ int main(int argc, char **argv) {
     const char *log_path = getenv("FAKE_ACP_LOG");
     const char *dirty = getenv("FAKE_ACP_DIRTY_META");
     const char *spec_env = getenv("FAKE_ACP_SPEC_SYSPROMPT");
+    const char *modes_env = getenv("FAKE_ACP_MODES");
+    const char *smodels_env = getenv("FAKE_ACP_SESSION_MODELS");
     int spec_sysprompt = (spec_env && *spec_env) ? 1 : 0;
     int meta_sysprompt = 0;
+    int with_modes = (modes_env && *modes_env) ? 1 : 0;
+    int with_smodels = (smodels_env && *smodels_env) ? 1 : 0;
+    int modes_auto_only = 0;
+    int reject_set_mode = 0;
+    int reject_bypass = 0;
+    int reject_config_model = 0;
+    char cur_model[128] = "opus", cur_effort[128] = "medium";
     char line[16384], out[2048];
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
@@ -433,6 +461,18 @@ int main(int argc, char **argv) {
             spec_sysprompt = 1;
         } else if (strcmp(argv[i], "--meta-sysprompt") == 0) {
             meta_sysprompt = 1;
+        } else if (strcmp(argv[i], "--modes") == 0) {
+            with_modes = 1;
+        } else if (strcmp(argv[i], "--session-models") == 0) {
+            with_smodels = 1;
+        } else if (strcmp(argv[i], "--modes-auto-only") == 0) {
+            modes_auto_only = 1;
+        } else if (strcmp(argv[i], "--reject-set-mode") == 0) {
+            reject_set_mode = 1;
+        } else if (strcmp(argv[i], "--reject-bypass") == 0) {
+            reject_bypass = 1;
+        } else if (strcmp(argv[i], "--reject-config-model") == 0) {
+            reject_config_model = 1;
         }
     }
     (void)alarm(60);
@@ -484,8 +524,87 @@ int main(int argc, char **argv) {
             }
             emit(out);
         } else if (strcmp(method, "session/new") == 0 && has_id) {
-            (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\"}}",
-                           id);
+            if (modes_auto_only) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
+                    "\"modes\":{\"currentModeId\":\"auto\",\"availableModes\":[{\"id\":\"auto\",\"name\":\"Auto\"}]}}}",
+                    id);
+            } else if (with_modes && with_smodels) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
+                    "\"modes\":{\"currentModeId\":\"auto\",\"availableModes\":["
+                    "{\"id\":\"default\"},{\"id\":\"plan\"},{\"id\":\"auto\"},{\"id\":\"bypassPermissions\"}]},"
+                    "\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"%s\"}],"
+                    "\"models\":{\"currentModelId\":\"%s\",\"availableModels\":[{\"modelId\":\"%s\"},{\"modelId\":\"fallback-model\"}]}}}",
+                    id, cur_model, cur_model, cur_model);
+            } else if (with_modes) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
+                    "\"modes\":{\"currentModeId\":\"auto\",\"availableModes\":["
+                    "{\"id\":\"default\",\"name\":\"Default\"},{\"id\":\"acceptEdits\",\"name\":\"Accept Edits\"},"
+                    "{\"id\":\"plan\",\"name\":\"Plan\"},{\"id\":\"auto\",\"name\":\"Auto\"},"
+                    "{\"id\":\"bypassPermissions\",\"name\":\"Bypass\"}]},"
+                    "\"configOptions\":["
+                    "{\"id\":\"model\",\"name\":\"Model\",\"currentValue\":\"%s\",\"options\":[{\"value\":\"opus\"},{\"value\":\"sonnet\"}]},"
+                    "{\"id\":\"effort\",\"name\":\"Effort\",\"currentValue\":\"%s\",\"options\":[{\"value\":\"low\"},{\"value\":\"medium\"},{\"value\":\"high\"}]}]}}",
+                    id, cur_model, cur_effort);
+            } else if (with_smodels) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
+                    "\"models\":{\"currentModelId\":\"gemini-4-neon-high\",\"availableModels\":["
+                    "{\"modelId\":\"gemini-4-neon-high\",\"name\":\"Gemini 4 Neon High\"},"
+                    "{\"modelId\":\"gemini-4-flash\",\"name\":\"Gemini 4 Flash\"}]}}}",
+                    id);
+            } else {
+                (void)snprintf(out, sizeof out,
+                               "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\"}}", id);
+            }
+            emit(out);
+        } else if (strcmp(method, "session/set_mode") == 0 && has_id) {
+            char mid[64] = "";
+            (void)extract_str_field(line, "modeId", mid, sizeof mid);
+            if (reject_set_mode || (reject_bypass && strcmp(mid, "bypassPermissions") == 0)) {
+                (void)snprintf(out, sizeof out,
+                               "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32000,\"message\":\"mode refused\"}}",
+                               id);
+            } else {
+                (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{}}", id);
+            }
+            emit(out);
+        } else if (strcmp(method, "session/set_config_option") == 0 && has_id) {
+            char cid[64] = "", val[128] = "";
+            if (extract_str_field(line, "configId", cid, sizeof cid) &&
+                extract_str_field(line, "value", val, sizeof val)) {
+                if (reject_config_model && strcmp(cid, "model") == 0) {
+                    (void)snprintf(
+                        out, sizeof out,
+                        "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32601,\"message\":\"config model unsupported\"}}",
+                        id);
+                    emit(out);
+                    continue;
+                }
+                if (strcmp(cid, "model") == 0) {
+                    (void)snprintf(cur_model, sizeof cur_model, "%s", val);
+                } else if (strcmp(cid, "effort") == 0) {
+                    (void)snprintf(cur_effort, sizeof cur_effort, "%s", val);
+                }
+            }
+            (void)snprintf(
+                out, sizeof out,
+                "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"configOptions\":["
+                "{\"id\":\"model\",\"currentValue\":\"%s\"},{\"id\":\"effort\",\"currentValue\":\"%s\"}]}}",
+                id, cur_model, cur_effort);
+            emit(out);
+        } else if (strcmp(method, "session/set_model") == 0 && has_id) {
+            char mid[128] = "";
+            if (extract_str_field(line, "modelId", mid, sizeof mid)) {
+                (void)snprintf(cur_model, sizeof cur_model, "%s", mid);
+            }
+            (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{}}", id);
             emit(out);
         } else if (strcmp(method, "session/prompt") == 0 && has_id) {
             handle_prompt(id, line);

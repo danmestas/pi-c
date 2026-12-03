@@ -40,7 +40,9 @@ typedef struct {
     int slow_ms;
     int emit_escapes;
     int emit_rich;
+    int emit_progressive_tool;
     int ask_perm;
+    char active_model[64];
     double turn_cost;
     double desc_cost;
     char seen_sys[1024];
@@ -55,7 +57,9 @@ static struct {
     int slow_ms;
     int emit_escapes;
     int emit_rich;
+    int emit_progressive_tool;
     int ask_perm;
+    char active_model[64];
     double turn_cost;
     double desc_cost;
     char last_sys[1024];
@@ -90,7 +94,9 @@ static void *mock_open(const char *harness, const char *cwd, const char *const *
     c->slow_ms = mock_cfg.slow_ms;
     c->emit_escapes = mock_cfg.emit_escapes;
     c->emit_rich = mock_cfg.emit_rich;
+    c->emit_progressive_tool = mock_cfg.emit_progressive_tool;
     c->ask_perm = mock_cfg.ask_perm;
+    (void)snprintf(c->active_model, sizeof c->active_model, "%s", mock_cfg.active_model);
     c->turn_cost = mock_cfg.turn_cost;
     c->desc_cost = mock_cfg.desc_cost;
     mock_cfg.opens++;
@@ -192,6 +198,26 @@ static int mock_prompt(void *conn, const char *session_id, const char *prompt_te
         cb->on_tool(cb->ctx, &tev);
     }
 
+    if (c->emit_progressive_tool && cb && cb->on_tool) {
+        pic_acp_tool_event tev;
+        memset(&tev, 0, sizeof tev);
+        tev.tool_call_id = "tc-prog-1";
+        tev.title = "Read File";
+        tev.kind = "read";
+        tev.status = "pending";
+        cb->on_tool(cb->ctx, &tev);
+        tev.title = "Read src/acp_wire.h (1 - 20)";
+        tev.kind = "";
+        tev.status = "in_progress";
+        cb->on_tool(cb->ctx, &tev);
+        tev.title = "";
+        tev.status = "in_progress";
+        cb->on_tool(cb->ctx, &tev);
+        tev.title = NULL;
+        tev.status = "completed";
+        cb->on_tool(cb->ctx, &tev);
+    }
+
     if (c->emit_rich) {
         if (cb && cb->on_thought) {
             const char *th = "Inspecting exports...";
@@ -284,6 +310,11 @@ static const char *mock_aver(const void *conn) {
     return "0.1.0";
 }
 
+static const char *mock_active_model(const void *conn) {
+    const mock_conn *c = conn;
+    return c ? c->active_model : "";
+}
+
 static const pic_sub_driver mock_a2a_driver = {
     .name = "a2a-mock",
     .open = mock_open,
@@ -295,6 +326,7 @@ static const pic_sub_driver mock_a2a_driver = {
     .prepend_preamble = mock_prepend,
     .agent_name = mock_aname,
     .agent_version = mock_aver,
+    .active_model = mock_active_model,
 };
 
 /* ---- helpers ------------------------------------------------------------------------------- */
@@ -1463,7 +1495,7 @@ static void test_slice_a_ux_wire(const char *tmp) {
     assert(pic_subagent_inspect_json(db, "debug-tests", 0, 4096, err, sizeof err) == NULL);
     assert(strstr(err, "ambiguous") != NULL);
 
-    /* 4. Portal Mode: opens idle with no task, default permissionMode="ask-user", skips terse preamble,
+    /* 4. Portal Mode: opens idle with no task, default permissionMode="allow", skips terse preamble,
      *    steered turn returns to "idle", and inserts ZERO rows into parent pic_inbox! */
     pic_subagent_shutdown();
     assert(mock_cfg.opens == mock_cfg.closes);
@@ -1488,7 +1520,7 @@ static void test_slice_a_ux_wire(const char *tmp) {
     assert(insp != NULL);
     assert(strstr(insp, "\"state\":\"idle\"") != NULL);
     assert(strstr(insp, "\"deliverMode\":\"portal\"") != NULL);
-    assert(strstr(insp, "\"permissionMode\":\"ask-user\"") != NULL);
+    assert(strstr(insp, "\"permissionMode\":\"allow\"") != NULL);
     free(insp);
     {
         char st[32] = "";
@@ -1685,6 +1717,100 @@ static void test_slice_a_ux_wire(const char *tmp) {
     printf("PASS: Slice A (slugs/dedup/suffix/concurrent, kind/transport, inline/global/override systemPrompt, usage/transcript/deltas, portal mode+maxConcurrent, legacy migration+ro fallback)\n");
 }
 
+static void test_usability_polish(const char *tmp) {
+    char home[PATH_MAX], ws[PATH_MAX], db[PATH_MAX], err[PIC_ERR_CAP];
+    char id1[PIC_SUBAGENT_ID_CAP], st[32];
+    pic_sub_spawn_opts o;
+    char *json;
+    ev_capture cap;
+    pic_store evs;
+    pic_events ev;
+
+    (void)snprintf(home, sizeof home, "%s/home_polish", tmp);
+    (void)snprintf(ws, sizeof ws, "%s/ws_polish", tmp);
+    (void)snprintf(db, sizeof db, "%s/polish.sqlite", tmp);
+    assert(mkdir(home, 0700) == 0);
+    assert(mkdir(ws, 0700) == 0);
+    assert(setenv("HOME", home, 1) == 0);
+    pic_userdb_close();
+    create_session(db, "sess-polish");
+    assert(pic_sub_driver_register(&mock_a2a_driver) == 0);
+
+    /* 1. Typo / nonexistent ACP harness fails fast BEFORE inserting a ghost DB row! */
+    memset(&o, 0, sizeof o);
+    o.db_path = db;
+    o.workspace = ws;
+    o.parent_session = "sess-polish";
+    o.harness = "nonexistent-typo";
+    o.portal = 1;
+    assert(pic_subagent_spawn(&o, id1, sizeof id1, err, sizeof err) == -1);
+    assert(strstr(err, "no harness is saved as nonexistent-typo") != NULL);
+    json = pic_subagent_list_json(db, "sess-polish", 0, err, sizeof err);
+    assert(json && strcmp(json, "[]") == 0);
+    free(json);
+
+    /* 2. Progressive tool_call_update preserves richer title, deduplicates toolSummary, never emits "tool (completed)",
+     *    propagates active_model ("opus") into pic_subagent.model, and auto-titles generic Portal on first prompt! */
+    memset(&cap, 0, sizeof cap);
+    memset(&evs, 0, sizeof evs);
+    pic_events_init(&ev, NULL, NULL, 1, 0);
+    ev.emit = capture_emit;
+    ev.emit_ctx = &cap;
+    evs.events = &ev;
+    pic_subagent_event_drain(NULL);
+    pic_events_set_active(&ev);
+
+    memset(&mock_cfg, 0, sizeof mock_cfg);
+    mock_cfg.supports_sys = 1;
+    mock_cfg.emit_progressive_tool = 1;
+    (void)snprintf(mock_cfg.active_model, sizeof mock_cfg.active_model, "opus");
+
+    memset(&o, 0, sizeof o);
+    o.db_path = db;
+    o.workspace = ws;
+    o.parent_session = "sess-polish";
+    o.harness = "a2a-endpoint";
+    o.protocol = "a2a-mock";
+    o.portal = 1;
+    assert(pic_subagent_spawn(&o, id1, sizeof id1, err, sizeof err) == 0);
+
+    json = pic_subagent_inspect_json(db, id1, 0, 0, err, sizeof err);
+    assert(json != NULL);
+    assert(strstr(json, "\"model\":\"opus\"") != NULL);
+    assert(strstr(json, "\"title\":\"Portal (a2a-endpoint)\"") != NULL);
+    free(json);
+
+    /* First prompt auto-titles the generic Portal session cleanly on 1 line. */
+    assert(pic_subagent_steer(db, id1, "  Check src/acp_wire.h\nand summarize  ", 0, 1, st, sizeof st, err,
+                              sizeof err) == 0);
+    pic_subagent_event_drain(&evs);
+    pic_events_set_active(NULL);
+    assert(capture_has(&cap, "\"deltaKind\":\"tool\"", "Read src/acp_wire.h (1 - 20) (completed)"));
+    assert(!capture_has(&cap, "\"deltaKind\":\"tool\"", "\"delta\":\"tool (completed)\""));
+    assert(capture_has(&cap, "\"model\":\"opus\"", NULL));
+
+    json = pic_subagent_inspect_json(db, id1, 0, 0, err, sizeof err);
+    assert(json != NULL);
+    assert(strstr(json, "\"title\":\"Check src/acp_wire.h and summarize\"") != NULL);
+    assert(strstr(json, "\"model\":\"opus\"") != NULL);
+    assert(strstr(json, "\"toolSummary\":\"Read src/acp_wire.h (1 - 20) (completed)\"") != NULL);
+    assert(strstr(json, "Read File") == NULL);
+    assert(strstr(json, "tool (completed)") == NULL);
+    assert(strstr(json, "\"toolCount\":1") != NULL);
+    free(json);
+
+    /* Second prompt must NOT overwrite the auto-generated title. */
+    assert(pic_subagent_steer(db, id1, "Follow up question", 0, 1, st, sizeof st, err, sizeof err) == 0);
+    json = pic_subagent_inspect_json(db, id1, 0, 0, err, sizeof err);
+    assert(json != NULL);
+    assert(strstr(json, "\"title\":\"Check src/acp_wire.h and summarize\"") != NULL);
+    free(json);
+
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+    printf("PASS: usability polish (no ghost DB row, progressive tool title & dedup, active_model, portal auto-title)\n");
+}
+
 int main(int argc, char **argv) {
     char tmpl[PATH_MAX];
     char *tmp;
@@ -1700,6 +1826,7 @@ int main(int argc, char **argv) {
     test_event_driven_and_queue_interrupt(tmp);
     test_review_regressions(tmp);
     test_slice_a_ux_wire(tmp);
+    test_usability_polish(tmp);
     pic_subagent_shutdown();
     pic_userdb_close();
     return 0;

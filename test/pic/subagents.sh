@@ -490,8 +490,8 @@ send /agents\r
 expect Subagents
 expect child-1
 send \r
-expect PORTAL
 expect Hello from fake-acp!
+expect portal
 send \e
 send /quit\r
 EOF
@@ -920,7 +920,7 @@ assert sub0["id"] == "ext-spec/portal-live", sub0
 assert sub0["state"] == "idle", sub0
 assert sub0["kind"] == "subharness", sub0
 assert sub0["transport"] == "stdio", sub0
-assert sub0["permissionMode"] == "ask-user", sub0
+assert sub0["permissionMode"] == "allow", sub0
 
 # Steer via unique suffix ("portal-live") with "stream" -> live streaming deltas + usage_update + return to idle!
 events.clear()
@@ -960,5 +960,133 @@ print("RPC_PORTAL_PASS")
 PYEOF
 "$PY" "$T/rpc_portal.py" "$PIC" "$DB" "$WS" | grep -q 'RPC_PORTAL_PASS' || fail "RPC portal test failed"
 printf 'PASS: spawn_subagent Portal Mode (idle open, streaming deltas, usage_update, transcript, suffix lookup, zero inbox spam)\n'
+
+# =============================================================================================
+# 7. CLI usability & live polish checks (non-TTY --harness, subcommand --help, no double pic:,
+#    no ghost row on typo harness, modes/model/progressive-tool/auto-title end-to-end)
+# =============================================================================================
+set +e
+"$PIC" --harness nonexistent </dev/null > "$T/nontty1.out" 2> "$T/nontty1.err"
+rc1=$?
+"$PIC" tui --harness nonexistent </dev/null > "$T/nontty2.out" 2> "$T/nontty2.err"
+rc2=$?
+set -e
+[ "$rc1" -eq 2 ] || fail "pic --harness non-TTY exit $rc1 != 2"
+[ "$rc2" -eq 2 ] || fail "pic tui --harness non-TTY exit $rc2 != 2"
+grep -q 'pic: --harness requires a terminal' "$T/nontty1.err" || fail "nontty1 err: $(cat "$T/nontty1.err")"
+! grep -q 'remote-control' "$T/nontty1.err" || fail "nontty1 dumped 40-line usage"
+grep -q 'pic: --harness requires a terminal' "$T/nontty2.err" || fail "nontty2 err: $(cat "$T/nontty2.err")"
+
+for flag in --help -h; do
+    "$PIC" harnesses "$flag" > "$T/h_help.out" 2> "$T/h_help.err" || fail "pic harnesses $flag failed"
+    grep -q 'usage: pic harnesses' "$T/h_help.out" || fail "harnesses $flag missing focused usage: $(cat "$T/h_help.out")"
+    ! grep -q 'remote-control' "$T/h_help.out" || fail "harnesses $flag dumped top-level usage"
+    "$PIC" agents "$flag" > "$T/a_help.out" 2> "$T/a_help.err" || fail "pic agents $flag failed"
+    grep -q 'usage: pic agents' "$T/a_help.out" || fail "agents $flag missing focused usage: $(cat "$T/a_help.out")"
+    ! grep -q 'remote-control' "$T/a_help.out" || fail "agents $flag dumped top-level usage"
+done
+
+HOME="/dev/null/missing" "$PIC" harnesses test pic > /dev/null 2> "$T/badhome.err" && fail "bad HOME harnesses test succeeded"
+if grep -q 'pic: pic:' "$T/badhome.err"; then
+    fail "double 'pic: pic:' error prefix: $(cat "$T/badhome.err")"
+fi
+
+pic harnesses add ext-modes -- "$ACP" --modes --log "$T/ext-modes.log" > /dev/null || fail "add ext-modes"
+cat > "$T/rpc_polish.py" <<'PYEOF'
+import json, os, select, subprocess, sys, time
+
+pic, db, ws, mlog = sys.argv[1:5]
+p = subprocess.Popen(
+    [pic, "--db", db, "--workspace", ws, "--mode", "rpc"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    bufsize=0,
+)
+out_fd = p.stdout.fileno()
+raw_buf = bytearray()
+events = []
+
+def send(obj):
+    p.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+    p.stdin.flush()
+
+def wait_for(pred, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    for ev in events:
+        if pred(ev):
+            return ev
+    while True:
+        while b"\n" in raw_buf:
+            idx = raw_buf.index(b"\n")
+            line = bytes(raw_buf[:idx]).decode("utf-8", "replace").strip()
+            del raw_buf[:idx + 1]
+            if not line:
+                continue
+            msg = json.loads(line)
+            events.append(msg)
+            if pred(msg):
+                return msg
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            p.kill()
+            raise RuntimeError(f"timeout; seen={events}; stderr={p.stderr.read().decode('utf-8','replace')}")
+        rlist, _, _ = select.select([out_fd], [], [], min(rem, 0.5))
+        if not rlist:
+            continue
+        chunk = os.read(out_fd, 4096)
+        if not chunk:
+            raise RuntimeError(f"EOF; seen={events}")
+        raw_buf.extend(chunk)
+
+# Typo harness fails fast and leaves ZERO ghost rows.
+send({"id": "typo1", "type": "spawn_subagent", "harness": "no-such-harness", "portal": True})
+r = wait_for(lambda e: e.get("id") == "typo1")
+assert not r.get("success") and "no harness is saved as no-such-harness" in r.get("error", ""), r
+send({"id": "gtypo", "type": "get_subagents", "all": True})
+g = wait_for(lambda e: e.get("id") == "gtypo")
+assert all(s.get("harness") != "no-such-harness" for s in g["data"]["subagents"]), g
+
+# Portal with fake_acp --modes: defaults to allow (bypassPermissions), learns opus model,
+# auto-titles on first prompt, and deduplicates progressive tool_call_update cleanly.
+send({"id": "sp", "type": "spawn_subagent", "harness": "ext-modes", "portal": True})
+r = wait_for(lambda e: e.get("id") == "sp")
+assert r.get("success"), r
+sid = r["data"]["id"]
+assert r["data"]["subagent"].get("model") == "opus", r["data"]["subagent"]
+assert r["data"]["subagent"].get("permissionMode") == "allow", r["data"]["subagent"]
+
+# Explicit ask-user portal sets modeId "default".
+send({"id": "sp2", "type": "spawn_subagent", "harness": "ext-modes", "portal": True, "permissionMode": "ask-user"})
+r2 = wait_for(lambda e: e.get("id") == "sp2")
+assert r2.get("success") and r2["data"]["subagent"].get("permissionMode") == "ask-user", r2
+sid2 = r2["data"]["id"]
+send({"id": "stp2", "type": "stop_subagent", "subagentId": sid2, "action": "terminate"})
+assert wait_for(lambda e: e.get("id") == "stp2").get("success")
+
+events.clear()
+send({"id": "st", "type": "steer_subagent", "subagentId": sid, "message": "progressive-tool"})
+assert wait_for(lambda e: e.get("id") == "st").get("success")
+ev_txt = wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sid and e.get("deltaKind") == "text")
+events[:] = events[events.index(ev_txt) + 1:]
+wait_for(lambda e: e.get("type") == "subagent_update" and e.get("subagentId") == sid and e.get("state") == "idle" and e.get("running") == 0)
+
+send({"id": "ins", "type": "inspect_subagent", "subagentId": sid})
+ins = wait_for(lambda e: e.get("id") == "ins")["data"]["subagent"]
+assert ins.get("model") == "opus", ins
+assert ins.get("title") == "progressive-tool", ins
+assert ins.get("toolSummary") == "Read src/acp_wire.h (1 - 20) (completed)", ins
+assert ins.get("toolCount") == 1, ins
+
+send({"id": "stp", "type": "stop_subagent", "subagentId": sid, "action": "terminate"})
+assert wait_for(lambda e: e.get("id") == "stp").get("success")
+p.stdin.close()
+p.wait(timeout=10)
+
+log_txt = open(mlog, "r").read()
+assert '"method":"session/set_mode"' in log_txt and '"modeId":"bypassPermissions"' in log_txt, log_txt
+assert '"modeId":"default"' in log_txt, log_txt
+print("RPC_POLISH_PASS")
+PYEOF
+"$PY" "$T/rpc_polish.py" "$PIC" "$DB" "$WS" "$T/ext-modes.log" | grep -q 'RPC_POLISH_PASS' || fail "RPC polish test failed"
+printf 'PASS: CLI usability (--harness non-TTY, subcommand --help, no double pic:, no ghost rows, set_mode/model/progressive-tool)\n'
 
 printf 'ALL PASS: subagents end-to-end suite\n'

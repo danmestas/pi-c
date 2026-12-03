@@ -120,6 +120,8 @@ const char *pic_acp_agent_version(const pic_acp_conn *c);
 int pic_acp_protocol_version(const pic_acp_conn *c);
 const char *pic_acp_capabilities(const pic_acp_conn *c);
 const char *pic_acp_http_session(const pic_acp_conn *c);
+/* Active model learned from session/new or set_config_option/set_model (sanitized, never NULL). */
+const char *pic_acp_active_model(const pic_acp_conn *c);
 /* 1 when agentCapabilities advertises spec sessionCapabilities.systemPrompt support, else 0. */
 int pic_acp_supports_spec_system_prompt(const pic_acp_conn *c);
 /* 1 when agentCapabilities advertises native systemPrompt / _meta.systemPrompt support, else 0. */
@@ -129,9 +131,21 @@ int pic_acp_supports_system_prompt(const pic_acp_conn *c);
 char *pic_acp_prepend_preamble(const pic_acp_conn *c, const char *pre, const char *prompt);
 
 /* Runs session/new with OPTS (cwd, optional mcpServers, optional _meta.systemPrompt and
- * _meta.disableBuiltInTools). Writes the new sessionId into session_id_out (cap bytes). 0 or -1. */
+ * _meta.disableBuiltInTools). Automatically applies matching ACP session/set_mode and
+ * session/set_config_option / session/set_model when advertised. Writes the new sessionId into
+ * session_id_out (cap bytes). 0 or -1. */
 int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char *session_id_out, size_t cap, char *err,
                         size_t errcap);
+
+/* Runs session/set_mode for session_id. 0, or -1 with err. */
+int pic_acp_set_mode(pic_acp_conn *c, const char *session_id, const char *mode_id, char *err, size_t errcap);
+
+/* Runs session/set_config_option for session_id. 0, or -1 with err. */
+int pic_acp_set_config_option(pic_acp_conn *c, const char *session_id, const char *config_id, const char *value,
+                              char *err, size_t errcap);
+
+/* Runs session/set_model for session_id. 0, or -1 with err. */
+int pic_acp_set_model(pic_acp_conn *c, const char *session_id, const char *model_id, char *err, size_t errcap);
 
 /* Runs session/prompt on session_id, streaming session/update notifications and answering
  * server-to-client requests until the matching response arrives or stop_fd fires. 0, or -1 with err. */

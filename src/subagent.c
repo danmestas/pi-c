@@ -693,6 +693,8 @@ static const char *sa_acp_aname(const void *ac) { return pic_acp_agent_name((con
 
 static const char *sa_acp_aver(const void *ac) { return pic_acp_agent_version((const pic_acp_conn *)ac); }
 
+static const char *sa_acp_active_model(const void *ac) { return pic_acp_active_model((const pic_acp_conn *)ac); }
+
 static const pic_sub_driver sa_default_acp_driver = {
     .name = "acp",
     .open = sa_acp_open,
@@ -704,6 +706,7 @@ static const pic_sub_driver sa_default_acp_driver = {
     .prepend_preamble = sa_acp_prepend,
     .agent_name = sa_acp_aname,
     .agent_version = sa_acp_aver,
+    .active_model = sa_acp_active_model,
     .transport = pic_acp_harness_transport,
 };
 
@@ -1291,8 +1294,13 @@ static void sa_tx_append_text_locked(sa_live *h, const char *kind, const char *c
     h->tx_bytes += len;
 }
 
-static void sa_tx_upsert_tool_locked(sa_live *h, const char *tid, const char *title, const char *status) {
+static void sa_tx_upsert_tool_locked(sa_live *h, const char *tid, const char *title, const char *kind,
+                                     const char *status, char *resolved_title, size_t resolved_cap) {
     sa_tx_item *it = NULL;
+    const char *fallback = (title && *title) ? title : (kind && *kind) ? kind : "tool";
+    if (resolved_title && resolved_cap) {
+        resolved_title[0] = '\0';
+    }
     if (tid && *tid) {
         for (size_t i = h->tx_count; i > 0; i--) {
             sa_tx_item *cand = &h->tx_items[i - 1];
@@ -1306,6 +1314,9 @@ static void sa_tx_upsert_tool_locked(sa_live *h, const char *tid, const char *ti
         sa_tx_evict_locked(h, 256);
         it = sa_tx_push_locked(h, "tool");
         if (!it) {
+            if (resolved_title && resolved_cap) {
+                (void)snprintf(resolved_title, resolved_cap, "%s", fallback);
+            }
             return;
         }
         if (tid && *tid) {
@@ -1313,9 +1324,15 @@ static void sa_tx_upsert_tool_locked(sa_live *h, const char *tid, const char *ti
             h->tx_bytes += strlen(it->id);
         }
         h->tool_count++;
-    }
-    if (title && *title && !it->title[0]) {
+        (void)snprintf(it->title, sizeof it->title, "%s", fallback);
+        h->tx_bytes += strlen(it->title);
+    } else if (title && *title && strcmp(title, "tool") != 0) {
+        size_t old_len = strlen(it->title);
+        h->tx_bytes = h->tx_bytes > old_len ? h->tx_bytes - old_len : 0;
         (void)snprintf(it->title, sizeof it->title, "%s", title);
+        h->tx_bytes += strlen(it->title);
+    } else if (!it->title[0]) {
+        (void)snprintf(it->title, sizeof it->title, "%s", fallback);
         h->tx_bytes += strlen(it->title);
     }
     if (status && *status) {
@@ -1323,7 +1340,91 @@ static void sa_tx_upsert_tool_locked(sa_live *h, const char *tid, const char *ti
         h->tx_bytes = h->tx_bytes > old_len ? h->tx_bytes - old_len : 0;
         (void)snprintf(it->status, sizeof it->status, "%s", status);
         h->tx_bytes += strlen(it->status);
+    } else if (!it->status[0]) {
+        (void)snprintf(it->status, sizeof it->status, "in_progress");
+        h->tx_bytes += strlen(it->status);
     }
+    if (resolved_title && resolved_cap) {
+        (void)snprintf(resolved_title, resolved_cap, "%s", it->title[0] ? it->title : fallback);
+    }
+}
+
+static void sa_tool_summary_rebuild_locked(sa_live *h) {
+    size_t cap = sizeof h->tool_summary;
+    size_t first_idx = h->tx_count;
+    size_t total = 0;
+    for (size_t i = h->tx_count; i > 0; i--) {
+        const sa_tx_item *it = &h->tx_items[i - 1];
+        size_t elen;
+        if (strcmp(it->kind, "tool") != 0) {
+            continue;
+        }
+        elen = strlen(it->title) + (it->status[0] ? strlen(it->status) + 3 : 0);
+        if (total > 0 && total + 2 + elen >= cap) {
+            break;
+        }
+        total += (total > 0 ? 2 : 0) + elen;
+        first_idx = i - 1;
+        if (total + 1 >= cap) {
+            break;
+        }
+    }
+    h->tool_summary[0] = '\0';
+    if (first_idx >= h->tx_count) {
+        return;
+    }
+    {
+        size_t cur = 0;
+        for (size_t i = first_idx; i < h->tx_count; i++) {
+            const sa_tx_item *it = &h->tx_items[i];
+            char entry[320];
+            int n;
+            if (strcmp(it->kind, "tool") != 0) {
+                continue;
+            }
+            (void)snprintf(entry, sizeof entry, "%s%s%s%s", it->title, it->status[0] ? " (" : "", it->status,
+                           it->status[0] ? ")" : "");
+            n = snprintf(h->tool_summary + cur, cap - cur, "%s%s", cur ? "; " : "", entry);
+            if (n < 0 || (size_t)n >= cap - cur) {
+                h->tool_summary[cap - 1] = '\0';
+                break;
+            }
+            cur += (size_t)n;
+        }
+    }
+}
+
+static void sa_make_title_snippet(const char *msg, char *out, size_t cap, size_t max_bytes) {
+    char raw[256];
+    size_t n = 0;
+    if (!out || !cap) {
+        return;
+    }
+    out[0] = '\0';
+    if (!msg) {
+        return;
+    }
+    while (*msg == ' ' || *msg == '\t' || *msg == '\r' || *msg == '\n') {
+        msg++;
+    }
+    for (const unsigned char *p = (const unsigned char *)msg; *p && n + 1 < sizeof raw; p++) {
+        if (*p == '\r' || *p == '\n' || *p == '\t') {
+            if (n > 0 && raw[n - 1] != ' ') {
+                raw[n++] = ' ';
+            }
+        } else {
+            raw[n++] = (char)*p;
+        }
+    }
+    while (n > 0 && raw[n - 1] == ' ') {
+        n--;
+    }
+    raw[n] = '\0';
+    pic_acp_sanitize(raw, out, cap, max_bytes);
+}
+
+static int sa_is_generic_portal_title_locked(const sa_live *h) {
+    return h && h->is_portal && (!h->title[0] || strncmp(h->title, "Portal (", 8) == 0);
 }
 
 static void sa_tx_push_perm_locked(sa_live *h, const char *title, const char *state) {
@@ -1816,7 +1917,7 @@ static void sa_wire_push_event(void) {
 /* Must NEVER be called while holding sa_reg_mu or h->mu. */
 static void sa_ev_emit_ex(sa_live *h, const char *state_override, const char *delta_kind, const char *delta_text) {
     char id[PIC_SUBAGENT_ID_CAP], psess[64], kind[16], harness[64], transport[16], ctxm[16];
-    char title[160], st[24], active_tool[180], pperm_title[256];
+    char title[160], model[160], st[24], active_tool[180], pperm_title[256];
     int running = 0, pending_perm = 0, tool_count = 0, has_cost = 0;
     long long started_ms = 0, updated_ms = 0, ctx_used = 0, ctx_size = 0;
     double cost_usd = 0.0;
@@ -1834,6 +1935,7 @@ static void sa_ev_emit_ex(sa_live *h, const char *state_override, const char *de
     (void)snprintf(transport, sizeof transport, "%s", h->transport[0] ? h->transport : "stdio");
     (void)snprintf(ctxm, sizeof ctxm, "%s", h->context_mode[0] ? h->context_mode : "fresh");
     (void)snprintf(title, sizeof title, "%s", h->title);
+    (void)snprintf(model, sizeof model, "%s", h->model);
     (void)snprintf(st, sizeof st, "%s", (state_override && *state_override) ? state_override : h->state);
     (void)snprintf(active_tool, sizeof active_tool, "%s", h->active_tool);
     (void)snprintf(pperm_title, sizeof pperm_title, "%s", h->pending_perm_title);
@@ -1878,6 +1980,12 @@ static void sa_ev_emit_ex(sa_live *h, const char *state_override, const char *de
     pic_rpc_quote(t, ctxm);
     sqlite3_str_appendall(t, ",\"title\":");
     pic_rpc_quote(t, title);
+    sqlite3_str_appendall(t, ",\"model\":");
+    if (model[0]) {
+        pic_rpc_quote(t, model);
+    } else {
+        sqlite3_str_appendall(t, "null");
+    }
     sqlite3_str_appendall(t, ",\"state\":");
     pic_rpc_quote(t, st);
     sqlite3_str_appendf(t, ",\"running\":%d,\"pendingPerm\":%d,\"activeTool\":", running, pending_perm);
@@ -2061,6 +2169,20 @@ static int sa_valid_sysprompt_mode(const char *s) {
     return !s || !*s || strcmp(s, "append") == 0 || strcmp(s, "override") == 0;
 }
 
+static const char *sa_portal_default_perm(void) {
+    char *v = pic_setting("permissionMode");
+    const char *res = "allow";
+    if (v && *v) {
+        if (strcmp(v, "read-only") == 0) {
+            res = "read-only";
+        } else if (strcmp(v, "ask-all") == 0 || strcmp(v, "ask-edits") == 0 || strcmp(v, "ask-user") == 0) {
+            res = "ask-user";
+        }
+    }
+    free(v);
+    return res;
+}
+
 static const char *sa_acp_perm_for_sub(const char *sub_perm) {
     if (!sub_perm || strcmp(sub_perm, "read-only") == 0) {
         return "read-only";
@@ -2078,7 +2200,7 @@ static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_
     pic_store s;
     sqlite3_stmt *q = NULL;
     char *out_copy = NULL, *desc_json = NULL, *tx_json = NULL, tool_copy[SA_TOOLS_SUMMARY_CAP];
-    char active_tool[180];
+    char active_tool[180], title_copy[160], model_copy[160];
     int out_trunc = 0, turns = 0, has_cost = 0, tool_count = 0;
     long long in_tok = 0, out_tok = 0, ctx_used = 0, ctx_size = 0, now = sa_now_ms();
     double cost = 0.0;
@@ -2093,6 +2215,8 @@ static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_
     (void)snprintf(st_copy, sizeof st_copy, "%s", h->state);
     (void)snprintf(child_sid, sizeof child_sid, "%s", h->child_session_id);
     (void)snprintf(aname, sizeof aname, "%s", h->agent_name);
+    (void)snprintf(title_copy, sizeof title_copy, "%s", h->title);
+    (void)snprintf(model_copy, sizeof model_copy, "%s", h->model);
     (void)snprintf(tool_copy, sizeof tool_copy, "%s", h->tool_summary);
     (void)snprintf(active_tool, sizeof active_tool, "%s", h->active_tool);
     tool_count = h->tool_count;
@@ -2140,7 +2264,8 @@ static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_
                     " turns = ?10, input_tokens = ?11, output_tokens = ?12, cost_usd = ?13, has_cost = ?14,"
                     " updated_ms = ?15, finished_ms = CASE WHEN ?16 != 0 THEN ?15 ELSE finished_ms END,"
                     " active_tool = ?17, tool_count = ?18, context_used = ?19, context_size = ?20,"
-                    " transcript_json = ?21 WHERE id = ?1",
+                    " transcript_json = ?21, title = COALESCE(NULLIF(?22,''), title),"
+                    " model = COALESCE(NULLIF(?23,''), model) WHERE id = ?1",
                     -1, &q, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(q, 1, h->id, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 2, aname, -1, SQLITE_STATIC);
@@ -2173,6 +2298,8 @@ static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_
                 sqlite3_bind_int64(q, 19, ctx_used);
                 sqlite3_bind_int64(q, 20, ctx_size);
                 sqlite3_bind_text(q, 21, tx_json ? tx_json : "[]", -1, SQLITE_STATIC);
+                sqlite3_bind_text(q, 22, title_copy, -1, SQLITE_STATIC);
+                sqlite3_bind_text(q, 23, model_copy, -1, SQLITE_STATIC);
                 (void)sqlite3_step(q);
             }
             sqlite3_finalize(q);
@@ -2523,8 +2650,8 @@ static void sa_on_thought(void *ctx, const char *text, size_t len) {
 
 static void sa_on_tool(void *ctx, const pic_acp_tool_event *ev) {
     sa_live *h = ctx;
-    char c_tid[128] = "", c_title[180] = "", c_kind[64] = "", c_status[64] = "", entry[256];
-    const char *label;
+    char c_tid[128] = "", c_title[180] = "", c_kind[64] = "", c_status[64] = "";
+    char resolved_title[180] = "", entry[256];
     int is_done;
     if (!h || !ev) {
         return;
@@ -2541,38 +2668,20 @@ static void sa_on_tool(void *ctx, const pic_acp_tool_event *ev) {
     if (ev->status && *ev->status) {
         pic_acp_sanitize(ev->status, c_status, sizeof c_status, sizeof c_status - 1);
     }
-    label = c_title[0] ? c_title : c_kind[0] ? c_kind : "tool";
     is_done = strcmp(c_status, "completed") == 0 || strcmp(c_status, "failed") == 0 || strcmp(c_status, "cancelled") == 0;
-    (void)snprintf(entry, sizeof entry, "%s%s%s%s", label, c_status[0] ? " (" : "", c_status, c_status[0] ? ")" : "");
     pthread_mutex_lock(&h->mu);
-    sa_tx_upsert_tool_locked(h, c_tid, label, c_status[0] ? c_status : "in_progress");
+    sa_tx_upsert_tool_locked(h, c_tid, c_title, c_kind, c_status, resolved_title, sizeof resolved_title);
+    if (!resolved_title[0]) {
+        (void)snprintf(resolved_title, sizeof resolved_title, "%s", c_kind[0] ? c_kind : "tool");
+    }
+    (void)snprintf(entry, sizeof entry, "%s%s%s%s", resolved_title, c_status[0] ? " (" : "", c_status,
+                   c_status[0] ? ")" : "");
     if (is_done) {
         h->active_tool[0] = '\0';
     } else {
-        (void)snprintf(h->active_tool, sizeof h->active_tool, "%s", label);
+        (void)snprintf(h->active_tool, sizeof h->active_tool, "%s", resolved_title);
     }
-    {
-        size_t cur = strlen(h->tool_summary);
-        size_t elen = strlen(entry);
-        if (cur == 0) {
-            (void)snprintf(h->tool_summary, sizeof h->tool_summary, "%s", entry);
-        } else if (cur + elen + 3 < sizeof h->tool_summary) {
-            (void)snprintf(h->tool_summary + cur, sizeof h->tool_summary - cur, "; %s", entry);
-        } else {
-            /* Keep UTF-8-aligned tail of tool summary when buffer fills. */
-            size_t keep = sizeof h->tool_summary / 2;
-            if (keep < cur) {
-                size_t start = cur - keep;
-                while (start < cur && ((unsigned char)h->tool_summary[start] & 0xc0) == 0x80) {
-                    start++;
-                }
-                keep = cur - start;
-                memmove(h->tool_summary, h->tool_summary + start, keep + 1);
-                cur = keep;
-            }
-            (void)snprintf(h->tool_summary + cur, sizeof h->tool_summary - cur, "; %s", entry);
-        }
-    }
+    sa_tool_summary_rebuild_locked(h);
     pthread_mutex_unlock(&h->mu);
     sa_db_update_live_ex(h, NULL, NULL, 0, "tool", entry);
 }
@@ -3146,6 +3255,12 @@ static void *sa_worker(void *arg) {
                 pic_acp_sanitize(an, h->agent_name, sizeof h->agent_name, sizeof h->agent_name - 1);
             }
         }
+        if (!h->model[0] && h->drv->active_model) {
+            const char *am = h->drv->active_model(ac);
+            if (am && *am) {
+                pic_acp_sanitize(am, h->model, sizeof h->model, sizeof h->model - 1);
+            }
+        }
         /* Queue initial task for the turn loop (NULL in idle Portal Mode). */
         int has_init = 0;
         if (h->initial_task) {
@@ -3156,11 +3271,13 @@ static void *sa_worker(void *arg) {
         } else {
             (void)snprintf(h->state, sizeof h->state, "idle");
         }
+        pthread_mutex_unlock(&h->mu);
+        sa_db_update_live(h, has_init ? "running" : "idle", NULL, 0);
+        pthread_mutex_lock(&h->mu);
         h->ready = 1;
         h->ready_ok = 1;
         pthread_cond_broadcast(&h->ready_cond);
         pthread_mutex_unlock(&h->mu);
-        sa_db_update_live(h, has_init ? "running" : "idle", NULL, 0);
     }
 
     for (;;) {
@@ -3195,6 +3312,13 @@ static void *sa_worker(void *arg) {
         h->active_tool[0] = '\0';
         h->turn_base_cost = h->cost_usd;
         (void)snprintf(h->state, sizeof h->state, "running");
+        if (sa_is_generic_portal_title_locked(h)) {
+            char snippet[160];
+            sa_make_title_snippet(prompt_raw, snippet, sizeof snippet, 80);
+            if (snippet[0]) {
+                (void)snprintf(h->title, sizeof h->title, "%s", snippet);
+            }
+        }
         if (!first_turn && h->out_buf && h->out_len > 0 && h->out_len + 2 < SA_OUTPUT_DB_CAP) {
             if (h->out_len + 2 > h->out_cap) {
                 size_t ncap = h->out_cap ? h->out_cap * 2 : 4096;
@@ -3731,7 +3855,7 @@ static void sa_wake_all_for_interrupt(void) {
 }
 
 static void sa_scan_and_dispatch(void) {
-    sa_live *snap[SA_LIVE_MAX];
+    sa_live *live_snap[SA_LIVE_MAX];
     size_t n = 0;
 
     pthread_mutex_lock(&sa_reg_mu);
@@ -3746,13 +3870,13 @@ static void sa_scan_and_dispatch(void) {
         pthread_mutex_unlock(&h->mu);
         if (!gone) {
             sa_retain_locked(h);
-            snap[n++] = h;
+            live_snap[n++] = h;
         }
     }
     pthread_mutex_unlock(&sa_reg_mu);
 
     for (size_t i = 0; i < n; i++) {
-        sa_live *h = snap[i];
+        sa_live *h = live_snap[i];
         pic_store s;
         sqlite3_stmt *q = NULL;
         char ask_id[PIC_ASK_ID_LEN + 1] = "";
@@ -4269,7 +4393,7 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
     ctx_mode = (opts->context_mode && opts->context_mode[0]) ? opts->context_mode : "fresh";
     perm_mode = (opts->permission_mode && opts->permission_mode[0]) ? opts->permission_mode
                 : (role.permission_mode && role.permission_mode[0]) ? role.permission_mode
-                : is_portal                                         ? "ask-user"
+                : is_portal                                         ? sa_portal_default_perm()
                                                                     : "read-only";
     deliv_mode = (opts->deliver_mode && opts->deliver_mode[0]) ? opts->deliver_mode
                  : is_portal                                   ? "portal"
@@ -4306,6 +4430,10 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
     }
     if (!(drv = pic_sub_driver_find(proto))) {
         sa_errf(err, errcap, "unknown subagent protocol driver '%s'", proto);
+        goto fail;
+    }
+    if (drv == &sa_default_acp_driver && !pic_acp_harness_exists(harness)) {
+        sa_errf(err, errcap, "no harness is saved as %s (pic harnesses list)", harness);
         goto fail;
     }
 
@@ -5102,6 +5230,13 @@ static int sa_steer_ex(const char *db_path, const char *id, const char *message,
             /* Non-interrupting queue: wait for current turn (unless cancelling for steer) + all queued turns. */
             target_turn = h->completed_turns + (h->busy && !h->cancel_for_steer ? 1 : 0) + (int)h->prompt_q_count;
         }
+        if (sa_is_generic_portal_title_locked(h)) {
+            char snippet[160];
+            sa_make_title_snippet(message, snippet, sizeof snippet, 80);
+            if (snippet[0]) {
+                (void)snprintf(h->title, sizeof h->title, "%s", snippet);
+            }
+        }
         pthread_cond_broadcast(&h->cmd_cond);
         if (state_out && state_cap) {
             (void)snprintf(state_out, state_cap, "running");
@@ -5185,10 +5320,19 @@ static int sa_steer_ex(const char *db_path, const char *id, const char *message,
             }
             sqlite3_finalize(q);
             q = NULL;
-            if (ok && sqlite3_prepare_v2(s.db, "UPDATE pic_subagent SET updated_ms = ?2 WHERE id = ?1", -1, &q,
-                                         NULL) == SQLITE_OK) {
+            if (ok &&
+                sqlite3_prepare_v2(
+                    s.db,
+                    "UPDATE pic_subagent SET updated_ms = ?2,"
+                    " title = CASE WHEN deliver_mode = 'portal' AND (coalesce(title, '') = '' OR substr(title, 1, 8) = 'Portal (')"
+                    "              AND NULLIF(?3, '') IS NOT NULL THEN ?3 ELSE title END"
+                    " WHERE id = ?1",
+                    -1, &q, NULL) == SQLITE_OK) {
+                char snippet[160];
+                sa_make_title_snippet(message, snippet, sizeof snippet, 80);
                 sqlite3_bind_text(q, 1, id, -1, SQLITE_STATIC);
                 sqlite3_bind_int64(q, 2, now);
+                sqlite3_bind_text(q, 3, snippet, -1, SQLITE_STATIC);
                 (void)sqlite3_step(q);
             }
             sqlite3_finalize(q);
