@@ -4419,7 +4419,7 @@ static void sa_wait_for_turn(sa_live *h, int target_turn, int stop_on_perm) {
     if (!pic_events_is_main_thread()) {
         pthread_mutex_lock(&h->mu);
         while (h->completed_turns < target_turn && !h->terminated &&
-               !(stop_on_perm && h->perm_waiting && strcmp(h->state, "requires_action") == 0)) {
+               !(stop_on_perm && !h->cancel_for_steer && h->perm_waiting && strcmp(h->state, "requires_action") == 0)) {
             if (pic_interrupted) {
                 h->cancel_requested = 1;
                 sa_pipe_signal(h->stop_pipe[1]);
@@ -4439,7 +4439,7 @@ static void sa_wait_for_turn(sa_live *h, int target_turn, int stop_on_perm) {
             pthread_mutex_lock(&h->mu);
             sa_pipe_drain(h->turn_pipe[0]);
             if (h->completed_turns >= target_turn || h->terminated ||
-                (stop_on_perm && h->perm_waiting && strcmp(h->state, "requires_action") == 0)) {
+                (stop_on_perm && !h->cancel_for_steer && h->perm_waiting && strcmp(h->state, "requires_action") == 0)) {
                 done = 1;
             } else if (pic_interrupted) {
                 h->cancel_requested = 1;
