@@ -1,0 +1,1 @@
+- The ACP tests pass on Macs whose Python checks certificates strictly (Python 3.13 and later).

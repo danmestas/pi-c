@@ -75,13 +75,13 @@ printf 'PASS: local stdio harness add/list/test/sanitize/remove works end-to-end
 if command -v openssl > /dev/null 2>&1 && [ -n "$PY" ] && [ -f "$SIDECAR" ]; then
     # Generate two private CAs and leaf cert with IP:127.0.0.1 SAN (LibreSSL & OpenSSL 3 compatible).
     for n in 1 2; do
-        printf '[req]\ndistinguished_name=dn\nx509_extensions=v3\n[dn]\n[v3]\nbasicConstraints=critical,CA:TRUE\n' > "$T/ca$n.cnf"
+        printf '[req]\ndistinguished_name=dn\nx509_extensions=v3\n[dn]\n[v3]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n' > "$T/ca$n.cnf"
         openssl ecparam -name prime256v1 -genkey -noout -out "$T/ca$n.key" 2>/dev/null || fail "gen ca$n key"
         openssl req -new -x509 -sha256 -key "$T/ca$n.key" -days 2 -subj "/CN=pic-acp-ca-$n" \
             -config "$T/ca$n.cnf" -extensions v3 -out "$T/ca$n.pem" 2>/dev/null || fail "gen ca$n"
         openssl ecparam -name prime256v1 -genkey -noout -out "$T/srv$n.key" 2>/dev/null || fail "gen srv$n key"
         openssl req -new -sha256 -key "$T/srv$n.key" -subj "/CN=127.0.0.1" -out "$T/srv$n.csr" 2>/dev/null || fail "gen csr$n"
-        printf 'basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\n' > "$T/ext$n.cnf"
+        printf 'basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\nauthorityKeyIdentifier=keyid\n' > "$T/ext$n.cnf"
         openssl x509 -req -sha256 -in "$T/srv$n.csr" -CA "$T/ca$n.pem" -CAkey "$T/ca$n.key" -CAcreateserial \
             -days 2 -extfile "$T/ext$n.cnf" -out "$T/srv$n.pem" 2>/dev/null || fail "sign srv$n"
     done
