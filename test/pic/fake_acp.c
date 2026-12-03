@@ -449,6 +449,8 @@ int main(int argc, char **argv) {
     int with_modes = (modes_env && *modes_env) ? 1 : 0;
     int with_smodels = (smodels_env && *smodels_env) ? 1 : 0;
     int modes_auto_only = 0;
+    int modes_auto_no_list = 0;
+    int modes_no_allow = 0;
     int reject_set_mode = 0;
     int reject_bypass = 0;
     int reject_config_model = 0;
@@ -468,6 +470,10 @@ int main(int argc, char **argv) {
             with_smodels = 1;
         } else if (strcmp(argv[i], "--modes-auto-only") == 0) {
             modes_auto_only = 1;
+        } else if (strcmp(argv[i], "--modes-auto-no-list") == 0) {
+            modes_auto_no_list = 1;
+        } else if (strcmp(argv[i], "--modes-no-allow") == 0) {
+            modes_no_allow = 1;
         } else if (strcmp(argv[i], "--reject-set-mode") == 0) {
             reject_set_mode = 1;
         } else if (strcmp(argv[i], "--reject-bypass") == 0) {
@@ -532,6 +538,18 @@ int main(int argc, char **argv) {
                     out, sizeof out,
                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
                     "\"modes\":{\"currentModeId\":\"auto\",\"availableModes\":[{\"id\":\"auto\",\"name\":\"Auto\"}]}}}",
+                    id);
+            } else if (modes_auto_no_list) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
+                    "\"modes\":{\"currentModeId\":\"auto\"}}}",
+                    id);
+            } else if (modes_no_allow) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
+                    "\"modes\":{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\"},{\"id\":\"default\"}]}}}",
                     id);
             } else if (with_modes && with_smodels) {
                 (void)snprintf(

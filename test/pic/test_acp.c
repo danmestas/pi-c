@@ -794,6 +794,12 @@ int main(int argc, char **argv) {
             expect(pic_acp_configure(mc, msid, NULL, "bad-effort", NULL, err, sizeof err) == -1 &&
                        strstr(err, "bad-effort") != NULL,
                    "live configure propagates effort refusal error");
+            expect(pic_acp_configure(mc, msid, "opus\x07", NULL, NULL, err, sizeof err) == -1,
+                   "live configure rejects ASCII control char in model");
+            expect(pic_acp_configure(mc, msid, NULL, "high\xc2\x85", NULL, err, sizeof err) == -1,
+                   "live configure rejects UTF-8 C1 control in thinking");
+            expect(pic_acp_configure(mc, msid, NULL, NULL, "bogus-mode", err, sizeof err) == -1,
+                   "live configure rejects unknown permission_mode");
 
             /* Explicit model & thinking trigger session/set_config_option. */
             msopts.permission_mode = "ask-user";
@@ -1006,6 +1012,49 @@ int main(int argc, char **argv) {
                     expect(pic_acp_configure(mc, msid, NULL, NULL, "read-only", err, sizeof err) == -1,
                            "live configure fails closed when session/set_mode(plan) is refused");
                     pic_acp_close(mc);
+                }
+
+                /* Auto-approve currentModeId without availableModes still fails closed on restrictive modes. */
+                {
+                    const char *argv_anl[] = {fake_acp, "--modes-auto-no-list", NULL};
+                    const char *argv_na[] = {fake_acp, "--modes-no-allow", NULL};
+                    memset(&mt, 0, sizeof mt);
+                    mt.name = "fake-auto-no-list";
+                    mt.argv = argv_anl;
+                    mt.cwd = ws;
+                    mt.timeout_ms = 5000;
+                    mc = pic_acp_open(&mt, err, sizeof err);
+                    expect(mc != NULL, "open fake_acp --modes-auto-no-list");
+                    if (mc) {
+                        memset(&msopts, 0, sizeof msopts);
+                        msopts.cwd = ws;
+                        msopts.permission_mode = "read-only";
+                        expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == -1,
+                               "read-only fails closed on auto currentModeId without availableModes");
+                        msopts.permission_mode = NULL;
+                        expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == 0,
+                               "session/new without mode succeeds on auto-no-list");
+                        expect(pic_acp_configure(mc, msid, NULL, NULL, "ask-user", err, sizeof err) == -1,
+                               "live configure ask-user fails closed on auto currentModeId without availableModes");
+                        pic_acp_close(mc);
+                    }
+
+                    memset(&mt, 0, sizeof mt);
+                    mt.name = "fake-no-allow";
+                    mt.argv = argv_na;
+                    mt.cwd = ws;
+                    mt.timeout_ms = 5000;
+                    mc = pic_acp_open(&mt, err, sizeof err);
+                    expect(mc != NULL, "open fake_acp --modes-no-allow");
+                    if (mc) {
+                        memset(&msopts, 0, sizeof msopts);
+                        msopts.cwd = ws;
+                        expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == 0,
+                               "session/new succeeds on plan/default-only harness");
+                        expect(pic_acp_configure(mc, msid, NULL, NULL, "allow", err, sizeof err) == -1,
+                               "live configure allow rejects when harness advertises no allow mode");
+                        pic_acp_close(mc);
+                    }
                 }
             }
         }

@@ -1096,10 +1096,28 @@ send({"id": "ins2", "type": "inspect_subagent", "subagentId": sid})
 ins2 = wait_for(lambda e: e.get("id") == "ins2")["data"]["subagent"]
 assert ins2.get("model") == "sonnet" and ins2.get("thinking") == "high" and ins2.get("permissionMode") == "ask-user", ins2
 
-# Harness refusal error propagates cleanly.
+# Harness refusal error propagates cleanly, and embedded NULs are rejected with zero truncation.
 send({"id": "cfg_bad", "type": "configure_subagent", "subagentId": sid, "model": "bad-model"})
 cfg_bad = wait_for(lambda e: e.get("id") == "cfg_bad")
 assert not cfg_bad.get("success") and "bad-model" in cfg_bad.get("error", ""), cfg_bad
+
+for idx, bad_req in enumerate([
+    {"subagentId": sid, "model": "opus\u0000x"},
+    {"subagentId": sid, "thinking": "high\u0000x"},
+    {"subagentId": sid, "permissionMode": "allow\u0000x"},
+]):
+    rid = f"cfg_nul_{idx}"
+    send({"id": rid, "type": "configure_subagent", **bad_req})
+    rn = wait_for(lambda e: e.get("id") == rid)
+    assert not rn.get("success") and "NUL" in rn.get("error", ""), rn
+
+# Partial-failure reconciliation: model succeeds before effort fails -> local state reconciles model without changing permissionMode.
+send({"id": "cfg_part", "type": "configure_subagent", "subagentId": sid, "model": "opus", "thinking": "bad-effort", "permissionMode": "allow"})
+cfg_part = wait_for(lambda e: e.get("id") == "cfg_part")
+assert not cfg_part.get("success") and "bad-effort" in cfg_part.get("error", ""), cfg_part
+send({"id": "ins_part", "type": "inspect_subagent", "subagentId": sid})
+ins_part = wait_for(lambda e: e.get("id") == "ins_part")["data"]["subagent"]
+assert ins_part.get("model") == "opus" and ins_part.get("thinking") == "high" and ins_part.get("permissionMode") == "ask-user", ins_part
 
 # Busy rejection while a turn is running; succeeds again right after cancel.
 events.clear()

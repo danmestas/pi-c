@@ -1225,6 +1225,9 @@ static int asv_text_safe(const char *s, size_t max_len) {
         if (c < 0x20 || c == 0x7f) {
             return 0;
         }
+        if (c == 0xc2 && i + 1 < n && (unsigned char)s[i + 1] >= 0x80 && (unsigned char)s[i + 1] <= 0x9f) {
+            return 0;
+        }
     }
     return 1;
 }
@@ -1264,7 +1267,8 @@ static char *asv_config_options_json(sqlite3 *db, const asv_server *srv, const a
         "   json_object('value', 'low'),"
         "   json_object('value', 'medium'),"
         "   json_object('value', 'high'),"
-        "   json_object('value', 'xhigh'))))",
+        "   json_object('value', 'xhigh'),"
+        "   json_object('value', 'max'))))",
         cur_model, cur_effort, NULL);
 }
 

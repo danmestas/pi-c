@@ -1609,7 +1609,7 @@ static void aw_parse_config_options(pic_acp_conn *c, const char *json, const cha
                     parsed[0] = '\0';
                     aw_parse_option_values(c->db, opts_json, parsed, sizeof parsed);
                     if (parsed[0]) {
-                        memcpy(c->available_models, parsed, sizeof c->available_models);
+                        memcpy(c->available_models, parsed, strlen(parsed) + 1);
                     }
                 }
             } else if (strcmp(cid, "effort") == 0) {
@@ -1622,7 +1622,7 @@ static void aw_parse_config_options(pic_acp_conn *c, const char *json, const cha
                     parsed[0] = '\0';
                     aw_parse_option_values(c->db, opts_json, parsed, sizeof parsed);
                     if (parsed[0]) {
-                        memcpy(c->available_efforts, parsed, sizeof c->available_efforts);
+                        memcpy(c->available_efforts, parsed, strlen(parsed) + 1);
                     }
                 }
             }
@@ -1834,6 +1834,26 @@ int pic_acp_set_model(pic_acp_conn *c, const char *session_id, const char *model
     return 0;
 }
 
+static int aw_cfg_value_safe(const char *s) {
+    if (!s || !*s) {
+        return 0;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) {
+            return 0;
+        }
+        if (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int aw_perm_mode_known(const char *pm) {
+    return strcmp(pm, "read-only") == 0 || strcmp(pm, "ask-edits") == 0 || strcmp(pm, "ask-user") == 0 ||
+           strcmp(pm, "ask-parent") == 0 || strcmp(pm, "ask-all") == 0 || strcmp(pm, "allow") == 0;
+}
+
 static int aw_configure_impl(pic_acp_conn *c, const char *session_id, const char *model, const char *thinking,
                              const char *permission_mode, int strict_cfg, char *err, size_t errcap) {
     if (err && errcap) {
@@ -1845,7 +1865,75 @@ static int aw_configure_impl(pic_acp_conn *c, const char *session_id, const char
         }
         return -1;
     }
-    if (permission_mode && *permission_mode && c->navailable_modes > 0) {
+    if (model && *model && !aw_cfg_value_safe(model)) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "model contains invalid control characters");
+        }
+        return -1;
+    }
+    if (thinking && *thinking && !aw_cfg_value_safe(thinking)) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "thinking level contains invalid control characters");
+        }
+        return -1;
+    }
+    if (permission_mode && *permission_mode && !aw_perm_mode_known(permission_mode)) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "invalid permission mode '%s'", permission_mode);
+        }
+        return -1;
+    }
+    /* Apply model and thinking BEFORE permission_mode so a rejected model/effort never mutates
+     * the remote session's permission mode. */
+    if (model && *model) {
+        char m1err[256] = "", m2err[256] = "";
+        int set_ok = 0;
+        if (strict_cfg) {
+            if (c->has_config_model) {
+                set_ok = pic_acp_set_config_option(c, session_id, "model", model, m1err, sizeof m1err) == 0;
+                if (!set_ok && c->has_session_models) {
+                    set_ok = pic_acp_set_model(c, session_id, model, m2err, sizeof m2err) == 0;
+                }
+            } else if (c->has_session_models) {
+                set_ok = pic_acp_set_model(c, session_id, model, m2err, sizeof m2err) == 0;
+            } else {
+                set_ok = pic_acp_set_config_option(c, session_id, "model", model, m1err, sizeof m1err) == 0;
+                if (!set_ok) {
+                    set_ok = pic_acp_set_model(c, session_id, model, m2err, sizeof m2err) == 0;
+                }
+            }
+            if (!set_ok) {
+                if (err && errcap) {
+                    const char *why = (m1err[0] && (!m2err[0] || strstr(m2err, "-32601") != NULL))
+                                          ? m1err
+                                          : (m2err[0] ? m2err : "harness refused model change");
+                    (void)snprintf(err, errcap, "%s", why);
+                }
+                return -1;
+            }
+        } else {
+            if (c->has_config_model) {
+                set_ok = pic_acp_set_config_option(c, session_id, "model", model, m1err, sizeof m1err) == 0;
+            }
+            if (!set_ok && c->has_session_models) {
+                (void)pic_acp_set_model(c, session_id, model, m2err, sizeof m2err);
+            }
+        }
+    }
+    if (thinking && *thinking) {
+        char cerr[256] = "";
+        if (strict_cfg) {
+            if (pic_acp_set_config_option(c, session_id, "effort", thinking, cerr, sizeof cerr) != 0) {
+                if (err && errcap) {
+                    (void)snprintf(err, errcap, "%s", cerr[0] ? cerr : "harness refused thinking level change");
+                }
+                return -1;
+            }
+        } else if (c->has_config_effort) {
+            (void)pic_acp_set_config_option(c, session_id, "effort", thinking, cerr, sizeof cerr);
+        }
+    }
+    if (permission_mode && *permission_mode) {
         const char *want_mode = NULL;
         int strict_mode = 0;
         if (strcmp(permission_mode, "read-only") == 0) {
@@ -1908,54 +1996,12 @@ static int aw_configure_impl(pic_acp_conn *c, const char *session_id, const char
                                c->current_mode, permission_mode);
             }
             return -1;
-        }
-    }
-    if (model && *model) {
-        char m1err[256] = "", m2err[256] = "";
-        int set_ok = 0;
-        if (strict_cfg) {
-            if (c->has_config_model) {
-                set_ok = pic_acp_set_config_option(c, session_id, "model", model, m1err, sizeof m1err) == 0;
-                if (!set_ok && c->has_session_models) {
-                    set_ok = pic_acp_set_model(c, session_id, model, m2err, sizeof m2err) == 0;
-                }
-            } else if (c->has_session_models) {
-                set_ok = pic_acp_set_model(c, session_id, model, m2err, sizeof m2err) == 0;
-            } else {
-                set_ok = pic_acp_set_config_option(c, session_id, "model", model, m1err, sizeof m1err) == 0;
-                if (!set_ok) {
-                    set_ok = pic_acp_set_model(c, session_id, model, m2err, sizeof m2err) == 0;
-                }
+        } else if (!strict_mode && strict_cfg && c->navailable_modes > 0 && !aw_is_auto_approve_mode(c->current_mode)) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "%s does not advertise an allow mode (current mode: %s)", c->name,
+                               c->current_mode[0] ? c->current_mode : "unknown");
             }
-            if (!set_ok) {
-                if (err && errcap) {
-                    const char *why = (m1err[0] && (!m2err[0] || strstr(m2err, "-32601") != NULL))
-                                          ? m1err
-                                          : (m2err[0] ? m2err : "harness refused model change");
-                    (void)snprintf(err, errcap, "%s", why);
-                }
-                return -1;
-            }
-        } else {
-            if (c->has_config_model) {
-                set_ok = pic_acp_set_config_option(c, session_id, "model", model, m1err, sizeof m1err) == 0;
-            }
-            if (!set_ok && c->has_session_models) {
-                (void)pic_acp_set_model(c, session_id, model, m2err, sizeof m2err);
-            }
-        }
-    }
-    if (thinking && *thinking) {
-        char cerr[256] = "";
-        if (strict_cfg) {
-            if (pic_acp_set_config_option(c, session_id, "effort", thinking, cerr, sizeof cerr) != 0) {
-                if (err && errcap) {
-                    (void)snprintf(err, errcap, "%s", cerr[0] ? cerr : "harness refused thinking level change");
-                }
-                return -1;
-            }
-        } else if (c->has_config_effort) {
-            (void)pic_acp_set_config_option(c, session_id, "effort", thinking, cerr, sizeof cerr);
+            return -1;
         }
     }
     return 0;

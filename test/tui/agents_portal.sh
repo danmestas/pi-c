@@ -253,7 +253,7 @@ expect thinking: high
 expect sonnet · high · idle
 send /permissions\r
 expect permissions: allow
-send /permissions ask-user\r
+send /permissions ask\r
 expect permissions: ask-user
 expect (ask-user)
 send ask-perm\r
@@ -261,6 +261,8 @@ expect Permission required: Edit file
 send a
 expect PERM:selected:allow-once
 expect sonnet · high · idle
+send /model aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r
+expect model name too long
 send /permissions read-only\r
 expect permissions: read-only
 expect (read-only)

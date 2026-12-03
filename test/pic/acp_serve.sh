@@ -248,7 +248,7 @@ assert "model" in cfg_opts and "effort" in cfg_opts, cfg_opts
 assert cfg_opts["model"]["currentValue"] == "anthropic/claude-sonnet-4-6", cfg_opts["model"]
 assert cfg_opts["effort"]["currentValue"] == "off", cfg_opts["effort"]
 effort_vals = [o["value"] for o in cfg_opts["effort"].get("options", [])]
-assert effort_vals == ["off", "minimal", "low", "medium", "high", "xhigh"], effort_vals
+assert effort_vals == ["off", "minimal", "low", "medium", "high", "xhigh", "max"], effort_vals
 assert r["result"].get("models", {}).get("currentModelId") == "anthropic/claude-sonnet-4-6", r["result"]
 
 # Standard ACP session/set_config_option (model, effort) and session/set_model + strict validation.
@@ -258,11 +258,17 @@ for bad_call in [
     ("session/set_config_option", {"sessionId": parent_sid, "configId": "effort", "value": "turbo"}),
     ("session/set_config_option", {"sessionId": parent_sid, "configId": "effort", "value": "high\x00x"}),
     ("session/set_config_option", {"sessionId": parent_sid, "configId": "model", "value": "anthropic/claude\x00x"}),
+    ("session/set_config_option", {"sessionId": parent_sid, "configId": "model", "value": "anthropic/claude\u0085x"}),
     ("session/set_model", {"sessionId": "no-such-sid", "modelId": "anthropic/claude-sonnet-4-6"}),
     ("session/set_model", {"sessionId": parent_sid, "modelId": "anthropic/claude\x00x"}),
+    ("session/set_model", {"sessionId": parent_sid, "modelId": "anthropic/claude\u0085x"}),
 ]:
     rb, _ = call(200, bad_call[0], bad_call[1])
     assert rb["error"]["code"] == -32602, (bad_call, rb)
+
+rcfg_max, _ = call(202, "session/set_config_option", {"sessionId": parent_sid, "configId": "effort", "value": "max"})
+assert "error" not in rcfg_max, rcfg_max
+assert {c["id"]: c["currentValue"] for c in rcfg_max["result"]["configOptions"]}["effort"] == "max", rcfg_max
 
 rcfg, _ = call(203, "session/set_config_option", {"sessionId": parent_sid, "configId": "effort", "value": "high"})
 assert "error" not in rcfg, rcfg

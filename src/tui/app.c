@@ -9754,7 +9754,7 @@ static int menu_key(app *a, const tui_key *k) {
             const char *typed = tui_editor_text(a->ed);
             char *v;
             typed += strspn(typed, " ");
-            v = strdup(n == 1 || a->menu_sel > 0 ? values[a->menu_sel] : typed);
+            v = strdup((a->pt.on || n == 1 || a->menu_sel > 0) ? values[a->menu_sel] : typed);
             tui_editor_clear(a->ed);
             a->menu_sel = 0;
             if (v) {
@@ -14160,9 +14160,44 @@ static int portal_configure(app *a, const char *model, const char *thinking, con
     return 0;
 }
 
+static int pt_scan_tok(const char **pp, char *out, size_t cap, int *too_long) {
+    const char *p = *pp, *start;
+    size_t len;
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    if (too_long) {
+        *too_long = 0;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    start = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    len = (size_t)(p - start);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    *pp = p;
+    if (len == 0) {
+        return 0;
+    }
+    if (!out || len >= cap) {
+        if (too_long) {
+            *too_long = 1;
+        }
+        return -1;
+    }
+    memcpy(out, start, len);
+    out[len] = '\0';
+    return 1;
+}
+
 static void portal_submit(app *a, const char *msg, int interrupt) {
     const char *p = msg ? msg : "";
-    while (*p == ' ' || *p == '\t' || *p == '\n') {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
         p++;
     }
     if (!*p) {
@@ -14171,7 +14206,12 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
     if (*p == '/') {
         char pcmd[32] = "";
         const char *rest = p;
-        ag_scan_tok(&rest, pcmd, sizeof pcmd);
+        int cmd_long = 0;
+        (void)pt_scan_tok(&rest, pcmd, sizeof pcmd, &cmd_long);
+        if (cmd_long) {
+            portal_send_prompt(a, p, interrupt);
+            return;
+        }
         if (strcmp(pcmd, "/back") == 0 || strcmp(pcmd, "/exit-portal") == 0) {
             portal_close(a);
             return;
@@ -14182,10 +14222,11 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
         }
         if (strcmp(pcmd, "/model") == 0) {
             char arg[160] = "";
-            if (*rest) {
-                ag_scan_tok(&rest, arg, sizeof arg);
-            }
-            if (!arg[0]) {
+            int too_long = 0;
+            int got = pt_scan_tok(&rest, arg, sizeof arg, &too_long);
+            if (too_long) {
+                pt_notice(a, RED, "model name too long");
+            } else if (got == 0) {
                 const char *cur = a->pt.model[0] ? a->pt.model : "(default)";
                 if (a->pt.available_models[0]) {
                     pt_notice(a, DIM, "model: %s \xc2\xb7 available: %s \xe2\x80\x94 /model NAME", cur,
@@ -14202,10 +14243,11 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
         }
         if (strcmp(pcmd, "/thinking") == 0) {
             char arg[64] = "";
-            if (*rest) {
-                ag_scan_tok(&rest, arg, sizeof arg);
-            }
-            if (!arg[0]) {
+            int too_long = 0;
+            int got = pt_scan_tok(&rest, arg, sizeof arg, &too_long);
+            if (too_long) {
+                pt_notice(a, RED, "thinking level too long");
+            } else if (got == 0) {
                 const char *cur = a->pt.effort[0] ? a->pt.effort : "default";
                 if (a->pt.available_efforts[0]) {
                     pt_notice(a, DIM, "thinking: %s \xc2\xb7 available: %s \xe2\x80\x94 /thinking LEVEL", cur,
@@ -14222,10 +14264,11 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
         }
         if (strcmp(pcmd, "/permissions") == 0) {
             char arg[32] = "";
-            if (*rest) {
-                ag_scan_tok(&rest, arg, sizeof arg);
-            }
-            if (!arg[0]) {
+            int too_long = 0;
+            int got = pt_scan_tok(&rest, arg, sizeof arg, &too_long);
+            if (too_long) {
+                pt_notice(a, RED, "/permissions takes allow, ask-user, ask-edits, or read-only");
+            } else if (got == 0) {
                 pt_notice(a, DIM, "permissions: %s \xe2\x80\x94 /permissions allow|ask-user|ask-edits|read-only",
                           a->pt.perm_mode[0] ? a->pt.perm_mode : "allow");
             } else if (*rest) {

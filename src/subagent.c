@@ -3245,8 +3245,11 @@ static void *sa_worker(void *arg) {
         h->ready_ok = 0;
         (void)snprintf(h->ready_err, sizeof h->ready_err, "%s", clean_err);
         h->terminated = 1;
+        h->cfg_pending = 0;
+        h->cfg_done = 1;
         pthread_cond_broadcast(&h->ready_cond);
         pthread_cond_broadcast(&h->turn_cond);
+        pthread_cond_broadcast(&h->cfg_cond);
         sa_pipe_signal(h->turn_pipe[1]);
         pthread_mutex_unlock(&h->mu);
         pic_userdb_close();
@@ -3287,8 +3290,11 @@ static void *sa_worker(void *arg) {
             h->ready_ok = 0;
             (void)snprintf(h->ready_err, sizeof h->ready_err, "%s", clean_err);
             h->terminated = 1;
+            h->cfg_pending = 0;
+            h->cfg_done = 1;
             pthread_cond_broadcast(&h->ready_cond);
             pthread_cond_broadcast(&h->turn_cond);
+            pthread_cond_broadcast(&h->cfg_cond);
             sa_pipe_signal(h->turn_pipe[1]);
             pthread_mutex_unlock(&h->mu);
             pic_userdb_close();
@@ -3435,8 +3441,51 @@ static void *sa_worker(void *arg) {
                 pthread_mutex_unlock(&h->mu);
             } else {
                 char clean_err[PIC_ERR_CAP];
+                int changed = 0;
                 pic_acp_sanitize(cerr[0] ? cerr : "harness refused configuration change", clean_err, sizeof clean_err,
                                  sizeof clean_err - 1);
+                /* Reconcile any earlier step (e.g. model/effort) that took effect before a later step failed. */
+                pthread_mutex_lock(&h->mu);
+                if (h->drv->active_model) {
+                    const char *am = h->drv->active_model(ac);
+                    if (am && *am) {
+                        char nm[sizeof h->model];
+                        pic_acp_sanitize(am, nm, sizeof nm, sizeof nm - 1);
+                        if (nm[0] && strcmp(nm, h->model) != 0) {
+                            (void)snprintf(h->model, sizeof h->model, "%s", nm);
+                            changed = 1;
+                        }
+                    }
+                }
+                if (h->drv->active_effort) {
+                    const char *ae = h->drv->active_effort(ac);
+                    if (ae && *ae) {
+                        char ne[sizeof h->thinking];
+                        pic_acp_sanitize(ae, ne, sizeof ne, sizeof ne - 1);
+                        if (ne[0] && strcmp(ne, h->thinking) != 0) {
+                            (void)snprintf(h->thinking, sizeof h->thinking, "%s", ne);
+                            changed = 1;
+                        }
+                    }
+                }
+                if (h->drv->available_models) {
+                    const char *avm = h->drv->available_models(ac);
+                    if (avm && *avm) {
+                        pic_acp_sanitize(avm, h->available_models, sizeof h->available_models,
+                                         sizeof h->available_models - 1);
+                    }
+                }
+                if (h->drv->available_efforts) {
+                    const char *ave = h->drv->available_efforts(ac);
+                    if (ave && *ave) {
+                        pic_acp_sanitize(ave, h->available_efforts, sizeof h->available_efforts,
+                                         sizeof h->available_efforts - 1);
+                    }
+                }
+                pthread_mutex_unlock(&h->mu);
+                if (changed) {
+                    sa_db_update_live(h, NULL, NULL, 0);
+                }
                 pthread_mutex_lock(&h->mu);
                 h->cfg_rc = -1;
                 (void)snprintf(h->cfg_err, sizeof h->cfg_err, "%s", clean_err);
@@ -4807,6 +4856,7 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
                 old->shutdown_requested = 1;
                 sa_pipe_signal(old->stop_pipe[1]);
                 pthread_cond_broadcast(&old->cmd_cond);
+                pthread_cond_broadcast(&old->cfg_cond);
                 pthread_mutex_unlock(&old->mu);
                 pthread_mutex_unlock(&sa_reg_mu);
                 sa_join_if_needed(old);
@@ -4954,6 +5004,12 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
             sa_slots[slot_idx] = NULL;
             h->refs--;
         }
+        pthread_mutex_lock(&h->mu);
+        h->terminated = 1;
+        h->cfg_pending = 0;
+        h->cfg_done = 1;
+        pthread_cond_broadcast(&h->cfg_cond);
+        pthread_mutex_unlock(&h->mu);
         pthread_mutex_unlock(&sa_reg_mu);
         sa_errf(err, errcap, "cannot start subagent worker thread");
         sa_release(h);
@@ -5905,6 +5961,9 @@ static int sa_cfg_text_ok(const char *s, size_t max_len) {
         if (c < 0x20 || c == 0x7f) {
             return 0;
         }
+        if (c == 0xc2 && i + 1 < n && (unsigned char)s[i + 1] >= 0x80 && (unsigned char)s[i + 1] <= 0x9f) {
+            return 0;
+        }
     }
     return 1;
 }
@@ -5972,7 +6031,13 @@ int pic_subagent_configure(const char *db_path, const char *id, const char *mode
         sa_errf(err, errcap, "subagent %s has terminated", resolved);
         return -1;
     }
-    if (h->busy) {
+    if (!h->ready || !h->ready_ok) {
+        pthread_mutex_unlock(&h->mu);
+        sa_release(h);
+        sa_errf(err, errcap, "subagent %s is still starting", resolved);
+        return -1;
+    }
+    if (h->busy || h->prompt_q_count > 0) {
         pthread_mutex_unlock(&h->mu);
         sa_release(h);
         sa_errf(err, errcap, "subagent is busy; wait for the turn to finish or cancel first");
@@ -6796,23 +6861,70 @@ static int sa_rpc_permission(pic_rpc_call *c) {
     return rc == 0 && c->data ? 0 : -1;
 }
 
+static char *sa_sql_text_strict(sqlite3 *db, const char *sql, const char *a, int *has_nul) {
+    sqlite3_stmt *q = NULL;
+    char *out = NULL;
+    if (has_nul) {
+        *has_nul = 0;
+    }
+    if (!db || sqlite3_prepare_v2(db, sql, -1, &q, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    if (a) {
+        sqlite3_bind_text(q, 1, a, -1, SQLITE_STATIC);
+    } else {
+        sqlite3_bind_null(q, 1);
+    }
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_type(q, 0) == SQLITE_TEXT) {
+        const char *s = (const char *)sqlite3_column_text(q, 0);
+        int nbytes = sqlite3_column_bytes(q, 0);
+        if (s && nbytes >= 0) {
+            if (memchr(s, '\0', (size_t)nbytes) != NULL) {
+                if (has_nul) {
+                    *has_nul = 1;
+                }
+            } else {
+                out = malloc((size_t)nbytes + 1);
+                if (out) {
+                    memcpy(out, s, (size_t)nbytes);
+                    out[nbytes] = '\0';
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    return out;
+}
+
 static int sa_rpc_configure(pic_rpc_call *c) {
     sqlite3 *mem = NULL;
     char *id = NULL, *model = NULL, *thinking = NULL, *pmode = NULL;
+    int id_nul = 0, m_nul = 0, t_nul = 0, p_nul = 0;
     pic_sub_config_out out;
     int rc = -1;
     if (c->line && sqlite3_open(":memory:", &mem) == SQLITE_OK) {
-        id = sa_rpc_subagent_id(mem, c->line);
-        model = sa_sql_text(mem, "SELECT CASE json_type(?1,'$.model') WHEN 'text' THEN json_extract(?1,'$.model') END",
-                            c->line, NULL, NULL);
-        thinking = sa_sql_text(
+        id = sa_sql_text_strict(
+            mem, "SELECT CASE json_type(?1,'$.subagentId') WHEN 'text' THEN json_extract(?1,'$.subagentId') END",
+            c->line, &id_nul);
+        model = sa_sql_text_strict(
+            mem, "SELECT CASE json_type(?1,'$.model') WHEN 'text' THEN json_extract(?1,'$.model') END", c->line,
+            &m_nul);
+        thinking = sa_sql_text_strict(
             mem, "SELECT CASE json_type(?1,'$.thinking') WHEN 'text' THEN json_extract(?1,'$.thinking') END", c->line,
-            NULL, NULL);
-        pmode = sa_sql_text(
+            &t_nul);
+        pmode = sa_sql_text_strict(
             mem,
             "SELECT CASE json_type(?1,'$.permissionMode') WHEN 'text' THEN json_extract(?1,'$.permissionMode') END",
-            c->line, NULL, NULL);
+            c->line, &p_nul);
         sqlite3_close(mem);
+    }
+    if (id_nul || m_nul || t_nul || p_nul) {
+        sa_errf(c->err, sizeof c->err, "configure_subagent parameters cannot contain NUL bytes");
+        free(id);
+        free(model);
+        free(thinking);
+        free(pmode);
+        return -1;
     }
     rc = pic_subagent_configure(c->db, id, model, thinking, pmode, &out, c->err, sizeof c->err);
     if (rc == 0) {
