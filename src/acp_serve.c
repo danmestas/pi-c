@@ -1278,10 +1278,25 @@ static void asv_model_list_add(asv_model_list *l, const char *m) {
     l->count++;
 }
 
+typedef struct {
+    asv_model_list *list;
+    const char *only_ep;
+    const char *skip_ep;
+    size_t per_ep_limit;
+} asv_ep_ctx;
+
 static int asv_ep_models_cb(void *ctx, const pic_endpoint *e) {
-    asv_model_list *l = ctx;
+    asv_ep_ctx *ec = ctx;
+    asv_model_list *l = ec ? ec->list : NULL;
     sqlite3_stmt *q = NULL;
+    size_t added = 0;
     if (!l || l->count >= ASV_MODELS_CAP || !e || !e->name || !e->name[0] || !e->models || !e->models[0]) {
+        return 0;
+    }
+    if (ec->only_ep && strcmp(e->name, ec->only_ep) != 0) {
+        return 0;
+    }
+    if (ec->skip_ep && strcmp(e->name, ec->skip_ep) == 0) {
         return 0;
     }
     if (sqlite3_prepare_v2(l->db,
@@ -1289,11 +1304,16 @@ static int asv_ep_models_cb(void *ctx, const pic_endpoint *e) {
                            " WHERE json_type(value, '$.id') = 'text'",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, e->models, -1, SQLITE_STATIC);
-        while (l->count < ASV_MODELS_CAP && sqlite3_step(q) == SQLITE_ROW) {
+        while (l->count < ASV_MODELS_CAP && (!ec->per_ep_limit || added < ec->per_ep_limit) &&
+               sqlite3_step(q) == SQLITE_ROW) {
             const char *mid = (const char *)sqlite3_column_text(q, 0);
             char full[160];
+            size_t before = l->count;
             if (mid && *mid && snprintf(full, sizeof full, "%s/%s", e->name, mid) < (int)sizeof full) {
                 asv_model_list_add(l, full);
+                if (l->count > before) {
+                    added++;
+                }
             }
         }
     }
@@ -1329,14 +1349,28 @@ static int asv_user_model_cb(void *ctx, const char *provider, const char *json) 
 
 static void asv_collect_models(sqlite3 *db, const asv_server *srv, const asv_session *slot, asv_model_list *out) {
     const char *cur_model = asv_session_model(srv, slot);
+    const char *slash = strchr(cur_model, '/');
+    char cur_ep[64] = "";
+    asv_ep_ctx ec;
     memset(out, 0, sizeof *out);
     out->db = db;
     if (cur_model[0]) {
         asv_model_list_add(out, cur_model);
     }
-    (void)pic_endpoints_each(asv_ep_models_cb, out);
+    if (slash && slash > cur_model && (size_t)(slash - cur_model) < sizeof cur_ep) {
+        memcpy(cur_ep, cur_model, (size_t)(slash - cur_model));
+        cur_ep[slash - cur_model] = '\0';
+        ec = (asv_ep_ctx){out, cur_ep, NULL, 12};
+        (void)pic_endpoints_each(asv_ep_models_cb, &ec);
+    }
     (void)pic_scoped_each(asv_scoped_model_cb, out);
+    ec = (asv_ep_ctx){out, NULL, cur_ep[0] ? cur_ep : NULL, 8};
+    (void)pic_endpoints_each(asv_ep_models_cb, &ec);
     (void)pic_models_each_user(asv_user_model_cb, out);
+    if (out->count < ASV_MODELS_CAP) {
+        ec = (asv_ep_ctx){out, NULL, NULL, 0};
+        (void)pic_endpoints_each(asv_ep_models_cb, &ec);
+    }
 }
 
 static char *asv_model_array_json(sqlite3 *db, const asv_model_list *l, const char *key) {

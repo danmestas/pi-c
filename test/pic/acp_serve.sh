@@ -757,18 +757,21 @@ PY
     printf 'PASS: remote HTTP+SSE pic acp over TLS IP-SAN + --ca + bidirectional permission works end-to-end\n'
 fi
 
-# 6. Multi-model advertisement in pic acp: configOptions[id="model"].options and models.availableModels
-#    include active model first, then saved endpoint models and concrete scoped models (deduplicated).
+# 6. Multi-model advertisement in pic acp: active endpoint's sibling models and concrete scoped
+#    models appear first so a large alphabetically earlier endpoint cannot starve them.
+"$PY" -c 'import json; print(json.dumps({"data":[{"id":f"m-{i}"} for i in range(30)]}))' > "$T/big_models.json"
 cat > "$T/ep_models.json" <<'JSON'
 {"data":[{"id":"claude-haiku-4-5"},{"id":"claude-sonnet-4-6"}]}
 JSON
-"$SERVER" "$T/ep.port" "$T/reqlog" 60 "status:200:$T/ep_models.json" &
+"$SERVER" "$T/ep.port" "$T/reqlog" 60 "status:200:$T/big_models.json" "status:200:$T/ep_models.json" &
 fpid=$!
 i=0
 while [ ! -s "$T/ep.port" ]; do
     i=$((i + 1)); [ "$i" -lt 400 ] || fail "ep fake_server did not start"; sleep 0.05
 done
 ep_port=$(cat "$T/ep.port")
+"$PIC" endpoints add aaa-big "http://127.0.0.1:$ep_port/v1" > /dev/null 2> "$T/ep.err" ||
+    fail "endpoints add aaa-big failed: $(cat "$T/ep.err")"
 "$PIC" endpoints add valet "http://127.0.0.1:$ep_port/v1" > /dev/null 2> "$T/ep.err" ||
     fail "endpoints add valet failed: $(cat "$T/ep.err")"
 "$PIC" scoped-models --set 'valet/claude-haiku-4-5' 'anthropic/claude-opus-4-6' 'openai/*' > /dev/null
