@@ -53,7 +53,8 @@ result's images (a replacement carries text only). A client reading the events o
 runs the call sees the same, for a tool a PostToolUse hook matches: `tool_execution_end` waits for
 the submission's PostToolUse hooks and carries the replaced text, with images only if the result
 kept them, and the `entry_appended` event for the call is held with it. When those hooks did not
-finish (an error, Ctrl-C), the end carries `[output withheld: …]` instead and the held entries are
+finish (an error, Ctrl-C) or a required hook skipped a nested codemode call (running on the
+script's output alone), the end carries `[output withheld: …]` instead and unredacted entries are
 not sent; the journal keeps the record. A partial result cannot wait for a hook, so for a tool a
 PostToolUse hook matches `tool_execution_update` is not sent: the terminal, RPC and ACP clients
 show that call's output once, at its end; other tools stream as before. A follower that reads the

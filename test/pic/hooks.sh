@@ -660,6 +660,43 @@ grep -q '"type":"tool_execution_end","toolCallId":"[^"]*/1",.*output withheld.*"
 grep '"toolCallId":"[^"]*/1"' "$T/ncut.ev" | grep -q 'sk-123' && fail "event-ncut: the raw inner result reached the event stream"
 printf 'PASS: an inner call whose PostToolUse hook Ctrl-C cut off ends withheld, never raw\n'
 
+# A parallel batch interrupted by Ctrl-C after a later call already finished:
+# cancel_submission flushes the journal, and entry_appended must not leak the
+# unredacted tool_result whose PostToolUse hook never ran.
+redact_bash
+rm -f "$T/pcut.j" "$T/pcut.j-wal" "$T/pcut.j-shm" "$WS/pstarted" "$WS/pfast" "$WS/release"
+"$PIC" --db "$T/pcut.j" --workspace "$WS" submit job 'go' > /dev/null
+printf 'tool exec touch pstarted; i=0; while [ ! -e release ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done%sexec cat key.txt; touch pfast\ntext done\n' \
+    "$TAB" > "$T/pcut.script"
+"$PIC" --db "$T/pcut.j" --workspace "$WS" --json run --script "$T/pcut.script" > "$T/pcut.ev" 2> "$T/pcut.err" &
+cpid=$!
+i=0
+while [ ! -e "$WS/pstarted" ] || [ ! -e "$WS/pfast" ]; do
+    i=$((i + 1)); [ "$i" -lt 200 ] || { touch "$WS/release"; fail "event-pcut: parallel batch never reached state"; }
+    sleep 0.1
+done
+sleep 0.2
+kill -INT "$cpid"
+wait "$cpid" || :
+rm -f "$WS/pstarted" "$WS/pfast" "$WS/release"
+grep -q 'sk-123' "$T/pcut.ev" && fail "event-pcut: raw result leaked into event stream: $(grep sk-123 "$T/pcut.ev")"
+printf 'PASS: Ctrl-C during a parallel batch never leaks an unredacted entry_appended\n'
+
+# A required PostToolUse hook skips nested codemode calls (running on the
+# script's output alone), so the inner tool_execution_end goes out withheld.
+"$PIC" settings codemode true > /dev/null
+calm
+cat > "$HOME/.pic/hooks.json" <<EOF
+{"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [$(hk PostToolUse ',"required":true')]}]}}
+EOF
+behave PostToolUse 'allow_output:the key is [REDACTED]'
+es nreq 'tool raw codemode {"script":"tools.bash({command: \"cat key.txt\"}); return \"done\""}'
+"$PIC" settings --unset codemode > /dev/null
+grep -q '"type":"tool_execution_end","toolCallId":"[^"]*/1",.*output withheld.*"isError":false' "$T/nreq.ev" ||
+    fail "event-nreq: inner end not withheld under required hook: $(grep tool_execution "$T/nreq.ev")"
+grep -q 'sk-123' "$T/nreq.ev" && fail "event-nreq: raw inner result reached event stream under required hook"
+printf 'PASS: a nested codemode call matched by a required PostToolUse hook ends withheld\n'
+
 # A hook that matches another tool holds nothing back: a call's end goes out
 # as it finishes, and its partial output streams.
 calm

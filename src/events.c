@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "events.h"
+#include "hooks.h"
 #include "net.h"
 #include "pic.h"
 
@@ -756,14 +757,28 @@ static void emit_entries(pic_store *s, const char *session, int64_t submission, 
         return;
     }
     if (sqlite3_prepare_v2(s->db,
-                           "SELECT j.value FROM json_each(?1) j"
+                           "SELECT j.value, x.kind, f.tool, f.state,"
+                           " EXISTS (SELECT 1 FROM pic_hook_run h WHERE h.event = 'PostToolUse'"
+                           "   AND h.ref = f.id AND h.command IS NULL)"
+                           " FROM json_each(?1) j"
                            " JOIN pic_entry x ON x.seq = CAST(json_extract(j.value, '$.id') AS INTEGER)"
+                           " LEFT JOIN pic_effect f ON f.id = x.effect_id"
                            " WHERE x.seq > ?2 AND (?3 = 0 OR x.submission_id = ?3) ORDER BY x.seq",
                            -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, arr, -1, SQLITE_STATIC);
         sqlite3_bind_int64(q, 2, after);
         sqlite3_bind_int64(q, 3, submission);
         while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *kind = (const char *)sqlite3_column_text(q, 1);
+            const char *tool = (const char *)sqlite3_column_text(q, 2);
+            const char *state = (const char *)sqlite3_column_text(q, 3);
+            int post_done = sqlite3_column_int(q, 4);
+            /* Never emit a finished tool_result entry whose matching PostToolUse hooks did not
+             * finish (e.g. a parallel call flushed by cancel_submission on Ctrl-C). */
+            if (kind && strcmp(kind, "tool_result") == 0 && state && strcmp(state, "done") == 0 && !post_done &&
+                pic_hooks_matches(s->hooks, "PostToolUse", tool)) {
+                continue;
+            }
             pic_ev_entry_appended(s, (const char *)sqlite3_column_text(q, 0));
         }
     }

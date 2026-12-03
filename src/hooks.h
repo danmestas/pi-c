@@ -44,6 +44,8 @@ int pic_hooks_list(const char *workspace, FILE *out);
 int pic_hooks_has(const pic_hooks *h, const char *event);
 /* Whether a hook for EVENT matches TOOL by any of its names, as a firing would run it. */
 int pic_hooks_matches(const pic_hooks *h, const char *event, const char *tool);
+/* Whether a required hook for EVENT matches TOOL by any of its names. */
+int pic_hooks_required(const pic_hooks *h, const char *event, const char *tool);
 /* Whether a parent owns the lifecycle (pic_hooks_load's OWNER was given). */
 int pic_hooks_owned(const pic_hooks *h);
 

@@ -2193,9 +2193,11 @@ static int nested_call(void *ctx, pic_nested_call *calls, size_t n) {
                 rc = -1;
             }
             free(before);
-            /* Hooks that failed or a Ctrl-C cut off (the firing reports success then) may not have
-             * redacted it: withheld, as flush_tool_ends does. */
-            withhold = (withhold || pic_interrupted) && pic_hooks_matches(s->hooks, "PostToolUse", it->p.tool);
+            /* Hooks that failed, a Ctrl-C cut off (the firing reports success then), or a required
+             * PostToolUse hook skipped for a nested call (which runs on the script's output alone)
+             * may not have redacted it: withheld, as flush_tool_ends does. */
+            withhold = ((withhold || pic_interrupted) && pic_hooks_matches(s->hooks, "PostToolUse", it->p.tool)) ||
+                       pic_hooks_required(s->hooks, "PostToolUse", it->p.tool);
             pic_ev_nested_end(s, it->call_id, it->p.tool, withhold ? WITHHELD_EVENT : it->result, withhold ? 0 : it->is_error,
                               nc->parent_call);
         }
