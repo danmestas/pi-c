@@ -3667,13 +3667,39 @@ static void mcp_say_file_warnings(void) {
     }
 }
 
+static int mcp_get_answer(pic_rpc_call *c);
+
+static int mcp_usage(FILE *out, int rc) {
+    fputs("usage: pic mcp [list] [--json]\n"
+          "       pic mcp add NAME URL | NAME -- COMMAND [ARGS...] | JSON\n"
+          "       pic mcp add-json NAME JSON | add-from-claude-desktop [NAME...]\n"
+          "       pic mcp get NAME | remove NAME | login NAME | logout NAME\n"
+          "       pic mcp exposure SERVER [TOOL] MODE | call SERVER TOOL [JSON] | serve\n",
+          out);
+    return rc;
+}
+
 static int mcp_cmd_list(int argc, char **argv) {
     mcp_row *rows;
     size_t n, width = 4;
     int rc = 0;
-    (void)argv;
+    if (argc == 1 && (strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0)) {
+        return mcp_usage(stdout, 0);
+    }
+    if (argc == 1 && strcmp(argv[0], "--json") == 0) {
+        pic_rpc_call call;
+        memset(&call, 0, sizeof call);
+        call.workspace = mcp_cli_ws;
+        if (mcp_get_answer(&call) != 0) {
+            fprintf(stderr, "pic: %s\n", call.err[0] ? call.err : "cannot read ~/.pic/pic.sqlite");
+            return 1;
+        }
+        puts(call.data);
+        free(call.data);
+        return 0;
+    }
     if (argc != 0) {
-        fputs("pic: pic mcp list takes no arguments\n", stderr);
+        fputs("pic: pic mcp list takes no arguments (except --json)\n", stderr);
         return 2;
     }
     if (mcp_rows_load(mcp_cli_ws, NULL, &rows, &n) != 0) {
@@ -4531,6 +4557,12 @@ int pic_mcp_command(int argc, char **argv, const char *workspace) {
     const char *verb = argc > 0 ? argv[0] : "list";
     static char here[PATH_MAX];
     mcp_cli_ws = workspace ? workspace : getcwd(here, sizeof here);
+    if (argc >= 1 && (strcmp(argv[0], "--help") == 0 || strcmp(argv[0], "-h") == 0)) {
+        return mcp_usage(stdout, 0);
+    }
+    if (argc >= 1 && strcmp(argv[0], "--json") == 0) {
+        return mcp_cmd_list(argc, argv);
+    }
     if (strcmp(verb, "add") == 0) {
         return mcp_cmd_add(argc - 1, argv + 1);
     }

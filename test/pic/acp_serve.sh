@@ -756,3 +756,55 @@ PY
     stop_bg
     printf 'PASS: remote HTTP+SSE pic acp over TLS IP-SAN + --ca + bidirectional permission works end-to-end\n'
 fi
+
+# 6. Multi-model advertisement in pic acp: configOptions[id="model"].options and models.availableModels
+#    include active model first, then saved endpoint models and concrete scoped models (deduplicated).
+cat > "$T/ep_models.json" <<'JSON'
+{"data":[{"id":"claude-haiku-4-5"},{"id":"claude-sonnet-4-6"}]}
+JSON
+"$SERVER" "$T/ep.port" "$T/reqlog" 60 "status:200:$T/ep_models.json" &
+fpid=$!
+i=0
+while [ ! -s "$T/ep.port" ]; do
+    i=$((i + 1)); [ "$i" -lt 400 ] || fail "ep fake_server did not start"; sleep 0.05
+done
+ep_port=$(cat "$T/ep.port")
+"$PIC" endpoints add valet "http://127.0.0.1:$ep_port/v1" > /dev/null 2> "$T/ep.err" ||
+    fail "endpoints add valet failed: $(cat "$T/ep.err")"
+"$PIC" scoped-models --set 'valet/claude-haiku-4-5' 'anthropic/claude-opus-4-6' 'openai/*' > /dev/null
+"$PY" - "$PIC" "$T/ws" "$T/models_acp.sqlite" <<'PY' || fail "pic acp multi-model advertisement failed"
+import json, subprocess, sys
+
+pic_bin, ws, db_path = sys.argv[1:4]
+p = subprocess.Popen(
+    [pic_bin, "acp", "-C", ws, "--db", db_path, "--model", "valet/claude-haiku-4-5"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+def call(req_id, method, params=None):
+    p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}) + "\n")
+    p.stdin.flush()
+    while True:
+        line = p.stdout.readline()
+        assert line, f"EOF: {p.stderr.read()}"
+        m = json.loads(line)
+        if m.get("id") == req_id and "method" not in m:
+            return m
+
+r0 = call(1, "initialize", {"protocolVersion": 1, "clientInfo": {"name": "test", "version": "1"}})
+assert "result" in r0, r0
+r1 = call(2, "session/new", {"cwd": ws, "mcpServers": []})
+res = r1["result"]
+cfg = {c["id"]: c for c in res.get("configOptions", [])}
+opts = [o["value"] for o in cfg["model"]["options"]]
+avail = [m["modelId"] for m in res.get("models", {}).get("availableModels", [])]
+assert opts == avail, (opts, avail)
+assert opts[0] == "valet/claude-haiku-4-5", opts
+assert "valet/claude-sonnet-4-6" in opts, opts
+assert "anthropic/claude-opus-4-6" in opts, opts
+assert "openai/*" not in opts, opts
+assert len(opts) == len(set(opts)), f"duplicate models: {opts}"
+p.stdin.close()
+p.wait(timeout=10)
+PY
+stop_bg
+printf 'PASS: pic acp advertises active, endpoint, and concrete scoped models cleanly\n'

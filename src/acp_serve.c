@@ -21,9 +21,11 @@
 #include "acp_serve.h"
 #include "acp_wire.h"
 #include "ask.h"
+#include "endpoints.h"
 #include "events.h"
 #include "help.h"
 #include "model.h"
+#include "models.h"
 #include "net.h"
 #include "perm.h"
 #include "platform.h"
@@ -1252,14 +1254,127 @@ static const char *asv_session_effort(const asv_server *srv, const asv_session *
     return "off";
 }
 
+#define ASV_MODELS_CAP 24
+
+typedef struct {
+    sqlite3 *db;
+    char items[ASV_MODELS_CAP][160];
+    size_t count;
+} asv_model_list;
+
+static void asv_model_list_add(asv_model_list *l, const char *m) {
+    if (!l || l->count >= ASV_MODELS_CAP || !asv_text_safe(m, sizeof l->items[0])) {
+        return;
+    }
+    if (strchr(m, '*') || strchr(m, '?')) {
+        return;
+    }
+    for (size_t i = 0; i < l->count; i++) {
+        if (strcmp(l->items[i], m) == 0) {
+            return;
+        }
+    }
+    (void)snprintf(l->items[l->count], sizeof l->items[l->count], "%s", m);
+    l->count++;
+}
+
+static int asv_ep_models_cb(void *ctx, const pic_endpoint *e) {
+    asv_model_list *l = ctx;
+    sqlite3_stmt *q = NULL;
+    if (!l || l->count >= ASV_MODELS_CAP || !e || !e->name || !e->name[0] || !e->models || !e->models[0]) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(l->db,
+                           "SELECT json_extract(value, '$.id') FROM json_each(?1)"
+                           " WHERE json_type(value, '$.id') = 'text'",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, e->models, -1, SQLITE_STATIC);
+        while (l->count < ASV_MODELS_CAP && sqlite3_step(q) == SQLITE_ROW) {
+            const char *mid = (const char *)sqlite3_column_text(q, 0);
+            char full[160];
+            if (mid && *mid && snprintf(full, sizeof full, "%s/%s", e->name, mid) < (int)sizeof full) {
+                asv_model_list_add(l, full);
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    return l->count >= ASV_MODELS_CAP ? 1 : 0;
+}
+
+static int asv_scoped_model_cb(void *ctx, const char *pattern) {
+    asv_model_list *l = ctx;
+    if (!l || l->count >= ASV_MODELS_CAP) {
+        return 1;
+    }
+    asv_model_list_add(l, pattern);
+    return l->count >= ASV_MODELS_CAP ? 1 : 0;
+}
+
+static int asv_user_model_cb(void *ctx, const char *provider, const char *json) {
+    asv_model_list *l = ctx;
+    char *mid;
+    if (!l || l->count >= ASV_MODELS_CAP || !provider || !*provider || !json) {
+        return l && l->count >= ASV_MODELS_CAP ? 1 : 0;
+    }
+    mid = asv_text(l->db, "SELECT json_extract(?1, '$.id') WHERE json_type(?1, '$.id') = 'text'", json, NULL, NULL);
+    if (mid && *mid) {
+        char full[160];
+        if (snprintf(full, sizeof full, "%s/%s", provider, mid) < (int)sizeof full) {
+            asv_model_list_add(l, full);
+        }
+    }
+    free(mid);
+    return l->count >= ASV_MODELS_CAP ? 1 : 0;
+}
+
+static void asv_collect_models(sqlite3 *db, const asv_server *srv, const asv_session *slot, asv_model_list *out) {
+    const char *cur_model = asv_session_model(srv, slot);
+    memset(out, 0, sizeof *out);
+    out->db = db;
+    if (cur_model[0]) {
+        asv_model_list_add(out, cur_model);
+    }
+    (void)pic_endpoints_each(asv_ep_models_cb, out);
+    (void)pic_scoped_each(asv_scoped_model_cb, out);
+    (void)pic_models_each_user(asv_user_model_cb, out);
+}
+
+static char *asv_model_array_json(sqlite3 *db, const asv_model_list *l, const char *key) {
+    sqlite3_str *b = sqlite3_str_new(NULL);
+    char *raw, *res;
+    sqlite3_str_appendall(b, "[");
+    for (size_t i = 0; l && i < l->count; i++) {
+        char *obj = asv_text(db, "SELECT json_object(?1, ?2)", key, l->items[i], NULL);
+        if (obj) {
+            if (sqlite3_str_length(b) > 1) {
+                sqlite3_str_appendall(b, ",");
+            }
+            sqlite3_str_appendall(b, obj);
+            free(obj);
+        }
+    }
+    sqlite3_str_appendall(b, "]");
+    raw = sqlite3_str_finish(b);
+    res = raw ? strdup(raw) : NULL;
+    sqlite3_free(raw);
+    return res;
+}
+
 static char *asv_config_options_json(sqlite3 *db, const asv_server *srv, const asv_session *slot) {
     const char *cur_model = asv_session_model(srv, slot);
     const char *cur_effort = asv_session_effort(srv, slot);
-    return asv_text(
+    asv_model_list ml;
+    char *model_opts, *res;
+    asv_collect_models(db, srv, slot, &ml);
+    model_opts = asv_model_array_json(db, &ml, "value");
+    if (!model_opts) {
+        return NULL;
+    }
+    res = asv_text(
         db,
         "SELECT json_array("
         " json_object('id', 'model', 'name', 'Model', 'currentValue', ?1,"
-        "  'options', CASE WHEN ?1 != '' THEN json_array(json_object('value', ?1)) ELSE json_array() END),"
+        "  'options', json(?3)),"
         " json_object('id', 'effort', 'name', 'Effort', 'currentValue', ?2,"
         "  'options', json_array("
         "   json_object('value', 'off'),"
@@ -1269,7 +1384,9 @@ static char *asv_config_options_json(sqlite3 *db, const asv_server *srv, const a
         "   json_object('value', 'high'),"
         "   json_object('value', 'xhigh'),"
         "   json_object('value', 'max'))))",
-        cur_model, cur_effort, NULL);
+        cur_model, cur_effort, model_opts);
+    free(model_opts);
+    return res;
 }
 
 static void asv_handle_session_new(asv_server *srv, const char *id_json, const char *params) {
@@ -1599,7 +1716,11 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
     {
         char *cfg_opts = asv_config_options_json(srv->db, srv, slot);
         const char *cur_model = asv_session_model(srv, slot);
-        if (cfg_opts) {
+        asv_model_list ml;
+        char *avail_models;
+        asv_collect_models(srv->db, srv, slot, &ml);
+        avail_models = asv_model_array_json(srv->db, &ml, "modelId");
+        if (cfg_opts && avail_models) {
             sqlite3_stmt *rq = NULL;
             if (sqlite3_prepare_v2(
                     srv->db,
@@ -1612,19 +1733,21 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
                     "   json_object('id', 'bypassPermissions', 'name', 'Allow all'))),"
                     "  'configOptions', json(?3)),"
                     " CASE WHEN ?4 != '' THEN json_object('models', json_object('currentModelId', ?4,"
-                    "  'availableModels', json_array(json_object('modelId', ?4)))) ELSE json_object() END)",
+                    "  'availableModels', json(?5))) ELSE json_object() END)",
                     -1, &rq, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(rq, 1, sid, -1, SQLITE_STATIC);
                 sqlite3_bind_text(rq, 2, asv_perm_to_acp_mode(cur_pm), -1, SQLITE_STATIC);
                 sqlite3_bind_text(rq, 3, cfg_opts, -1, SQLITE_STATIC);
                 sqlite3_bind_text(rq, 4, cur_model, -1, SQLITE_STATIC);
+                sqlite3_bind_text(rq, 5, avail_models, -1, SQLITE_STATIC);
                 if (sqlite3_step(rq) == SQLITE_ROW && sqlite3_column_text(rq, 0)) {
                     res = strdup((const char *)sqlite3_column_text(rq, 0));
                 }
             }
             sqlite3_finalize(rq);
-            free(cfg_opts);
         }
+        free(cfg_opts);
+        free(avail_models);
     }
     if (res) {
         asv_send_result(srv, srv->db, id_json, res);

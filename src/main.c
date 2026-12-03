@@ -276,6 +276,10 @@ static void catch_interrupt_and_term(void) {
 
 static int usage(void);
 
+static int is_help_flag(const char *s) {
+    return s && (strcmp(s, "--help") == 0 || strcmp(s, "-h") == 0);
+}
+
 /* A setting (malloc'd), or NULL: picu_setting in ~/.pic/pic.sqlite. */
 static char *setting(const char *key) { return pic_setting(key); }
 
@@ -688,6 +692,13 @@ static int list_models_run(int json, int all, int refresh, const char *filter, c
 
 static int models_command(int argc, char **argv) {
     int json = 0, all = 0, refresh = 0;
+    if (argc >= 1 && is_help_flag(argv[0])) {
+        fputs("usage: pic models [--json] [--all] [--refresh]\n"
+              "       pic models use NAME [--key LABEL] [--json]\n"
+              "       pic models --default NAME | --last NAME | --thinking-default LEVEL\n",
+              stdout);
+        return 0;
+    }
     if (argc >= 1 && strcmp(argv[0], "use") == 0) {
         return models_use(argc - 1, argv + 1);
     }
@@ -774,20 +785,53 @@ static int endpoint_name(void *ctx, const pic_endpoint *e) {
     return 0;
 }
 
-/* pic endpoints [list] | add NAME URL [--api API] [--key | --basic] [--ca PATH] | remove NAME | refresh [NAME]. */
+static int endpoints_usage(FILE *out, int rc) {
+    fputs("usage: pic endpoints [list] [--json]\n"
+          "       pic endpoints add NAME URL [--api API] [--key | --basic] [--ca PATH] [--mgmt-key [none]]\n"
+          "       pic endpoints remove NAME\n"
+          "       pic endpoints refresh [NAME]\n",
+          out);
+    return rc;
+}
+
+/* pic endpoints [list] [--json] | add NAME URL [--api API] [--key | --basic] [--ca PATH] | remove NAME | refresh [NAME]. */
 static int endpoints_command(int argc, char **argv) {
     char err[PIC_ERR_CAP];
     int count = 0;
-    if (argc == 0 || (argc == 1 && strcmp(argv[0], "list") == 0)) {
-        int n = 0;
-        if (pic_endpoints_each(print_endpoint, &n) != 0) {
-            fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
-            return 1;
+    if (argc >= 1 && is_help_flag(argv[0])) {
+        return endpoints_usage(stdout, 0);
+    }
+    if (argc == 0 || strcmp(argv[0], "list") == 0 || (argc == 1 && strcmp(argv[0], "--json") == 0)) {
+        int as_json = json_events;
+        if (argc == 1 && strcmp(argv[0], "--json") == 0) {
+            as_json = 1;
+        } else if (argc == 2 && strcmp(argv[0], "list") == 0 && strcmp(argv[1], "--json") == 0) {
+            as_json = 1;
+        } else if (argc > 1) {
+            return endpoints_usage(stderr, 2);
         }
-        if (n == 0) {
-            puts("No saved endpoints (pic endpoints add NAME URL saves one).");
+        if (as_json) {
+            pic_rpc_call call;
+            memset(&call, 0, sizeof call);
+            if (pic_get_endpoints_rpc.answer(&call) != 0) {
+                fprintf(stderr, "pic: %s\n", call.err[0] ? call.err : "cannot read ~/.pic/pic.sqlite");
+                return 1;
+            }
+            puts(call.data);
+            free(call.data);
+            return 0;
         }
-        return 0;
+        {
+            int n = 0;
+            if (pic_endpoints_each(print_endpoint, &n) != 0) {
+                fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
+                return 1;
+            }
+            if (n == 0) {
+                puts("No saved endpoints (pic endpoints add NAME URL saves one).");
+            }
+            return 0;
+        }
     }
     if (strcmp(argv[0], "add") == 0 && argc >= 3) {
         char key[2 * PIC_CRED_KEY_CAP], user[2 * PIC_CRED_KEY_CAP], mgmt_key[2 * PIC_CRED_KEY_CAP];
@@ -884,6 +928,12 @@ static int endpoints_command(int argc, char **argv) {
             fprintf(stderr, "pic: %s\n", err);
             return 1;
         }
+        if (want_key && !key[0] && !isatty(STDIN_FILENO)) {
+            pic_cred_wipe(key, sizeof key);
+            pic_cred_wipe(user, sizeof user);
+            fputs("pic: the key is empty (pipe the key on stdin when not on a terminal)\n", stderr);
+            return 1;
+        }
         if (want_mgmt) {
             (void)snprintf(prompt, sizeof prompt, "Management key for %s: ", argv[1]);
             if (read_key(prompt, mgmt_key, sizeof mgmt_key, err, sizeof err) < 0) {
@@ -891,6 +941,13 @@ static int endpoints_command(int argc, char **argv) {
                 pic_cred_wipe(user, sizeof user);
                 pic_cred_wipe(mgmt_key, sizeof mgmt_key);
                 fprintf(stderr, "pic: %s\n", err);
+                return 1;
+            }
+            if (!mgmt_key[0] && !isatty(STDIN_FILENO)) {
+                pic_cred_wipe(key, sizeof key);
+                pic_cred_wipe(user, sizeof user);
+                pic_cred_wipe(mgmt_key, sizeof mgmt_key);
+                fputs("pic: the management key is empty (pipe the management key on stdin when not on a terminal)\n", stderr);
                 return 1;
             }
         }
@@ -1120,6 +1177,12 @@ static int harnesses_command(int argc, char **argv) {
                 pic_cred_wipe(key, sizeof key);
                 pic_cred_wipe(user, sizeof user);
                 fprintf(stderr, "pic: %s\n", strip_pic_prefix(err));
+                return 1;
+            }
+            if (want_key && !key[0] && !isatty(STDIN_FILENO)) {
+                pic_cred_wipe(key, sizeof key);
+                pic_cred_wipe(user, sizeof user);
+                fputs("pic: the key is empty (pipe the key on stdin when not on a terminal)\n", stderr);
                 return 1;
             }
             rc = pic_acp_harness_add_http(argv[1], norm, clear_ca ? "" : ca ? ca_norm : NULL, basic ? user : NULL,
@@ -1936,6 +1999,11 @@ static int key_login(const char *provider, const char *label, const pic_model *m
     if (n < 0) {
         pic_cred_wipe(key, sizeof key);
         fprintf(stderr, "pic: %s\n", err);
+        return 1;
+    }
+    if (n == 0 && !isatty(STDIN_FILENO)) {
+        pic_cred_wipe(key, sizeof key);
+        fputs("pic: the key is empty (pipe the key on stdin when not on a terminal)\n", stderr);
         return 1;
     }
     {
@@ -3157,6 +3225,26 @@ static int auth_status(int argc, char **argv) {
     return c.soon > 0 ? 1 : 0; /* --expiring DAYS: 1 when a key in use expires within it */
 }
 
+typedef struct {
+    sqlite3_str *t;
+    int n;
+} main_keys_json_ctx;
+
+static int print_key_json(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
+    main_keys_json_ctx *k = ctx;
+    (void)kind;
+    sqlite3_str_appendall(k->t, k->n ? ",{\"name\":" : "{\"name\":");
+    pic_rpc_quote(k->t, name);
+    sqlite3_str_appendf(k->t, ",\"addedMs\":%lld,\"usedMs\":", created_ms);
+    if (used_ms) {
+        sqlite3_str_appendf(k->t, "%lld}", used_ms);
+    } else {
+        sqlite3_str_appendall(k->t, "null}");
+    }
+    k->n++;
+    return 0;
+}
+
 static int print_key(void *ctx, const char *name, const char *kind, long long created_ms, long long used_ms) {
     char added[32], used[32];
     time_t t = (time_t)(created_ms / 1000);
@@ -3233,6 +3321,27 @@ static int user_command(int argc, char **argv, const char *workspace) {
     if (strcmp(argv[0], "logout") == 0 && argc == 2) {
         return logout_command(argv[1]);
     }
+    if (strcmp(argv[0], "auth") == 0 && argc == 1) {
+        if (json_events) {
+            auth_json = 1;
+        }
+        return auth_status(0, NULL);
+    }
+    if (strcmp(argv[0], "auth") == 0 && argc >= 2 && is_help_flag(argv[1])) {
+        fputs("usage: pic auth [status [--check | --refresh] [--active] [--expiring DAYS] [--json] [PROVIDER[:LABEL]]]\n"
+              "       pic auth login PROVIDER [--api-key] [--as LABEL] [--command CMD] [--expires WHEN] [--no-browser] [--json]\n"
+              "       pic auth use PROVIDER LABEL [--for PATTERN] [--json] | PROVIDER --for PATTERN --clear [--json]\n"
+              "       pic auth logout PROVIDER[:LABEL] [--json]\n"
+              "       pic auth import VAR [PROVIDER] [--as LABEL] [--force]\n"
+              "       pic auth expires PROVIDER[:LABEL] DATE|Nd|never [--json]\n"
+              "       pic auth budget PROVIDER[:LABEL] AMOUNT|none [--period monthly|total] [--json]\n"
+              "       pic auth rekey keychain|file|passphrase | reset [--yes]\n",
+              stdout);
+        return 0;
+    }
+    if (strcmp(argv[0], "auth") == 0 && argc == 2 && strcmp(argv[1], "--json") == 0) {
+        return auth_status(1, argv + 1);
+    }
     if (strcmp(argv[0], "auth") == 0 && argc >= 2 && strcmp(argv[1], "login") == 0) {
         return auth_login(argc - 2, argv + 2);
     }
@@ -3283,15 +3392,48 @@ static int user_command(int argc, char **argv, const char *workspace) {
     if (strcmp(argv[0], "auth") == 0 && argc == 3 && strcmp(argv[1], "rekey") == 0) {
         return rekey_command(argv[2]);
     }
-    if (strcmp(argv[0], "keys") == 0 && argc == 1) {
-        int n = 0;
-        if (pic_cred_each(print_key, &n) != 0) {
-            fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
-            return 1;
+    if (strcmp(argv[0], "keys") == 0) {
+        if (argc >= 2 && is_help_flag(argv[1])) {
+            fputs("usage: pic keys [--json]\n"
+                  "List stored credential names and dates (never secret values).\n",
+                  stdout);
+            return 0;
         }
-        if (n == 0) {
-            puts("No stored keys (pic login PROVIDER stores one).");
+        if ((argc == 1 && json_events) || (argc == 2 && strcmp(argv[1], "--json") == 0)) {
+            main_keys_json_ctx k = {sqlite3_str_new(NULL), 0};
+            char *out;
+            sqlite3_str_appendall(k.t, "{\"keys\":[");
+            if (pic_cred_each(print_key_json, &k) != 0) {
+                sqlite3_free(sqlite3_str_finish(k.t));
+                fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
+                return 1;
+            }
+            sqlite3_str_appendall(k.t, "]}");
+            out = sqlite3_str_finish(k.t);
+            if (!out) {
+                fputs("pic: out of memory\n", stderr);
+                return 1;
+            }
+            puts(out);
+            sqlite3_free(out);
+            return 0;
         }
+        if (argc == 1) {
+            int n = 0;
+            if (pic_cred_each(print_key, &n) != 0) {
+                fputs("pic: cannot read ~/.pic/pic.sqlite\n", stderr);
+                return 1;
+            }
+            if (n == 0) {
+                puts("No stored keys (pic login PROVIDER stores one).");
+            }
+            return 0;
+        }
+    }
+    if (strcmp(argv[0], "prompts") == 0 && argc >= 2 && is_help_flag(argv[1])) {
+        fputs("usage: pic prompts [--json]\n"
+              "List prompt templates from ~/.pic/prompts and trusted .pic/prompts.\n",
+              stdout);
         return 0;
     }
     if (strcmp(argv[0], "prompts") == 0 && (argc == 1 || (argc == 2 && strcmp(argv[1], "--json") == 0))) {
@@ -3302,6 +3444,12 @@ static int user_command(int argc, char **argv, const char *workspace) {
         }
         pic_prompts_print(&p, stdout, argc == 2);
         pic_prompts_free(&p);
+        return 0;
+    }
+    if (strcmp(argv[0], "skills") == 0 && argc >= 2 && is_help_flag(argv[1])) {
+        fputs("usage: pic skills [--json]\n"
+              "List skills from ~/.pic/skills and trusted .pic/skills.\n",
+              stdout);
         return 0;
     }
     if (strcmp(argv[0], "skills") == 0 && (argc == 1 || (argc == 2 && strcmp(argv[1], "--json") == 0))) {
@@ -7020,8 +7168,13 @@ int main(int argc, char **argv) {
         acp_mode = 1;
         for (int k = i + 1; k < argc; k++) {
             const char *opt = argv[k];
-            if (strcmp(opt, "--help") == 0 || strcmp(opt, "-h") == 0) {
-                print_usage(stdout);
+            if (is_help_flag(opt)) {
+                fputs("usage: pic acp [-C DIR] [--db PATH] [--model MODEL] [--thinking LEVEL]\n"
+                      "               [--permission-mode MODE] [--tools LIST] [--exclude-tools LIST]\n"
+                      "               [--no-tools] [--no-builtin-tools] [--exec-timeout SECONDS]\n"
+                      "               [--provider-script FILE] [--provider-url URL]\n"
+                      "Serve ACP v1 JSON-RPC 2.0 over stdio.\n",
+                      stdout);
                 return 0;
             }
             if (tool_switch(opt)) {
@@ -7191,6 +7344,14 @@ int main(int argc, char **argv) {
         return prc;
     }
     if (i < argc && strcmp(argv[i], "usage") == 0) { /* usage --lapse --all [--json], the flags in any order */
+        if (argc - i >= 2 && is_help_flag(argv[i + 1])) {
+            fputs("usage: pic usage --by-trial [--json]\n"
+                  "       pic usage --by-tool [--json]\n"
+                  "       pic usage --by-wake [--json]\n"
+                  "       pic usage --lapse [--all] [--json]\n",
+                  stdout);
+            return 0;
+        }
         int has_lapse = 0, has_all = 0, has_json = 0, other = 0;
         for (int a = i + 1; a < argc; a++) {
             has_lapse |= strcmp(argv[a], "--lapse") == 0;
@@ -7243,6 +7404,24 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (i < argc && strcmp(argv[i], "settings") == 0) { /* stored in ~/.pic/pic.sqlite */
+        if (argc - i >= 2 && is_help_flag(argv[i + 1])) {
+            fputs("usage: pic settings [--json]\n"
+                  "       pic settings KEY [VALUE]\n"
+                  "       pic settings --unset KEY\n",
+                  stdout);
+            return 0;
+        }
+        if ((argc - i == 1 && json_events) || (argc - i == 2 && strcmp(argv[i + 1], "--json") == 0)) {
+            pic_rpc_call call;
+            memset(&call, 0, sizeof call);
+            if (pic_get_settings_rpc.answer(&call) != 0) {
+                fprintf(stderr, "pic: %s\n", call.err[0] ? call.err : "cannot read ~/.pic/pic.sqlite");
+                return 1;
+            }
+            puts(call.data);
+            free(call.data);
+            return 0;
+        }
         if (argc - i == 1) {
             return pic_settings_each(print_setting, NULL) == 0 ? 0 : 1;
         }
@@ -7268,6 +7447,44 @@ int main(int argc, char **argv) {
             return saved == 0 ? 0 : 1;
         }
         return usage();
+    }
+    /* Focused --help / -h for journal subcommands before touching or creating .pic/. */
+    if (i + 1 < argc && is_help_flag(argv[i + 1])) {
+        if (strcmp(argv[i], "sessions") == 0) {
+            fputs("usage: pic sessions [--json] | --all [--json]\n"
+                  "       pic sessions archived [--json] | prompts --json\n"
+                  "       pic sessions delete ID|NAME... | restore [ID|NAME]\n"
+                  "       pic sessions trash [--json] | empty-trash\n",
+                  stdout);
+            return 0;
+        }
+        if (strcmp(argv[i], "hooks") == 0) {
+            fputs("usage: pic hooks\n"
+                  "       pic hooks end REASON\n"
+                  "List configured command hooks from ~/.pic/hooks.json and trusted .pic/hooks.json.\n",
+                  stdout);
+            return 0;
+        }
+        if (strcmp(argv[i], "loop") == 0) {
+            fputs("usage: pic loop [--session ID] [--all] [--json]\n"
+                  "       pic loop [--session ID] [EVERY] PROMPT\n"
+                  "       pic loop pause|resume|stop|approve|decline ID | fire\n",
+                  stdout);
+            return 0;
+        }
+        if (strcmp(argv[i], "remote-control") == 0 || strcmp(argv[i], "rc") == 0) {
+            fputs("usage: pic rc [--session ID] [--link | --ssh]\n"
+                  "       pic remote-control [--session ID] [--link | --ssh]\n"
+                  "Show the phone pairing link and QR code, or ssh command, for a conversation.\n",
+                  stdout);
+            return 0;
+        }
+        if (strcmp(argv[i], "doctor") == 0) {
+            fputs("usage: pic doctor [--json]\n"
+                  "Inspect and migrate the workspace journal, stopping older pic processes holding it.\n",
+                  stdout);
+            return 0;
+        }
     }
     /* No command: the line mode, when a person is at a terminal. */
     if (i >= argc && !rpc_mode && !(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {

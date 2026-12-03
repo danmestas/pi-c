@@ -1133,6 +1133,11 @@ send({"id": "cfg2", "type": "configure_subagent", "subagentId": sid, "model": "o
 cfg2 = wait_for(lambda e: e.get("id") == "cfg2")
 assert cfg2.get("success") and cfg2["data"]["model"] == "opus" and cfg2["data"]["permissionMode"] == "read-only", cfg2
 
+# steer_subagent with wait=true blocks until the steered turn completes and returns settled idle state.
+send({"id": "st_wait", "type": "steer_subagent", "subagentId": sid, "message": "progressive-tool", "wait": True})
+st_wait = wait_for(lambda e: e.get("id") == "st_wait")
+assert st_wait.get("success") and st_wait["data"].get("state") == "idle", st_wait
+
 send({"id": "stp", "type": "stop_subagent", "subagentId": sid, "action": "terminate"})
 assert wait_for(lambda e: e.get("id") == "stp").get("success")
 p.stdin.close()

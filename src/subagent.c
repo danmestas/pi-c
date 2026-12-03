@@ -6739,8 +6739,8 @@ static int sa_rpc_inspect(pic_rpc_call *c) {
 
 static int sa_rpc_steer(pic_rpc_call *c) {
     sqlite3 *mem = NULL;
-    char *id = NULL, *msg = NULL, *deliv = NULL, *intr_s = NULL;
-    int intr = 1, rc = -1;
+    char *id = NULL, *msg = NULL, *deliv = NULL, *intr_s = NULL, *wait_s = NULL;
+    int intr = 1, wait_flag = 0, rc = -1;
     char st[24] = "", canon[PIC_SUBAGENT_ID_CAP] = "";
     sqlite3_str *t;
     if (c->line && sqlite3_open(":memory:", &mem) == SQLITE_OK) {
@@ -6751,6 +6751,7 @@ static int sa_rpc_steer(pic_rpc_call *c) {
             mem, "SELECT CASE json_type(?1,'$.delivery') WHEN 'text' THEN json_extract(?1,'$.delivery') END", c->line,
             NULL, NULL);
         intr_s = sa_sql_text(mem, "SELECT json_extract(?1,'$.interrupt')", c->line, NULL, NULL);
+        wait_s = sa_sql_text(mem, "SELECT json_extract(?1,'$.wait')", c->line, NULL, NULL);
         sqlite3_close(mem);
     }
     if (deliv && *deliv) {
@@ -6764,12 +6765,16 @@ static int sa_rpc_steer(pic_rpc_call *c) {
             free(msg);
             free(deliv);
             free(intr_s);
+            free(wait_s);
             return -1;
         }
     } else if (intr_s && (strcmp(intr_s, "0") == 0 || strcmp(intr_s, "false") == 0)) {
         intr = 0;
     }
-    rc = sa_steer_ex(c->db, id, msg, intr, 0, st, sizeof st, canon, sizeof canon, c->err, sizeof c->err);
+    if (wait_s && (strcmp(wait_s, "1") == 0 || strcmp(wait_s, "true") == 0)) {
+        wait_flag = 1;
+    }
+    rc = sa_steer_ex(c->db, id, msg, intr, wait_flag, st, sizeof st, canon, sizeof canon, c->err, sizeof c->err);
     if (rc == 0) {
         char *res;
         t = sqlite3_str_new(NULL);
@@ -6788,6 +6793,7 @@ static int sa_rpc_steer(pic_rpc_call *c) {
     free(msg);
     free(deliv);
     free(intr_s);
+    free(wait_s);
     return rc == 0 && c->data ? 0 : -1;
 }
 

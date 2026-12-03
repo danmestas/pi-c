@@ -1771,7 +1771,7 @@ static void draw(app *a) {
             mark = all;
         }
         int room = mark && a->cols >= 60 ? (int)strlen(mark) + 3 : 0;
-        int rcw = rc_show ? 4 : 0;
+        int rcw = rc_show ? 5 : 0;
         tui_footer_where(ws, home, a->branch, a->name[0] ? a->name : a->conv_title[0] ? a->conv_title : a->conversation[0] ? a->conversation : "new conversation",
                          a->cols - room - rcw > 0 ? (size_t)(a->cols - room - rcw) : 1, line, sizeof line);
         if (room) {
@@ -1781,7 +1781,7 @@ static void draw(app *a) {
         a->rc_x = -1;
         if (rc_show) { /* "/rc" at the right edge of this row */
             app_text t = {NULL, 0, 0};
-            size_t fit = tui_fit(line, strlen(line), (size_t)a->cols - 4), w = tui_width(line, fit);
+            size_t fit = tui_fit(line, strlen(line), (size_t)a->cols - 5), w = tui_width(line, fit);
             (void)text_add(&t, DIM, strlen(DIM));
             (void)text_add(&t, line, fit);
             for (size_t i = w; i + 3 < (size_t)a->cols; i++) {
@@ -13537,6 +13537,10 @@ static int portal_spawn_and_open(app *a, const char *harness, const char *perm_o
     sqlite3_str_appendall(t, "\"harness\":");
     cl_quote_to(t, harness);
     sqlite3_str_appendall(t, ",\"portal\":true");
+    if (strcmp(harness, "pic") == 0 && a->model[0]) {
+        sqlite3_str_appendall(t, ",\"model\":");
+        cl_quote_to(t, a->model);
+    }
     if (pm) {
         sqlite3_str_appendall(t, ",\"permissionMode\":");
         cl_quote_to(t, pm);
