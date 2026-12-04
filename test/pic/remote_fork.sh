@@ -328,8 +328,9 @@ if [ -n "${DRIVE:-}" ]; then
     phone_pair "$T/pht" "Phone TUI"
     await "$T/pht.out" 'code '
     code=$(sed -n 's/^code //p' "$T/pht.out")
-    say 'expect Pair "Phone TUI"?' "expect $code" 'expect y approve' 'send y' 'expect ● Remote control is on' 'expect Paired Phone TUI.'
+    say 'expect Pair "Phone TUI"?' "expect $code" 'expect y approve' 'send y' 'expect ● Remote control is on'
     tx 'Paired Phone TUI.'
+    tx '● Remote control is on'
     gone $PH
     [ "$rc" = 0 ] || fail "tui pair: phone exit $rc: $(cat "$T/pht.out")"
     grep -qx paired "$T/pht.out" || fail "tui pair: phone: $(cat "$T/pht.out")"
