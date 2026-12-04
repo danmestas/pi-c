@@ -126,10 +126,22 @@ void pic_noise_pair_derive(const unsigned char ps[32], unsigned char psk[32], un
 /* The offer's 122 bytes: 0x01, mailbox id, pic's static public key, ps, expires (Unix seconds).
  * read: 0 with the parts, or -1 when the bytes are not a version-1 offer. */
 #define PIC_NOISE_OFFER 122
+#define PIC_NOISE_CODE_LEN 10
+#define PIC_NOISE_CODE_BOX (PIC_NOISE_OFFER + PIC_NOISE_TAG)
 void pic_noise_offer(const unsigned char mailbox[16], const unsigned char pub[PIC_NOISE_PUB], const unsigned char ps[32],
                      uint64_t expires, unsigned char out[PIC_NOISE_OFFER]);
 int pic_noise_offer_read(const unsigned char *in, size_t n, unsigned char mailbox[16], unsigned char pub[PIC_NOISE_PUB],
                          unsigned char ps[32], uint64_t *expires);
+/* The typed pairing code (section 2, "A code to type"): 50 random bits from BITS[0..6] as 10
+ * Crockford base32 symbols in CODE, and XXXXX-XXXXX in FMT (optional). */
+void pic_noise_code_encode(const unsigned char bits[7], char code[11], char fmt[12]);
+/* PBKDF2-HMAC-SHA256(code, "pic-rc/1 code", 200000, 64 bytes) -> lookup id (out[0..16]) and
+ * AES-256-GCM key (out[32..64]), sealing the 122-byte OFFER into the 138-byte BOX (zero IV,
+ * AAD "pic-rc/1 code"). open decrypts BOX back to OFFER (0, or -1 if the tag fails). */
+void pic_noise_code_seal(const char code[10], const unsigned char offer[PIC_NOISE_OFFER], unsigned char id[16],
+                         unsigned char box[PIC_NOISE_CODE_BOX]);
+int pic_noise_code_open(const char code[10], const unsigned char box[PIC_NOISE_CODE_BOX],
+                        unsigned char offer[PIC_NOISE_OFFER]);
 
 /* base64url without padding. b64u_enc: OUT holds 4 * ceil(N / 3) + 1; returns the length.
  * b64u_dec: the decoded length, or -1 for bad input or too small a buffer. */

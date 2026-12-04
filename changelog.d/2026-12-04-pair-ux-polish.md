@@ -1,0 +1,1 @@
+- `/rc` and `pic remote pair` now show a 10-character pairing code alongside a compact QR code, with a side-by-side layout and single-key copy (`c` code, `l` link) in the terminal UI.

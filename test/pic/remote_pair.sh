@@ -11,6 +11,12 @@ FAULTS=1
 [ "${1:-}" = --no-faults ] && FAULTS=0
 here=$(cd "$(dirname "$0")" && pwd)
 S=$here/streams
+NODE=
+if [ -n "${PIC_NODE:-}" ]; then
+    NODE=$("$PIC_NODE" -p process.execPath 2> /dev/null) || NODE=$PIC_NODE
+elif command -v node > /dev/null 2>&1; then
+    NODE=$(node -p process.execPath 2> /dev/null) || NODE=
+fi
 T=$(mktemp -d "${TMPDIR:-/tmp}/pic-remote-pair.XXXXXX")
 export HOME="$T/home"
 . "$here/remote_lib.sh"
@@ -28,6 +34,31 @@ printf 'PASS: a relay that wants an invite: pairing names the setting\n'
 # and the pairing channel is gone at the relay afterwards.
 offer
 case "$URL" in "$BASE/#p1."*) ;; *) fail "offer: address $URL" ;; esac
+CODE=$(sed -n 's/.*"code":"\([^"]*\)".*/\1/p' "$PO" | head -1)
+QRURL=$(sed -n 's/.*"qrUrl":"\([^"]*\)".*/\1/p' "$PO" | head -1)
+printf '%s' "$CODE" | grep -Eq '^[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$' || fail "offer: bad code '$CODE' in $(cat "$PO")"
+CODE10=$(printf '%s' "$CODE" | tr -d '-')
+[ "$QRURL" = "$BASE/#c.$CODE10" ] || fail "offer: bad qrUrl '$QRURL' (want $BASE/#c.$CODE10)"
+if [ -x "$NODE" ]; then
+    "$NODE" --input-type=module -e '
+const [base, url, code10] = process.argv.slice(1);
+const enc = new TextEncoder();
+const b64u = (b) => Buffer.from(b).toString("base64url");
+const fromB64u = (s) => new Uint8Array(Buffer.from(s, "base64url"));
+const k0 = await crypto.subtle.importKey("raw", enc.encode(code10), "PBKDF2", false, ["deriveBits"]);
+const out = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: enc.encode("pic-rc/1 code"), iterations: 200000 }, k0, 512));
+const id = b64u(out.slice(0, 16));
+const r1 = await fetch(`${base}/v1/code/${id}`);
+if (r1.status !== 200) throw new Error(`GET /v1/code/${id}: status ${r1.status}`);
+const { box } = await r1.json();
+const key = await crypto.subtle.importKey("raw", out.slice(32, 64), "AES-GCM", false, ["decrypt"]);
+const offer = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(12), additionalData: enc.encode("pic-rc/1 code") }, key, fromB64u(box)));
+const want = fromB64u(url.slice(url.indexOf("#p1.") + 4));
+if (Buffer.compare(offer, want) !== 0) throw new Error("decrypted offer differs from #p1. link");
+const r2 = await fetch(`${base}/v1/code/${id}`);
+if (r2.status !== 404) throw new Error(`second GET /v1/code/${id}: status ${r2.status}, want 404`);
+' "$BASE" "$URL" "$CODE10" || fail "offer: GET /v1/code/:id WebCrypto cross-check failed"
+fi
 phone_pair "$T/ph1" "Phone One"
 await "$PO" '"type":"code"'
 await "$T/ph1.out" 'code '
@@ -57,6 +88,18 @@ gone $PH
 [ "$rc" = 4 ] || fail "reused: phone exit $rc: $(cat "$T/ph1b.out")"
 [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "reused: rows"
 printf 'PASS: a used pairing address is refused by the relay\n'
+
+# Fallback when an older relay does not support PUT /v1/m/:m/code (404): no code field, qrUrl falls back to #p1.
+ctl 'no-code?1'
+offer
+grep -qF '"code":' "$PO" && fail "fallback: code set despite 404: $(cat "$PO")"
+QRURL=$(sed -n 's/.*"qrUrl":"\([^"]*\)".*/\1/p' "$PO" | head -1)
+[ "$QRURL" = "$URL" ] || fail "fallback: qrUrl '$QRURL' != url '$URL'"
+kill -TERM "$PP" 2> /dev/null || :
+gone $PP
+exec 3>&-
+ctl 'no-code?0'
+printf 'PASS: fallback when PUT /v1/m/:m/code returns 404: omits code and uses full #p1. qrUrl\n'
 
 # A no at the terminal: the phone hears pair_refused and nothing is written.
 offer
@@ -461,6 +504,7 @@ if [ -n "${DRIVE:-}" ]; then
     gone $PH
     [ "$rc" = 3 ] || fail "typeahead: phone exit $rc: $(cat "$T/pr5.out")"
     gone $DP
+    grep -aqF 'Pairing code:' "$T/pr5.tx" || fail "cli pair: missing Pairing code: $(cat "$T/pr5.tx")"
     grep -aqF 'Pair "Odd?Name"? It should show' "$T/pr5.tx" || fail "name: prompt: $(cat "$T/pr5.tx")"
 fi
 printf 'PASS: a name'"'"'s control and bidi characters are replaced, and the prompt quotes it\n'

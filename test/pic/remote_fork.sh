@@ -299,7 +299,9 @@ gone "$RP"
 if [ -n "${DRIVE:-}" ]; then
     TX="$T/tui.tx"
     mkfifo "$T/tui.in"
-    env -u PIC_TEST_PASSPHRASE PIC_TEST_RC="-|testmac.local|1" "$DRIVE" "$TX" 220 70 \
+    printf '#!/bin/sh\ncat > "%s/clip"\n' "$T" > "$T/clipcmd"
+    chmod +x "$T/clipcmd"
+    env -u PIC_TEST_PASSPHRASE PIC_TEST_RC="-|testmac.local|1" PIC_TEST_CLIPBOARD_CMD="$T/clipcmd" "$DRIVE" "$TX" 220 70 \
         "$PIC" --db "$DB" --workspace "$WS" --model fake/m < "$T/tui.in" > "$T/tui.out" 2>&1 &
     TP=$!
     bg $TP
@@ -318,16 +320,17 @@ if [ -n "${DRIVE:-}" ]; then
     # The store is locked in this process: /rc asks for the passphrase (and, once, whether to stop
     # asking: no), then pairs.
     say 'expect fake/m' 'send /rc\r' 'expect /rc goes on once it opens' 'send remote-test-pass\r' \
-        'expect Stop asking for this passphrase?' 'send n' 'expect Scan this with the phone' \
-        'expect check its six digits here' # the line after the address: the address is all there
-    tx 'check its six digits here'
-    URL=$(plain | grep -o "$BASE/#p1\.[A-Za-z0-9_-]*" | awk '{ if (length($0) > length(u)) u = $0 } END { print u }')
-    [ -n "$URL" ] || fail "tui pair: no address on the page"
+        'expect Stop asking for this passphrase?' 'send n' 'expect Scan with your phone' \
+        'expect Waiting for phone' 'send l' 'expect Copied pairing link'
+    tx 'Copied pairing link'
+    URL=$(cat "$T/clip" 2>/dev/null || true)
+    [ -n "$URL" ] || fail "tui pair: no address copied by l"
     phone_pair "$T/pht" "Phone TUI"
     await "$T/pht.out" 'code '
     code=$(sed -n 's/^code //p' "$T/pht.out")
-    say "expect Pair \"Phone TUI\"? It should show $code. [y/N]" 'send y' 'expect Paired Phone TUI.' 'expect ● Remote control is on'
+    say 'expect Pair "Phone TUI"?' "expect $code" 'expect y approve' 'send y' 'expect ● Remote control is on'
     tx 'Paired Phone TUI.'
+    tx '● Remote control is on'
     gone $PH
     [ "$rc" = 0 ] || fail "tui pair: phone exit $rc: $(cat "$T/pht.out")"
     grep -qx paired "$T/pht.out" || fail "tui pair: phone: $(cat "$T/pht.out")"
@@ -339,7 +342,7 @@ if [ -n "${DRIVE:-}" ]; then
     grep -qF 'pic remote is not running' "$T/tuistatus.out" || fail "tui s: $(cat "$T/tuistatus.out")"
     printf 'PASS: /rc with no phone pairs one: the passphrase, the QR code and address, the code, a yes, remote on, the phone listed\n'
     # p, then Esc before any phone answers: the offer ends and nothing is paired.
-    say 'send p' 'expect Scan this with the phone' 'send \e' 'expect Pairing cancelled.' 'expect s turn on'
+    say 'send p' 'expect Scan with your phone' 'send \e' 'expect Pairing cancelled.' 'expect s turn on'
     tx 'Pairing cancelled.'
     [ "$(uq 'SELECT count(*) FROM picu_remote_device')" = 1 ] || fail "tui cancel: rows"
     printf 'PASS: Esc cancels a pairing in /rc\n'

@@ -460,7 +460,7 @@ typedef struct {
     char rc_link[2048]; /* the phone page's address for this conversation, "" with no phone paired */
     long rc_cancel_ms;
     char rc_after;    /* the key that waits for the store's passphrase */
-    char rc_url[1024], rc_name[80], rc_code[16], rc_note[300];
+    char rc_url[1024], rc_qr_url[1024], rc_pair_code[16], rc_copy_msg[96], rc_name[80], rc_code[16], rc_note[300];
     char rc_dev[8][36], rc_devname[8][80], rc_devseen[8][40];
     /* pic remote, started here detached (/rc): restarted if it crashes while this runs */
     pid_t rcp_pid;
@@ -7328,23 +7328,19 @@ static void rc_render(app *a) {
             (void)snprintf(a->ov_hint, sizeof a->ov_hint, "%s", rc_copy_said(a->rc_copied, 1));
         }
     } else if (a->rc_pairing) {
-        (void)snprintf(a->ov_title, sizeof a->ov_title, "Pair a phone  (%s)",
-                       a->rc_stage == RC_CODE ? "y: pair \xc2\xb7 n: no \xc2\xb7 esc: cancel" : "esc: cancel");
-        if (a->rc_cancel_ms) {
-            rc_page_add(&page, &len, "Cancelling\xe2\x80\xa6\n");
-        } else if (a->rc_stage == RC_ANSWERED) {
-            rc_page_add(&page, &len, "Telling the phone\xe2\x80\xa6\n");
-        } else if (a->rc_stage == RC_CODE) {
-            (void)snprintf(line, sizeof line, "Pair \"%s\"? It should show %s. [y/N]\n", a->rc_name, a->rc_code);
-            rc_page_add(&page, &len, line);
-            rc_page_add(&page, &len, "Say y only if the phone shows the same six digits.\n");
-        } else if (!a->rc_url[0]) {
-            rc_page_add(&page, &len, "Making the pairing offer\xe2\x80\xa6\n");
+        (void)snprintf(a->ov_title, sizeof a->ov_title, "Pair a phone");
+        if (a->rc_stage == RC_OFFER && a->rc_url[0] && !a->rc_cancel_ms) {
+            int qrows = 0;
+            const char *src = a->rc_qr_url[0] ? a->rc_qr_url : a->rc_url;
+            page = tui_remote_qr(src, 1, &qrows);
+            if (!page) {
+                page = strdup("");
+            }
+            if (a->rc_copy_msg[0]) {
+                (void)snprintf(a->ov_hint, sizeof a->ov_hint, "%s", a->rc_copy_msg);
+            }
         } else {
-            rc_page_add(&page, &len, "Scan this with the phone's camera, or open the link on it (good once, for ten minutes):\n");
-            rc_page_qr(&page, &len, a->rc_url);
-            rc_page_link(&page, &len, a->rc_url);
-            rc_page_add(&page, &len, "Then tap Pair this phone, and check its six digits here.\n");
+            page = strdup("");
         }
     } else if (a->rc_devices == 0 && a->rc_view != RC_DEVICES) {
         (void)snprintf(a->ov_title, sizeof a->ov_title, "\xe2\x97\x8b No phone is paired");
@@ -7411,7 +7407,7 @@ static void rc_render(app *a) {
             rc_page_add(&page, &len, "! It runs an older pic than the one installed now; r restarts it.\n");
         }
     }
-    if (a->rc_note[0]) {
+    if (a->rc_note[0] && !a->rc_pairing) {
         (void)snprintf(line, sizeof line, "%s\n", a->rc_note);
         rc_page_add(&page, &len, line);
     }
@@ -7506,7 +7502,7 @@ static void remote_open(app *a, const char *arg) {
 /* p: pic remote pair --pipe in a child, its lines read by rc_pump. */
 static void rc_pair_start(app *a) {
     const char *args[] = {"remote", "pair", "--pipe", NULL};
-    a->rc_note[0] = a->rc_url[0] = a->rc_name[0] = a->rc_code[0] = '\0';
+    a->rc_note[0] = a->rc_url[0] = a->rc_qr_url[0] = a->rc_pair_code[0] = a->rc_copy_msg[0] = a->rc_name[0] = a->rc_code[0] = '\0';
     a->rc_confirm = 0;
     if (spawn_in(a, &a->rc_child, args, 1) != 0) {
         (void)snprintf(a->rc_note, sizeof a->rc_note, "\xe2\x9c\x97 could not start pic remote pair");
@@ -7657,12 +7653,19 @@ static void rc_pump(app *a) {
             char *type = jget(a, c->outbuf.buf, "$.type");
             if (type && strcmp(type, "offer") == 0) {
                 char *url = jget(a, c->outbuf.buf, "$.url");
+                char *code = jget(a, c->outbuf.buf, "$.code");
+                char *qurl = jget(a, c->outbuf.buf, "$.qrUrl");
                 (void)snprintf(a->rc_url, sizeof a->rc_url, "%s", url ? url : "");
+                (void)snprintf(a->rc_pair_code, sizeof a->rc_pair_code, "%s", code ? code : "");
+                (void)snprintf(a->rc_qr_url, sizeof a->rc_qr_url, "%s", qurl && *qurl ? qurl : a->rc_url);
                 free(url);
+                free(code);
+                free(qurl);
             } else if (type && strcmp(type, "code") == 0) {
                 char *name = jget(a, c->outbuf.buf, "$.name"), *code = jget(a, c->outbuf.buf, "$.code");
                 (void)snprintf(a->rc_name, sizeof a->rc_name, "%s", name ? name : "");
                 (void)snprintf(a->rc_code, sizeof a->rc_code, "%s", code ? code : "");
+                a->rc_copy_msg[0] = '\0';
                 a->rc_stage = RC_CODE;
                 free(name);
                 free(code);
@@ -8785,7 +8788,7 @@ static void wk_stop_all(app *a) {
     wk_open(a);
 }
 
-/* A key while pairing: y or n once the code is up; Esc cancels. 1 when it was taken. */
+/* A key while pairing: c/l copy during offer; y or n once the 6-digit code is up; Esc cancels. */
 static void rc_pair_key(app *a, char c) {
     if (a->rc_stage == RC_CODE && (c == 'y' || c == 'Y' || c == 'n' || c == 'N')) {
         const char *say = c == 'y' || c == 'Y' ? "y\n" : "n\n";
@@ -8793,7 +8796,27 @@ static void rc_pair_key(app *a, char c) {
             (void)kill(a->rc_child.pid, SIGTERM);
         }
         a->rc_stage = RC_ANSWERED;
+        a->rc_copy_msg[0] = '\0';
         rc_render(a);
+    } else if (a->rc_stage == RC_OFFER && a->rc_url[0] && !a->rc_cancel_ms) {
+        if ((c == 'c' || c == 'C') && a->rc_pair_code[0]) {
+            int how = copy_text(a->rc_pair_code);
+            if (how == COPY_NATIVE) {
+                (void)snprintf(a->rc_copy_msg, sizeof a->rc_copy_msg, "Copied %s to clipboard", a->rc_pair_code);
+            } else if (how == COPY_TERMINAL) {
+                (void)snprintf(a->rc_copy_msg, sizeof a->rc_copy_msg, "Sent %s to terminal clipboard", a->rc_pair_code);
+            } else {
+                (void)snprintf(a->rc_copy_msg, sizeof a->rc_copy_msg, "Could not copy code");
+            }
+            rc_render(a);
+        } else if (c == 'l' || c == 'L' || ((c == 'c' || c == 'C') && !a->rc_pair_code[0])) {
+            int how = copy_text(a->rc_url);
+            (void)snprintf(a->rc_copy_msg, sizeof a->rc_copy_msg, "%s",
+                           how == COPY_NATIVE     ? "Copied pairing link to clipboard"
+                           : how == COPY_TERMINAL ? "Sent pairing link to terminal clipboard"
+                                                  : "Could not copy pairing link");
+            rc_render(a);
+        }
     }
 }
 
@@ -8995,6 +9018,306 @@ static void ov_enter(app *a) {
     }
 }
 
+static void rc_url_host(const char *url, char *out, size_t cap) {
+    const char *p = strstr(url, "://");
+    size_t n;
+    p = p ? p + 3 : url;
+    n = strcspn(p, "/?#");
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(out, p, n);
+    out[n] = '\0';
+}
+
+static void rc_seg_add(app_text *t, size_t *used, size_t cap, const char *style, const char *s) {
+    size_t fit;
+    if (!s || !*s || *used >= cap) {
+        return;
+    }
+    fit = tui_fit(s, strlen(s), cap - *used);
+    if (!fit) {
+        return;
+    }
+    if (style && *style) {
+        (void)text_add(t, style, strlen(style));
+    }
+    (void)text_add(t, s, fit);
+    if (style && *style) {
+        (void)text_add(t, RESET, strlen(RESET));
+    }
+    *used += tui_width(s, fit);
+}
+
+static void rc_add_link_lines(tui_lines *tail, const char *link, int ncols) {
+    size_t cols = ncols > 2 ? (size_t)ncols : 2, left = strlen(link);
+    for (const char *l = link; left > 0;) {
+        size_t take = tui_fit(l, left, cols);
+        app_text t = {NULL, 0, 0};
+        take = take ? take : left;
+        (void)text_add(&t, l, take);
+        (void)text_add(&t, RESET, strlen(RESET));
+        if (take < left) {
+            (void)text_add(&t, TUI_ROW_WRAPS, strlen(TUI_ROW_WRAPS));
+        }
+        (void)tui_lines_add(tail, t.buf, t.len);
+        free(t.buf);
+        l += take;
+        left -= take;
+    }
+}
+
+static void rc_pair_panel_row(const app *a, const char *host, int has_code, int row, app_text *t, size_t *used,
+                              size_t cap) {
+    if (has_code) {
+        switch (row) {
+        case 0:
+            rc_seg_add(t, used, cap, CYAN, "1.");
+            rc_seg_add(t, used, cap, "", " Scan with your phone's camera");
+            break;
+        case 1:
+            rc_seg_add(t, used, cap, DIM, "   or open ");
+            rc_seg_add(t, used, cap, DIM, host);
+            break;
+        case 3:
+            rc_seg_add(t, used, cap, CYAN, "2.");
+            rc_seg_add(t, used, cap, "", " Or enter this code on your phone:");
+            break;
+        case 4:
+            rc_seg_add(t, used, cap, CYAN,
+                       "   \xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                       "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                       "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90");
+            break;
+        case 5:
+            rc_seg_add(t, used, cap, CYAN, "   \xe2\x94\x82   ");
+            rc_seg_add(t, used, cap, BOLD, a->rc_pair_code);
+            rc_seg_add(t, used, cap, CYAN, "   \xe2\x94\x82");
+            break;
+        case 6:
+            rc_seg_add(t, used, cap, CYAN,
+                       "   \xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                       "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                       "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98");
+            break;
+        case 7:
+            rc_seg_add(t, used, cap, DIM, "   Good once, for 10 min");
+            break;
+        case 9:
+            rc_seg_add(t, used, cap, CYAN, "3.");
+            rc_seg_add(t, used, cap, "", " Confirm the 6 digits here");
+            break;
+        case 10:
+            rc_seg_add(t, used, cap, DIM, "   Waiting for phone\xe2\x80\xa6");
+            break;
+        default:
+            break;
+        }
+    } else {
+        switch (row) {
+        case 0:
+            rc_seg_add(t, used, cap, CYAN, "1.");
+            rc_seg_add(t, used, cap, "", " Scan with your phone's camera");
+            break;
+        case 1:
+            rc_seg_add(t, used, cap, DIM, "   or open the link below (10 min)");
+            break;
+        case 3:
+            rc_seg_add(t, used, cap, CYAN, "2.");
+            rc_seg_add(t, used, cap, "", " Confirm the 6 digits here");
+            break;
+        case 4:
+            rc_seg_add(t, used, cap, DIM, "   Waiting for phone\xe2\x80\xa6");
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static void rc_pair_lines(app *a, tui_lines *tail) {
+    size_t cap = a->cols > 2 ? (size_t)a->cols : 2;
+    if (a->rc_cancel_ms) {
+        add_fit(tail, DIM, "  Cancelling\xe2\x80\xa6", a->cols);
+        return;
+    }
+    if (a->rc_stage == RC_ANSWERED) {
+        add_fit(tail, DIM, "  Telling the phone\xe2\x80\xa6", a->cols);
+        return;
+    }
+    if (a->rc_stage == RC_CODE) {
+        app_text t = {NULL, 0, 0};
+        size_t used = 0;
+        if (a->rows >= 14) {
+            (void)tui_lines_add(tail, "", 0);
+        }
+        rc_seg_add(&t, &used, cap, "", "  Pair \"");
+        rc_seg_add(&t, &used, cap, BOLD, a->rc_name);
+        rc_seg_add(&t, &used, cap, "", "\"?");
+        (void)tui_lines_add(tail, t.buf ? t.buf : "", t.len);
+        free(t.buf);
+        (void)tui_lines_add(tail, "", 0);
+        add_fit(tail, CYAN,
+                "    \xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90",
+                a->cols);
+        t = (app_text){NULL, 0, 0};
+        used = 0;
+        rc_seg_add(&t, &used, cap, CYAN, "    \xe2\x94\x82   ");
+        rc_seg_add(&t, &used, cap, BOLD, a->rc_code);
+        rc_seg_add(&t, &used, cap, CYAN, "   \xe2\x94\x82");
+        (void)tui_lines_add(tail, t.buf ? t.buf : "", t.len);
+        free(t.buf);
+        add_fit(tail, CYAN,
+                "    \xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"
+                "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98",
+                a->cols);
+        (void)tui_lines_add(tail, "", 0);
+        add_fit(tail, "", "  Approve only if your phone shows the same 6 digits.", a->cols);
+        (void)tui_lines_add(tail, "", 0);
+        t = (app_text){NULL, 0, 0};
+        used = 0;
+        rc_seg_add(&t, &used, cap, BOLD, "  y");
+        rc_seg_add(&t, &used, cap, DIM, " approve \xc2\xb7 ");
+        rc_seg_add(&t, &used, cap, BOLD, "n");
+        rc_seg_add(&t, &used, cap, DIM, " decline \xc2\xb7 ");
+        rc_seg_add(&t, &used, cap, BOLD, "esc");
+        rc_seg_add(&t, &used, cap, DIM, " cancel");
+        (void)tui_lines_add(tail, t.buf ? t.buf : "", t.len);
+        free(t.buf);
+        return;
+    }
+    if (!a->rc_url[0]) {
+        add_fit(tail, DIM, "  Making the pairing offer\xe2\x80\xa6", a->cols);
+        return;
+    }
+    const char *qr_rows[64];
+    size_t qr_lens[64];
+    int qr_n = 0, qr_w = 0;
+    for (const char *at = a->ov_data ? a->ov_data : ""; *at && qr_n < 64;) {
+        const char *nl = strchr(at, '\n');
+        size_t n = nl ? (size_t)(nl - at) : strlen(at);
+        if (n > 0) {
+            qr_rows[qr_n] = at;
+            qr_lens[qr_n] = n;
+            if (qr_n == 0) {
+                qr_w = (int)tui_width(at, n);
+            }
+            qr_n++;
+        }
+        at += n + (nl != NULL);
+    }
+    char host[256];
+    rc_url_host(a->rc_url, host, sizeof host);
+    int has_code = a->rc_pair_code[0] != '\0';
+    int rpanel_n = has_code ? 11 : 5;
+    int left_pad = a->cols >= 76 ? 2 : 1;
+    int link_rows = has_code ? 0 : (int)((strlen(a->rc_url) + cap - 1) / cap);
+    int overhead = 1 + 1 + (a->ov_hint[0] ? 1 : 0) + (a->rc_note[0] ? 1 : 0) + 2 + (a->up_ready ? 1 : 0);
+    int side_by_side = qr_n > 0 && a->cols >= 74 && left_pad + qr_w + 3 + 36 <= a->cols;
+    int body_rows = side_by_side ? (qr_n > rpanel_n ? qr_n : rpanel_n) + link_rows : qr_n + 1 + rpanel_n + link_rows;
+    int show_qr = qr_n > 0 && qr_w <= a->cols && body_rows + overhead <= a->rows;
+    int used_rows = show_qr ? body_rows : rpanel_n + link_rows + (qr_n > 0 ? 1 : 0);
+    int avail_pad = a->rows - (overhead + used_rows);
+    if (avail_pad >= 1) {
+        (void)tui_lines_add(tail, "", 0);
+    }
+    if (side_by_side && show_qr) {
+        int rows = qr_n > rpanel_n ? qr_n : rpanel_n;
+        int top = qr_n > rpanel_n ? (qr_n - rpanel_n) / 2 : 0;
+        for (int i = 0; i < rows; i++) {
+            app_text t = {NULL, 0, 0};
+            size_t used = 0;
+            for (int p = 0; p < left_pad; p++) {
+                (void)text_add(&t, " ", 1);
+                used++;
+            }
+            if (i < qr_n) {
+                (void)text_add(&t, "\x1b[38;5;231;48;5;16m", 19);
+                (void)text_add(&t, qr_rows[i], qr_lens[i]);
+                (void)text_add(&t, RESET, strlen(RESET));
+                used += (size_t)qr_w;
+            } else {
+                for (int p = 0; p < qr_w; p++) {
+                    (void)text_add(&t, " ", 1);
+                    used++;
+                }
+            }
+            if (i >= top && i < top + rpanel_n) {
+                rc_seg_add(&t, &used, cap, "", "   ");
+                rc_pair_panel_row(a, host, has_code, i - top, &t, &used, cap);
+            }
+            (void)tui_lines_add(tail, t.buf ? t.buf : "", t.len);
+            free(t.buf);
+        }
+        if (!has_code) {
+            rc_add_link_lines(tail, a->rc_url, a->cols);
+        }
+    } else {
+        if (show_qr) {
+            for (int i = 0; i < qr_n; i++) {
+                app_text t = {NULL, 0, 0};
+                for (int p = 0; p < left_pad && left_pad + qr_w <= a->cols; p++) {
+                    (void)text_add(&t, " ", 1);
+                }
+                (void)text_add(&t, "\x1b[38;5;231;48;5;16m", 19);
+                (void)text_add(&t, qr_rows[i], qr_lens[i]);
+                (void)text_add(&t, RESET, strlen(RESET));
+                (void)tui_lines_add(tail, t.buf ? t.buf : "", t.len);
+                free(t.buf);
+            }
+            (void)tui_lines_add(tail, "", 0);
+        } else if (qr_n > 0) {
+            add_fit(tail, DIM, "  Make the window taller to show the QR code", a->cols);
+        }
+        for (int i = 0; i < rpanel_n; i++) {
+            app_text t = {NULL, 0, 0};
+            size_t used = 0;
+            rc_seg_add(&t, &used, cap, "", left_pad >= 2 ? "  " : " ");
+            rc_pair_panel_row(a, host, has_code, i, &t, &used, cap);
+            (void)tui_lines_add(tail, t.buf ? t.buf : "", t.len);
+            free(t.buf);
+        }
+        if (!has_code) {
+            rc_add_link_lines(tail, a->rc_url, a->cols);
+        }
+    }
+    if (avail_pad >= 2) {
+        (void)tui_lines_add(tail, "", 0);
+    }
+    {
+        app_text t = {NULL, 0, 0};
+        size_t used = 0;
+        rc_seg_add(&t, &used, cap, "", left_pad >= 2 ? "  " : " ");
+        if (has_code) {
+            rc_seg_add(&t, &used, cap, "", "c");
+            rc_seg_add(&t, &used, cap, DIM, " copy code \xc2\xb7 ");
+            rc_seg_add(&t, &used, cap, "", "l");
+            rc_seg_add(&t, &used, cap, DIM, " copy link \xc2\xb7 ");
+            rc_seg_add(&t, &used, cap, "", "esc");
+            rc_seg_add(&t, &used, cap, DIM, " cancel");
+        } else {
+            rc_seg_add(&t, &used, cap, "", "c");
+            rc_seg_add(&t, &used, cap, DIM, " copy link \xc2\xb7 ");
+            rc_seg_add(&t, &used, cap, "", "esc");
+            rc_seg_add(&t, &used, cap, DIM, " cancel");
+        }
+        (void)tui_lines_add(tail, t.buf ? t.buf : "", t.len);
+        free(t.buf);
+    }
+    if (a->ov_hint[0]) {
+        app_text t = {NULL, 0, 0};
+        size_t used = 0;
+        rc_seg_add(&t, &used, cap, GREEN, left_pad >= 2 ? "  \xe2\x9c\x93 " : " \xe2\x9c\x93 ");
+        rc_seg_add(&t, &used, cap, CYAN, a->ov_hint);
+        (void)tui_lines_add(tail, t.buf ? t.buf : "", t.len);
+        free(t.buf);
+    }
+    if (a->rc_note[0]) {
+        add_fit(tail, strncmp(a->rc_note, "\xe2\x9c\x97", 3) == 0 ? RED : "", a->rc_note, a->cols);
+    }
+}
+
 static void overlay_lines(app *a, tui_lines *tail) {
     char line[1024];
     int first = a->ov_sel < 10 ? 0 : a->ov_sel - 9;
@@ -9007,6 +9330,10 @@ static void overlay_lines(app *a, tui_lines *tail) {
         tui_lines_clear(&w);
     } else {
         add_fit(tail, BOLD, a->ov_title, a->cols);
+    }
+    if (a->ov == OV_REMOTE && a->rc_pairing) {
+        rc_pair_lines(a, tail);
+        return;
     }
     if (a->ov == OV_REMOTE) { /* a page, not a list: the QR code white on black on any theme */
         /* Its rows, wrapped as they will be: a QR code that does not fit with

@@ -753,3 +753,94 @@ size_t pic_noise_webpush(const pic_noise_keypair *as, const unsigned char salt[1
     nz_wipe(nk, sizeof nk);
     return o;
 }
+
+/* ---- typed pairing code (section 2, "A code to type") ------------------------------- */
+
+#define NZ_CODE_SALT "pic-rc/1 code"
+#define NZ_CODE_ITER 200000u
+
+void pic_noise_code_encode(const unsigned char bits[7], char code[11], char fmt[12]) {
+    static const char alpha[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    uint64_t n = 0;
+    for (int i = 0; i < 7; i++) {
+        n = (n << 8) | bits[i];
+    }
+    n >>= 6; /* top 50 of 56 bits */
+    for (int i = PIC_NOISE_CODE_LEN - 1; i >= 0; i--) {
+        code[i] = alpha[n & 31u];
+        n >>= 5;
+    }
+    code[PIC_NOISE_CODE_LEN] = '\0';
+    if (fmt) {
+        memcpy(fmt, code, 5);
+        fmt[5] = '-';
+        memcpy(fmt + 6, code + 5, 5);
+        fmt[11] = '\0';
+    }
+}
+
+static void nz_pbkdf2_sha256_block(const br_hmac_key_context *kc, const void *salt, size_t saltn, uint32_t idx,
+                                   unsigned iterations, unsigned char out[32]) {
+    br_hmac_context hc;
+    unsigned char u[32], be[4];
+    be[0] = (unsigned char)(idx >> 24);
+    be[1] = (unsigned char)(idx >> 16);
+    be[2] = (unsigned char)(idx >> 8);
+    be[3] = (unsigned char)idx;
+    br_hmac_init(&hc, kc, 0);
+    br_hmac_update(&hc, salt, saltn);
+    br_hmac_update(&hc, be, 4);
+    br_hmac_out(&hc, u);
+    memcpy(out, u, 32);
+    for (unsigned i = 1; i < iterations; i++) {
+        br_hmac_init(&hc, kc, 0);
+        br_hmac_update(&hc, u, 32);
+        br_hmac_out(&hc, u);
+        for (size_t j = 0; j < 32; j++) {
+            out[j] ^= u[j];
+        }
+    }
+    nz_wipe(u, sizeof u);
+    nz_wipe(&hc, sizeof hc);
+}
+
+static void nz_code_derive(const char code[10], unsigned char id[16], unsigned char key[32]) {
+    br_hmac_key_context kc;
+    unsigned char b1[32];
+    br_hmac_key_init(&kc, &br_sha256_vtable, code, PIC_NOISE_CODE_LEN);
+    if (id) {
+        nz_pbkdf2_sha256_block(&kc, NZ_CODE_SALT, sizeof NZ_CODE_SALT - 1, 1, NZ_CODE_ITER, b1);
+        memcpy(id, b1, 16);
+        nz_wipe(b1, sizeof b1);
+    }
+    nz_pbkdf2_sha256_block(&kc, NZ_CODE_SALT, sizeof NZ_CODE_SALT - 1, 2, NZ_CODE_ITER, key);
+    nz_wipe(&kc, sizeof kc);
+}
+
+void pic_noise_code_seal(const char code[10], const unsigned char offer[PIC_NOISE_OFFER], unsigned char id[16],
+                         unsigned char box[PIC_NOISE_CODE_BOX]) {
+    unsigned char key[32], iv[12];
+    memset(iv, 0, sizeof iv);
+    nz_code_derive(code, id, key);
+    memcpy(box, offer, PIC_NOISE_OFFER);
+    (void)nz_gcm(key, 32, iv, (const unsigned char *)NZ_CODE_SALT, sizeof NZ_CODE_SALT - 1, box, PIC_NOISE_OFFER, 1);
+    nz_wipe(key, sizeof key);
+}
+
+int pic_noise_code_open(const char code[10], const unsigned char box[PIC_NOISE_CODE_BOX],
+                        unsigned char offer[PIC_NOISE_OFFER]) {
+    unsigned char key[32], iv[12], tmp[PIC_NOISE_CODE_BOX];
+    int ok;
+    memset(iv, 0, sizeof iv);
+    nz_code_derive(code, NULL, key);
+    memcpy(tmp, box, sizeof tmp);
+    ok = nz_gcm(key, 32, iv, (const unsigned char *)NZ_CODE_SALT, sizeof NZ_CODE_SALT - 1, tmp, PIC_NOISE_OFFER, 0);
+    if (ok) {
+        memcpy(offer, tmp, PIC_NOISE_OFFER);
+    } else {
+        nz_wipe(offer, PIC_NOISE_OFFER);
+    }
+    nz_wipe(tmp, sizeof tmp);
+    nz_wipe(key, sizeof key);
+    return ok ? 0 : -1;
+}
