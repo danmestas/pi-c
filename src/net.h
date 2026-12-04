@@ -75,6 +75,9 @@ int pic_net_connect(pic_net *n, const char *host, int port, int tls, int idle_se
 /* Changes the idle limit for N's waits from the next one on: a stream that allowed a few seconds
  * to connect and answer allows longer once it is open. */
 void pic_net_set_idle(pic_net *n, int idle_seconds);
+/* Moves N's overall deadline to deadline_seconds from now: a stream that allowed a few seconds
+ * for connect, TLS and response headers gets its full lifetime once it is open. */
+void pic_net_set_deadline(pic_net *n, int deadline_seconds);
 /* The last connect's steps in ms, each from the one before (-1: not reached): looking up the name,
  * the TCP connect, the TLS handshake (0 without TLS). */
 void pic_net_phases(const pic_net *n, long ms[3]);

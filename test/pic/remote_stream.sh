@@ -362,3 +362,49 @@ expect {"type":"pong"}
 EOS
 done_ok $PR "429: ping after Retry-After"
 printf 'PASS: HTTP 429 logs Retry-After and phase breakdown, waits, and reconnects cleanly\n'
+
+# Partial HTTP/1.1 200 OK + slowloris headers (bytes every 400 ms, never finishing headers):
+# must still time out at the overall RMT_SETUP_S deadline (2 s), treat !opened as a setup failure,
+# log phase breakdown, retry immediately, and recover.
+before_slow=$(wc -l < "$RO")
+t0=$(date +%s)
+ctl 'slowhead?1'
+ctl cut
+i=0
+until tail -n +$((before_slow + 1)) "$RO" | grep -qF 'the stream did not open ('; do
+    i=$((i + 1)); [ "$i" -lt 300 ] || fail "slowhead: no did-not-open line: $(tail -n +$((before_slow + 1)) "$RO")"; sleep 0.05
+done
+tail -n +$((before_slow + 1)) "$RO" | grep -qE 'the stream did not open \(.*ran past its deadline; DNS [0-9.]+ s, TCP [0-9.]+ s, TLS [0-9.]+ s, answer [0-9.]+ s\); trying again now' ||
+    fail "slowhead: missing deadline/phase breakdown: $(tail -n +$((before_slow + 1)) "$RO")"
+script "$T/ph1" <<EOS
+send {"type":"ping"}
+expect {"type":"pong"}
+EOS
+done_ok $PR "slowhead: ping after partial 200 slowloris"
+t1=$(date +%s)
+[ $((t1 - t0)) -lt 10 ] || fail "slowhead: recovery took $((t1 - t0)) s (expected ~2 s)"
+printf 'PASS: partial 200 slowloris headers cut off at setup deadline in %d s with immediate retry and phase breakdown\n' "$((t1 - t0))"
+
+# Connect-rate pacing: 5 clean recycles in a few seconds (attempts == 0) triggers pacing under
+# RMT_CONNECTS=5/min, and pic remote status reports reconnecting with reason and retryInMs > 0.
+kill "$RP"
+gone "$RP"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_RECYCLE_MS=300 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+ctl 'life?400'
+await "$RO" 'pacing stream reopen for '
+ctl 'life?0'
+i=0
+until "$PIC" remote status > "$T/pace.out" && grep -qF 'pacing reconnects under the relay' "$T/pace.out"; do
+    i=$((i + 1)); [ "$i" -lt 200 ] || fail "pace: status: $(cat "$T/pace.out")"; sleep 0.05
+done
+grep -qF 'pic remote: reconnecting to ' "$T/pace.out" || fail "pace: expected reconnecting: $(cat "$T/pace.out")"
+grep -qF 'stalled' "$T/pace.out" && fail "pace: should not say stalled: $(cat "$T/pace.out")"
+"$PIC" remote status --json > "$T/pace.json"
+[ "$("$SQLITE3" :memory: "SELECT json_extract(readfile('$T/pace.json'), '\$.state') = 'reconnecting' AND json_extract(readfile('$T/pace.json'), '\$.retryInMs') > 0")" = 1 ] ||
+    fail "pace: json: $(cat "$T/pace.json")"
+printf 'PASS: connect-rate pacing triggers after 5 opens/min and status reports reconnecting with reason and retryInMs\n'

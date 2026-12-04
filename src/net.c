@@ -1128,24 +1128,45 @@ int pic_net_connect(pic_net *n, const char *host, int port, int tls, int idle_se
     if (count > 0) {
         n->t_dns = now_ns();
     }
-    for (int i = 0; i < count && n->fd < 0; i++) {
-        if (n->web) {
-            const struct sockaddr *sa = (const struct sockaddr *)&addrs[i].addr;
-            int lp;
-            if (!pic_net_addr_public(sa) && !(n->web_port > 0 && is_loopback_addr(sa, &lp) && lp == n->web_port)) {
-                char shown[INET6_ADDRSTRLEN] = "?";
-                const void *raw = sa->sa_family == AF_INET ? (const void *)&((const struct sockaddr_in *)sa)->sin_addr
-                                                           : (const void *)&((const struct sockaddr_in6 *)sa)->sin6_addr;
-                (void)inet_ntop(sa->sa_family, raw, shown, sizeof shown);
-                n->refused = 1;
-                why(n, "%s%s%s%s is not a public address (private, loopback, link-local, metadata or reserved)", host,
-                    strcmp(host, shown) == 0 ? "" : " resolves to ", strcmp(host, shown) == 0 ? "" : shown,
-                    strcmp(host, shown) == 0 ? "" : ", which");
-                continue;
+    {
+        int saved_idle = n->idle_ms;
+        for (int i = 0; i < count && n->fd < 0; i++) {
+            if (n->web) {
+                const struct sockaddr *sa = (const struct sockaddr *)&addrs[i].addr;
+                int lp;
+                if (!pic_net_addr_public(sa) && !(n->web_port > 0 && is_loopback_addr(sa, &lp) && lp == n->web_port)) {
+                    char shown[INET6_ADDRSTRLEN] = "?";
+                    const void *raw = sa->sa_family == AF_INET ? (const void *)&((const struct sockaddr_in *)sa)->sin_addr
+                                                               : (const void *)&((const struct sockaddr_in6 *)sa)->sin6_addr;
+                    (void)inet_ntop(sa->sa_family, raw, shown, sizeof shown);
+                    n->refused = 1;
+                    why(n, "%s%s%s%s is not a public address (private, loopback, link-local, metadata or reserved)", host,
+                        strcmp(host, shown) == 0 ? "" : " resolves to ", strcmp(host, shown) == 0 ? "" : shown,
+                        strcmp(host, shown) == 0 ? "" : ", which");
+                    continue;
+                }
             }
+            n->refused = 0;
+            /* When multiple addresses exist (e.g. IPv6 + IPv4), split remaining setup time across
+             * remaining addresses so one blackholed address cannot starve the fallback. */
+            if (count - i > 1) {
+                uint64_t now = now_ns();
+                if (now >= n->deadline) {
+                    (void)why(n, "the server: the request ran past its deadline");
+                    break;
+                }
+                uint64_t rem64 = (n->deadline - now) / 1000000u;
+                uint64_t slice64 = rem64 / (uint64_t)(count - i);
+                if (slice64 < 1000u) {
+                    slice64 = rem64 < 1000u ? rem64 : 1000u;
+                }
+                n->idle_ms = saved_idle > 0 && slice64 < (uint64_t)saved_idle ? (int)slice64 : saved_idle;
+            } else {
+                n->idle_ms = saved_idle;
+            }
+            (void)try_addr(n, &addrs[i], host, port);
         }
-        n->refused = 0;
-        (void)try_addr(n, &addrs[i], host, port);
+        n->idle_ms = saved_idle;
     }
     free(addrs);
     if (n->fd < 0) {
@@ -1177,6 +1198,10 @@ int pic_net_connect(pic_net *n, const char *host, int port, int tls, int idle_se
 }
 
 void pic_net_set_idle(pic_net *n, int idle_seconds) { n->idle_ms = idle_seconds * 1000; }
+
+void pic_net_set_deadline(pic_net *n, int deadline_seconds) {
+    n->deadline = now_ns() + (uint64_t)deadline_seconds * 1000000000u;
+}
 
 void pic_net_phases(const pic_net *n, long ms[3]) {
     uint64_t at[3] = {n->t_dns, n->t_tcp, n->t_tls}, from = n->t_start;

@@ -95,6 +95,7 @@ typedef struct {
     long long beat_ms;
     int deaf; /* /_test/deaf: keepalives only */
     int dead; /* /_test/lost: nothing at all */
+    int slowhead; /* /_test/slowhead: sent HTTP 200 status line, dripping headers without blank line */
     long long opened_ms; /* when its stream began */
     int closing;
     long long due_ms; /* /_test/slow: when its POST to a down lane is taken */
@@ -105,7 +106,7 @@ static held hold[MAX_HELD];
 static conn conns[MAX_CONN];
 static unsigned long long next_id = 1, first_id = 1;
 static const char *invite;
-static int drop_down, dup_up, lost_armed, lose_post, hang_up, rate_429_s;
+static int drop_down, dup_up, lost_armed, lose_post, hang_up, slowhead_up, rate_429_s;
 static long long beat_ms = 15000, down_until, mute_until, life_ms, slow_bps;
 static const char *state_file;
 
@@ -574,6 +575,9 @@ static void handle(conn *c, const char *method, const char *path, const char *he
         } else if (strncmp(act, "hang?", 5) == 0) {
             hang_up = atoi(act + 5);
             reply(c, 204, "No Content", NULL, NULL);
+        } else if (strncmp(act, "slowhead?", 9) == 0) {
+            slowhead_up = atoi(act + 9);
+            reply(c, 204, "No Content", NULL, NULL);
         } else if (strncmp(act, "429?", 4) == 0) {
             rate_429_s = atoi(act + 4);
             reply(c, 204, "No Content", NULL, NULL);
@@ -727,6 +731,14 @@ static void handle(conn *c, const char *method, const char *path, const char *he
         if (hang_up > 0) {
             hang_up--;
             c->inlen = 0; /* /_test/hang: accept and send no headers until client gives up */
+            return;
+        }
+        if (slowhead_up > 0) {
+            slowhead_up--;
+            c->inlen = 0; /* /_test/slowhead: partial 200 headers dripped past setup deadline */
+            c->slowhead = 1;
+            c->beat_ms = now_ms();
+            out_str(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n");
             return;
         }
         if (rate_429_s > 0) {
@@ -997,6 +1009,10 @@ int main(int argc, char **argv) {
                     out_str(c, ": beat\n\n");
                     c->beat_ms = now;
                 }
+            }
+            if (c->slowhead && !c->closing && now - c->beat_ms >= 400) {
+                out_str(c, "X-Slow: 1\r\n");
+                c->beat_ms = now;
             }
             if (c->due_ms && !c->closing && now >= c->due_ms) {
                 try_request(c);

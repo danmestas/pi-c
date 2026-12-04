@@ -740,7 +740,9 @@ typedef struct {
     long long try_ms;
     int tries;
     long long opens[RMT_CONNECTS];
-    atomic_llong pace_until; /* mono ms until an optional quiet probe has a free open slot */
+    long long open_wall[RMT_CONNECTS]; /* wall ms parallel to opens[], so sleep/wake ages them out */
+    atomic_llong pace_until;      /* mono ms until an optional quiet probe has a free open slot */
+    atomic_llong pace_until_wall; /* wall ms parallel to pace_until */
     atomic_llong retry_at; /* wall ms of the next try while waiting */
     char why[256];        /* the last failure, written before state changes */
     /* what the mailbox stream has read: the last event id, and records and bytes so far */
@@ -753,6 +755,7 @@ typedef struct {
     atomic_int probe;      /* the loop asks for a quiet reopen: a stream with no records may be a ghost */
     int asked;             /* this connection was dropped for a kick (the stream's thread only) */
     int probed;            /* this connection was dropped for a probe (the stream's thread only) */
+    int opened;            /* 1 once HTTP 200 response headers completed in rmt_stream_head (stream thread only) */
     /* A pairing channel's stream in pic remote: told to quit when its offer ends, and freed by
      * whichever of the loop and the thread lets go of it last. */
     atomic_int quit;
@@ -893,13 +896,18 @@ static int rmt_stream_head(void *ctx, const pic_http_resp *r) {
     rmt_stream *s = ((void **)ctx)[0];
     pic_net *net = ((void **)ctx)[2];
     if (r->status == 200) {
-        long long now = rmt_mono_ms();
+        long long now = rmt_mono_ms(), wall = rmt_wall_ms();
+        s->opened = 1;
         atomic_store(&s->quiet_from, now);
-        atomic_store(&s->byte_ms, rmt_wall_ms());
+        atomic_store(&s->byte_ms, wall);
         pic_net_set_idle(net, rmt_idle_s()); /* open now: the relay's comments come every 15 s */
+        pic_net_set_deadline(net, 900);      /* and raise the setup deadline to the stream's 15-minute cap */
         memmove(s->opens, s->opens + 1, sizeof s->opens - sizeof s->opens[0]);
+        memmove(s->open_wall, s->open_wall + 1, sizeof s->open_wall - sizeof s->open_wall[0]);
         s->opens[RMT_CONNECTS - 1] = now;
+        s->open_wall[RMT_CONNECTS - 1] = wall;
         atomic_store(&s->pace_until, s->opens[0] ? s->opens[0] + 60000 : 0);
+        atomic_store(&s->pace_until_wall, s->open_wall[0] ? s->open_wall[0] + 60000 : 0);
     }
     if (r->status == 200 && atomic_load(&s->state) != RMT_CONN_CONNECTED) {
         long long now = rmt_mono_ms();
@@ -950,6 +958,25 @@ static int rmt_setup_s(void) {
     return RMT_SETUP_S;
 }
 
+/* How long (ms) to wait before opening another stream so we stay within RMT_CONNECTS opens per
+ * minute. Uses both monotonic and wall-clock age so laptop sleep (where monotonic pauses) does not
+ * cause a spurious 60 s wait on wake. Stream thread only. */
+static long long rmt_pace_wait_ms(const rmt_stream *s) {
+    long long now, wall, mage, wage, age;
+    if (!s->opens[0]) {
+        return 0;
+    }
+    now = rmt_mono_ms();
+    wall = rmt_wall_ms();
+    mage = now - s->opens[0];
+    wage = wall - s->open_wall[0];
+    if (mage < 0 || mage >= 60000 || wage >= 60000) {
+        return 0;
+    }
+    age = wage > mage ? wage : mage;
+    return 60000 - age;
+}
+
 /* Waits up to MS for S's wake pipe: 1 when a kick (with KICKS) cut it short, else 0 once the time is
  * up or the stream is told to quit. A wake that is not a kick is drained and the wait goes on. */
 static int rmt_stream_pause(rmt_stream *s, long long ms, int kicks) {
@@ -963,9 +990,10 @@ static int rmt_stream_pause(rmt_stream *s, long long ms, int kicks) {
             return 1;
         }
         if (!s->has_wake) {
-            struct timespec ts = {(time_t)(left / 1000), (long)(left % 1000) * 1000000L};
+            long long step = left > 50 ? 50 : left;
+            struct timespec ts = {0, (long)step * 1000000L};
             (void)nanosleep(&ts, NULL);
-            return 0;
+            continue;
         }
         {
             struct pollfd pf = {s->wake[0], POLLIN, 0};
@@ -1011,10 +1039,9 @@ static void *rmt_stream_main(void *arg) {
         long long t0;
         int rc, setup;
         /* the relay counts the streams it opens: the oldest of the last RMT_CONNECTS a minute ago first */
-        if (s->opens[0]) {
-            long long age = rmt_mono_ms() - s->opens[0];
-            if (age < 60000) {
-                long long pace = 60000 - age;
+        {
+            long long pace = rmt_pace_wait_ms(s);
+            if (pace > 0) {
                 (void)snprintf(s->why, sizeof s->why, "pacing reconnects under the relay's rate limit");
                 atomic_store(&s->retry_at, rmt_wall_ms() + pace);
                 atomic_store(&s->state, RMT_CONN_WAITING);
@@ -1037,7 +1064,7 @@ static void *rmt_stream_main(void *arg) {
         pic_http_resp_init(&r, rmt_stream_body, ctx);
         r.on_head = rmt_stream_head;
         atomic_store(&s->state, RMT_CONN_CONNECTING);
-        s->asked = s->probed = 0;
+        s->asked = s->probed = s->opened = 0;
         /* A new connection is what a kick or a probe asks for: one that came before it is done. The flags
          * are cleared before the pipe is drained, so a kick that lands in between keeps both its flag and
          * its byte, and ends this connection as a kick rather than as a failure. */
@@ -1054,7 +1081,10 @@ static void *rmt_stream_main(void *arg) {
         }
         t0 = s->try_ms = rmt_mono_ms();
         s->tries++;
-        rc = pic_http_get(net, s->url, hdrs, s->last[0] ? 3 : 2, &r, rmt_setup_s(), 900, err, sizeof err);
+        {
+            int setup_s = rmt_setup_s();
+            rc = pic_http_get(net, s->url, hdrs, s->last[0] ? 3 : 2, &r, setup_s, setup_s, err, sizeof err);
+        }
         pic_sse_free(&p);
         /* Ended by the wake (no byte came to read the kick at): the same as a kick read at a byte. */
         if (!s->asked && !s->probed) {
@@ -1064,9 +1094,10 @@ static void *rmt_stream_main(void *arg) {
                 s->probed = 1;
             }
         }
-        /* no answer at all within the setup time: a stalled connect or handshake, not a dead stream */
-        setup = !s->asked && !s->probed && rc != 0 && r.status == 0 && strstr(err, "sent nothing for") != NULL;
-        if (r.status == 200) {
+        /* no complete 200 response within the setup time: a stalled connect, handshake or slowloris header */
+        setup = !s->asked && !s->probed && !s->opened && rc != 0 &&
+                (strstr(err, "sent nothing for") != NULL || strstr(err, "ran past its deadline") != NULL);
+        if (s->opened) {
             setup_fails = 0; /* a stream that opened resets the stalled-setup counter */
         }
         if (s->asked) {
@@ -1075,7 +1106,7 @@ static void *rmt_stream_main(void *arg) {
             (void)snprintf(s->why, sizeof s->why, "%s", err);
         } else if (r.status == 429 && r.retry_after[0]) {
             (void)snprintf(s->why, sizeof s->why, "the relay answered HTTP 429 (Retry-After: %s)", r.retry_after);
-        } else if (r.status != 200) {
+        } else if (!s->opened) {
             (void)snprintf(s->why, sizeof s->why, "the relay answered HTTP %d", r.status);
         } else {
             (void)snprintf(s->why, sizeof s->why, "the relay ended the stream");
@@ -1101,7 +1132,7 @@ static void *rmt_stream_main(void *arg) {
             wait = 1000;
             continue;
         }
-        if (!s->asked && rc == 0 && r.status == 200 && rmt_mono_ms() - t0 >= rmt_recycle_ms() && !atomic_load(&s->kick)) {
+        if (!s->asked && rc == 0 && s->opened && rmt_mono_ms() - t0 >= rmt_recycle_ms() && !atomic_load(&s->kick)) {
             atomic_fetch_add(&s->recycles, 1);
             atomic_store(&s->state, RMT_CONN_CONNECTING);
             wait = 1000;
@@ -1135,7 +1166,7 @@ static void *rmt_stream_main(void *arg) {
             atomic_store(&s->retry_at, rmt_wall_ms() + w);
             atomic_store(&s->state, RMT_CONN_WAITING);
             if (s->mailbox && !rmt_stop) {
-                if (!s->asked && r.status != 200) {
+                if (!s->asked && !s->opened) {
                     char ph[128];
                     rmt_phases_fmt(net, s->try_ms, rmt_mono_ms(), ph, sizeof ph);
                     rmt_log(stdout, "pic remote: the stream ended (%s%s; %s); reconnecting in %.1f s\n", s->why,
@@ -9381,7 +9412,7 @@ static int rmt_status_path(char *out, size_t cap, const char *suffix) {
  * follows or null), for the terminal's footer; NULL for none. */
 static void rmt_status_put(const char *state, const char *relay, int devices, int attempts, long long retry_at,
                            const char *why, long long opened_ms, long long recycles, long long heard_ms,
-                           long long record_ms, const char *phones) {
+                           long long record_ms, const char *phones, int in_loop) {
     char path[PATH_MAX], tmp[PATH_MAX], pid[24], n[24], a[24], r[24], now[24], started[24], op[24], rc[24], hd[24], rd[24];
     char *json, *with;
     FILE *f;
@@ -9407,8 +9438,8 @@ static void rmt_status_put(const char *state, const char *relay, int devices, in
     with = json ? rmt_q("SELECT json_set(?1, '$.exe', ?2, '$.exeStamp', ?3, '$.startedMs', CAST(?4 AS INTEGER), '$.streamOpenedAt',"
                         " CASE WHEN CAST(?5 AS INTEGER) > 0 THEN strftime('%Y-%m-%dT%H:%M:%SZ', CAST(?5 AS INTEGER) / 1000, 'unixepoch') END,"
                         " '$.recycles', CAST(?6 AS INTEGER), '$.heardMs', CASE WHEN CAST(?7 AS INTEGER) > 0 THEN CAST(?7 AS INTEGER) END,"
-                        " '$.recordMs', CASE WHEN CAST(?8 AS INTEGER) > 0 THEN CAST(?8 AS INTEGER) END)",
-                        8, json, rmt_exe, rmt_exe_stamp, started, op, rc, hd, rd)
+                        " '$.recordMs', CASE WHEN CAST(?8 AS INTEGER) > 0 THEN CAST(?8 AS INTEGER) END, '$.inLoop', json(?9))",
+                        9, json, rmt_exe, rmt_exe_stamp, started, op, rc, hd, rd, in_loop ? "true" : "false")
                 : NULL;
     free(json);
     json = with;
@@ -9455,7 +9486,7 @@ static void rmt_status_write(const char *state, const char *relay, int devices, 
     rmt_snap_gen++;
     rmt_snap_has = 0;
     pthread_mutex_unlock(&rmt_snap_mu);
-    rmt_status_put(state, relay, devices, attempts, retry_at, why, opened_ms, recycles, heard_ms, record_ms, NULL);
+    rmt_status_put(state, relay, devices, attempts, retry_at, why, opened_ms, recycles, heard_ms, record_ms, NULL, 0);
     pthread_mutex_unlock(&rmt_file_mu);
 }
 
@@ -9478,7 +9509,7 @@ static char *rmt_snap_phones(const rmt_status_snap *sn) {
 
 static void rmt_snap_write(const rmt_status_snap *sn, const char *phones) {
     rmt_status_put(sn->state, sn->relay, sn->devices, sn->attempts, sn->retry_at, sn->why, sn->opened_ms, sn->recycles,
-                   sn->heard_ms, sn->record_ms, phones);
+                   sn->heard_ms, sn->record_ms, phones, 1);
 }
 
 static void *rmt_status_main(void *arg) {
@@ -9645,7 +9676,10 @@ static void rmt_status_tick(rmt_state *st, rmt_stream *str, int force) {
     last_attempts = attempts;
     last_recycles = atomic_load(&str->recycles);
     last_ms = now;
-    (void)snprintf(sn.state, sizeof sn.state, "%s", state == RMT_CONN_CONNECTED ? "connected" : attempts ? "reconnecting" : "connecting");
+    (void)snprintf(sn.state, sizeof sn.state, "%s",
+                   state == RMT_CONN_CONNECTED                 ? "connected"
+                   : (state == RMT_CONN_WAITING || attempts)   ? "reconnecting"
+                                                               : "connecting");
     (void)snprintf(sn.relay, sizeof sn.relay, "%s", st->r.base);
     (void)snprintf(sn.why, sizeof sn.why, "%s", state == RMT_CONN_CONNECTED ? "" : str->why);
     sn.devices = alive;
@@ -10739,7 +10773,7 @@ static int rmt_serve(const pic_remote_options *o, int mode) {
                     told = 1;
                 }
             }
-            if (!told && now >= atomic_load(&str.pace_until)) {
+            if (!told && (now >= atomic_load(&str.pace_until) || wall >= atomic_load(&str.pace_until_wall))) {
                 atomic_store(&str.probe, 1);
                 rmt_stream_wake(&str);
             }
@@ -11366,6 +11400,7 @@ static int rmt_status_cmd(int json, int verbose) {
     char *att = st ? rmt_q("SELECT json_extract(?1, '$.attempts')", 1, st) : NULL;
     char *phones = st ? rmt_q("SELECT json_extract(?1, '$.phones')", 1, st) : NULL;
     char *updated = st ? rmt_q("SELECT json_extract(?1, '$.updatedMs')", 1, st) : NULL;
+    char *in_loop = st ? rmt_q("SELECT coalesce(json_extract(?1, '$.inLoop'), 0)", 1, st) : NULL;
     char *opened = st ? rmt_q("SELECT json_extract(?1, '$.streamOpenedAt')", 1, st) : NULL;
     char *recycles = st ? rmt_q("SELECT coalesce(json_extract(?1, '$.recycles'), 0)", 1, st) : NULL;
     char *heard = st ? rmt_q("SELECT json_extract(?1, '$.heardMs')", 1, st) : NULL;
@@ -11389,7 +11424,10 @@ static int rmt_status_cmd(int json, int verbose) {
     if (record_ago < -1) {
         record_ago = 0;
     }
-    if (state && (strcmp(state, "connected") == 0 || strcmp(state, "reconnecting") == 0 || strcmp(state, "connecting") == 0) &&
+    int loop_active = in_loop && atoi(in_loop) != 0;
+    if (state &&
+        (strcmp(state, "connected") == 0 ||
+         (loop_active && (strcmp(state, "reconnecting") == 0 || strcmp(state, "connecting") == 0))) &&
         still_ms > rmt_stall_ms() + 5000) {
         free(state);
         state = strdup("stalled");
@@ -11493,6 +11531,7 @@ static int rmt_status_cmd(int json, int verbose) {
     free(att);
     free(phones);
     free(updated);
+    free(in_loop);
     free(opened);
     free(recycles);
     free(heard);
