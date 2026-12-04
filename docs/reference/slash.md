@@ -8,7 +8,7 @@ and Enter runs it; `/login opnrouter` opens the provider list filtered by the wo
 |---|---|---|
 | `/settings` | | open the [settings panel](../manual/settings-panel.md), even while a reply runs |
 | `/config` | | the same, by Claude Code's name |
-| `/model` | [provider/model] | select a model (in Portal Mode, inspect or switch the harness model) |
+| `/model` | [provider/model] | select a model (in Portal Mode, open the harness model picker or switch directly) |
 | `/scoped-models` | | choose the models Ctrl+P cycles |
 | `/thinking` | [level] | set the thinking level (in Portal Mode, inspect or switch the harness effort) |
 | `/tree` | | navigate the conversation tree (switch branches) |
