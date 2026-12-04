@@ -269,9 +269,10 @@ second, then 2, doubling to at most 60, each wait varied a little. When the Mac 
 or the network comes back, it reconnects at once and sends what was waiting. A connection that
 still carries the relay's keepalive but no messages for two minutes (as one can after the relay is
 updated) is made again quietly too, and so is one after a message to the relay gets no answer.
-`pic remote status` says how long ago it last heard from the relay and how long ago a message came
-through it. It takes up where it left off: nothing the phone was sent is lost or shown twice, and
-a command the phone repeats is carried out once.
+`pic remote status` shows whether it is connected, when it last heard from the relay, how many
+phones are paired and whether it starts at login (`--verbose` adds the stream opening time, recycle
+count and last message time). It takes up where it left off: nothing the phone was sent is lost or
+shown twice, and a command the phone repeats is carried out once.
 
 ### Both at once
 

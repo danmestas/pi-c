@@ -5377,27 +5377,86 @@ int pic_session_choice(pic_store *s, const char *session, char *model, size_t mc
     return session_choice(s, id, model, mcap, thinking, tcap, label, lcap);
 }
 
+/* Back from the head along the path, stopping at the first entry with non-blank text.
+ * Reading kind and body before parent_seq avoids chasing native's overflow pages when the
+ * head itself has the preview (the usual case for every idle conversation). */
 char *pic_session_last_line(pic_store *s, const char *session, size_t max) {
-    sqlite3_stmt *q = NULL;
+    sqlite3_stmt *hq = NULL, *eq = NULL, *pq = NULL, *jq = NULL;
+    sqlite3_int64 seq = 0;
+    int has_seq = 0;
     char *line = NULL;
-    /* Back from the head along the path: a branch left behind is not this conversation's. */
-    if (sqlite3_prepare_v2(s->db,
-                           "WITH RECURSIVE p(seq, n) AS (SELECT head_seq, 0 FROM pic_session WHERE id = ?1"
-                           "  UNION ALL SELECT e.parent_seq, p.n + 1 FROM p JOIN pic_entry e ON e.seq = p.seq"
-                           "  WHERE e.parent_seq IS NOT NULL AND p.n < 400)"
-                           " SELECT t FROM (SELECT p.n AS n, CASE WHEN e.kind = 'user' THEN e.body WHEN json_valid(e.body) THEN"
-                           "  (SELECT group_concat(json_extract(c.value, '$.text'), char(10)) FROM json_each(e.body) c"
-                           "  WHERE json_extract(c.value, '$.type') = 'text') END AS t"
-                           "  FROM p JOIN pic_entry e ON e.seq = p.seq WHERE e.kind IN ('user', 'assistant', 'answer'))"
-                           " WHERE trim(coalesce(t, ''), ' ' || char(9, 10, 13)) != '' ORDER BY n LIMIT 1",
-                           -1, &q, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(s->db, "SELECT head_seq FROM pic_session WHERE id = ?1", -1, &hq, NULL) != SQLITE_OK) {
         return NULL;
     }
-    sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
-    if (sqlite3_step(q) == SQLITE_ROW) {
-        line = pic_one_line((const char *)sqlite3_column_text(q, 0), max);
+    sqlite3_bind_text(hq, 1, session, -1, SQLITE_STATIC);
+    if (sqlite3_step(hq) == SQLITE_ROW && sqlite3_column_type(hq, 0) != SQLITE_NULL) {
+        seq = sqlite3_column_int64(hq, 0);
+        has_seq = 1;
     }
-    sqlite3_finalize(q);
+    sqlite3_finalize(hq);
+    if (!has_seq) {
+        return NULL;
+    }
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT kind, CASE WHEN kind IN ('user', 'assistant', 'answer') THEN body END"
+                           " FROM pic_entry WHERE seq = ?1",
+                           -1, &eq, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    for (int n = 0; n <= 400 && has_seq; n++) {
+        sqlite3_reset(eq);
+        sqlite3_bind_int64(eq, 1, seq);
+        if (sqlite3_step(eq) != SQLITE_ROW) {
+            break;
+        }
+        const char *kind = (const char *)sqlite3_column_text(eq, 0);
+        if (kind && strcmp(kind, "user") == 0) {
+            const char *body = (const char *)sqlite3_column_text(eq, 1);
+            if (body && *body) {
+                char *cand = pic_one_line(body, max);
+                if (cand && *cand) {
+                    line = cand;
+                    break;
+                }
+                free(cand);
+            }
+        } else if (kind && (strcmp(kind, "assistant") == 0 || strcmp(kind, "answer") == 0)) {
+            const char *body = (const char *)sqlite3_column_text(eq, 1);
+            if (body && *body) {
+                if (!jq && sqlite3_prepare_v2(s->db,
+                                              "SELECT group_concat(json_extract(c.value, '$.text'), char(10))"
+                                              " FROM json_each(?1) c WHERE json_extract(c.value, '$.type') = 'text'",
+                                              -1, &jq, NULL) != SQLITE_OK) {
+                    jq = NULL;
+                }
+                if (jq) {
+                    sqlite3_reset(jq);
+                    sqlite3_bind_text(jq, 1, body, -1, SQLITE_STATIC);
+                    if (sqlite3_step(jq) == SQLITE_ROW && sqlite3_column_type(jq, 0) != SQLITE_NULL) {
+                        char *cand = pic_one_line((const char *)sqlite3_column_text(jq, 0), max);
+                        if (cand && *cand) {
+                            line = cand;
+                            break;
+                        }
+                        free(cand);
+                    }
+                }
+            }
+        }
+        if (!pq && sqlite3_prepare_v2(s->db, "SELECT parent_seq FROM pic_entry WHERE seq = ?1", -1, &pq, NULL) != SQLITE_OK) {
+            break;
+        }
+        sqlite3_reset(pq);
+        sqlite3_bind_int64(pq, 1, seq);
+        if (sqlite3_step(pq) == SQLITE_ROW && sqlite3_column_type(pq, 0) != SQLITE_NULL) {
+            seq = sqlite3_column_int64(pq, 0);
+        } else {
+            has_seq = 0;
+        }
+    }
+    sqlite3_finalize(jq);
+    sqlite3_finalize(pq);
+    sqlite3_finalize(eq);
     return line;
 }
 

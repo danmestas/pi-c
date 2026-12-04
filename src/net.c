@@ -80,6 +80,9 @@ struct pic_net {
     int web, web_port, refused;
     int stop_fd; /* readable: every wait ends at once (pic_net_stop_fd), or -1 */
     uint64_t deadline; /* CLOCK_MONOTONIC ns */
+    /* The last connect's steps, CLOCK_MONOTONIC ns: its start, the name looked up, the socket
+     * connected, the TLS handshake done (0: not reached); pic_net_phases reads them. */
+    uint64_t t_start, t_dns, t_tcp, t_tls;
     char err[300];
 };
 
@@ -1111,7 +1114,9 @@ int pic_net_connect(pic_net *n, const char *host, int port, int tls, int idle_se
     n->refused = 0;
     n->err[0] = '\0';
     n->idle_ms = idle_seconds * 1000;
-    n->deadline = now_ns() + (uint64_t)deadline_seconds * 1000000000u;
+    n->t_start = now_ns();
+    n->t_dns = n->t_tcp = n->t_tls = 0;
+    n->deadline = n->t_start + (uint64_t)deadline_seconds * 1000000000u;
     if (!tls && !is_loopback(host) && !n->web) {
         return why(n, "refusing plain HTTP to %s: only loopback may skip TLS", host);
     }
@@ -1120,29 +1125,54 @@ int pic_net_connect(pic_net *n, const char *host, int port, int tls, int idle_se
         return why(n, "out of memory");
     }
     count = lookup(n, host, port, addrs);
-    for (int i = 0; i < count && n->fd < 0; i++) {
-        if (n->web) {
-            const struct sockaddr *sa = (const struct sockaddr *)&addrs[i].addr;
-            int lp;
-            if (!pic_net_addr_public(sa) && !(n->web_port > 0 && is_loopback_addr(sa, &lp) && lp == n->web_port)) {
-                char shown[INET6_ADDRSTRLEN] = "?";
-                const void *raw = sa->sa_family == AF_INET ? (const void *)&((const struct sockaddr_in *)sa)->sin_addr
-                                                           : (const void *)&((const struct sockaddr_in6 *)sa)->sin6_addr;
-                (void)inet_ntop(sa->sa_family, raw, shown, sizeof shown);
-                n->refused = 1;
-                why(n, "%s%s%s%s is not a public address (private, loopback, link-local, metadata or reserved)", host,
-                    strcmp(host, shown) == 0 ? "" : " resolves to ", strcmp(host, shown) == 0 ? "" : shown,
-                    strcmp(host, shown) == 0 ? "" : ", which");
-                continue;
+    if (count > 0) {
+        n->t_dns = now_ns();
+    }
+    {
+        int saved_idle = n->idle_ms;
+        for (int i = 0; i < count && n->fd < 0; i++) {
+            if (n->web) {
+                const struct sockaddr *sa = (const struct sockaddr *)&addrs[i].addr;
+                int lp;
+                if (!pic_net_addr_public(sa) && !(n->web_port > 0 && is_loopback_addr(sa, &lp) && lp == n->web_port)) {
+                    char shown[INET6_ADDRSTRLEN] = "?";
+                    const void *raw = sa->sa_family == AF_INET ? (const void *)&((const struct sockaddr_in *)sa)->sin_addr
+                                                               : (const void *)&((const struct sockaddr_in6 *)sa)->sin6_addr;
+                    (void)inet_ntop(sa->sa_family, raw, shown, sizeof shown);
+                    n->refused = 1;
+                    why(n, "%s%s%s%s is not a public address (private, loopback, link-local, metadata or reserved)", host,
+                        strcmp(host, shown) == 0 ? "" : " resolves to ", strcmp(host, shown) == 0 ? "" : shown,
+                        strcmp(host, shown) == 0 ? "" : ", which");
+                    continue;
+                }
             }
+            n->refused = 0;
+            /* When multiple addresses exist (e.g. IPv6 + IPv4), split remaining setup time across
+             * remaining addresses so one blackholed address cannot starve the fallback. */
+            if (count - i > 1) {
+                uint64_t now = now_ns();
+                if (now >= n->deadline) {
+                    (void)why(n, "the server: the request ran past its deadline");
+                    break;
+                }
+                uint64_t rem64 = (n->deadline - now) / 1000000u;
+                uint64_t slice64 = rem64 / (uint64_t)(count - i);
+                if (slice64 < 1000u) {
+                    slice64 = rem64 < 1000u ? rem64 : 1000u;
+                }
+                n->idle_ms = saved_idle > 0 && slice64 < (uint64_t)saved_idle ? (int)slice64 : saved_idle;
+            } else {
+                n->idle_ms = saved_idle;
+            }
+            (void)try_addr(n, &addrs[i], host, port);
         }
-        n->refused = 0;
-        (void)try_addr(n, &addrs[i], host, port);
+        n->idle_ms = saved_idle;
     }
     free(addrs);
     if (n->fd < 0) {
         return -1;
     }
+    n->t_tcp = now_ns();
     n->tls = tls;
     if (tls) {
         /* Literal IP addresses are forbidden in TLS SNI (RFC 6066) and matched
@@ -1163,7 +1193,22 @@ int pic_net_connect(pic_net *n, const char *host, int port, int tls, int idle_se
             return -1;
         }
     }
+    n->t_tls = now_ns();
     return 0;
+}
+
+void pic_net_set_idle(pic_net *n, int idle_seconds) { n->idle_ms = idle_seconds * 1000; }
+
+void pic_net_set_deadline(pic_net *n, int deadline_seconds) {
+    n->deadline = now_ns() + (uint64_t)deadline_seconds * 1000000000u;
+}
+
+void pic_net_phases(const pic_net *n, long ms[3]) {
+    uint64_t at[3] = {n->t_dns, n->t_tcp, n->t_tls}, from = n->t_start;
+    for (int i = 0; i < 3; i++) {
+        ms[i] = at[i] && from ? (long)((at[i] - from) / 1000000u) : -1;
+        from = at[i] ? at[i] : from;
+    }
 }
 
 int pic_net_write(pic_net *n, const void *bytes, size_t len) {

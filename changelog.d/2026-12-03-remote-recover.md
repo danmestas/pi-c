@@ -1,0 +1,1 @@
+- `pic remote` recovers in seconds from stalled handshakes (8 s connect/TLS/header timeout instead of 45 s), paces reconnects under the relay's rate limit, logs phase timings on slow or failed reopens, writes `remote.status` off the main loop, speeds up conversation listing on large journals, and trims `pic remote status` to a one-line summary (`--verbose` for full counters).

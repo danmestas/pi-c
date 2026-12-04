@@ -200,7 +200,7 @@ grep -q '▀' "$T/paired.tx" || fail "paired: q drew no QR code"
 ! grep -qF 'Run pic remote' "$T/paired.txt" || fail "paired: tells to run pic remote while it runs"
 ! grep -aq "$(printf '\033]52;c;')" "$T/paired.tx" || fail "paired: OSC 52 sent though the clipboard command worked"
 "$PIC" remote status > "$T/status.out"
-grep -qF 'connected to' "$T/status.out" || fail "status: $(cat "$T/status.out")"
+grep -qF 'pic remote: connected' "$T/status.out" || fail "status: $(cat "$T/status.out")"
 printf 'PASS: /rc with a phone paired: remote on and connected at once, and the link, copied through the clipboard command\n'
 printf 'PASS: the phones and the login advice are behind d, the QR code behind q; Esc and any key come back\n'
 grep -qE '• .* +/rc *$' "$T/paired.txt" || fail "paired: no /rc at the right of the footer: $(grep -F '•' "$T/paired.txt" | tail -3)"
