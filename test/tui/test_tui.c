@@ -5339,7 +5339,7 @@ static void test_mpanel(void)
     const char *hints = "type to filter \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: use \xc2\xb7 esc: close \xc2\xb7 "
                         "prices are $ per million tokens in/out \xc2\xb7 models with no key show once you type";
     tui_mlist m = {rows, order, 4, 0, 1, "", "anthropic/claude-opus-5-5",
-                   "enter: the next message goes to anthropic/claude-opus-5-5", hints, NULL};
+                   "enter: the next message goes to anthropic/claude-opus-5-5", hints, NULL, NULL};
     tui_mview v = {0, 0, 0};
     tui_lines out = {NULL, 0, 0};
     int crow, ccol;
