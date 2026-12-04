@@ -1,0 +1,1 @@
+- The standalone check passes on newer Xcode.
