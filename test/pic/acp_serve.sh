@@ -632,13 +632,13 @@ printf 'PASS: bidirectional session/request_permission (reject_once and allow_on
 
 # 5. End-to-end HTTP+SSE (and noos pic-inproc) via tools/pic-acp-sidecar.py with TLS IP-SAN + --ca pin.
 if command -v openssl > /dev/null 2>&1 && [ -f "$SIDECAR" ]; then
-    printf '[req]\ndistinguished_name=dn\nx509_extensions=v3\n[dn]\n[v3]\nbasicConstraints=critical,CA:TRUE\n' > "$T/ca.cnf"
+    printf '[req]\ndistinguished_name=dn\nx509_extensions=v3\n[dn]\n[v3]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n' > "$T/ca.cnf"
     openssl ecparam -name prime256v1 -genkey -noout -out "$T/ca.key" 2>/dev/null || fail "gen ca key"
     openssl req -new -x509 -sha256 -key "$T/ca.key" -days 2 -subj "/CN=pic-acp-serve-ca" \
         -config "$T/ca.cnf" -extensions v3 -out "$T/ca.pem" 2>/dev/null || fail "gen ca cert"
     openssl ecparam -name prime256v1 -genkey -noout -out "$T/srv.key" 2>/dev/null || fail "gen srv key"
     openssl req -new -sha256 -key "$T/srv.key" -subj "/CN=127.0.0.1" -out "$T/srv.csr" 2>/dev/null || fail "gen srv csr"
-    printf 'basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\n' > "$T/ext.cnf"
+    printf 'basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\nauthorityKeyIdentifier=keyid\n' > "$T/ext.cnf"
     openssl x509 -req -sha256 -in "$T/srv.csr" -CA "$T/ca.pem" -CAkey "$T/ca.key" -CAcreateserial \
         -days 2 -extfile "$T/ext.cnf" -out "$T/srv.pem" 2>/dev/null || fail "sign srv cert"
 
