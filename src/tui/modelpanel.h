@@ -34,6 +34,7 @@ typedef struct {
     const char *enter;    /* the description's last line: what Enter does now */
     const char *hints;    /* the keys; wrapped, never cut */
     const char *more;     /* a dim line at the end of the list ("" or NULL: none) */
+    const char *empty_hint; /* dim hint under "No model matches" (NULL: default pic models --all hint) */
 } tui_mlist;
 
 typedef struct {

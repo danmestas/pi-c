@@ -5510,6 +5510,7 @@ static void picker_list(app *a, tui_mrow *rows, tui_mlist *m, char *enter, size_
     m->enter = enter;
     m->hints = hints;
     m->more = a->mp_portal ? NULL : (m->grouped ? more : NULL);
+    m->empty_hint = a->mp_portal ? "  Backspace widens it; Esc closes." : NULL;
 }
 
 /* The picker as a box over the transcript (fullscreen, room for it) or in the rows above the footer, as
@@ -5583,7 +5584,7 @@ static void picker_choose(app *a, int save) {
         char chosen[160];
         (void)snprintf(chosen, sizeof chosen, "%s", m);
         picker_close(a);
-        if (a->pt.on && portal_configure(a, chosen, NULL, NULL) == 0) {
+        if (a->pt.on && strcmp(chosen, a->pt.model) != 0 && portal_configure(a, chosen, NULL, NULL) == 0) {
             pt_notice(a, DIM, "model: %s", a->pt.model[0] ? a->pt.model : chosen);
         }
         return;
@@ -5659,6 +5660,9 @@ static void picker_key(app *a, const tui_key *k) {
         break;
     case TUI_KEY_ENTER:
     case TUI_KEY_CTRL_S:
+        if (k->kind == TUI_KEY_CTRL_S && a->mp_portal) {
+            break;
+        }
         picker_choose(a, k->kind == TUI_KEY_CTRL_S);
         break;
     case TUI_KEY_ESC:
@@ -14341,7 +14345,7 @@ static void portal_cycle_model(app *a, int dir) {
         pt_notice(a, DIM, "model: %s (harness lists no selectable models)", cur);
         return;
     }
-    if (count == 1) {
+    if (count == 1 && strcmp(items[0], a->pt.model) == 0) {
         pt_notice(a, DIM, "model: %s (only one model available)", cur);
         return;
     }
@@ -14369,7 +14373,7 @@ static void portal_cycle_effort(app *a) {
         pt_notice(a, DIM, "thinking: %s (harness lists no selectable levels)", cur);
         return;
     }
-    if (count == 1) {
+    if (count == 1 && strcmp(items[0], a->pt.effort) == 0) {
         pt_notice(a, DIM, "thinking: %s (only one level available)", cur);
         return;
     }
@@ -14646,30 +14650,35 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
             return;
         }
         if (strcmp(pcmd, "/help") == 0) {
-            char selk[48] = "alt+p", cyck[48] = "ctrl+p", thk[48] = "shift+tab", hbuf[1024];
+            char selk[48] = "alt+p", cyck[48] = "ctrl+p", thk[48] = "shift+tab";
+            char mhint[128] = "", thint[96] = "", hbuf[1024];
             if (a->km) {
                 char tmp[160];
                 tui_keymap_keys(a->km, (size_t)tui_keymap_find("app.model.select"), tmp, sizeof tmp);
                 tmp[strcspn(tmp, ",")] = '\0';
-                if (tmp[0]) {
-                    (void)snprintf(selk, sizeof selk, "%s", tmp);
-                }
+                (void)snprintf(selk, sizeof selk, "%s", tmp);
                 tui_keymap_keys(a->km, (size_t)tui_keymap_find("app.model.cycleForward"), tmp, sizeof tmp);
                 tmp[strcspn(tmp, ",")] = '\0';
-                if (tmp[0]) {
-                    (void)snprintf(cyck, sizeof cyck, "%s", tmp);
-                }
+                (void)snprintf(cyck, sizeof cyck, "%s", tmp);
                 tui_keymap_keys(a->km, (size_t)tui_keymap_find("app.thinking.cycle"), tmp, sizeof tmp);
                 tmp[strcspn(tmp, ",")] = '\0';
-                if (tmp[0]) {
-                    (void)snprintf(thk, sizeof thk, "%s", tmp);
-                }
+                (void)snprintf(thk, sizeof thk, "%s", tmp);
+            }
+            if (selk[0] && cyck[0]) {
+                (void)snprintf(mhint, sizeof mhint, " (%s, %s to cycle)", selk, cyck);
+            } else if (selk[0]) {
+                (void)snprintf(mhint, sizeof mhint, " (%s)", selk);
+            } else if (cyck[0]) {
+                (void)snprintf(mhint, sizeof mhint, " (%s to cycle)", cyck);
+            }
+            if (thk[0]) {
+                (void)snprintf(thint, sizeof thint, " (%s to cycle)", thk);
             }
             (void)snprintf(
                 hbuf, sizeof hbuf,
                 "Portal Mode commands:\n"
-                "  /model [NAME]        open model picker or switch model (%s, %s to cycle)\n"
-                "  /thinking [LEVEL]    show or switch thinking effort (%s to cycle)\n"
+                "  /model [NAME]        open model picker or switch model%s\n"
+                "  /thinking [LEVEL]    show or switch thinking effort%s\n"
                 "  /permissions [MODE]  show or switch permission mode (allow, ask-user, ask-edits, read-only)\n"
                 "  /interrupt MSG       cancel current turn and send MSG now (alt+enter)\n"
                 "  /cancel, /stop       cancel the running turn (esc)\n"
@@ -14679,7 +14688,7 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
                 "  /auth, /settings     open Auth or Settings panel\n"
                 "  /copy, /hotkeys      copy last reply or show keyboard shortcuts\n"
                 "  /quit                quit pic",
-                selk, cyck, thk);
+                mhint, thint);
             pt_commit_text(a, DIM, hbuf);
             return;
         }
