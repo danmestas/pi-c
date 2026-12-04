@@ -1,0 +1,1 @@
+- Portal Mode now scopes the interactive model picker (`/model`, `Alt+P`, footer click), model cycling (`Ctrl+P`/`Shift+Ctrl+P`), and thinking effort cycling (`Shift+Tab`) to the active harness without touching the parent session, and displays the active model in the portal header and footer.

@@ -398,10 +398,11 @@ static int mp_content(tui_mview *v, const tui_mlist *m, size_t cols, size_t list
         rc |= mb_line(out, "", line, cols);
         shown++;
         if (shown < list) {
-            rc |= mb_line(out, tui_fg(TUI_T_DIM),
-                          m->filter && *m->filter ? "  Backspace widens it; pic models --all lists every model."
-                                                  : "  /login adds a key.",
-                          cols);
+            const char *hint = m->filter && *m->filter
+                                   ? (m->empty_hint ? m->empty_hint
+                                                    : "  Backspace widens it; pic models --all lists every model.")
+                                   : "  /login adds a key.";
+            rc |= mb_line(out, tui_fg(TUI_T_DIM), hint, cols);
             shown++;
         }
     } else {

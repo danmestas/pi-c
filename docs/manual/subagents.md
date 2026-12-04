@@ -50,8 +50,11 @@ conversation's transcript:
     active model (and thinking/effort level when set), and live state.
   - `/model [NAME]`, `/thinking [LEVEL]`, and `/permissions [allow|ask-user|ask-edits|read-only]`
     inspect or change the live idle subagent's model, effort level, and permission mode over ACP
-    without restarting the session. Without arguments, `/model` and `/thinking` list the options
-    the harness advertised.
+    without restarting the session. Without arguments, `/model` (or `Alt+P`, or clicking the model
+    in the footer) opens the interactive model picker populated from the models the harness
+    advertised, `Ctrl+P` / `Shift+Ctrl+P` cycle through the portal's models, and `Shift+Tab`
+    cycles through the portal's thinking efforts; `/thinking` without arguments lists the available
+    effort levels.
   - `Enter` sends a prompt immediately when idle or queues it cleanly when running (`Queued:` row
     above the editor); `Alt+Enter` (or `/interrupt MSG` / `/steer MSG`) cancels the current turn
     and steers immediately on the same live ACP session.

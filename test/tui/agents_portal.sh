@@ -236,13 +236,18 @@ send \x04\x04
 EOF5
 printf 'PASS: pic tui --harness works and / menu Esc + full /hotkeys stay isolated in Portal Mode\n'
 
-# 6. Live Portal Mode /model, /thinking, /permissions controls (listing, switching, footer updates, live enforcement)
+# 6. Live Portal Mode /model, /thinking, /permissions controls (picker, direct switch, footer updates, live enforcement)
 drive live_controls --harness fake-acp <<'EOF6'
 expect portal
 expect (allow)
 expect opus · medium · idle
 send /model\r
-expect model: opus · available: opus, sonnet
+expect Select a model
+expect fake-acp
+expect opus
+expect sonnet
+send \x1b
+sleep 100
 send /model sonnet\r
 expect model: sonnet
 expect sonnet · medium · idle
@@ -290,19 +295,23 @@ send \x04\x04
 EOF7
 printf 'PASS: /permissions overrides startup --permission-mode for subsequent /portal spawns\n'
 
-# 8. /portal pic inherits parent's active --model and advertises multiple selectable models in /model
+# 8. /portal pic inherits parent's active --model and advertises multiple selectable models in /model picker
 drive portal_pic_model --model fake/alt <<'EOF8'
 expect pic fake/alt
 send /portal pic\r
 expect portal
 expect fake/alt
 send /model\r
-expect model: fake/alt · available: fake/alt, fake/m
+expect Select a model
+expect fake/alt
+expect fake/m
+send \x1b
+sleep 100
 send /back\r
 expect pic fake/alt
 send \x04\x04
 EOF8
-printf 'PASS: /portal pic inherits parent active --model and advertises selectable models in /model\n'
+printf 'PASS: /portal pic inherits parent active --model and advertises selectable models in /model picker\n'
 
 # 9. Clean pic --harness startup (no parent banner), local /help, /cancel when idle, and /auth + Esc in Portal Mode
 drive portal_local_cmds --harness fake-acp <<'EOF9'
@@ -315,6 +324,8 @@ sleep 100
 send \x15
 send /help\r
 expect Portal Mode commands:
+expect alt+p, ctrl+p to cycle
+expect shift+tab to cycle
 expect /cancel, /stop
 send /cancel\r
 expect nothing running
@@ -334,3 +345,105 @@ if printf '%s' "$plain_local" | grep -q 'Echo: /help'; then
     fail "portal_local_cmds: /help was sent to harness instead of handled locally"
 fi
 printf 'PASS: pic --harness suppresses parent banner; /help, /cancel, and /auth + Esc work locally in Portal Mode\n'
+
+# 10. Portal-scoped model picker (Alt+P and bare /model), Ctrl+P / Ctrl+N model cycling, Shift+Tab effort cycling,
+#     header+footer display, and complete isolation from parent session model & defaultModel
+drive portal_picker_keys --model fake/m <<'EOF10'
+expect pic fake/m
+send /portal fake-acp\r
+expect fake-acp · opus (medium)
+expect opus · medium · idle
+send \ep
+expect Select a model
+expect fake-acp
+expect enter: switch
+send son
+expect sonnet
+send \r
+expect model: sonnet
+expect sonnet · medium · idle
+send /model\r
+expect Select a model
+expect ✓ sonnet
+send op
+expect opus
+send \r
+expect model: opus
+expect opus · medium · idle
+send \x10
+expect model: sonnet
+expect sonnet · medium · idle
+send \x0e
+expect model: opus
+expect opus · medium · idle
+send \e[Z
+expect thinking: high
+expect opus · high · idle
+send \e[Z
+expect thinking: low
+expect opus · low · idle
+send /back\r
+expect pic fake/m
+send \x04\x04
+EOF10
+plain_pk=$(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/portal_picker_keys.tx")
+if printf '%s' "$plain_pk" | grep -q 'Add an endpoint'; then
+    fail "portal_picker_keys: portal model picker leaked parent endpoint actions"
+fi
+if printf '%s' "$plain_pk" | grep -q 'prices are \$ per million'; then
+    fail "portal_picker_keys: portal model picker leaked parent price hints"
+fi
+[ "$("$PIC" --db "$T/portal_picker_keys.j" --workspace "$T/ws" settings defaultModel)" = fake/m ] ||
+    fail "portal_picker_keys: portal model switch mutated parent defaultModel"
+printf 'PASS: Portal Mode Alt+P / /model picker, Ctrl+P/Ctrl+N, and Shift+Tab switch portal only without touching parent\n'
+
+# 11. Rebound app.model.select = ctrl+l opens the portal model picker and updates Portal /help
+mkdir -p "$T/home_ctrll/.pic"
+printf '{"app.model.select":"ctrl+l"}\n' > "$T/home_ctrll/.pic/keybindings.json"
+HOME="$T/home_ctrll" "$PIC" settings defaultModel fake/m > /dev/null
+HOME="$T/home_ctrll" "$PIC" settings cacheRetention none > /dev/null
+HOME="$T/home_ctrll" "$PIC" harnesses add fake-acp -- "$FAKE_ACP" --modes > /dev/null
+(
+HOME="$T/home_ctrll" drive portal_ctrl_l --model fake/m <<'EOF11'
+expect pic fake/m
+send /portal fake-acp\r
+expect opus · medium · idle
+send /help\r
+expect ctrl+l, ctrl+p to cycle
+send \x0c
+expect Select a model
+expect fake-acp
+send son
+send \r
+expect model: sonnet
+expect sonnet · medium · idle
+send /back\r
+expect pic fake/m
+send \x04\x04
+EOF11
+)
+printf 'PASS: rebound Ctrl+L opens portal model picker and reflects in Portal /help\n'
+
+# 12. Harness advertising no selectable models or efforts shows clean notices and never opens parent picker
+"$PIC" harnesses add fake-acp-plain -- "$FAKE_ACP" > /dev/null
+drive portal_no_models --model fake/m <<'EOF12'
+expect pic fake/m
+send /portal fake-acp-plain\r
+expect subharness fake-acp-plain/
+send \ep
+expect harness lists no selectable models
+send /model\r
+expect harness lists no selectable models
+send \x10
+expect harness lists no selectable models
+send \e[Z
+expect harness lists no selectable levels
+send /back\r
+expect pic fake/m
+send \x04\x04
+EOF12
+plain_nm=$(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/portal_no_models.tx")
+if printf '%s' "$plain_nm" | grep -q 'Select a model'; then
+    fail "portal_no_models: opened parent model picker when harness listed no selectable models"
+fi
+printf 'PASS: harness with empty availableModels/availableEfforts shows clean notices without opening parent picker\n'

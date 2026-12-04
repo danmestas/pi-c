@@ -254,7 +254,7 @@ typedef struct {
     int *mp_warn;     /* that key failed: refused, out of credit or rate-limited */
     long *mp_window;
     size_t *mp_order, mp_n;
-    int nmodels, mp_open, mp_sel;
+    int nmodels, mp_open, mp_sel, mp_portal;
     int mp_all; /* the list holds models with no key too (the picker's) */
     tui_mview mpv;   /* the picker's box or dock as last drawn (tui/modelpanel.h) */
     char *mp_recent[10]; /* the models used lately, the latest first */
@@ -600,6 +600,11 @@ static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, cons
 static void portal_draw_live(app *a, tui_lines *live, int budget, const char *spinner);
 static int portal_handle_key(app *a, const tui_key *k);
 static void portal_submit(app *a, const char *msg, int interrupt);
+static int portal_configure(app *a, const char *model, const char *thinking, const char *perm_mode);
+static size_t pt_csv_split(const char *csv, char *copy, size_t copy_cap, const char **items, size_t max_items);
+static void portal_open_models(app *a);
+static void portal_cycle_model(app *a, int dir);
+static void portal_cycle_effort(app *a);
 static void ag_drain_push(app *a);
 static char *jsql(app *a, const char *sql, const char *doc);
 static void ag_sanitize_1line(const char *src, char *out, size_t cap, size_t max_cols);
@@ -5125,6 +5130,16 @@ static void filter_models(app *a) {
         return;
     }
     if (a->mp_filter[strspn(a->mp_filter, " ")] == '\0') {
+        if (a->mp_portal) {
+            a->mp_n = (size_t)a->nmodels;
+            for (int i = 0; i < a->nmodels; i++) {
+                a->mp_order[i] = (size_t)i;
+                if (a->pt.model[0] && strcmp(a->mp_models[i], a->pt.model) == 0) {
+                    a->mp_sel = i;
+                }
+            }
+            return;
+        }
         a->mp_n = tui_models_suggest((const char *const *)a->mp_models, a->mp_avail, a->mp_warn, (size_t)a->nmodels, a->model,
                                      a->default_model, (const char *const *)a->mp_recent, a->mp_nrecent, a->mp_order,
                                      &a->mp_lead);
@@ -5302,6 +5317,7 @@ static void ep_begin(app *a);
 static void ep_refresh(app *a);
 
 static void open_models(app *a, const char *filter) {
+    a->mp_portal = 0;
     load_models_in(a, 1, 1);
     load_recent(a);
     picker_extras(a);
@@ -5313,9 +5329,65 @@ static void open_models(app *a, const char *filter) {
     (void)refresh_catalog(a);
 }
 
-static void picker_close(app *a) {
-    a->mp_open = 0;
+static void portal_open_models(app *a) {
+    char copy[1024];
+    const char *items[128];
+    size_t count = pt_csv_split(a->pt.available_models, copy, sizeof copy, items, sizeof items / sizeof items[0]);
+    if (count == 0) {
+        const char *cur = a->pt.model[0] ? a->pt.model : "(default)";
+        pt_notice(a, DIM, "model: %s (harness lists no selectable models)", cur);
+        return;
+    }
+    app_models_free(a);
+    a->mp_all = 0;
+    a->mp_portal = 1;
+    if (models_grow(a, count) != 0) {
+        a->mp_portal = 0;
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        int at = a->nmodels;
+        a->mp_models[at] = strdup(items[i]);
+        a->mp_names[at] = strdup("");
+        a->mp_search[at] = strdup(items[i]);
+        a->mp_price[at] = strdup("");
+        a->mp_status[at] = strdup("");
+        a->mp_key[at] = strdup("");
+        a->mp_avail[at] = 1;
+        a->mp_warn[at] = 0;
+        a->mp_window[at] = 0;
+        if (a->mp_models[at] && a->mp_names[at] && a->mp_search[at] && a->mp_price[at] && a->mp_status[at] &&
+            a->mp_key[at]) {
+            a->nmodels++;
+        } else {
+            free(a->mp_models[at]);
+            free(a->mp_names[at]);
+            free(a->mp_search[at]);
+            free(a->mp_price[at]);
+            free(a->mp_status[at]);
+            free(a->mp_key[at]);
+        }
+    }
+    if (a->nmodels == 0) {
+        app_models_free(a);
+        a->mp_portal = 0;
+        return;
+    }
     a->mp_filter[0] = '\0';
+    filter_models(a);
+    memset(&a->mpv, 0, sizeof a->mpv);
+    a->mp_remember = 0;
+    a->mp_open = 1;
+}
+
+static void picker_close(app *a) {
+    int was_portal = a->mp_portal;
+    a->mp_open = 0;
+    a->mp_portal = 0;
+    a->mp_filter[0] = '\0';
+    if (was_portal) {
+        app_models_free(a);
+    }
 }
 
 /* The background catalog refresh: when it ends, the open picker reloads. */
@@ -5337,7 +5409,7 @@ static void pump_refresh(app *a) {
     memset(&a->refresh, 0, sizeof a->refresh);
     a->refresh.out = a->refresh.err = -1;
     a->refreshing = 0;
-    if (a->mp_open) {
+    if (a->mp_open && !a->mp_portal) {
         char *selected = a->mp_n ? strdup(a->mp_models[a->mp_order[a->mp_sel]]) : NULL;
         load_models_in(a, 1, 1);
         picker_extras(a);
@@ -5359,6 +5431,15 @@ static void picker_enter(app *a, char *out, size_t cap) {
         return;
     }
     m = a->mp_models[a->mp_order[a->mp_sel]];
+    if (a->mp_portal) {
+        const char *h = a->pt.harness[0] ? a->pt.harness : "portal";
+        if (strcmp(m, a->pt.model) == 0) {
+            (void)snprintf(out, cap, "Active in %s now. enter: keep it", h);
+        } else {
+            (void)snprintf(out, cap, "enter: switch %s to %s", h, m);
+        }
+        return;
+    }
     if (strcmp(m, "\x01" "add") == 0) {
         (void)snprintf(out, cap, "enter: add an OpenAI-compatible server by its URL; its models join this list");
     } else if (m[0] == '\x01') {
@@ -5392,21 +5473,27 @@ static void picker_list(app *a, tui_mrow *rows, tui_mlist *m, char *enter, size_
         r->avail = a->mp_avail[i];
         r->warn = a->mp_warn[i];
         r->key = a->mp_key && a->mp_key[i][0] ? a->mp_key[i] : NULL; /* which key the model uses (#73) */
-        r->group = k < a->mp_lead && a->mp_filter[strspn(a->mp_filter, " ")] == '\0' ? "In use and recent" : NULL;
+        r->group = a->mp_portal ? (a->pt.harness[0] ? a->pt.harness : "portal")
+                                : (k < a->mp_lead && a->mp_filter[strspn(a->mp_filter, " ")] == '\0' ? "In use and recent" : NULL);
         if (strcmp(r->model, "\x01" "add") == 0) {
             r->about = "An OpenAI-compatible server you run or reach, such as a local proxy.";
         } else if (r->model[0] == '\x01') {
             r->about = "Each saved endpoint's list of models, fetched again.";
         }
-        if (strcmp(r->model, a->default_model) == 0) {
+        if (!a->mp_portal && strcmp(r->model, a->default_model) == 0) {
             (void)snprintf(dstatus, sizeof dstatus, "default%s%s", st[0] ? " \xc2\xb7 " : "", st);
             r->status = dstatus;
         }
     }
-    (void)snprintf(hints, sizeof hints,
-                   "type to filter \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: use%s \xc2\xb7 esc: close \xc2\xb7 "
-                   "prices are $ per million tokens in/out",
-                   remember ? "" : " \xc2\xb7 ctrl+s: use and save as the default");
+    if (a->mp_portal) {
+        (void)snprintf(hints, sizeof hints,
+                       "type to filter \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: switch \xc2\xb7 esc: close");
+    } else {
+        (void)snprintf(hints, sizeof hints,
+                       "type to filter \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 move \xc2\xb7 enter: use%s \xc2\xb7 esc: close \xc2\xb7 "
+                       "prices are $ per million tokens in/out",
+                       remember ? "" : " \xc2\xb7 ctrl+s: use and save as the default");
+    }
     for (int i = 0; i < a->nmodels; i++) {
         all += a->mp_models[i][0] != '\x01';
     }
@@ -5419,10 +5506,11 @@ static void picker_list(app *a, tui_mrow *rows, tui_mlist *m, char *enter, size_
     m->sel = (size_t)a->mp_sel;
     m->grouped = a->mp_filter[strspn(a->mp_filter, " ")] == '\0';
     m->filter = a->mp_filter;
-    m->current = a->model;
+    m->current = a->mp_portal ? a->pt.model : a->model;
     m->enter = enter;
     m->hints = hints;
-    m->more = m->grouped ? more : NULL;
+    m->more = a->mp_portal ? NULL : (m->grouped ? more : NULL);
+    m->empty_hint = a->mp_portal ? "  Backspace widens it; Esc closes." : NULL;
 }
 
 /* The picker as a box over the transcript (fullscreen, room for it) or in the rows above the footer, as
@@ -5492,6 +5580,15 @@ static void picker_choose(app *a, int save) {
         return;
     }
     m = a->mp_models[a->mp_order[a->mp_sel]];
+    if (a->mp_portal) {
+        char chosen[160];
+        (void)snprintf(chosen, sizeof chosen, "%s", m);
+        picker_close(a);
+        if (a->pt.on && strcmp(chosen, a->pt.model) != 0 && portal_configure(a, chosen, NULL, NULL) == 0) {
+            pt_notice(a, DIM, "model: %s", a->pt.model[0] ? a->pt.model : chosen);
+        }
+        return;
+    }
     if (m[0] == '\x01') {
         if (strcmp(m + 1, "add") == 0) {
             picker_close(a);
@@ -5563,6 +5660,9 @@ static void picker_key(app *a, const tui_key *k) {
         break;
     case TUI_KEY_ENTER:
     case TUI_KEY_CTRL_S:
+        if (k->kind == TUI_KEY_CTRL_S && a->mp_portal) {
+            break;
+        }
         picker_choose(a, k->kind == TUI_KEY_CTRL_S);
         break;
     case TUI_KEY_ESC:
@@ -5682,6 +5782,7 @@ static int model_match(app *a, const char *arg, int *count) {
 }
 
 static void open_picker_filtered(app *a) {
+    a->mp_portal = 0;
     memset(&a->mpv, 0, sizeof a->mpv);
     a->mp_remember = remember_model();
     a->mp_open = 1;
@@ -5990,7 +6091,7 @@ static void ep_refresh(app *a) {
     free(rows);
     free(failed);
     free(data);
-    if (a->mp_open) {
+    if (a->mp_open && !a->mp_portal) {
         load_models_in(a, 1, 1);
         picker_extras(a);
         filter_models(a);
@@ -9512,18 +9613,15 @@ static void at_accept(app *a, size_t sel) {
     a->menu_sel = 0;
 }
 
-static size_t pt_csv_menu(const char *csv, const char *prefix, const char *q, char labels[][256], char values[][256],
-                          size_t cap) {
-    char copy[1024];
-    const char *items[64];
-    size_t ord[64], count = 0, n;
+static size_t pt_csv_split(const char *csv, char *copy, size_t copy_cap, const char **items, size_t max_items) {
+    size_t count = 0;
     char *p;
-    if (!csv || !*csv || cap == 0) {
+    if (!csv || !*csv || !copy || !copy_cap || !items || !max_items) {
         return 0;
     }
-    (void)snprintf(copy, sizeof copy, "%s", csv);
+    (void)snprintf(copy, copy_cap, "%s", csv);
     p = copy;
-    while (*p && count < sizeof items / sizeof items[0]) {
+    while (*p && count < max_items) {
         char *comma = strchr(p, ',');
         char *end;
         if (comma) {
@@ -9537,13 +9635,34 @@ static size_t pt_csv_menu(const char *csv, const char *prefix, const char *q, ch
             *--end = '\0';
         }
         if (*p) {
-            items[count++] = p;
+            int dup = 0;
+            for (size_t i = 0; i < count; i++) {
+                if (strcmp(items[i], p) == 0) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup) {
+                items[count++] = p;
+            }
         }
         if (!comma) {
             break;
         }
         p = comma + 1;
     }
+    return count;
+}
+
+static size_t pt_csv_menu(const char *csv, const char *prefix, const char *q, char labels[][256], char values[][256],
+                          size_t cap) {
+    char copy[1024];
+    const char *items[64];
+    size_t ord[64], count, n;
+    if (cap == 0) {
+        return 0;
+    }
+    count = pt_csv_split(csv, copy, sizeof copy, items, sizeof items / sizeof items[0]);
     if (count == 0) {
         return 0;
     }
@@ -9578,7 +9697,7 @@ static size_t menu_items(app *a, char labels[][256], char values[][256], size_t 
                 const char *name, *hint, *what;
             } pt_commands[] = {
                 {"help", "", "show Portal Mode commands and keys"},
-                {"model", "[NAME]", "show or switch the harness model"},
+                {"model", "[NAME]", "open model picker or switch the harness model"},
                 {"thinking", "[LEVEL]", "show or switch thinking effort"},
                 {"permissions", "[MODE]", "show or switch permission mode (allow, ask-user, ask-edits, read-only)"},
                 {"interrupt", "MSG", "cancel current turn and send MSG immediately (alt+enter)"},
@@ -13370,9 +13489,19 @@ static void pt_header_line(const app *a, char *out, size_t cap) {
     (void)snprintf(ws_raw, sizeof ws_raw, "%s%s", under ? "~" : "", under ? ws + hl : ws);
     ag_sanitize_impl(ws_raw, ws_short, sizeof ws_short, sizeof ws_short - 1, 0);
     ag_kind_badge(a->pt.kind, a->pt.transport, a->pt.context_mode, badge, sizeof badge);
-    (void)snprintf(out, cap, "\xe2\xac\xa1 %s \xc2\xb7 %s (%s) \xc2\xb7 %s",
-                   a->pt.harness[0] ? a->pt.harness : "pic", badge,
-                   a->pt.perm_mode[0] ? a->pt.perm_mode : "allow", ws_short);
+    if (a->pt.model[0] && a->pt.effort[0]) {
+        (void)snprintf(out, cap, "\xe2\xac\xa1 %s \xc2\xb7 %s (%s) \xc2\xb7 %s (%s) \xc2\xb7 %s",
+                       a->pt.harness[0] ? a->pt.harness : "pic", a->pt.model, a->pt.effort, badge,
+                       a->pt.perm_mode[0] ? a->pt.perm_mode : "allow", ws_short);
+    } else if (a->pt.model[0]) {
+        (void)snprintf(out, cap, "\xe2\xac\xa1 %s \xc2\xb7 %s \xc2\xb7 %s (%s) \xc2\xb7 %s",
+                       a->pt.harness[0] ? a->pt.harness : "pic", a->pt.model, badge,
+                       a->pt.perm_mode[0] ? a->pt.perm_mode : "allow", ws_short);
+    } else {
+        (void)snprintf(out, cap, "\xe2\xac\xa1 %s \xc2\xb7 %s (%s) \xc2\xb7 %s",
+                       a->pt.harness[0] ? a->pt.harness : "pic", badge,
+                       a->pt.perm_mode[0] ? a->pt.perm_mode : "allow", ws_short);
+    }
 }
 
 static void pt_hydrate(app *a, const char *data) {
@@ -13580,7 +13709,9 @@ static void portal_enter_data(app *a, const char *data, int standalone) {
     }
     a->ov = OV_NONE;
     a->picking = 0;
-    a->mp_open = 0;
+    if (a->mp_open) {
+        picker_close(a);
+    }
     pt_hydrate(a, data);
     a->pt.standalone = standalone;
     a->pt.on = 1;
@@ -13700,6 +13831,9 @@ static int portal_spawn_and_open(app *a, const char *harness, const char *perm_o
 static void portal_close(app *a) {
     if (!a->pt.on) {
         return;
+    }
+    if (a->mp_open) {
+        picker_close(a);
     }
     /* Populate header into a->tr silently while a->pt.on is still 1 so redraw_transcript renders once. */
     ensure_header(a);
@@ -14071,6 +14205,24 @@ static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, cons
         } else {
             (void)snprintf(f2r, sizeof f2r, "%s \xc2\xb7 %s", mdl, st);
         }
+        for (int i = 0; i < 6; i++) {
+            a->ft_hit[i] = -1;
+        }
+        {
+            size_t c = a->cols > 1 ? (size_t)a->cols : 1;
+            size_t rw = tui_width(f2r, strlen(f2r));
+            if (rw + 2 < c) {
+                int x0 = (int)(c - rw);
+                size_t mw = tui_width(mdl, strlen(mdl));
+                a->ft_hit[0] = x0;
+                a->ft_hit[1] = x0 + (int)mw;
+                if (a->pt.effort[0]) {
+                    size_t ew = tui_width(a->pt.effort, strlen(a->pt.effort));
+                    a->ft_hit[2] = x0 + (int)mw + 3;
+                    a->ft_hit[3] = a->ft_hit[2] + (int)ew;
+                }
+            }
+        }
         pt_footer_row(tail, f2l, f2r, a->cols);
     }
 }
@@ -14183,11 +14335,86 @@ static void portal_cancel_turn(app *a, const char *flash_msg) {
     ag_drain_push(a);
 }
 
+static void portal_cycle_model(app *a, int dir) {
+    char copy[1024];
+    const char *items[128];
+    size_t count = pt_csv_split(a->pt.available_models, copy, sizeof copy, items, sizeof items / sizeof items[0]);
+    const char *cur = a->pt.model[0] ? a->pt.model : "(default)";
+    int at = -1;
+    if (count == 0) {
+        pt_notice(a, DIM, "model: %s (harness lists no selectable models)", cur);
+        return;
+    }
+    if (count == 1 && strcmp(items[0], a->pt.model) == 0) {
+        pt_notice(a, DIM, "model: %s (only one model available)", cur);
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(items[i], a->pt.model) == 0) {
+            at = (int)i;
+            break;
+        }
+    }
+    {
+        size_t next = at < 0 ? (dir < 0 ? count - 1 : 0) : ((size_t)at + (dir < 0 ? count - 1 : 1)) % count;
+        if (portal_configure(a, items[next], NULL, NULL) == 0) {
+            pt_notice(a, DIM, "model: %s", a->pt.model[0] ? a->pt.model : items[next]);
+        }
+    }
+}
+
+static void portal_cycle_effort(app *a) {
+    char copy[256];
+    const char *items[64];
+    size_t count = pt_csv_split(a->pt.available_efforts, copy, sizeof copy, items, sizeof items / sizeof items[0]);
+    const char *cur = a->pt.effort[0] ? a->pt.effort : "default";
+    int at = -1;
+    if (count == 0) {
+        pt_notice(a, DIM, "thinking: %s (harness lists no selectable levels)", cur);
+        return;
+    }
+    if (count == 1 && strcmp(items[0], a->pt.effort) == 0) {
+        pt_notice(a, DIM, "thinking: %s (only one level available)", cur);
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(items[i], a->pt.effort) == 0) {
+            at = (int)i;
+            break;
+        }
+    }
+    {
+        size_t next = at < 0 ? 0 : ((size_t)at + 1) % count;
+        if (portal_configure(a, NULL, items[next], NULL) == 0) {
+            pt_notice(a, DIM, "thinking: %s", a->pt.effort[0] ? a->pt.effort : items[next]);
+        }
+    }
+}
+
 static int portal_handle_key(app *a, const tui_key *k) {
     char c = k->kind == TUI_KEY_CHAR && k->text[1] == '\0' ? k->text[0] : 0;
     int busy = strcmp(a->pt.state, "running") == 0 || strcmp(a->pt.state, "requires_action") == 0;
     if (k->mods == TUI_MOD_CTRL && strcmp(k->base, "b") == 0) {
         portal_close(a);
+        return 1;
+    }
+    if (k->kind == TUI_KEY_CTRL_L) {
+        portal_open_models(a);
+        return 1;
+    }
+    if (k->kind == TUI_KEY_CTRL_P) {
+        portal_cycle_model(a, 1);
+        return 1;
+    }
+    if (k->kind == TUI_KEY_CTRL_P_BACK) {
+        portal_cycle_model(a, -1);
+        return 1;
+    }
+    if (k->kind == TUI_KEY_BACKTAB) {
+        portal_cycle_effort(a);
+        return 1;
+    }
+    if (k->kind == TUI_KEY_CTRL_S) {
         return 1;
     }
     if (strcmp(a->pt.state, "requires_action") == 0 && tui_editor_empty(a->ed) && (c == 'a' || c == 'A' || c == 'd')) {
@@ -14352,13 +14579,7 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
             if (too_long) {
                 pt_notice(a, RED, "model name too long");
             } else if (got == 0) {
-                const char *cur = a->pt.model[0] ? a->pt.model : "(default)";
-                if (a->pt.available_models[0]) {
-                    pt_notice(a, DIM, "model: %s \xc2\xb7 available: %s \xe2\x80\x94 /model NAME", cur,
-                              a->pt.available_models);
-                } else {
-                    pt_notice(a, DIM, "model: %s (harness lists no selectable models)", cur);
-                }
+                portal_open_models(a);
             } else if (*rest) {
                 pt_notice(a, DIM, "usage: /model [NAME]");
             } else if (portal_configure(a, arg, NULL, NULL) == 0) {
@@ -14429,11 +14650,35 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
             return;
         }
         if (strcmp(pcmd, "/help") == 0) {
-            pt_commit_text(
-                a, DIM,
+            char selk[48] = "alt+p", cyck[48] = "ctrl+p", thk[48] = "shift+tab";
+            char mhint[128] = "", thint[96] = "", hbuf[1024];
+            if (a->km) {
+                char tmp[160];
+                tui_keymap_keys(a->km, (size_t)tui_keymap_find("app.model.select"), tmp, sizeof tmp);
+                tmp[strcspn(tmp, ",")] = '\0';
+                (void)snprintf(selk, sizeof selk, "%s", tmp);
+                tui_keymap_keys(a->km, (size_t)tui_keymap_find("app.model.cycleForward"), tmp, sizeof tmp);
+                tmp[strcspn(tmp, ",")] = '\0';
+                (void)snprintf(cyck, sizeof cyck, "%s", tmp);
+                tui_keymap_keys(a->km, (size_t)tui_keymap_find("app.thinking.cycle"), tmp, sizeof tmp);
+                tmp[strcspn(tmp, ",")] = '\0';
+                (void)snprintf(thk, sizeof thk, "%s", tmp);
+            }
+            if (selk[0] && cyck[0]) {
+                (void)snprintf(mhint, sizeof mhint, " (%s, %s to cycle)", selk, cyck);
+            } else if (selk[0]) {
+                (void)snprintf(mhint, sizeof mhint, " (%s)", selk);
+            } else if (cyck[0]) {
+                (void)snprintf(mhint, sizeof mhint, " (%s to cycle)", cyck);
+            }
+            if (thk[0]) {
+                (void)snprintf(thint, sizeof thint, " (%s to cycle)", thk);
+            }
+            (void)snprintf(
+                hbuf, sizeof hbuf,
                 "Portal Mode commands:\n"
-                "  /model [NAME]        show or switch model\n"
-                "  /thinking [LEVEL]    show or switch thinking effort\n"
+                "  /model [NAME]        open model picker or switch model%s\n"
+                "  /thinking [LEVEL]    show or switch thinking effort%s\n"
                 "  /permissions [MODE]  show or switch permission mode (allow, ask-user, ask-edits, read-only)\n"
                 "  /interrupt MSG       cancel current turn and send MSG now (alt+enter)\n"
                 "  /cancel, /stop       cancel the running turn (esc)\n"
@@ -14442,7 +14687,9 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
                 "  /back                return to parent conversation (ctrl+b)\n"
                 "  /auth, /settings     open Auth or Settings panel\n"
                 "  /copy, /hotkeys      copy last reply or show keyboard shortcuts\n"
-                "  /quit                quit pic");
+                "  /quit                quit pic",
+                mhint, thint);
+            pt_commit_text(a, DIM, hbuf);
             return;
         }
         if (strcmp(pcmd, "/cancel") == 0 || strcmp(pcmd, "/stop") == 0) {
@@ -16177,6 +16424,14 @@ static int footer_click(app *a, int x, int y) {
         return 0;
     }
     if (a->ov || a->mp_open || a->sp.on || a->au.on || a->mc.on) { /* one panel at a time */
+        return 1;
+    }
+    if (a->pt.on) {
+        if (part == 0) {
+            portal_open_models(a);
+        } else if (part == 1) {
+            portal_cycle_effort(a);
+        }
         return 1;
     }
     if (part == 0) {
