@@ -365,7 +365,16 @@ printf 'PASS: HTTP 429 logs Retry-After and phase breakdown, waits, and reconnec
 
 # Partial HTTP/1.1 200 OK + slowloris headers (bytes every 400 ms, never finishing headers):
 # must still time out at the overall RMT_SETUP_S deadline (2 s), treat !opened as a setup failure,
-# log phase breakdown, retry immediately, and recover.
+# log phase breakdown, retry immediately, and recover. Start a fresh daemon so backoff from the
+# earlier forced cuts does not carry over.
+kill "$RP"
+gone "$RP"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_SETUP=2 PIC_TEST_RC_IDLE=20 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
 before_slow=$(wc -l < "$RO")
 t0=$(date +%s)
 ctl 'slowhead?1'
