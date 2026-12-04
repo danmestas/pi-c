@@ -411,7 +411,9 @@ int pic_endpoint_basic_user(const char *name, char *user, size_t cap) {
 
 int pic_endpoint_basic_check(const char *user, const char *password, char *err, size_t errcap) {
     if (!*user || strchr(user, ':')) {
-        (void)snprintf(err, errcap, "the user is not empty and has no ':' (HTTP Basic joins user and password with one)");
+        (void)snprintf(
+            err, errcap,
+            "HTTP Basic user must be non-empty and cannot contain ':' (pipe 'user\\npassword\\n' on stdin when not on a terminal)");
         return -1;
     }
     if (!*password) {

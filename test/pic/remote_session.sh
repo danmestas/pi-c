@@ -308,14 +308,19 @@ done
 "$PIC" --db "$DB" check > /dev/null || fail "crash: integrity"
 printf 'PASS: pic remote killed before or after a command'"'"'s commit: the phone'"'"'s retry makes it one row\n'
 
-# pic remote status: running, connected, the phones counted without the passphrase.
+# pic remote status: humane summary by default, full internals behind --verbose, without the passphrase.
 env -u PIC_TEST_PASSPHRASE "$PIC" remote status > "$T/status.out" 2>&1 || fail "status: $(cat "$T/status.out")"
-grep -qE "pic remote is running \(pid $RP\): connected to $BASE, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, 0 recycles, last heard from it [0-9]+ s ago, (last record [0-9]+ s ago|no record yet); 2 phones paired" "$T/status.out" ||
+grep -qE "pic remote: connected · last heard [0-9]+ s ago · 2 phones paired" "$T/status.out" ||
     fail "status: $(cat "$T/status.out")"
+grep -qE 'recycles|no record yet|stream open since' "$T/status.out" &&
+    fail "status default should hide internals: $(cat "$T/status.out")"
+env -u PIC_TEST_PASSPHRASE "$PIC" remote status --verbose > "$T/statusv.out" 2>&1 || fail "status --verbose: $(cat "$T/statusv.out")"
+grep -qE "pic remote is running \(pid $RP\): connected to $BASE, stream open since [0-9]{2}:[0-9]{2}:[0-9]{2}, 0 recycles, last heard from it [0-9]+ s ago, (last record [0-9]+ s ago|no record yet); 2 phones paired" "$T/statusv.out" ||
+    fail "status --verbose: $(cat "$T/statusv.out")"
 env -u PIC_TEST_PASSPHRASE "$PIC" remote status --json > "$T/status.json"
 grep -qF '"running":true' "$T/status.json" && grep -qF '"state":"connected"' "$T/status.json" && grep -qF '"devices":2' "$T/status.json" ||
     fail "status --json: $(cat "$T/status.json")"
-printf 'PASS: pic remote status says it runs, connected, with the phones paired\n'
+printf 'PASS: pic remote status shows humane summary by default and full details with --verbose\n'
 
 # The reply as it streams: live values while it runs, rev rising, each the reply's text from its
 # offset (the last 8 KiB of it), none after the committed reply, which carries the text once.

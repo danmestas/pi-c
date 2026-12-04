@@ -584,4 +584,72 @@ await "$RO" "pic remote: listing $BIG took over"
 printf 'PASS: a list part out of time is given up and said once; the phone is still answered\n'
 kill "$RP"
 gone "$RP"
+
+# Fast listing on a large realistic journal (14 sessions, 5,236 linked entries with head_seq,
+# parent_seq and large body/native blobs) and preview cache invalidation when an existing session
+# gets a new entry or a new session is added.
+mkdir "$T/chainws"
+CHAIN="$T/chain.sqlite"
+"$PIC" --db "$CHAIN" --workspace "$T/chainws" check > /dev/null 2>&1 || fail "chain: check"
+"$SQLITE3" "$CHAIN" "BEGIN;
+  INSERT INTO pic_session(id, created_ms, updated_ms)
+    SELECT printf('c%04d', value), 1000 + value, 2000 + value FROM generate_series(1, 14);
+  INSERT INTO pic_submission(id, request_key, content, status, session_id)
+    SELECT value, 'ch-' || value, 'chain prompt ' || value, 'answered', printf('c%04d', value)
+    FROM generate_series(1, 14);
+  INSERT INTO pic_entry(seq, submission_id, kind, body, native, parent_seq)
+    SELECT (s.value - 1) * 374 + m.value, s.value,
+      CASE WHEN m.value = 374 THEN 'answer'
+           WHEN m.value % 2 = 1 THEN 'assistant'
+           ELSE 'tool_result' END,
+      CASE WHEN m.value = 374 THEN json_array(json_object('type', 'thinking', 'thinking', printf('%.*c', 8000, 'x')),
+                                              json_object('type', 'text', 'text', 'final answer ' || s.value))
+           WHEN m.value % 2 = 1 THEN json_array(json_object('type', 'thinking', 'thinking', printf('%.*c', 8000, 'x')),
+                                                json_object('type', 'text', 'text', 'step ' || m.value))
+           ELSE printf('%.*c', 8000, 'y') END,
+      printf('%.*c', 8000, 'z'),
+      CASE WHEN m.value = 1 THEN NULL ELSE (s.value - 1) * 374 + m.value - 1 END
+    FROM generate_series(1, 14) s, generate_series(1, 374) m;
+  UPDATE pic_session SET head_seq = CAST(substr(id, 2) AS INTEGER) * 374;
+  COMMIT" || fail "chain: rows"
+nr=$((nr + 1))
+RO="$T/remote$nr.out"
+PIC_TEST_RC_LIST_TIMES=1 "$PIC" remote > "$RO" 2> "$T/remote$nr.err" &
+RP=$!
+bg $RP
+await "$RO" 'pic remote: connected'
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "session":"$CHAIN/c0014"
+seen "preview":"final answer 14"
+EOS
+done_ok $PR "chain: initial list"
+await "$RO" "pic remote: listed $CHAIN in "
+list_ms=$(sed -n "s|^pic remote: listed $CHAIN in \([0-9]*\) ms,.*|\1|p" "$RO" | head -1)
+list_cap=50
+if [ -n "${ASAN_OPTIONS:-}" ] || [ "${PIC_TEST_SLOW:-}" = 1 ]; then list_cap=150; fi
+[ -n "$list_ms" ] && [ "$list_ms" -lt "$list_cap" ] || fail "chain: initial list took ${list_ms} ms (cap ${list_cap} ms): $(grep -F "listed $CHAIN" "$RO")"
+grep -qF "listing $CHAIN took over" "$RO" && fail "chain: slow warning: $(grep -F 'took over' "$RO")"
+# Write a new entry to c0014 (updating head_seq) and insert a new session c0015: cache must invalidate.
+"$SQLITE3" "$CHAIN" "BEGIN;
+  INSERT INTO pic_entry(seq, submission_id, kind, body, parent_seq)
+    VALUES(6000, 14, 'answer', json_array(json_object('type', 'text', 'text', 'updated answer 14')), 14 * 374);
+  UPDATE pic_session SET head_seq = 6000 WHERE id = 'c0014';
+  INSERT INTO pic_session(id, created_ms, updated_ms, head_seq) VALUES('c0015', 5001, 5001, 6001);
+  INSERT INTO pic_submission(id, request_key, content, status, session_id)
+    VALUES(15, 'ch-15', 'brand new prompt 15', 'answered', 'c0015');
+  INSERT INTO pic_entry(seq, submission_id, kind, body, parent_seq)
+    VALUES(6001, 15, 'user', 'brand new session 15', NULL);
+  COMMIT" || fail "chain: update"
+script "$T/ph1" <<EOS
+send {"type":"sessions"}
+expect "preview":"updated answer 14"
+seen "preview":"brand new session 15"
+EOS
+done_ok $PR "chain: invalidated list"
+list_ms2=$(sed -n "s|^pic remote: listed $CHAIN in \([0-9]*\) ms,.*|\1|p" "$RO" | tail -1)
+[ -n "$list_ms2" ] && [ "$list_ms2" -lt "$list_cap" ] || fail "chain: rebuild took ${list_ms2} ms (cap ${list_cap} ms): $(grep -F "listed $CHAIN" "$RO")"
+printf 'PASS: large linked journal (14 sessions, 5,236 entries) listed in %s ms (rebuild %s ms) with sound cache invalidation\n' "$list_ms" "$list_ms2"
+kill "$RP"
+gone "$RP"
 remote

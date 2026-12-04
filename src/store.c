@@ -1964,6 +1964,14 @@ int pic_open(pic_store *s, const char *db_path) {
 void pic_close(pic_store *s) {
     holder_unregister(s);
     pic_live_end(s);
+    for (size_t i = 0; i < s->nends; i++) {
+        free(s->ends[i].call_id);
+        free(s->ends[i].tool);
+        free(s->ends[i].images);
+    }
+    free(s->ends);
+    s->ends = NULL;
+    s->nends = s->cap_ends = 0;
     while (s->nleases) {
         pic_unlease(s, s->leases[0].session);
     }

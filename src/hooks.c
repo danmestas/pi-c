@@ -578,6 +578,34 @@ static int matches_any(const hook *k, const char *const *names) {
     return 0;
 }
 
+int pic_hooks_matches(const pic_hooks *h, const char *event, const char *tool) {
+    const char *names[4];
+    if (!h || !event || !tool) {
+        return 0;
+    }
+    pic_hooks_tool_names(tool, names);
+    for (size_t i = 0; i < h->n; i++) {
+        if (is(h->list[i].event, event) && matches_any(&h->list[i], names)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int pic_hooks_required(const pic_hooks *h, const char *event, const char *tool) {
+    const char *names[4];
+    if (!h || !event || !tool) {
+        return 0;
+    }
+    pic_hooks_tool_names(tool, names);
+    for (size_t i = 0; i < h->n; i++) {
+        if (h->list[i].required && is(h->list[i].event, event) && matches_any(&h->list[i], names)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int interrupted(void *ctx) {
     (void)ctx;
     return pic_interrupted != 0;

@@ -50,6 +50,9 @@ struct pic_acp_conn {
     int supports_spec_system_prompt;
     int supports_meta_system_prompt;
     char active_model[128];
+    char active_effort[64];
+    char available_models[1024];
+    char available_efforts[256];
     char current_mode[64];
     char available_modes[16][64];
     size_t navailable_modes;
@@ -1448,6 +1451,91 @@ int pic_acp_protocol_version(const pic_acp_conn *c) { return c ? c->protocol_ver
 const char *pic_acp_capabilities(const pic_acp_conn *c) { return c && c->capabilities ? c->capabilities : "{}"; }
 const char *pic_acp_http_session(const pic_acp_conn *c) { return c ? c->http_session : ""; }
 const char *pic_acp_active_model(const pic_acp_conn *c) { return c ? c->active_model : ""; }
+const char *pic_acp_active_effort(const pic_acp_conn *c) { return c ? c->active_effort : ""; }
+const char *pic_acp_available_models(const pic_acp_conn *c) { return c ? c->available_models : ""; }
+const char *pic_acp_available_efforts(const pic_acp_conn *c) { return c ? c->available_efforts : ""; }
+
+static void aw_csv_append(char *buf, size_t cap, const char *raw) {
+    char item[160];
+    size_t ilen, cur;
+    if (!buf || cap < 2 || !raw || !*raw) {
+        return;
+    }
+    pic_acp_sanitize(raw, item, sizeof item, sizeof item - 1);
+    if (!item[0]) {
+        return;
+    }
+    ilen = strlen(item);
+    /* Deduplicate exact entries in comma-space list. */
+    for (const char *p = buf; *p;) {
+        const char *comma = strchr(p, ',');
+        size_t tlen = comma ? (size_t)(comma - p) : strlen(p);
+        while (tlen > 0 && (*p == ' ' || *p == '\t')) {
+            p++;
+            tlen--;
+        }
+        while (tlen > 0 && (p[tlen - 1] == ' ' || p[tlen - 1] == '\t')) {
+            tlen--;
+        }
+        if (tlen == ilen && memcmp(p, item, ilen) == 0) {
+            return;
+        }
+        if (!comma) {
+            break;
+        }
+        p = comma + 1;
+    }
+    cur = strlen(buf);
+    if (cur + (cur ? 2u : 0u) + ilen + 1u > cap) {
+        return;
+    }
+    if (cur > 0) {
+        buf[cur++] = ',';
+        buf[cur++] = ' ';
+    }
+    memcpy(buf + cur, item, ilen + 1u);
+}
+
+static void aw_parse_option_values(sqlite3 *db, const char *opts_json, char *out, size_t cap) {
+    sqlite3_stmt *q = NULL;
+    if (!db || !opts_json || !*opts_json || !out || cap < 2) {
+        return;
+    }
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT CASE WHEN json_type(value, '$.value') = 'text' THEN json_extract(value, '$.value') END,"
+            " CASE WHEN json_type(value, '$.options') = 'array' THEN json(json_extract(value, '$.options')) END"
+            " FROM json_each(?1)"
+            " WHERE json_valid(?1) AND json_type(?1) = 'array' AND type = 'object'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, opts_json, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *val = (const char *)sqlite3_column_text(q, 0);
+            const char *sub = (const char *)sqlite3_column_text(q, 1);
+            if (val && *val) {
+                aw_csv_append(out, cap, val);
+            } else if (sub && *sub) {
+                sqlite3_stmt *sq = NULL;
+                if (sqlite3_prepare_v2(
+                        db,
+                        "SELECT json_extract(value, '$.value') FROM json_each(?1)"
+                        " WHERE json_valid(?1) AND json_type(?1) = 'array' AND type = 'object'"
+                        " AND json_type(value, '$.value') = 'text'",
+                        -1, &sq, NULL) == SQLITE_OK) {
+                    sqlite3_bind_text(sq, 1, sub, -1, SQLITE_STATIC);
+                    while (sqlite3_step(sq) == SQLITE_ROW) {
+                        const char *sval = (const char *)sqlite3_column_text(sq, 0);
+                        if (sval && *sval) {
+                            aw_csv_append(out, cap, sval);
+                        }
+                    }
+                }
+                sqlite3_finalize(sq);
+            }
+        }
+    }
+    sqlite3_finalize(q);
+}
 
 static int aw_mode_id_valid(const char *s, int nbytes) {
     if (!s || nbytes <= 0 || nbytes >= 64) {
@@ -1496,7 +1584,8 @@ static void aw_parse_config_options(pic_acp_conn *c, const char *json, const cha
     if (sqlite3_prepare_v2(
             c->db,
             "SELECT json_extract(value, '$.id'),"
-            " CASE WHEN json_type(value, '$.currentValue') = 'text' THEN json_extract(value, '$.currentValue') END"
+            " CASE WHEN json_type(value, '$.currentValue') = 'text' THEN json_extract(value, '$.currentValue') END,"
+            " CASE WHEN json_type(value, '$.options') = 'array' THEN json(json_extract(value, '$.options')) END"
             " FROM json_each(?1, ?2)"
             " WHERE json_valid(?1) AND json_type(?1, ?2) = 'array' AND type = 'object'"
             " AND json_type(value, '$.id') = 'text'",
@@ -1506,6 +1595,7 @@ static void aw_parse_config_options(pic_acp_conn *c, const char *json, const cha
         while (sqlite3_step(q) == SQLITE_ROW) {
             const char *cid = (const char *)sqlite3_column_text(q, 0);
             const char *cur = (const char *)sqlite3_column_text(q, 1);
+            const char *opts_json = (const char *)sqlite3_column_text(q, 2);
             if (!cid) {
                 continue;
             }
@@ -1514,8 +1604,27 @@ static void aw_parse_config_options(pic_acp_conn *c, const char *json, const cha
                 if (cur && *cur) {
                     pic_acp_sanitize(cur, c->active_model, sizeof c->active_model, sizeof c->active_model - 1);
                 }
+                if (opts_json && *opts_json) {
+                    char parsed[sizeof c->available_models];
+                    parsed[0] = '\0';
+                    aw_parse_option_values(c->db, opts_json, parsed, sizeof parsed);
+                    if (parsed[0]) {
+                        memcpy(c->available_models, parsed, strlen(parsed) + 1);
+                    }
+                }
             } else if (strcmp(cid, "effort") == 0) {
                 c->has_config_effort = 1;
+                if (cur && *cur) {
+                    pic_acp_sanitize(cur, c->active_effort, sizeof c->active_effort, sizeof c->active_effort - 1);
+                }
+                if (opts_json && *opts_json) {
+                    char parsed[sizeof c->available_efforts];
+                    parsed[0] = '\0';
+                    aw_parse_option_values(c->db, opts_json, parsed, sizeof parsed);
+                    if (parsed[0]) {
+                        memcpy(c->available_efforts, parsed, strlen(parsed) + 1);
+                    }
+                }
             }
         }
     }
@@ -1530,6 +1639,9 @@ static void aw_parse_session_meta(pic_acp_conn *c, const char *msg) {
         return;
     }
     c->active_model[0] = '\0';
+    c->active_effort[0] = '\0';
+    c->available_models[0] = '\0';
+    c->available_efforts[0] = '\0';
     c->current_mode[0] = '\0';
     c->navailable_modes = 0;
     c->has_config_model = 0;
@@ -1570,13 +1682,17 @@ static void aw_parse_session_meta(pic_acp_conn *c, const char *msg) {
 
     if (sqlite3_prepare_v2(
             c->db,
-            "SELECT 1 FROM json_each(?1, '$.result.models.availableModels')"
+            "SELECT json_extract(value, '$.modelId') FROM json_each(?1, '$.result.models.availableModels')"
             " WHERE json_valid(?1) AND json_type(?1, '$.result.models.availableModels') = 'array'"
-            " AND type = 'object' AND json_type(value, '$.modelId') = 'text' LIMIT 1",
+            " AND type = 'object' AND json_type(value, '$.modelId') = 'text'",
             -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, msg, -1, SQLITE_STATIC);
-        if (sqlite3_step(q) == SQLITE_ROW) {
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *mid = (const char *)sqlite3_column_text(q, 0);
             c->has_session_models = 1;
+            if (mid && *mid) {
+                aw_csv_append(c->available_models, sizeof c->available_models, mid);
+            }
         }
     }
     sqlite3_finalize(q);
@@ -1674,6 +1790,8 @@ int pic_acp_set_config_option(pic_acp_conn *c, const char *session_id, const cha
     }
     if (strcmp(config_id, "model") == 0) {
         pic_acp_sanitize(value, c->active_model, sizeof c->active_model, sizeof c->active_model - 1);
+    } else if (strcmp(config_id, "effort") == 0) {
+        pic_acp_sanitize(value, c->active_effort, sizeof c->active_effort, sizeof c->active_effort - 1);
     }
     aw_parse_config_options(c, rep.msg, "$.result.configOptions");
     aw_reply_free(&rep);
@@ -1714,6 +1832,184 @@ int pic_acp_set_model(pic_acp_conn *c, const char *session_id, const char *model
     pic_acp_sanitize(model_id, c->active_model, sizeof c->active_model, sizeof c->active_model - 1);
     aw_reply_free(&rep);
     return 0;
+}
+
+static int aw_cfg_value_safe(const char *s) {
+    if (!s || !*s) {
+        return 0;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) {
+            return 0;
+        }
+        if (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int aw_perm_mode_known(const char *pm) {
+    return strcmp(pm, "read-only") == 0 || strcmp(pm, "ask-edits") == 0 || strcmp(pm, "ask-user") == 0 ||
+           strcmp(pm, "ask-parent") == 0 || strcmp(pm, "ask-all") == 0 || strcmp(pm, "allow") == 0;
+}
+
+static int aw_configure_impl(pic_acp_conn *c, const char *session_id, const char *model, const char *thinking,
+                             const char *permission_mode, int strict_cfg, char *err, size_t errcap) {
+    if (err && errcap) {
+        err[0] = '\0';
+    }
+    if (!c || !session_id || !*session_id) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "configure requires a connection and sessionId");
+        }
+        return -1;
+    }
+    if (model && *model && !aw_cfg_value_safe(model)) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "model contains invalid control characters");
+        }
+        return -1;
+    }
+    if (thinking && *thinking && !aw_cfg_value_safe(thinking)) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "thinking level contains invalid control characters");
+        }
+        return -1;
+    }
+    if (permission_mode && *permission_mode && !aw_perm_mode_known(permission_mode)) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "invalid permission mode '%s'", permission_mode);
+        }
+        return -1;
+    }
+    /* Apply model and thinking BEFORE permission_mode so a rejected model/effort never mutates
+     * the remote session's permission mode. */
+    if (model && *model) {
+        char m1err[256] = "", m2err[256] = "";
+        int set_ok = 0;
+        if (strict_cfg) {
+            if (c->has_config_model) {
+                set_ok = pic_acp_set_config_option(c, session_id, "model", model, m1err, sizeof m1err) == 0;
+                if (!set_ok && c->has_session_models) {
+                    set_ok = pic_acp_set_model(c, session_id, model, m2err, sizeof m2err) == 0;
+                }
+            } else if (c->has_session_models) {
+                set_ok = pic_acp_set_model(c, session_id, model, m2err, sizeof m2err) == 0;
+            } else {
+                set_ok = pic_acp_set_config_option(c, session_id, "model", model, m1err, sizeof m1err) == 0;
+                if (!set_ok) {
+                    set_ok = pic_acp_set_model(c, session_id, model, m2err, sizeof m2err) == 0;
+                }
+            }
+            if (!set_ok) {
+                if (err && errcap) {
+                    const char *why = (m1err[0] && (!m2err[0] || strstr(m2err, "-32601") != NULL))
+                                          ? m1err
+                                          : (m2err[0] ? m2err : "harness refused model change");
+                    (void)snprintf(err, errcap, "%s", why);
+                }
+                return -1;
+            }
+        } else {
+            if (c->has_config_model) {
+                set_ok = pic_acp_set_config_option(c, session_id, "model", model, m1err, sizeof m1err) == 0;
+            }
+            if (!set_ok && c->has_session_models) {
+                (void)pic_acp_set_model(c, session_id, model, m2err, sizeof m2err);
+            }
+        }
+    }
+    if (thinking && *thinking) {
+        char cerr[256] = "";
+        if (strict_cfg) {
+            if (pic_acp_set_config_option(c, session_id, "effort", thinking, cerr, sizeof cerr) != 0) {
+                if (err && errcap) {
+                    (void)snprintf(err, errcap, "%s", cerr[0] ? cerr : "harness refused thinking level change");
+                }
+                return -1;
+            }
+        } else if (c->has_config_effort) {
+            (void)pic_acp_set_config_option(c, session_id, "effort", thinking, cerr, sizeof cerr);
+        }
+    }
+    if (permission_mode && *permission_mode) {
+        const char *want_mode = NULL;
+        int strict_mode = 0;
+        if (strcmp(permission_mode, "read-only") == 0) {
+            strict_mode = 1;
+            if (aw_has_mode(c, "plan")) {
+                want_mode = "plan";
+            } else if (aw_has_mode(c, "default")) {
+                want_mode = "default";
+            }
+        } else if (strcmp(permission_mode, "ask-edits") == 0) {
+            strict_mode = 1;
+            if (aw_has_mode(c, "ask-edits")) {
+                want_mode = "ask-edits";
+            } else if (aw_has_mode(c, "default")) {
+                want_mode = "default";
+            }
+        } else if (strcmp(permission_mode, "ask-user") == 0 || strcmp(permission_mode, "ask-parent") == 0 ||
+                   strcmp(permission_mode, "ask-all") == 0) {
+            strict_mode = 1;
+            if (aw_has_mode(c, "default")) {
+                want_mode = "default";
+            }
+        } else if (strcmp(permission_mode, "allow") == 0) {
+            if (aw_has_mode(c, "bypassPermissions")) {
+                want_mode = "bypassPermissions";
+            } else if (aw_has_mode(c, "acceptEdits")) {
+                want_mode = "acceptEdits";
+            }
+        }
+        if (want_mode) {
+            if (strcmp(c->current_mode, want_mode) != 0) {
+                char merr[256] = "";
+                if (pic_acp_set_mode(c, session_id, want_mode, merr, sizeof merr) != 0) {
+                    if (strict_mode) {
+                        if (err && errcap) {
+                            (void)snprintf(err, errcap, "session/set_mode(%s) failed: %s", want_mode,
+                                           merr[0] ? merr : "refused");
+                        }
+                        return -1;
+                    }
+                    int fb_ok = 0;
+                    if (strcmp(want_mode, "bypassPermissions") == 0 && aw_has_mode(c, "acceptEdits")) {
+                        if (strcmp(c->current_mode, "acceptEdits") == 0 ||
+                            pic_acp_set_mode(c, session_id, "acceptEdits", merr, sizeof merr) == 0) {
+                            fb_ok = 1;
+                        }
+                    }
+                    if (!fb_ok && strict_cfg) {
+                        if (err && errcap) {
+                            (void)snprintf(err, errcap, "session/set_mode(%s) failed: %s", want_mode,
+                                           merr[0] ? merr : "refused");
+                        }
+                        return -1;
+                    }
+                }
+            }
+        } else if (strict_mode && aw_is_auto_approve_mode(c->current_mode)) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "%s opened in %s mode with no safe mode available for %s", c->name,
+                               c->current_mode, permission_mode);
+            }
+            return -1;
+        } else if (!strict_mode && strict_cfg && c->navailable_modes > 0 && !aw_is_auto_approve_mode(c->current_mode)) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "%s does not advertise an allow mode (current mode: %s)", c->name,
+                               c->current_mode[0] ? c->current_mode : "unknown");
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int pic_acp_configure(pic_acp_conn *c, const char *session_id, const char *model, const char *thinking,
+                      const char *permission_mode, char *err, size_t errcap) {
+    return aw_configure_impl(c, session_id, model, thinking, permission_mode, 1, err, errcap);
 }
 
 int pic_acp_supports_spec_system_prompt(const pic_acp_conn *c) {
@@ -1953,78 +2249,10 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
             }
             return -1;
         }
-        /* Automatically apply standard ACP mode when the agent advertises availableModes. */
-        if (perm_mode && *perm_mode && c->navailable_modes > 0) {
-            const char *want_mode = NULL;
-            int strict_mode = 0;
-            if (strcmp(perm_mode, "read-only") == 0) {
-                strict_mode = 1;
-                if (aw_has_mode(c, "plan")) {
-                    want_mode = "plan";
-                } else if (aw_has_mode(c, "default")) {
-                    want_mode = "default";
-                }
-            } else if (strcmp(perm_mode, "ask-edits") == 0) {
-                strict_mode = 1;
-                if (aw_has_mode(c, "ask-edits")) {
-                    want_mode = "ask-edits";
-                } else if (aw_has_mode(c, "default")) {
-                    want_mode = "default";
-                }
-            } else if (strcmp(perm_mode, "ask-user") == 0 || strcmp(perm_mode, "ask-parent") == 0 ||
-                       strcmp(perm_mode, "ask-all") == 0) {
-                strict_mode = 1;
-                if (aw_has_mode(c, "default")) {
-                    want_mode = "default";
-                }
-            } else if (strcmp(perm_mode, "allow") == 0) {
-                if (aw_has_mode(c, "bypassPermissions")) {
-                    want_mode = "bypassPermissions";
-                } else if (aw_has_mode(c, "acceptEdits")) {
-                    want_mode = "acceptEdits";
-                }
-            }
-            if (want_mode) {
-                if (strcmp(c->current_mode, want_mode) != 0) {
-                    char merr[256] = "";
-                    if (pic_acp_set_mode(c, sid, want_mode, merr, sizeof merr) != 0) {
-                        if (strict_mode) {
-                            free(sid);
-                            if (err && errcap) {
-                                (void)snprintf(err, errcap, "session/set_mode(%s) failed: %s", want_mode,
-                                               merr[0] ? merr : "refused");
-                            }
-                            return -1;
-                        }
-                        if (strcmp(want_mode, "bypassPermissions") == 0 && aw_has_mode(c, "acceptEdits") &&
-                            strcmp(c->current_mode, "acceptEdits") != 0) {
-                            (void)pic_acp_set_mode(c, sid, "acceptEdits", merr, sizeof merr);
-                        }
-                    }
-                }
-            } else if (strict_mode && aw_is_auto_approve_mode(c->current_mode)) {
-                free(sid);
-                if (err && errcap) {
-                    (void)snprintf(err, errcap, "%s opened in %s mode with no safe mode available for %s", c->name,
-                                   c->current_mode, perm_mode);
-                }
-                return -1;
-            }
-        }
-        /* Automatically apply requested model and thinking/effort via standard ACP config/model APIs. */
-        if (model && *model) {
-            char cerr[256] = "";
-            int set_ok = 0;
-            if (c->has_config_model) {
-                set_ok = pic_acp_set_config_option(c, sid, "model", model, cerr, sizeof cerr) == 0;
-            }
-            if (!set_ok && c->has_session_models) {
-                (void)pic_acp_set_model(c, sid, model, cerr, sizeof cerr);
-            }
-        }
-        if (thinking && *thinking && c->has_config_effort) {
-            char cerr[256] = "";
-            (void)pic_acp_set_config_option(c, sid, "effort", thinking, cerr, sizeof cerr);
+        /* Automatically apply standard ACP mode and optional model/effort when advertised. */
+        if (aw_configure_impl(c, sid, model, thinking, perm_mode, 0, err, errcap) != 0) {
+            free(sid);
+            return -1;
         }
         memcpy(session_id_out, sid, strlen(sid) + 1);
         free(sid);

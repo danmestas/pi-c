@@ -333,6 +333,64 @@ for badflag in "--api-key secret" "--extension foo.ts" "-e foo.ts" "--no-extensi
 done
 printf 'PASS: omitted flags (--api-key, --extension/-e/--no-extensions, --session-dir) are rejected\n'
 
+# ---- 6b. Focused subcommand --help/-h, bare pic auth, uniform --json, non-TTY cred errors ----
+mkdir -p "$T/help-ws"
+for sub in auth endpoints mcp models settings keys sessions prompts skills hooks loop remote remote-control rc doctor usage acp; do
+    for hf in --help -h; do
+        "$PIC" --workspace "$T/help-ws" "$sub" "$hf" > "$T/h.out" 2> "$T/h.err" ||
+            fail "pic $sub $hf exited non-zero: $(cat "$T/h.err")"
+        [ ! -s "$T/h.err" ] || fail "pic $sub $hf wrote to stderr: $(cat "$T/h.err")"
+        grep -q '^usage: pic ' "$T/h.out" || fail "pic $sub $hf missing focused usage: $(cat "$T/h.out")"
+        hlines=$(wc -l < "$T/h.out" | tr -d ' ')
+        [ "$hlines" -le 12 ] || fail "pic $sub $hf dumped $hlines lines (expected focused <= 12)"
+    done
+done
+[ ! -e "$T/help-ws/.pic" ] || fail "subcommand --help created .pic/ directory"
+
+# Bare `pic auth` and optional-status flags (`pic auth --json`, `--refresh --active --json`, `--active --json`)
+"$PIC" auth > "$T/auth-bare.out" 2> "$T/auth-bare.err" || fail "bare pic auth failed: $(cat "$T/auth-bare.err")"
+[ ! -s "$T/auth-bare.err" ] || fail "bare pic auth wrote to stderr: $(cat "$T/auth-bare.err")"
+"$PIC" auth --help | grep -q '^usage: pic auth \[status\]' || fail "pic auth --help missing [status] syntax"
+
+# Uniform --json on endpoints, settings, mcp, keys, and optional-status auth (all exit 0 and emit valid JSON)
+check_json_cmd() {
+    label=$1
+    want=$2
+    shift 2
+    "$PIC" --workspace "$T/help-ws" "$@" > "$T/j.out" 2> "$T/j.err" ||
+        fail "$label exited non-zero: $(cat "$T/j.err")"
+    [ "$("$SQL" :memory: "SELECT json_valid(readfile('$T/j.out'))")" = "1" ] ||
+        fail "$label emitted invalid JSON: $(cat "$T/j.out")"
+    grep -qF "$want" "$T/j.out" || fail "$label missing $want: $(cat "$T/j.out")"
+}
+check_json_cmd "auth --json" '"credentials":[' auth --json
+check_json_cmd "auth --refresh --active --json" '"credentials":[' auth --refresh --active --json
+rc=0
+"$PIC" auth --active --json > /dev/null 2> "$T/err" || rc=$?
+[ "$rc" = 2 ] && grep -qF -- '--active needs --check or --refresh' "$T/err" ||
+    fail "pic auth --active --json should route to auth_status (rc=$rc): $(cat "$T/err")"
+check_json_cmd "endpoints --json" '"endpoints":[' endpoints --json
+check_json_cmd "endpoints list --json" '"endpoints":[' endpoints list --json
+check_json_cmd "settings --json" '"settings":[' settings --json
+check_json_cmd "mcp --json" '"servers":[' mcp --json
+check_json_cmd "mcp list --json" '"servers":[' mcp list --json
+check_json_cmd "keys --json" '"keys":[' keys --json
+
+# Clear, actionable non-TTY credential errors
+"$PIC" endpoints add badbasic http://127.0.0.1:1/v1 --basic < /dev/null > /dev/null 2> "$T/err" &&
+    fail "empty stdin --basic succeeded"
+grep -qF "HTTP Basic user must be non-empty" "$T/err" && grep -qF "stdin" "$T/err" ||
+    fail "unexpected non-TTY --basic error: $(cat "$T/err")"
+"$PIC" endpoints add badkey http://127.0.0.1:1/v1 --key < /dev/null > /dev/null 2> "$T/err" &&
+    fail "empty stdin endpoints --key succeeded"
+grep -qF "the key is empty" "$T/err" && grep -qF "stdin" "$T/err" ||
+    fail "unexpected non-TTY endpoints --key error: $(cat "$T/err")"
+"$PIC" auth login anthropic --api-key < /dev/null > /dev/null 2> "$T/err" &&
+    fail "empty stdin auth login --api-key succeeded"
+grep -qF "the key is empty" "$T/err" && grep -qF "stdin" "$T/err" ||
+    fail "unexpected non-TTY auth login --api-key error: $(cat "$T/err")"
+printf 'PASS: focused --help/-h, bare pic auth, uniform --json listings, and actionable non-TTY cred errors\n'
+
 # ---- 7. TUI tests: --name, --fork, --approve/--no-approve forwarding,
 #         resource forwarding, --no-themes, --models Ctrl+P, --verbose -------
 [ -n "$DRIVE" ] || { printf 'SKIP: TUI flag tests need DRIVE\n'; exit 0; }

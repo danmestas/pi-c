@@ -130,7 +130,8 @@ user: `~/.pic/remote.lock`. It writes `~/.pic/remote.status` (JSON: pid, state, 
 attempts, the next try, the last error, `exe`, `exeStamp`, `startedMs`, `streamOpenedAt` (UTC, null
 while not connected), `recycles`, `heardMs` (wall ms of the relay's last byte on the stream, a
 comment included), `recordMs` (wall ms of its last record), and `phones`, each phone in a session now with the `W/C` it
-follows or null and whether its page is showing; replaced by a rename) when the stream's state or
+follows or null and whether its page is showing; replaced by a rename on a dedicated status writer
+thread so disk I/O never stalls the loop) when the stream's state or
 the phones change and every 5 s; the interface's footer reads `phones` through
 `pic remote status --json`; `pic remote status` trusts it only while the lock is held, and
 `pic remote stop` sends SIGTERM to its pid.
@@ -162,7 +163,9 @@ interface exits.
 
 | Constant | Value | Why |
 |---|---|---|
-| `RMT_IDLE_S` | 45 | no byte for this long: the stream is dead (the relay comments every 15 s) |
+| `RMT_SETUP_S` | 8 | DNS, TCP, TLS and response headers may stall this long (`PIC_TEST_RC_SETUP` in dev builds); first stall retries at once |
+| `RMT_IDLE_S` | 45 | no byte on an open stream for this long: the stream is dead (the relay comments every 15 s) |
+| `RMT_CONNECTS` | 5 | at most this many stream opens per minute, pacing under the relay's 6/min limit |
 | `RMT_QUIET_MS` | 120000 | no record for this long: reconnect, logged while a phone is on screen (it pings each minute), else a quiet probe |
 | `RMT_LOST_MS` | 30000 | a post with no answer at all reopens the stream at once, at most this often |
 | `RMT_OPEN_FAILS` | 3 | records in a row that do not open on a confirmed session: it is reset |

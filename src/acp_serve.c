@@ -21,9 +21,11 @@
 #include "acp_serve.h"
 #include "acp_wire.h"
 #include "ask.h"
+#include "endpoints.h"
 #include "events.h"
 #include "help.h"
 #include "model.h"
+#include "models.h"
 #include "net.h"
 #include "perm.h"
 #include "platform.h"
@@ -1211,6 +1213,221 @@ static const char *asv_acp_mode_to_perm(const char *mode_id) {
     return NULL;
 }
 
+static int asv_text_safe(const char *s, size_t max_len) {
+    size_t n;
+    if (!s || !*s) {
+        return 0;
+    }
+    n = strlen(s);
+    if (n >= max_len) {
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7f) {
+            return 0;
+        }
+        if (c == 0xc2 && i + 1 < n && (unsigned char)s[i + 1] >= 0x80 && (unsigned char)s[i + 1] <= 0x9f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static const char *asv_session_model(const asv_server *srv, const asv_session *slot) {
+    if (slot && slot->model[0]) {
+        return slot->model;
+    }
+    if (srv && srv->opts && srv->opts->model && srv->opts->model[0]) {
+        return srv->opts->model;
+    }
+    return "";
+}
+
+static const char *asv_session_effort(const asv_server *srv, const asv_session *slot) {
+    if (slot && slot->thinking[0]) {
+        return slot->thinking;
+    }
+    if (srv && srv->opts && srv->opts->thinking && srv->opts->thinking[0]) {
+        return srv->opts->thinking;
+    }
+    return "off";
+}
+
+#define ASV_MODELS_CAP 24
+
+typedef struct {
+    sqlite3 *db;
+    char items[ASV_MODELS_CAP][160];
+    size_t count;
+} asv_model_list;
+
+static void asv_model_list_add(asv_model_list *l, const char *m) {
+    if (!l || l->count >= ASV_MODELS_CAP || !asv_text_safe(m, sizeof l->items[0])) {
+        return;
+    }
+    if (strchr(m, '*') || strchr(m, '?')) {
+        return;
+    }
+    for (size_t i = 0; i < l->count; i++) {
+        if (strcmp(l->items[i], m) == 0) {
+            return;
+        }
+    }
+    (void)snprintf(l->items[l->count], sizeof l->items[l->count], "%s", m);
+    l->count++;
+}
+
+typedef struct {
+    asv_model_list *list;
+    const char *only_ep;
+    const char *skip_ep;
+    size_t per_ep_limit;
+} asv_ep_ctx;
+
+static int asv_ep_models_cb(void *ctx, const pic_endpoint *e) {
+    asv_ep_ctx *ec = ctx;
+    asv_model_list *l = ec ? ec->list : NULL;
+    sqlite3_stmt *q = NULL;
+    size_t added = 0;
+    if (!l || l->count >= ASV_MODELS_CAP || !e || !e->name || !e->name[0] || !e->models || !e->models[0]) {
+        return 0;
+    }
+    if (ec->only_ep && strcmp(e->name, ec->only_ep) != 0) {
+        return 0;
+    }
+    if (ec->skip_ep && strcmp(e->name, ec->skip_ep) == 0) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(l->db,
+                           "SELECT json_extract(value, '$.id') FROM json_each(?1)"
+                           " WHERE json_type(value, '$.id') = 'text'",
+                           -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, e->models, -1, SQLITE_STATIC);
+        while (l->count < ASV_MODELS_CAP && (!ec->per_ep_limit || added < ec->per_ep_limit) &&
+               sqlite3_step(q) == SQLITE_ROW) {
+            const char *mid = (const char *)sqlite3_column_text(q, 0);
+            char full[160];
+            size_t before = l->count;
+            if (mid && *mid && snprintf(full, sizeof full, "%s/%s", e->name, mid) < (int)sizeof full) {
+                asv_model_list_add(l, full);
+                if (l->count > before) {
+                    added++;
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    return l->count >= ASV_MODELS_CAP ? 1 : 0;
+}
+
+static int asv_scoped_model_cb(void *ctx, const char *pattern) {
+    asv_model_list *l = ctx;
+    if (!l || l->count >= ASV_MODELS_CAP) {
+        return 1;
+    }
+    asv_model_list_add(l, pattern);
+    return l->count >= ASV_MODELS_CAP ? 1 : 0;
+}
+
+static int asv_user_model_cb(void *ctx, const char *provider, const char *json) {
+    asv_model_list *l = ctx;
+    char *mid;
+    if (!l || l->count >= ASV_MODELS_CAP || !provider || !*provider || !json) {
+        return l && l->count >= ASV_MODELS_CAP ? 1 : 0;
+    }
+    mid = asv_text(l->db, "SELECT json_extract(?1, '$.id') WHERE json_type(?1, '$.id') = 'text'", json, NULL, NULL);
+    if (mid && *mid) {
+        char full[160];
+        if (snprintf(full, sizeof full, "%s/%s", provider, mid) < (int)sizeof full) {
+            asv_model_list_add(l, full);
+        }
+    }
+    free(mid);
+    return l->count >= ASV_MODELS_CAP ? 1 : 0;
+}
+
+static void asv_collect_models(sqlite3 *db, const asv_server *srv, const asv_session *slot, asv_model_list *out) {
+    const char *cur_model = asv_session_model(srv, slot);
+    const char *slash = strchr(cur_model, '/');
+    char cur_ep[64] = "";
+    asv_ep_ctx ec;
+    memset(out, 0, sizeof *out);
+    out->db = db;
+    if (cur_model[0]) {
+        asv_model_list_add(out, cur_model);
+    }
+    if (slash && slash > cur_model && (size_t)(slash - cur_model) < sizeof cur_ep) {
+        memcpy(cur_ep, cur_model, (size_t)(slash - cur_model));
+        cur_ep[slash - cur_model] = '\0';
+        ec = (asv_ep_ctx){out, cur_ep, NULL, 12};
+        (void)pic_endpoints_each(asv_ep_models_cb, &ec);
+    }
+    (void)pic_scoped_each(asv_scoped_model_cb, out);
+    ec = (asv_ep_ctx){out, NULL, cur_ep[0] ? cur_ep : NULL, 8};
+    (void)pic_endpoints_each(asv_ep_models_cb, &ec);
+    (void)pic_models_each_user(asv_user_model_cb, out);
+    if (out->count < ASV_MODELS_CAP) {
+        ec = (asv_ep_ctx){out, NULL, NULL, 0};
+        (void)pic_endpoints_each(asv_ep_models_cb, &ec);
+    }
+}
+
+static char *asv_model_array_json(sqlite3 *db, const asv_model_list *l, const char *key) {
+    sqlite3_str *b = sqlite3_str_new(NULL);
+    char *raw, *res;
+    sqlite3_str_appendall(b, "[");
+    for (size_t i = 0; l && i < l->count; i++) {
+        char *obj = asv_text(db, "SELECT json_object(?1, ?2)", key, l->items[i], NULL);
+        if (obj) {
+            if (sqlite3_str_length(b) > 1) {
+                sqlite3_str_appendall(b, ",");
+            }
+            sqlite3_str_appendall(b, obj);
+            free(obj);
+        }
+    }
+    sqlite3_str_appendall(b, "]");
+    raw = sqlite3_str_finish(b);
+    res = raw ? strdup(raw) : NULL;
+    sqlite3_free(raw);
+    return res;
+}
+
+static char *asv_config_options_json(sqlite3 *db, const asv_server *srv, const asv_session *slot,
+                                     const asv_model_list *models) {
+    const char *cur_model = asv_session_model(srv, slot);
+    const char *cur_effort = asv_session_effort(srv, slot);
+    asv_model_list local;
+    const asv_model_list *ml = models;
+    char *model_opts, *res;
+    if (!ml) {
+        asv_collect_models(db, srv, slot, &local);
+        ml = &local;
+    }
+    model_opts = asv_model_array_json(db, ml, "value");
+    if (!model_opts) {
+        return NULL;
+    }
+    res = asv_text(
+        db,
+        "SELECT json_array("
+        " json_object('id', 'model', 'name', 'Model', 'currentValue', ?1,"
+        "  'options', json(?3)),"
+        " json_object('id', 'effort', 'name', 'Effort', 'currentValue', ?2,"
+        "  'options', json_array("
+        "   json_object('value', 'off'),"
+        "   json_object('value', 'minimal'),"
+        "   json_object('value', 'low'),"
+        "   json_object('value', 'medium'),"
+        "   json_object('value', 'high'),"
+        "   json_object('value', 'xhigh'),"
+        "   json_object('value', 'max'))))",
+        cur_model, cur_effort, model_opts);
+    free(model_opts);
+    return res;
+}
+
 static void asv_handle_session_new(asv_server *srv, const char *id_json, const char *params) {
     char *cwd = NULL, *meta_db = NULL, *fork_from = NULL, *model = NULL, *thinking = NULL, *perm_mode = NULL;
     char *sys_replace = NULL, *sys_append = NULL, *res = NULL;
@@ -1535,16 +1752,42 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
     sys_replace = NULL;
     sys_append = NULL;
 
-    res = asv_text(
-        srv->db,
-        "SELECT json_object('sessionId', ?1, 'modes', json_object("
-        " 'currentModeId', ?2,"
-        " 'availableModes', json_array("
-        "   json_object('id', 'default', 'name', 'Ask before tools'),"
-        "   json_object('id', 'ask-edits', 'name', 'Ask before edits'),"
-        "   json_object('id', 'plan', 'name', 'Read-only'),"
-        "   json_object('id', 'bypassPermissions', 'name', 'Allow all'))))",
-        sid, asv_perm_to_acp_mode(cur_pm), NULL);
+    {
+        asv_model_list ml;
+        char *cfg_opts, *avail_models;
+        const char *cur_model = asv_session_model(srv, slot);
+        asv_collect_models(srv->db, srv, slot, &ml);
+        cfg_opts = asv_config_options_json(srv->db, srv, slot, &ml);
+        avail_models = asv_model_array_json(srv->db, &ml, "modelId");
+        if (cfg_opts && avail_models) {
+            sqlite3_stmt *rq = NULL;
+            if (sqlite3_prepare_v2(
+                    srv->db,
+                    "SELECT json_patch("
+                    " json_object('sessionId', ?1,"
+                    "  'modes', json_object('currentModeId', ?2, 'availableModes', json_array("
+                    "   json_object('id', 'default', 'name', 'Ask before tools'),"
+                    "   json_object('id', 'ask-edits', 'name', 'Ask before edits'),"
+                    "   json_object('id', 'plan', 'name', 'Read-only'),"
+                    "   json_object('id', 'bypassPermissions', 'name', 'Allow all'))),"
+                    "  'configOptions', json(?3)),"
+                    " CASE WHEN ?4 != '' THEN json_object('models', json_object('currentModelId', ?4,"
+                    "  'availableModels', json(?5))) ELSE json_object() END)",
+                    -1, &rq, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(rq, 1, sid, -1, SQLITE_STATIC);
+                sqlite3_bind_text(rq, 2, asv_perm_to_acp_mode(cur_pm), -1, SQLITE_STATIC);
+                sqlite3_bind_text(rq, 3, cfg_opts, -1, SQLITE_STATIC);
+                sqlite3_bind_text(rq, 4, cur_model, -1, SQLITE_STATIC);
+                sqlite3_bind_text(rq, 5, avail_models, -1, SQLITE_STATIC);
+                if (sqlite3_step(rq) == SQLITE_ROW && sqlite3_column_text(rq, 0)) {
+                    res = strdup((const char *)sqlite3_column_text(rq, 0));
+                }
+            }
+            sqlite3_finalize(rq);
+        }
+        free(cfg_opts);
+        free(avail_models);
+    }
     if (res) {
         asv_send_result(srv, srv->db, id_json, res);
         free(res);
@@ -1688,6 +1931,115 @@ static void asv_handle_session_set_mode(asv_server *srv, const char *id_json, co
         return;
     }
     pic_close(&s);
+    asv_send_result(srv, srv->db, id_json, "{}");
+}
+
+static void asv_handle_session_set_config_option(asv_server *srv, const char *id_json, const char *params) {
+    char *req_sid = NULL, *cfg_id = NULL, *val = NULL, *cfg_opts = NULL, *res = NULL;
+    asv_session *slot;
+    int sid_nul = 0, cid_nul = 0, val_nul = 0;
+    if (!params || asv_int(srv->db, "SELECT 1 WHERE json_valid(?1) AND json_type(?1) = 'object'", params, 0) != 1) {
+        asv_send_error(srv, srv->db, id_json, -32602, "params must be an object");
+        return;
+    }
+    req_sid = asv_text_strict(
+        srv->db, "SELECT json_extract(?1, '$.sessionId') WHERE json_type(?1, '$.sessionId') = 'text'", params,
+        &sid_nul);
+    cfg_id = asv_text_strict(
+        srv->db, "SELECT json_extract(?1, '$.configId') WHERE json_type(?1, '$.configId') = 'text'", params, &cid_nul);
+    val = asv_text_strict(srv->db, "SELECT json_extract(?1, '$.value') WHERE json_type(?1, '$.value') = 'text'", params,
+                          &val_nul);
+    if (sid_nul || cid_nul || val_nul || !req_sid || !*req_sid || !cfg_id || !*cfg_id || !val || !*val) {
+        free(req_sid);
+        free(cfg_id);
+        free(val);
+        asv_send_error(srv, srv->db, id_json, -32602,
+                       (sid_nul || cid_nul || val_nul)
+                           ? "session/set_config_option parameters cannot contain NUL bytes"
+                           : "session/set_config_option requires sessionId, configId, and value");
+        return;
+    }
+    slot = asv_session_find(srv, req_sid);
+    free(req_sid);
+    if (!slot) {
+        free(cfg_id);
+        free(val);
+        asv_send_error(srv, srv->db, id_json, -32602, "unknown sessionId");
+        return;
+    }
+    if (strcmp(cfg_id, "model") == 0) {
+        if (!asv_text_safe(val, sizeof slot->model)) {
+            free(cfg_id);
+            free(val);
+            asv_send_error(srv, srv->db, id_json, -32602, "invalid model value");
+            return;
+        }
+        (void)snprintf(slot->model, sizeof slot->model, "%s", val);
+    } else if (strcmp(cfg_id, "effort") == 0) {
+        if (pic_thinking_index(val) < 0) {
+            free(cfg_id);
+            free(val);
+            asv_send_error(srv, srv->db, id_json, -32602,
+                           "invalid effort (expected off, minimal, low, medium, high, xhigh, or max)");
+            return;
+        }
+        (void)snprintf(slot->thinking, sizeof slot->thinking, "%s", val);
+    } else {
+        free(cfg_id);
+        free(val);
+        asv_send_error(srv, srv->db, id_json, -32602, "unsupported configId (expected model or effort)");
+        return;
+    }
+    free(cfg_id);
+    free(val);
+    cfg_opts = asv_config_options_json(srv->db, srv, slot, NULL);
+    if (cfg_opts) {
+        res = asv_text(srv->db, "SELECT json_object('configOptions', json(?1))", cfg_opts, NULL, NULL);
+        free(cfg_opts);
+    }
+    if (res) {
+        asv_send_result(srv, srv->db, id_json, res);
+        free(res);
+    } else {
+        asv_send_error(srv, srv->db, id_json, -32603, "out of memory");
+    }
+}
+
+static void asv_handle_session_set_model(asv_server *srv, const char *id_json, const char *params) {
+    char *req_sid = NULL, *model_id = NULL;
+    asv_session *slot;
+    int sid_nul = 0, mdl_nul = 0;
+    if (!params || asv_int(srv->db, "SELECT 1 WHERE json_valid(?1) AND json_type(?1) = 'object'", params, 0) != 1) {
+        asv_send_error(srv, srv->db, id_json, -32602, "params must be an object");
+        return;
+    }
+    req_sid = asv_text_strict(
+        srv->db, "SELECT json_extract(?1, '$.sessionId') WHERE json_type(?1, '$.sessionId') = 'text'", params,
+        &sid_nul);
+    model_id = asv_text_strict(
+        srv->db, "SELECT json_extract(?1, '$.modelId') WHERE json_type(?1, '$.modelId') = 'text'", params, &mdl_nul);
+    if (sid_nul || mdl_nul || !req_sid || !*req_sid || !model_id || !*model_id) {
+        free(req_sid);
+        free(model_id);
+        asv_send_error(srv, srv->db, id_json, -32602,
+                       (sid_nul || mdl_nul) ? "session/set_model parameters cannot contain NUL bytes"
+                                            : "session/set_model requires sessionId and modelId");
+        return;
+    }
+    slot = asv_session_find(srv, req_sid);
+    free(req_sid);
+    if (!slot) {
+        free(model_id);
+        asv_send_error(srv, srv->db, id_json, -32602, "unknown sessionId");
+        return;
+    }
+    if (!asv_text_safe(model_id, sizeof slot->model)) {
+        free(model_id);
+        asv_send_error(srv, srv->db, id_json, -32602, "invalid modelId");
+        return;
+    }
+    (void)snprintf(slot->model, sizeof slot->model, "%s", model_id);
+    free(model_id);
     asv_send_result(srv, srv->db, id_json, "{}");
 }
 
@@ -2052,6 +2404,10 @@ static void asv_dispatch_line(asv_server *srv, asv_reader *reader, const char *l
         asv_handle_session_close(srv, id_json, params);
     } else if (strcmp(method, "session/set_mode") == 0) {
         asv_handle_session_set_mode(srv, id_json, params);
+    } else if (strcmp(method, "session/set_config_option") == 0) {
+        asv_handle_session_set_config_option(srv, id_json, params);
+    } else if (strcmp(method, "session/set_model") == 0) {
+        asv_handle_session_set_model(srv, id_json, params);
     } else if (strcmp(method, "session/list") == 0) {
         asv_handle_session_list(srv, id_json, params);
     } else if (strcmp(method, "session/prompt") == 0) {

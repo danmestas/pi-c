@@ -49,7 +49,17 @@ rewrite and not the original. A PostToolUse hook can replace what the model sees
 call with `hookSpecificOutput.updatedToolOutput`: the text parts of its `content` are written over
 the call's result and the `tool_result` entry, in one transaction, so the original text is not left
 behind; the whole of a long output, which `read` could fetch, goes with it, and so do the
-result's images (a replacement carries text only). A hook reads the
+result's images (a replacement carries text only). A client reading the events of the process that
+runs the call sees the same, for a tool a PostToolUse hook matches: `tool_execution_end` waits for
+the submission's PostToolUse hooks and carries the replaced text, with images only if the result
+kept them, and the `entry_appended` event for the call is held with it. When those hooks did not
+finish (an error, Ctrl-C) or a required hook skipped a nested codemode call (running on the
+script's output alone), the end carries `[output withheld: …]` instead and unredacted entries are
+not sent; the journal keeps the record. A partial result cannot wait for a hook, so for a tool a
+PostToolUse hook matches `tool_execution_update` is not sent: the terminal, RPC and ACP clients
+show that call's output once, at its end; other tools stream as before. A follower that reads the
+journal itself (`pic attach`, the phone through `pic remote`) can still see the original result
+from the call's end until its hooks replace it. A hook reads the
 conversation in `transcript_path` up to the results its PostToolUse hooks have not finished with,
 so the original is not written there either. Context a hook adds is journaled, so a resumed
 conversation sends it again without running the hook again. A hook that times out (default 10 s,

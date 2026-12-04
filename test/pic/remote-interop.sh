@@ -16,13 +16,18 @@ set -eu
 # The release build has no PIC_TEST_PASSPHRASE: remote_pair.sh covers it without a terminal.
 [ "${1:-}" = --no-faults ] && { printf 'SKIP: remote-interop: the release build takes the passphrase only from a terminal\n'; exit 0; }
 RELAY_DIR=${PIC_RELAY_DIR:-$HOME/pic-relay} # before HOME is replaced
-command -v node > /dev/null 2>&1 || { printf 'SKIP: remote-interop: no node\n'; exit 0; }
+# The real node, ahead of any version manager's shim, which reads its config from HOME.
+if [ -n "${PIC_NODE:-}" ]; then
+    NODE=$("$PIC_NODE" -p process.execPath 2> /dev/null) || NODE=$PIC_NODE
+elif command -v node > /dev/null 2>&1; then
+    NODE=$(node -p process.execPath 2> /dev/null) || { printf 'SKIP: remote-interop: node does not run\n'; exit 0; }
+else
+    printf 'SKIP: remote-interop: no node\n'; exit 0
+fi
+[ -x "$NODE" ] || { printf 'SKIP: remote-interop: node does not run\n'; exit 0; }
 [ -d "$RELAY_DIR/src/worker" ] || { printf 'SKIP: remote-interop: no relay checkout at %s\n' "$RELAY_DIR"; exit 0; }
 [ -x "$RELAY_DIR/node_modules/.bin/wrangler" ] || { printf 'SKIP: remote-interop: no wrangler in %s/node_modules\n' "$RELAY_DIR"; exit 0; }
 RELAY_DIR=$(cd "$RELAY_DIR" && pwd)
-# The real node, ahead of any version manager's shim, which reads its config from HOME.
-NODE=${PIC_NODE:-$(node -p process.execPath 2> /dev/null)} || { printf 'SKIP: remote-interop: node does not run\n'; exit 0; }
-[ -x "$NODE" ] || { printf 'SKIP: remote-interop: node does not run\n'; exit 0; }
 PATH=$(dirname "$NODE"):$PATH
 PIC=${PIC:?set PIC to the pic binary}
 PHONE=${PHONE:?set PHONE to the fake_phone binary}

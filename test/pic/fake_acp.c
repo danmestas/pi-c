@@ -449,9 +449,12 @@ int main(int argc, char **argv) {
     int with_modes = (modes_env && *modes_env) ? 1 : 0;
     int with_smodels = (smodels_env && *smodels_env) ? 1 : 0;
     int modes_auto_only = 0;
+    int modes_auto_no_list = 0;
+    int modes_no_allow = 0;
     int reject_set_mode = 0;
     int reject_bypass = 0;
     int reject_config_model = 0;
+    int grouped_models = 0;
     char cur_model[128] = "opus", cur_effort[128] = "medium";
     char line[16384], out[2048];
     for (int i = 1; i < argc; i++) {
@@ -467,12 +470,18 @@ int main(int argc, char **argv) {
             with_smodels = 1;
         } else if (strcmp(argv[i], "--modes-auto-only") == 0) {
             modes_auto_only = 1;
+        } else if (strcmp(argv[i], "--modes-auto-no-list") == 0) {
+            modes_auto_no_list = 1;
+        } else if (strcmp(argv[i], "--modes-no-allow") == 0) {
+            modes_no_allow = 1;
         } else if (strcmp(argv[i], "--reject-set-mode") == 0) {
             reject_set_mode = 1;
         } else if (strcmp(argv[i], "--reject-bypass") == 0) {
             reject_bypass = 1;
         } else if (strcmp(argv[i], "--reject-config-model") == 0) {
             reject_config_model = 1;
+        } else if (strcmp(argv[i], "--grouped-models") == 0) {
+            grouped_models = 1;
         }
     }
     (void)alarm(60);
@@ -530,6 +539,18 @@ int main(int argc, char **argv) {
                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
                     "\"modes\":{\"currentModeId\":\"auto\",\"availableModes\":[{\"id\":\"auto\",\"name\":\"Auto\"}]}}}",
                     id);
+            } else if (modes_auto_no_list) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
+                    "\"modes\":{\"currentModeId\":\"auto\"}}}",
+                    id);
+            } else if (modes_no_allow) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
+                    "\"modes\":{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\"},{\"id\":\"default\"}]}}}",
+                    id);
             } else if (with_modes && with_smodels) {
                 (void)snprintf(
                     out, sizeof out,
@@ -539,6 +560,17 @@ int main(int argc, char **argv) {
                     "\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"%s\"}],"
                     "\"models\":{\"currentModelId\":\"%s\",\"availableModels\":[{\"modelId\":\"%s\"},{\"modelId\":\"fallback-model\"}]}}}",
                     id, cur_model, cur_model, cur_model);
+            } else if (grouped_models) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
+                    "\"configOptions\":["
+                    "{\"id\":\"model\",\"name\":\"Model\",\"currentValue\":\"%s\",\"options\":["
+                    "{\"group\":\"flagship\",\"options\":[{\"value\":\"opus\"},{\"value\":\"sonnet\"}]},"
+                    "{\"value\":\"haiku\"},\"not-an-object\"]},"
+                    "{\"id\":\"effort\",\"name\":\"Effort\",\"currentValue\":\"%s\",\"options\":["
+                    "{\"value\":\"low\"},{\"value\":\"high\"}]}]}}",
+                    id, cur_model, cur_effort);
             } else if (with_modes) {
                 (void)snprintf(
                     out, sizeof out,
@@ -587,6 +619,22 @@ int main(int argc, char **argv) {
                     emit(out);
                     continue;
                 }
+                if (strcmp(cid, "model") == 0 && strcmp(val, "bad-model") == 0) {
+                    (void)snprintf(
+                        out, sizeof out,
+                        "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32602,\"message\":\"unknown model bad-model\"}}",
+                        id);
+                    emit(out);
+                    continue;
+                }
+                if (strcmp(cid, "effort") == 0 && strcmp(val, "bad-effort") == 0) {
+                    (void)snprintf(
+                        out, sizeof out,
+                        "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32602,\"message\":\"unsupported effort bad-effort\"}}",
+                        id);
+                    emit(out);
+                    continue;
+                }
                 if (strcmp(cid, "model") == 0) {
                     (void)snprintf(cur_model, sizeof cur_model, "%s", val);
                 } else if (strcmp(cid, "effort") == 0) {
@@ -602,6 +650,14 @@ int main(int argc, char **argv) {
         } else if (strcmp(method, "session/set_model") == 0 && has_id) {
             char mid[128] = "";
             if (extract_str_field(line, "modelId", mid, sizeof mid)) {
+                if (strcmp(mid, "bad-model") == 0) {
+                    (void)snprintf(
+                        out, sizeof out,
+                        "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32602,\"message\":\"unknown model bad-model\"}}",
+                        id);
+                    emit(out);
+                    continue;
+                }
                 (void)snprintf(cur_model, sizeof cur_model, "%s", mid);
             }
             (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{}}", id);

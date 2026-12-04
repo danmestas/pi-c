@@ -65,7 +65,7 @@ while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sl
 port=$(cat "$T/port")
 cat > "$T/models.json" <<EOM
 {"providers":{"fake":{"baseUrl":"http://127.0.0.1:$port","api":"anthropic-messages","apiKey":"\$FAKE_API_KEY","models":[
-  {"id":"m","contextWindow":200000}]}}}
+  {"id":"m","contextWindow":200000},{"id":"alt","contextWindow":200000}]}}}
 EOM
 export FAKE_API_KEY=pic-portal-fake
 "$PIC" settings defaultModel fake/m > /dev/null
@@ -95,7 +95,7 @@ expect Hello from fake-acp!
 expect 6.0%/200k
 send ask-perm\r
 expect PERM:selected:allow-once
-expect opus · idle
+expect opus · medium · idle
 send slow-cancel\r
 expect STARTING
 expect Working
@@ -235,3 +235,102 @@ expect pic fake/m
 send \x04\x04
 EOF5
 printf 'PASS: pic tui --harness works and / menu Esc + full /hotkeys stay isolated in Portal Mode\n'
+
+# 6. Live Portal Mode /model, /thinking, /permissions controls (listing, switching, footer updates, live enforcement)
+drive live_controls --harness fake-acp <<'EOF6'
+expect portal
+expect (allow)
+expect opus · medium · idle
+send /model\r
+expect model: opus · available: opus, sonnet
+send /model sonnet\r
+expect model: sonnet
+expect sonnet · medium · idle
+send /thinking\r
+expect thinking: medium · available: low, medium, high
+send /thinking high\r
+expect thinking: high
+expect sonnet · high · idle
+send /permissions\r
+expect permissions: allow
+send /permissions ask\r
+expect permissions: ask-user
+expect (ask-user)
+send ask-perm\r
+expect Permission required: Edit file
+send a
+expect PERM:selected:allow-once
+expect sonnet · high · idle
+send /model aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r
+expect model name too long
+send /permissions read-only\r
+expect permissions: read-only
+expect (read-only)
+send ask-perm\r
+expect PERM:cancelled
+send \x04\x04
+EOF6
+printf 'PASS: live Portal Mode /model, /thinking, and /permissions switch cleanly and enforce immediately\n'
+
+# 7. Permission precedence bug fix: mid-session /permissions overrides startup --permission-mode for /portal spawns
+drive perm_override --permission-mode read-only <<'EOF7'
+expect pic fake/m
+send hello parent\r
+expect Hello
+send /permissions allow\r
+expect permission mode allow
+send /portal fake-acp\r
+expect portal
+expect (allow)
+send ask-perm\r
+expect PERM:selected:allow-once
+send /back\r
+expect pic fake/m
+send \x04\x04
+EOF7
+printf 'PASS: /permissions overrides startup --permission-mode for subsequent /portal spawns\n'
+
+# 8. /portal pic inherits parent's active --model and advertises multiple selectable models in /model
+drive portal_pic_model --model fake/alt <<'EOF8'
+expect pic fake/alt
+send /portal pic\r
+expect portal
+expect fake/alt
+send /model\r
+expect model: fake/alt · available: fake/alt, fake/m
+send /back\r
+expect pic fake/alt
+send \x04\x04
+EOF8
+printf 'PASS: /portal pic inherits parent active --model and advertises selectable models in /model\n'
+
+# 9. Clean pic --harness startup (no parent banner), local /help, /cancel when idle, and /auth + Esc in Portal Mode
+drive portal_local_cmds --harness fake-acp <<'EOF9'
+expect portal
+expect subharness fake-acp/
+send /ca
+expect /cancel
+send \x1b
+sleep 100
+send \x15
+send /help\r
+expect Portal Mode commands:
+expect /cancel, /stop
+send /cancel\r
+expect nothing running
+send /auth\r
+expect Auth
+send \x1b
+sleep 100
+send /permissions\r
+expect permissions: allow
+send \x04\x04
+EOF9
+plain_local=$(perl -pe 's/\e\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$T/portal_local_cmds.tx")
+if printf '%s' "$plain_local" | grep -q 'pic fake/m'; then
+    fail "portal_local_cmds: pic --harness printed parent banner 'pic fake/m'"
+fi
+if printf '%s' "$plain_local" | grep -q 'Echo: /help'; then
+    fail "portal_local_cmds: /help was sent to harness instead of handled locally"
+fi
+printf 'PASS: pic --harness suppresses parent banner; /help, /cancel, and /auth + Esc work locally in Portal Mode\n'
