@@ -98,10 +98,13 @@ instead. `pic models --json` carries the same mark as `key`.
 
 1. The model in use and your default, then the models you sent to lately, newest first, from this
    workspace's conversations and those of the workspaces you used last ("In use and recent").
-2. Then, for each provider whose key works, the newest model of each family, a few per provider:
+2. Saved harnesses under **Portals**. Pick one to open [Portal Mode](subagents.md) without changing
+   the current conversation's model or the default. Inside a portal, the picker lists the models
+   that harness advertises.
+3. Then, for each provider whose key works, the newest model of each family, a few per provider:
    dated snapshots and "latest" names count as one model, and an older generation gives way to the
    newer one (Claude Opus 4.6, not 4.5).
-3. A provider that offers other labs' models, as OpenRouter does, shows only its well-known
+4. A provider that offers other labs' models, as OpenRouter does, shows only its well-known
    flagships (Claude Opus and Sonnet, GPT, Gemini Pro, DeepSeek Flash, Grok, Kimi and GLM, each at
    its newest) and the ones you used.
 

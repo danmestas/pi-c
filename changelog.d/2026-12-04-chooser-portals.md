@@ -1,0 +1,1 @@
+- The model chooser lists saved portals, so you can open one without changing your model.

@@ -135,6 +135,24 @@ send \x04\x04
 EOF1B
 printf 'PASS: pic --harness launches calm Portal Mode (allow by default, explicit ask-all inline permission, model footer, progressive tool titles, auto-title, Esc, /back)\n'
 
+# The regular model chooser lists saved portals, and opening one leaves the parent model alone.
+drive chooser_portal <<'EOFCHOOSER'
+expect pic fake/m
+send /model\r
+expect Portals
+expect Open fake-acp portal
+send fake-acp
+expect enter: open fake-acp in Portal Mode
+send \r
+expect subharness fake-acp/
+expect opus
+send /back\r
+expect pic fake/m
+send \x04\x04
+EOFCHOOSER
+"$PIC" settings defaultModel | grep -q 'fake/m' || fail "chooser_portal: defaultModel changed"
+printf 'PASS: the model chooser opens a saved portal without changing the parent model\n'
+
 # 2. /portal fake-acp: queue while running, /interrupt steer, Ctrl+B return, and typo /portal leaves zero ghost rows
 drive slash_portal <<'EOF2'
 expect pic fake/m
