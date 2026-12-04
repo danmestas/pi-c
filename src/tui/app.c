@@ -5119,9 +5119,14 @@ static int newer_first(const char *a, const char *b) {
     return 0;
 }
 
-/* The picker's rows: with something typed, Pi's fuzzy order over every model, then exact and prefix
- * matches first, models with no key last, and within a rank the newer version of a name first. With nothing typed, the suggested models
- * (tui_models_suggest), the current one selected, then the picker's own rows. */
+#define PICKER_PORTAL "\x01" "portal:"
+
+static const char *picker_harness(const char *id) {
+    return strncmp(id, PICKER_PORTAL, sizeof PICKER_PORTAL - 1) == 0 ? id + sizeof PICKER_PORTAL - 1 : NULL;
+}
+
+/* Fuzzy search ranks exact and prefix matches first, then models with a key, then newer versions.
+ * With no filter, keep the current selection first and put portals after recent models. */
 static void filter_models(app *a) {
     a->mp_sel = 0;
     a->mp_lead = 0;
@@ -5143,8 +5148,22 @@ static void filter_models(app *a) {
         a->mp_n = tui_models_suggest((const char *const *)a->mp_models, a->mp_avail, a->mp_warn, (size_t)a->nmodels, a->model,
                                      a->default_model, (const char *const *)a->mp_recent, a->mp_nrecent, a->mp_order,
                                      &a->mp_lead);
+        size_t portals = 0;
         for (int i = 0; i < a->nmodels; i++) {
-            if (a->mp_models[i][0] == '\x01') {
+            portals += picker_harness(a->mp_models[i]) != NULL;
+        }
+        if (portals) {
+            size_t at = a->mp_lead;
+            memmove(a->mp_order + at + portals, a->mp_order + at, (a->mp_n - at) * sizeof *a->mp_order);
+            a->mp_n += portals;
+            for (int i = 0; i < a->nmodels; i++) {
+                if (picker_harness(a->mp_models[i])) {
+                    a->mp_order[at++] = (size_t)i;
+                }
+            }
+        }
+        for (int i = 0; i < a->nmodels; i++) {
+            if (a->mp_models[i][0] == '\x01' && !picker_harness(a->mp_models[i])) {
                 a->mp_order[a->mp_n++] = (size_t)i;
             }
         }
@@ -5276,8 +5295,7 @@ static int refresh_catalog(app *a) {
     return a->refreshing;
 }
 
-/* The picker's own rows after the models: add an endpoint, and refresh the saved ones' lists
- * when there are any. Their ids start with \x01, which no model's does. */
+/* Picker actions have ids starting with \x01, which no model's does. */
 static void picker_extra(app *a, const char *id, const char *label) {
     int at = a->nmodels;
     if (models_grow(a, (size_t)at + 1) != 0) {
@@ -5311,6 +5329,25 @@ static void picker_extras(app *a) {
         picker_extra(a, "\x01" "refresh", "\xe2\x86\xbb Refresh endpoint models");
     }
     free(data);
+    data = cl_ask("get_harnesses", "", NULL, 0);
+    char *names = data ? cl_sql("SELECT group_concat(json_extract(value, '$.name'), char(10)) "
+                                "FROM json_each(?1, '$.harnesses')", data, NULL) : NULL;
+    free(data);
+    char *next;
+    for (char *name = names; name && *name; name = next) {
+        next = strchr(name, '\n');
+        if (next) {
+            *next++ = '\0';
+        }
+        char *id = sqlite3_mprintf("%s%s", PICKER_PORTAL, name);
+        char *label = sqlite3_mprintf("Open %s portal", name);
+        if (id && label) {
+            picker_extra(a, id, label);
+        }
+        sqlite3_free(id);
+        sqlite3_free(label);
+    }
+    free(names);
 }
 
 static void ep_begin(app *a);
@@ -5440,7 +5477,10 @@ static void picker_enter(app *a, char *out, size_t cap) {
         }
         return;
     }
-    if (strcmp(m, "\x01" "add") == 0) {
+    const char *harness = picker_harness(m);
+    if (harness) {
+        (void)snprintf(out, cap, "enter: open %s in Portal Mode; your current conversation keeps its model", harness);
+    } else if (strcmp(m, "\x01" "add") == 0) {
         (void)snprintf(out, cap, "enter: add an OpenAI-compatible server by its URL; its models join this list");
     } else if (m[0] == '\x01') {
         (void)snprintf(out, cap, "enter: fetch each saved endpoint's list of models again");
@@ -5475,7 +5515,10 @@ static void picker_list(app *a, tui_mrow *rows, tui_mlist *m, char *enter, size_
         r->key = a->mp_key && a->mp_key[i][0] ? a->mp_key[i] : NULL; /* which key the model uses (#73) */
         r->group = a->mp_portal ? (a->pt.harness[0] ? a->pt.harness : "portal")
                                 : (k < a->mp_lead && a->mp_filter[strspn(a->mp_filter, " ")] == '\0' ? "In use and recent" : NULL);
-        if (strcmp(r->model, "\x01" "add") == 0) {
+        if (picker_harness(r->model)) {
+            r->group = "Portals";
+            r->about = "Start a Portal Mode session without switching this conversation's model.";
+        } else if (strcmp(r->model, "\x01" "add") == 0) {
             r->about = "An OpenAI-compatible server you run or reach, such as a local proxy.";
         } else if (r->model[0] == '\x01') {
             r->about = "Each saved endpoint's list of models, fetched again.";
@@ -5586,6 +5629,14 @@ static void picker_choose(app *a, int save) {
         picker_close(a);
         if (a->pt.on && strcmp(chosen, a->pt.model) != 0 && portal_configure(a, chosen, NULL, NULL) == 0) {
             pt_notice(a, DIM, "model: %s", a->pt.model[0] ? a->pt.model : chosen);
+        }
+        return;
+    }
+    const char *harness = picker_harness(m);
+    if (harness) {
+        if (!save) {
+            picker_close(a);
+            (void)portal_spawn_and_open(a, harness, NULL, 0);
         }
         return;
     }
