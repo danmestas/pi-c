@@ -53,6 +53,7 @@
 #define MAX_CONN 64
 #define MAX_MB 8
 #define MAX_CH 16
+#define MAX_CODES 64
 #define MAX_HELD 4096 /* every lane's records together; a full relay drops new ones (a gap) */
 #define RETAIN_MS 60000LL
 
@@ -101,12 +102,20 @@ typedef struct {
     long long due_ms; /* /_test/slow: when its POST to a down lane is taken */
 } conn;
 
+typedef struct {
+    int used;
+    char id[32];
+    char box[512];
+    long long expires_ms;
+} code_box;
+
 static mailbox mbs[MAX_MB];
 static held hold[MAX_HELD];
 static conn conns[MAX_CONN];
+static code_box codes[MAX_CODES];
 static unsigned long long next_id = 1, first_id = 1;
 static const char *invite;
-static int drop_down, dup_up, lost_armed, lose_post, hang_up, slowhead_up, rate_429_s;
+static int drop_down, dup_up, lost_armed, lose_post, hang_up, slowhead_up, rate_429_s, no_code;
 static long long beat_ms = 15000, down_until, mute_until, life_ms, slow_bps;
 static const char *state_file;
 
@@ -280,13 +289,39 @@ static void ack(conn *c, unsigned long long upto) {
 }
 
 static void expire(void) {
-    long long cut = now_ms() - RETAIN_MS;
+    long long now = now_ms(), cut = now - RETAIN_MS;
     for (int i = 0; i < MAX_HELD; i++) {
         if (hold[i].used && hold[i].ms < cut) {
             free(hold[i].rec);
             hold[i].used = 0;
         }
     }
+    for (int i = 0; i < MAX_CODES; i++) {
+        if (codes[i].used && codes[i].expires_ms < now) {
+            codes[i].used = 0;
+        }
+    }
+}
+
+static int json_str(const char *body, const char *key, char *out, size_t cap) {
+    char pat[32];
+    const char *p, *e;
+    size_t n;
+    (void)snprintf(pat, sizeof pat, "\"%s\":\"", key);
+    if (!body || !(p = strstr(body, pat))) {
+        return -1;
+    }
+    p += strlen(pat);
+    if (!(e = strchr(p, '"'))) {
+        return -1;
+    }
+    n = (size_t)(e - p);
+    if (n == 0 || n >= cap) {
+        return -1;
+    }
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return 0;
 }
 
 static void push_record(int mb, const unsigned char ch[16], int dir, const unsigned char *rec, size_t len) {
@@ -581,6 +616,9 @@ static void handle(conn *c, const char *method, const char *path, const char *he
         } else if (strncmp(act, "429?", 4) == 0) {
             rate_429_s = atoi(act + 4);
             reply(c, 204, "No Content", NULL, NULL);
+        } else if (strncmp(act, "no-code?", 8) == 0) {
+            no_code = atoi(act + 8);
+            reply(c, 204, "No Content", NULL, NULL);
         } else if (strncmp(act, "channel?", 8) == 0) {
             int found = 0;
             if (pic_b64u_dec(act + 8, strlen(act + 8), cid, sizeof cid) == 16) {
@@ -613,6 +651,25 @@ static void handle(conn *c, const char *method, const char *path, const char *he
         } else {
             err_reply(c, 404, "not_found");
         }
+        return;
+    }
+    if (strncmp(path, "/v1/code/", 9) == 0) {
+        const char *id = path + 9;
+        if (strcmp(method, "GET") != 0 || strchr(id, '/') || id_from(id, strlen(id), cid) != 0) {
+            err_reply(c, 404, "not_found");
+            return;
+        }
+        expire();
+        for (int i = 0; i < MAX_CODES; i++) {
+            if (codes[i].used && strcmp(codes[i].id, id) == 0) {
+                char resp[600];
+                (void)snprintf(resp, sizeof resp, "{\"box\":\"%s\"}", codes[i].box);
+                codes[i].used = 0;
+                reply(c, 200, "OK", "Cache-Control: no-store\r\n", resp);
+                return;
+            }
+        }
+        err_reply(c, 404, "not_found");
         return;
     }
     if (strncmp(path, "/v1/m/", 6) != 0) {
@@ -749,6 +806,42 @@ static void handle(conn *c, const char *method, const char *path, const char *he
             return;
         }
         start_stream(c, ST_MAILBOX_UP, mb, NULL, header(head, "Last-Event-ID", last, sizeof last));
+        return;
+    }
+    if (ns == 2 && segn[1] == 4 && strncmp(seg[1], "code", 4) == 0 && strcmp(method, "PUT") == 0) {
+        char id_s[32], box_s[512];
+        const char *ttl_p = body ? strstr(body, "\"ttl\":") : NULL;
+        long long ttl_s = ttl_p ? atoll(ttl_p + 6) : 0;
+        unsigned char btmp[256];
+        int slot = -1;
+        if (no_code) {
+            err_reply(c, 404, "not_found");
+            return;
+        }
+        if (blen > 1024 || json_str(body, "id", id_s, sizeof id_s) != 0 || id_from(id_s, strlen(id_s), cid) != 0 ||
+            json_str(body, "box", box_s, sizeof box_s) != 0 ||
+            pic_b64u_dec(box_s, strlen(box_s), btmp, sizeof btmp) != 138 || ttl_s < 1 || ttl_s > 600) {
+            err_reply(c, 400, "bad_request");
+            return;
+        }
+        expire();
+        for (int i = 0; i < MAX_CODES; i++) {
+            if (codes[i].used && strcmp(codes[i].id, id_s) == 0) {
+                slot = i;
+                break;
+            }
+            if (!codes[i].used && slot < 0) {
+                slot = i;
+            }
+        }
+        if (slot < 0) {
+            slot = 0;
+        }
+        codes[slot].used = 1;
+        (void)snprintf(codes[slot].id, sizeof codes[slot].id, "%s", id_s);
+        (void)snprintf(codes[slot].box, sizeof codes[slot].box, "%s", box_s);
+        codes[slot].expires_ms = now_ms() + 1000LL * ttl_s;
+        reply(c, 204, "No Content", NULL, NULL);
         return;
     }
     if (ns < 3 || segn[1] != 1 || seg[1][0] != 'c' || id_from(seg[2], segn[2], cid) != 0) {

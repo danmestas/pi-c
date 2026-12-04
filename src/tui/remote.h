@@ -23,8 +23,8 @@ typedef struct {
 void tui_remote_info(tui_remote *r, const char *self, const char *workspace, const char *session);
 
 /* TEXT as a QR code, two rows of modules per line in half blocks, with a
- * quiet zone of 4. LIGHT_BLOCKS: light modules are the blocks, to be drawn
- * light on dark (the caller colours it); 0: dark modules are the blocks,
+ * compact quiet zone of 2. LIGHT_BLOCKS: light modules are the blocks, to be
+ * drawn light on dark (the caller colours it); 0: dark modules are the blocks,
  * for a light background. NULL on failure; malloc'd, lines ending in '\n';
  * *rows its line count. */
 char *tui_remote_qr(const char *text, int light_blocks, int *rows);

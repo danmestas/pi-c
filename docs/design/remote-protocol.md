@@ -1591,10 +1591,10 @@ Why this holds:
   `unpair_all` from any paired phone or `pic remote unpair --all` at the computer, then pairing
   the phones that remain; `remote.phonePairing off` keeps adding devices at the computer only.
 
-**A code to type.** For a device that cannot scan the paired phone's screen (the same iPhone's
-Home Screen page, a laptop), the approving phone also shows a code of 10 symbols from Crockford's
-base32 (`0-9 A-Z` without `I L O U`), shown `XXXXX-XXXXX`, read case-insensitively with `I` and
-`L` as `1`, `O` as `0`, and hyphens and spaces ignored: 50 bits. pic has no part in it:
+**A code to type.** For a device that cannot scan a screen (the same iPhone's Home Screen page, a
+laptop, or a phone whose user prefers typing a short code), the offering side also shows a code of
+10 symbols from Crockford's base32 (`0-9 A-Z` without `I L O U`), shown `XXXXX-XXXXX`, read
+case-insensitively with `I` and `L` as `1`, `O` as `0`, and hyphens and spaces ignored: 50 bits:
 
     out  = PBKDF2-HMAC-SHA256(password = the 10 symbols in upper case, salt = "pic-rc/1 code",
                               iterations = 200000, 64 bytes)
@@ -1602,15 +1602,17 @@ base32 (`0-9 A-Z` without `I L O U`), shown `XXXXX-XXXXX`, read case-insensitive
     k    = out[32..64]                    an AES-256-GCM key
     box  = AES-256-GCM(k, iv = 12 zero bytes, aad = "pic-rc/1 code", the 122-byte offer)
 
-The approving phone stores the box with `PUT /v1/m/M/c/C/code` (its own channel's token; body
-`{"id":b64u(I),"box":b64u(box),"ttl":SECONDS}`, at most 600 seconds; only a device channel may)
-and the new device takes it with `GET /v1/code/b64u(I)`, no token: the first read answers 200
-`{"box"}` and deletes it, a miss is 404 and counts against the address as a failed token does.
-The relay holds a box in memory only, at most 600 seconds, and 1000 boxes at once (then 429). The
-key is used once, so the zero iv is safe. A relay that wanted the offer would have to search the
-code's 2^50 values at 200000 HMAC pairs each within the offer's five minutes, and an offer it
-won would still face the six digits on the approving phone: the code adds nothing a leaked QR
-code does not.
+An approving phone stores the box with `PUT /v1/m/M/c/C/code` (its own channel's token; only a
+device channel may), and pic stores the box for terminal and `/rc` pairing with `PUT /v1/m/M/code`
+(its mailbox owner token), encoding `<origin>/#c.<CODE>` in the QR code so it fits a small version
+3 symbol and falling back to `<origin>/#p1.<OFFER>` if the relay does not accept `/code`. The body
+is `{"id":b64u(I),"box":b64u(box),"ttl":SECONDS}` (at most 600 seconds), and the new device takes it
+with `GET /v1/code/b64u(I)`, no token: the first read answers 200 `{"box"}` and deletes it, a miss
+is 404 and counts against the address as a failed token does. The relay holds a box in memory only,
+at most 600 seconds, and 1000 boxes at once (then 429). The key is used once, so the zero iv is
+safe. A relay that wanted the offer would have to search the code's 2^50 values at 200000 HMAC
+pairs each within the offer's lifetime, and an offer it won would still face the six digits on the
+approving side: the code adds nothing a leaked QR code does not.
 
 The page's pairing takes fewer steps; none of this changes the wire:
 

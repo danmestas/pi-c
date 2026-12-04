@@ -242,7 +242,7 @@ char *tui_remote_qr(const char *text, int light_blocks, int *rows) {
     uint8_t *code = malloc(qrcodegen_BUFFER_LEN_MAX), *tmp = malloc(qrcodegen_BUFFER_LEN_MAX);
     char *out = NULL;
     size_t n = 0;
-    int size, quiet = 4, side;
+    int size, quiet = 2, side;
     *rows = 0;
     if (!code || !tmp || !qrcodegen_encodeText(text, tmp, code, qrcodegen_Ecc_LOW, qrcodegen_VERSION_MIN,
                                                  qrcodegen_VERSION_MAX, qrcodegen_Mask_AUTO, true)) {

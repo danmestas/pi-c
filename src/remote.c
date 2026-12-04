@@ -712,6 +712,20 @@ static void rmt_delete_channel(rmt_relay *r, const unsigned char ch[16]) {
     (void)rmt_call(r, "DELETE", path, r->owner, NULL, 0, NULL, NULL, err, sizeof err);
 }
 
+static int rmt_put_code(rmt_relay *r, const unsigned char id[16], const unsigned char box[PIC_NOISE_CODE_BOX], int ttl) {
+    char path[128], id_b64[32], box_b64[256], body[384], err[256];
+    int cttl = ttl < 1 ? 1 : ttl > 600 ? 600 : ttl, st;
+    pic_b64u_enc(id, 16, id_b64);
+    pic_b64u_enc(box, PIC_NOISE_CODE_BOX, box_b64);
+    (void)snprintf(path, sizeof path, "/v1/m/%s/code", r->mbx);
+    (void)snprintf(body, sizeof body, "{\"id\":\"%s\",\"box\":\"%s\",\"ttl\":%d}", id_b64, box_b64, cttl);
+    st = rmt_call(r, "PUT", path, r->owner, body, strlen(body), "application/json", NULL, err, sizeof err);
+    pic_cred_wipe(id_b64, sizeof id_b64);
+    pic_cred_wipe(box_b64, sizeof box_b64);
+    pic_cred_wipe(body, sizeof body);
+    return st == 204 ? 0 : -1;
+}
+
 /* ---- the stream thread (section 3) --------------------------------------------------- */
 
 /* What the thread writes to the loop's pipe: a kind, the channel, a length, then the record. */
@@ -1689,7 +1703,7 @@ typedef struct {
     unsigned char m1[PIC_NOISE_RECORD_CAP], m2rec[600];
     size_t m1n, m2n;
     int fails, again, said;
-    char url[1024], vapid[100], host[256];
+    char url[1024], qr_url[1024], code[16], vapid[100], host[256];
     long long expires, mono_end; /* Unix seconds; the monotonic ms it ends at */
     pic_noise_transport t;
     rmt_device d; /* the device asking: its id (chosen here), name, static key and channel */
@@ -1698,8 +1712,10 @@ typedef struct {
     rmt_buf msg;
 } rmt_offer;
 
-/* Makes the secret, registers the pairing channel and builds the QR code's address. */
-static int rmt_offer_open(rmt_offer *o, rmt_relay *r, const rmt_keys *k, int ttl, char *err, size_t cap) {
+/* Makes the secret, registers the pairing channel and builds the QR code's address. When
+ * WITH_CODE is set, also generates a 10-character pairing code and stores its encrypted box
+ * at the relay (falling back to the full #p1. link if the relay does not accept /code). */
+static int rmt_offer_open(rmt_offer *o, rmt_relay *r, const rmt_keys *k, int ttl, int with_code, char *err, size_t cap) {
     unsigned char ps[32], ptok[32], offer[PIC_NOISE_OFFER];
     char b64[200];
     memset(o, 0, sizeof *o);
@@ -1720,6 +1736,24 @@ static int rmt_offer_open(rmt_offer *o, rmt_relay *r, const rmt_keys *k, int ttl
     pic_noise_offer(k->mailbox, k->stat.pub, ps, (uint64_t)o->expires, offer);
     pic_b64u_enc(offer, sizeof offer, b64);
     (void)snprintf(o->url, sizeof o->url, "%s/#p1.%s", r->base, b64);
+    (void)snprintf(o->qr_url, sizeof o->qr_url, "%s", o->url);
+    if (with_code) {
+        unsigned char bits[7], cid[16], box[PIC_NOISE_CODE_BOX];
+        char code10[11], code_fmt[12];
+        if (pic_platform_get()->entropy(bits, sizeof bits) == 0) {
+            pic_noise_code_encode(bits, code10, code_fmt);
+            pic_noise_code_seal(code10, offer, cid, box);
+            if (rmt_put_code(r, cid, box, ttl) == 0) {
+                (void)snprintf(o->code, sizeof o->code, "%s", code_fmt);
+                (void)snprintf(o->qr_url, sizeof o->qr_url, "%s/#c.%s", r->base, code10);
+            }
+            pic_cred_wipe(code10, sizeof code10);
+            pic_cred_wipe(code_fmt, sizeof code_fmt);
+            pic_cred_wipe(cid, sizeof cid);
+            pic_cred_wipe(box, sizeof box);
+        }
+        pic_cred_wipe(bits, sizeof bits);
+    }
     pic_cred_wipe(ps, sizeof ps);
     pic_cred_wipe(offer, sizeof offer);
     pic_cred_wipe(b64, sizeof b64);
@@ -1869,6 +1903,8 @@ static void rmt_offer_refuse(rmt_offer *o, rmt_relay *r) {
 static void rmt_offer_free(rmt_offer *o) {
     pic_cred_wipe(o->psk, sizeof o->psk);
     pic_cred_wipe(o->url, sizeof o->url);
+    pic_cred_wipe(o->qr_url, sizeof o->qr_url);
+    pic_cred_wipe(o->code, sizeof o->code);
     pic_cred_wipe(&o->t, sizeof o->t);
     free(o->msg.buf);
     free(o->lane.q);
@@ -8987,7 +9023,7 @@ static void rmt_offer_ask(rmt_state *st, int di) {
     }
     o = calloc(1, sizeof *o);
     str = calloc(1, sizeof *str);
-    if (!o || !str || rmt_offer_open(o, &st->r, &st->k, RMT_PHONE_PAIR_TTL, err, sizeof err) != 0) {
+    if (!o || !str || rmt_offer_open(o, &st->r, &st->k, RMT_PHONE_PAIR_TTL, 0, err, sizeof err) != 0) {
         free(o);
         free(str);
         rmt_pair_end(st, di, "failed", NULL, NULL);
@@ -11038,7 +11074,7 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
         ttl = atoi(getenv("PIC_TEST_PAIR_TTL"));
     }
 #endif
-    if (rmt_offer_open(&of, &r, &k, ttl, err, sizeof err) != 0) {
+    if (rmt_offer_open(&of, &r, &k, ttl, 1, err, sizeof err) != 0) {
         rmt_say(pipe_mode, "error", "message", err, NULL, NULL);
         fprintf(stderr, "pic remote: %s\n", err);
         return 1;
@@ -11056,17 +11092,33 @@ static int rmt_pair(const pic_remote_options *o, int pipe_mode) {
     if (rmt_stream_start(&str, pfd[1]) != 0) {
         return 1;
     }
-    {
-        char exp[32];
+    if (pipe_mode) {
+        char exp[32], *line;
         (void)snprintf(exp, sizeof exp, "%lld", expires);
-        rmt_say(pipe_mode, "offer", "url", of.url, "expires", exp);
-    }
-    if (!pipe_mode) {
-        puts("Scan this with your phone's camera to pair it with this computer (it works once, for ten minutes):");
-        if (o->show_qr) {
-            o->show_qr(of.url);
+        if (of.code[0]) {
+            line = rmt_q("SELECT json_object('type', 'offer', 'url', ?1, 'expires', ?2, 'code', ?3, 'qrUrl', ?4)", 4,
+                         of.url, exp, of.code, of.qr_url);
+        } else {
+            line = rmt_q("SELECT json_object('type', 'offer', 'url', ?1, 'expires', ?2, 'qrUrl', ?3)", 3,
+                         of.url, exp, of.qr_url);
         }
-        printf("%s\n", of.url);
+        if (line) {
+            puts(line);
+            free(line);
+        }
+        (void)fflush(stdout);
+    } else {
+        if (o->show_qr) {
+            o->show_qr(of.qr_url);
+        }
+        if (of.code[0]) {
+            printf("Pairing code:  %s\n", of.code);
+            printf("Open %s on your phone and enter the code, or scan the QR above (good once, for ten minutes).\n", r.base);
+            printf("Link: %s\n", of.url);
+        } else {
+            puts("Scan this with your phone's camera to pair it with this computer (it works once, for ten minutes):");
+            printf("%s\n", of.url);
+        }
         puts("Once a phone is paired, it can add your other devices: Add a device, in its menu.");
         (void)fflush(stdout);
     }

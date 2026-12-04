@@ -156,16 +156,17 @@ the invitation you were given.
 ### Pairing
 
 Run `/rc` in the terminal interface (with no phone paired it starts here; `p` pairs another), or
-`pic remote pair` in a shell. Either shows a QR code and an address, good once and for ten
-minutes. Scan it with the phone's camera and tap Pair this phone. When the phone answers, pic shows
-its name and six digits:
+`pic remote pair` in a shell. Either shows a compact QR code and a ten-character pairing code
+(`XXXXX-XXXXX`), good once and for ten minutes. Scan the QR code with the phone's camera, or open
+the relay page on your phone and enter the code (`c` copies the code and `l` copies the full link
+in `/rc`). When the phone answers, pic shows its name and six digits:
 
     Pair "Dan's phone"? It should show 333 054.
 
-The phone shows six digits too. Press `y` only if they match; any other key says no. `/rc` asks
-for the credential store's passphrase first if it has one and is locked, and Esc cancels. If the
-relay wants an invitation and `remote.invite` is not set, pairing stops and says so. Once paired,
-the phone opens this computer.
+The phone shows six digits too. Press `y` only if they match; `n` or Esc declines. `/rc` asks for
+the credential store's passphrase first if it has one and is locked, and Esc cancels. If the relay
+wants an invitation and `remote.invite` is not set, pairing stops and says so. Once paired, the
+phone opens this computer.
 
 On an iPhone or iPad this works in Safari. Notifications only reach the page added to the Home
 Screen, whose storage is separate from Safari's: add it there, open it, and pair it from the phone

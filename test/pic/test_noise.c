@@ -930,8 +930,43 @@ static void test_b64u(void) {
     puts("ok base64url");
 }
 
+static void test_pair_code(void) {
+    /* Cross-checked against pic-relay/src/protocol/code.ts (Node WebCrypto). */
+    static const unsigned char bits[7] = {0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0xc0};
+    unsigned char offer[PIC_NOISE_OFFER], id[16], box[PIC_NOISE_CODE_BOX], opened[PIC_NOISE_OFFER];
+    unsigned char want_id[16], want_box[PIC_NOISE_CODE_BOX];
+    char code[11], fmt[12];
+    pic_noise_code_encode(bits, code, fmt);
+    assert(strcmp(code, "M6SC7N75YV") == 0);
+    assert(strcmp(fmt, "M6SC7-N75YV") == 0);
+    offer[0] = 0x01;
+    for (size_t i = 1; i < sizeof offer; i++) {
+        offer[i] = (unsigned char)((i * 13 + 7) & 0xff);
+    }
+    pic_noise_code_seal(code, offer, id, box);
+    assert(unhex("0457cb1326033a634f7df254a9bdc22c", want_id) == 16);
+    assert(unhex("3833ff2ba69479d1f2e952e48107c6fe261fb65eca6920b7a9344f4847c0d92e"
+                 "6a0ff73e79165c8a663d90f6330ce59ad5a36f14128a6669de437a688c770707"
+                 "83d0bc2ca68b1fd9e3e50528c538bd1e5228f1e691a7713d0c5d884de4c8ee47"
+                 "95ba6772c5ae295e05cb48cb275183d79e2001a5b627586cb9ed9c950267f5aa"
+                 "86a2707a3cccc44cfdc0",
+                 want_box) == PIC_NOISE_CODE_BOX);
+    assert(memcmp(id, want_id, sizeof want_id) == 0);
+    assert(memcmp(box, want_box, sizeof want_box) == 0);
+    assert(pic_noise_code_open(code, box, opened) == 0);
+    assert(memcmp(opened, offer, sizeof offer) == 0);
+    /* Wrong code or tampered box fails authentication and wipes output. */
+    assert(pic_noise_code_open("M6SC7N75YW", box, opened) == -1);
+    assert(all_zero(opened, sizeof opened));
+    box[0] ^= 1;
+    assert(pic_noise_code_open(code, box, opened) == -1);
+    assert(all_zero(opened, sizeof opened));
+    puts("ok pairing code encode, PBKDF2-HMAC-SHA256 + AES-256-GCM vector, open and tamper");
+}
+
 int main(int argc, char **argv) {
     test_exact_capacity();
+    test_pair_code();
     FILE *f;
     long n;
     assert(argc == 2);

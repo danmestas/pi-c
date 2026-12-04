@@ -115,12 +115,17 @@ wait 300
 send \x04\x04
 EOF2
 "$PIC" settings remote.invite test-invite > /dev/null
-drive pairing 100 50 <<EOF2
+drive pairing 80 24 <<EOF2
 expect pic fake/m
 send /rc\r
-expect Scan this with the phone's camera
-expect /#p1.
-expect check its six digits here
+expect Scan with your phone's camera
+expect Or enter this code on your phone:
+expect Confirm the 6 digits here
+expect c copy code
+send c
+expect to terminal clipboard
+send l
+expect Sent pairing link to terminal clipboard
 send \e
 wait 500
 send /hotkeys\r
@@ -128,10 +133,15 @@ expect Other:
 send \x04\x04
 EOF2
 plain "$T/pairing.tx" > "$T/pairing.txt"
-grep -q '▀' "$T/pairing.tx" || fail "pairing: no QR code drawn"
+grep -q '▀' "$T/pairing.tx" || fail "pairing: no QR code drawn at 80x24"
+! grep -qF 'Make the window taller' "$T/pairing.txt" || fail "pairing: compact QR did not fit 80x24"
+grep -qF '┌─────────────────┐' "$T/pairing.txt" || fail "pairing: no framed code box"
+grep -Eq '│   [0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}   │' "$T/pairing.txt" || fail "pairing: no 10-char code in box"
+! grep -qF '/#p1.' "$T/pairing.txt" || fail "pairing: full #p1. link dumped on screen"
+grep -aq "$(printf '\033]52;c;')" "$T/pairing.tx" || fail "pairing: c/l did not copy"
 ! grep -qE 'ssh://|Remote Login|Tailscale' "$T/pairing.txt" || fail "pairing: ssh on the pairing screen"
 ! grep -qF 'remote.invite' "$T/pairing.txt" || fail "pairing: the invite named though it is set"
-printf 'PASS: /rc with no phone paired goes straight to pairing: a QR code, no ssh; Esc closes\n'
+printf 'PASS: /rc with no phone paired: compact QR fits 80x24, 10-char code box, c/l copy, no #p1. vomit; Esc closes\n'
 printf 'PASS: /rc names remote.invite only when pairing cannot start without it\n'
 
 if [ "$FAULTS" = no ]; then
@@ -302,6 +312,35 @@ EOF2
 grep -q '▀' "$T/words.tx" || fail "/rc qr: no QR code drawn"
 [ ! -e "$T/clip" ] || fail "/rc devices or /rc qr copied the link unasked"
 printf 'PASS: /rc devices and /rc qr open the phones and the QR code\n'
+
+# /rc pair at 104x28: c copies 10-char code, l copies #p1. link, phone triggers 6-digit SAS box, n declines.
+rm -f "$T/clip" "$T/rcpair.in"
+mkfifo "$T/rcpair.in"
+"$DRIVE" "$T/rcpair.tx" 104 28 "$PIC" --tui-mode regular --db "$T/j.sqlite" --workspace "$T/ws" --model fake/m -c < "$T/rcpair.in" > "$T/rcpair.drv" 2>&1 &
+DP=$!
+pids="$pids $DP"
+exec 4> "$T/rcpair.in"
+printf '%s\n' 'expect pic fake/m' 'send /rc pair\r' 'expect Or enter this code on your phone:' 'send c' 'expect to clipboard' >&4
+await "$T/rcpair.tx" 'to clipboard'
+CODE_CLIP=$(cat "$T/clip")
+printf '%s' "$CODE_CLIP" | grep -Eq '^[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$' || fail "rc pair: c copied '$CODE_CLIP'"
+printf '%s\n' 'send l' 'expect Copied pairing link to clipboard' >&4
+await "$T/rcpair.tx" 'Copied pairing link to clipboard'
+LINK_CLIP=$(cat "$T/clip")
+case "$LINK_CLIP" in "$BASE/#p1."*) ;; *) fail "rc pair: l copied '$LINK_CLIP'" ;; esac
+mkdir -p "$T/ph_tui"
+"$PHONE" "$T/ph_tui" pair "$LINK_CLIP" "TUI Phone" > "$T/ph_tui.out" 2>&1 &
+PH2=$!
+pids="$pids $PH2"
+printf '%s\n' 'expect Approve only if your phone shows the same 6 digits.' 'send n' 'expect Not paired.' 'send \e' 'wait 300' 'send \x04\x04' >&4
+exec 4>&-
+wait "$PH2" || rc=$?
+wait "$DP" || fail "rc pair sas: $(plain "$T/rcpair.tx" | tail -15)"
+plain "$T/rcpair.tx" > "$T/rcpair.txt"
+grep -qF '┌─────────────┐' "$T/rcpair.txt" || fail "rc pair sas: no 6-digit box"
+grep -qF 'y approve · n decline · esc cancel' "$T/rcpair.txt" || fail "rc pair sas: no action line"
+grep -qF 'Pair "TUI Phone"?' "$T/rcpair.txt" || fail "rc pair sas: no phone name"
+printf 'PASS: /rc pair at 104x28: c copies code, l copies link, RC_CODE shows 6-digit box and n declines\n'
 
 # Again, with remote on: s turns it off, and /rc off does too.
 drive off 120 50 -c <<'EOF2'
