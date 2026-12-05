@@ -1,4 +1,18 @@
-<img src="docs/logo/pic-logo.svg" alt="pic logo: a pixel P and i, the i dotted with a small c" width="96">
+```pikchr center
+scale = 0.28
+$u = 0.6
+$t = $u/3
+thickness = 0
+margin = 0
+P: line from (0, 0) then to (3*$u, 0) then to (3*$u, -2*$u) then to (2*$u, -2*$u) \
+     then to (2*$u, -$u) then to ($u, -$u) then to ($u, -2*$u) then to (2*$u, -2*$u) \
+     then to (2*$u, -3*$u) then to ($u, -3*$u) then to ($u, -4*$u) then to (0, -4*$u) \
+     close fill 0x000000 color 0x000000 thickness 0.0001
+I: box wid $u ht 2*$u fill 0x000000 color 0x000000 with .nw at (3*$u, -2*$u)
+CV: box wid $t ht $t fill 0xc96d38 color 0xc96d38 with .w at (I.w.x, I.n.y/2)
+CT: box wid 2*$t ht $t fill 0xc96d38 color 0xc96d38 with .sw at CV.ne
+CB: box wid 2*$t ht $t fill 0xc96d38 color 0xc96d38 with .nw at CV.se
+```
 
 # pic
 

@@ -1,1 +1,1 @@
-The README shows the pic logo.
+The README shows the pic logo, drawn as a Pikchr diagram.
