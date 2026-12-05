@@ -1,0 +1,1 @@
+- The remote pairing test passes when run from an ssh login.

@@ -301,7 +301,8 @@ if [ -n "${DRIVE:-}" ]; then
     mkfifo "$T/tui.in"
     printf '#!/bin/sh\ncat > "%s/clip"\n' "$T" > "$T/clipcmd"
     chmod +x "$T/clipcmd"
-    env -u PIC_TEST_PASSPHRASE PIC_TEST_RC="-|testmac.local|1" PIC_TEST_CLIPBOARD_CMD="$T/clipcmd" "$DRIVE" "$TX" 220 70 \
+    # Run from an ssh login, pic copies through the terminal (OSC 52), never reaching clipcmd.
+    env -u PIC_TEST_PASSPHRASE -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY PIC_TEST_RC="-|testmac.local|1" PIC_TEST_CLIPBOARD_CMD="$T/clipcmd" "$DRIVE" "$TX" 220 70 \
         "$PIC" --db "$DB" --workspace "$WS" --model fake/m < "$T/tui.in" > "$T/tui.out" 2>&1 &
     TP=$!
     bg $TP
