@@ -17,6 +17,14 @@
 
 typedef enum { PIC_TIER_CORE, PIC_TIER_BUNDLED, PIC_TIER_EXTERNAL } pic_tool_tier;
 
+/* On macOS, getaddrinfo can load Objective-C frameworks, which may abort in
+ * a worker forked without exec. DNS-using tools run in the request process. */
+#ifdef __APPLE__
+#define PIC_TOOL_DNS_SEQUENTIAL 1
+#else
+#define PIC_TOOL_DNS_SEQUENTIAL 0
+#endif
+
 struct pic_tool_def {
     const char *name;
     /* The definition sent to providers: {"name","description","input_schema"}, as JSON. */

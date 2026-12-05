@@ -2606,6 +2606,48 @@ static int drop_unfinished(app *a) {
     return 0;
 }
 
+/* Read the resume offer from a session row, unless a process still owns it. */
+static int read_unfinished(app *a, const char *line) {
+    if (jnum(a, line, "$.live") == 1) {
+        return 0;
+    }
+    char *pending = jget(a, line, "$.pending");
+    if (!pending || !*pending) {
+        free(pending);
+        return 0;
+    }
+    char *model = jget(a, line, "$.pendingModel");
+    (void)snprintf(a->unfinished, sizeof a->unfinished, "%s", pending);
+    (void)snprintf(a->unfinished_model, sizeof a->unfinished_model, "%s", model ? model : "");
+    free(model);
+    free(pending);
+    return 1;
+}
+
+/* A request a crashed child or another process left behind may not have
+ * reached the follower. Ask for this conversation's state after a refusal. */
+static int find_unfinished(app *a) {
+    const char *args[] = {"sessions", "--json", NULL};
+    char *out = NULL;
+    int found = 0;
+    if (!a->conversation[0] || run_sync(a, args, &out) != 0) {
+        free(out);
+        return 0;
+    }
+    for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
+        nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        if (jget_is(a, line, "$.id", a->conversation)) {
+            found = read_unfinished(a, line);
+            break;
+        }
+    }
+    free(out);
+    return found;
+}
+
 /* Finishes the interrupted request here, as `pic run --session` does: with
  * the model and thinking level it was admitted with, its events shown as a
  * request's. */
@@ -3857,7 +3899,7 @@ static void done_signal(app *a);
 
 /* Queued commands, then the next message, once nothing holds the journal. */
 static void run_queued(app *a) {
-    while (a->nqueue && !a->working && !a->bash.running && !a->quit) {
+    while (a->nqueue && !a->working && !a->bash.running && !a->quit && !a->unfinished[0]) {
         char *next = a->queue[0];
         memmove(a->queue, a->queue + 1, (size_t)(a->nqueue - 1) * sizeof *a->queue);
         a->nqueue--;
@@ -3960,6 +4002,13 @@ static void app_pump(app *a) {
                 notice(a, YELLOW, "the last request was interrupted: Enter to resume, Esc to drop it");
                 a->seen_end = 1;
             }
+        }
+        if (!a->seen_end && ((WIFEXITED(status) && WEXITSTATUS(status) != 0) || WIFSIGNALED(status)) && find_unfinished(a)) {
+            if (a->run.errbuf.len && !strstr(a->run.errbuf.buf, "still working on a request (pic run finishes it)")) {
+                notice(a, RED, "%s", a->run.errbuf.buf);
+            }
+            notice(a, YELLOW, "the last request was interrupted: Enter to resume, Esc to drop it");
+            a->seen_end = 1;
         }
         if (!a->seen_end) {
             if (a->run.errbuf.len) {
@@ -4726,7 +4775,7 @@ static void resume(app *a, const char *id) {
     ag_fetch_counts(a);
     if (run_sync(a, args, &out) == 0) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
-            char *lid, *name, *title, *pending, *model;
+            char *lid, *name, *title;
             nl = strchr(line, '\n');
             if (nl) {
                 *nl = '\0';
@@ -4734,8 +4783,6 @@ static void resume(app *a, const char *id) {
             lid = jget(a, line, "$.id");
             name = jget(a, line, "$.name");
             title = jget(a, line, "$.title");
-            pending = jget(a, line, "$.pending");
-            model = jget(a, line, "$.pendingModel");
             if (lid && strcmp(lid, id) == 0 && name) {
                 (void)snprintf(a->name, sizeof a->name, "%s", name);
             }
@@ -4747,16 +4794,12 @@ static void resume(app *a, const char *id) {
                 own_key = jget(a, line, "$.credential");
                 own_level = jget(a, line, "$.thinking");
             }
-            if (lid && strcmp(lid, id) == 0 && pending && !a->working && jnum(a, line, "$.live") != 1) {
-                /* not one another pic is running now: the follower shows that one running */
-                (void)snprintf(a->unfinished, sizeof a->unfinished, "%s", pending);
-                (void)snprintf(a->unfinished_model, sizeof a->unfinished_model, "%s", model ? model : "");
+            if (lid && strcmp(lid, id) == 0 && !a->working) {
+                (void)read_unfinished(a, line);
             }
-            free(model);
             free(lid);
             free(name);
             free(title);
-            free(pending);
         }
     }
     free(out);
