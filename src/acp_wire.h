@@ -99,6 +99,11 @@ typedef struct {
 } pic_acp_callbacks;
 
 typedef struct {
+    const char *mime;     /* e.g. "image/png" */
+    const char *data_b64; /* standard base64 payload */
+} pic_acp_image;
+
+typedef struct {
     char *text; /* accumulated agent_message_chunk text (malloc'd, NUL-terminated) */
     size_t text_len;
     char stop_reason[64];
@@ -164,6 +169,10 @@ int pic_acp_configure(pic_acp_conn *c, const char *session_id, const char *model
  * server-to-client requests until the matching response arrives or stop_fd fires. 0, or -1 with err. */
 int pic_acp_prompt(pic_acp_conn *c, const char *session_id, const char *prompt_text, const pic_acp_callbacks *cb,
                    int stop_fd, pic_acp_prompt_result *out_result, char *err, size_t errcap);
+/* Like pic_acp_prompt, with optional base64 image content blocks appended after the text block. */
+int pic_acp_prompt_ex(pic_acp_conn *c, const char *session_id, const char *prompt_text, const pic_acp_image *images,
+                      size_t nimages, const pic_acp_callbacks *cb, int stop_fd, pic_acp_prompt_result *out_result,
+                      char *err, size_t errcap);
 
 /* Sends a session/cancel notification for session_id. 0, or -1 with err. */
 int pic_acp_cancel(pic_acp_conn *c, const char *session_id, char *err, size_t errcap);

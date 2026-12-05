@@ -579,7 +579,7 @@ def main() -> int:
     ap.add_argument("--cert", default=None, help="TLS certificate PEM file")
     ap.add_argument("--key", default=None, help="TLS private key PEM file")
     ap.add_argument("--idle-timeout", type=float, default=600.0, help="idle session timeout in seconds")
-    ap.add_argument("--max-line-bytes", type=int, default=4 * 1024 * 1024, help="max NDJSON line/body size")
+    ap.add_argument("--max-line-bytes", type=int, default=32 * 1024 * 1024, help="max NDJSON line/body size")
     ap.add_argument("--max-sessions", type=int, default=64, help="max concurrent active sessions")
     args = ap.parse_args()
 

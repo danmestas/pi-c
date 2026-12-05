@@ -541,6 +541,19 @@ int main(int argc, char **argv) {
                        "follow-up prompt succeeds after recoverable json-rpc error");
                 expect(sr.text && strstr(sr.text, "continue") != NULL, "follow-up prompt echoed message");
                 pic_acp_prompt_result_free(&sr);
+
+                {
+                    pic_acp_image im = {
+                        .mime = "image/png",
+                        .data_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+                    };
+                    err[0] = '\0';
+                    expect(pic_acp_prompt_ex(sconn, ssid, "describe", &im, 1, NULL, -1, &sr, err, sizeof err) == 0,
+                           "pic_acp_prompt_ex with image succeeds");
+                    expect(sr.text && strcmp(sr.text, "IMAGE_SEEN:image/png:describe") == 0,
+                           "pic_acp_prompt_ex transmitted image block and mimeType");
+                    pic_acp_prompt_result_free(&sr);
+                }
                 pic_acp_close(sconn);
             }
         }
@@ -1091,11 +1104,45 @@ int main(int argc, char **argv) {
                     if (mc) {
                         memset(&msopts, 0, sizeof msopts);
                         msopts.cwd = ws;
+                        msopts.permission_mode = "read-only";
                         expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == 0,
-                               "session/new succeeds on plan/default-only harness");
-                        expect(pic_acp_configure(mc, msid, NULL, NULL, "allow", err, sizeof err) == -1,
-                               "live configure allow rejects when harness advertises no allow mode");
+                               "session/new read-only succeeds on plan/default-only harness");
+                        expect(pic_acp_configure(mc, msid, NULL, NULL, "allow", err, sizeof err) == 0,
+                               "live configure allow leaves plan for default on plan/default-only harness");
                         pic_acp_close(mc);
+                    }
+
+                    {
+                        char agy_log[700];
+                        const char *argv_agy[] = {fake_acp, "--modes-agy", "--log", agy_log, NULL};
+                        (void)snprintf(agy_log, sizeof agy_log, "%s/modes-agy.log", dir);
+                        memset(&mt, 0, sizeof mt);
+                        mt.name = "fake-agy";
+                        mt.argv = argv_agy;
+                        mt.cwd = ws;
+                        mt.timeout_ms = 5000;
+                        mc = pic_acp_open(&mt, err, sizeof err);
+                        expect(mc != NULL, "open fake_acp --modes-agy");
+                        if (mc) {
+                            memset(&msopts, 0, sizeof msopts);
+                            msopts.cwd = ws;
+                            msopts.permission_mode = "read-only";
+                            expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == 0,
+                                   "session/new read-only succeeds on agy-style harness");
+                            expect(pic_acp_configure(mc, msid, NULL, NULL, "allow", err, sizeof err) == 0,
+                                   "live configure allow from read-only succeeds on agy-style harness");
+                            pic_acp_close(mc);
+                            f = fopen(agy_log, "r");
+                            expect(f != NULL, "agy-style log written");
+                            if (f) {
+                                char abuf[4096];
+                                size_t n = fread(abuf, 1, sizeof abuf - 1, f);
+                                abuf[n] = '\0';
+                                fclose(f);
+                                expect(strstr(abuf, "\"modeId\":\"plan\"") != NULL, "agy read-only set plan");
+                                expect(strstr(abuf, "\"modeId\":\"auto\"") != NULL, "agy allow from read-only set auto");
+                            }
+                        }
                     }
                 }
             }
