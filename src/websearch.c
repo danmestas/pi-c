@@ -267,7 +267,7 @@ static void ws_se_backoff_set(long long until) {
 #define WS_NO_KEY_HINT "add a Brave Search API key (https://brave.com/search/api/, the free plan is enough) with `pic login brave-search`, or set BRAVE_API_KEY, to search the whole web"
 
 /* The keyless source: Stack Exchange's search of Stack Overflow, ENC the encoded query. */
-static char *ws_stackexchange(const char *enc, long count, int *is_error) {
+static char *ws_stackexchange(const char *enc, long count, long long deadline_ms, int *is_error) {
     const char *endpoint = WS_SE_ENDPOINT, *hdrs[3] = {"Accept: application/json", "Accept-Encoding: gzip", "User-Agent: pic"};
     char *url = NULL, *result = NULL, *json = NULL, *valid = NULL, *field = NULL, err[300], neterr[256];
     size_t urlcap, jlen = 0;
@@ -294,6 +294,10 @@ static char *ws_stackexchange(const char *enc, long count, int *is_error) {
     if (!(net = pic_net_new(neterr, sizeof neterr))) {
         result = ws_fmt(is_error, "web_search: cannot start the network: %s", neterr);
         goto out;
+    }
+    pic_net_limit_until(net, deadline_ms);
+    if (PIC_TOOL_DNS_SEQUENTIAL) {
+        pic_net_stop_fd(net, pic_interrupt_fd());
     }
     pic_http_resp_init(&hr, ws_on_body, &b);
     hr.gzip_ok = 1;
@@ -495,7 +499,7 @@ static char *ws_run(void *state, const char *workspace, const char *tool, const 
                   : 1;
     }
     if (got > 0) { /* no Brave key: the keyless source */
-        result = ws_stackexchange(enc, count, is_error);
+        result = ws_stackexchange(enc, count, h->deadline_ms, is_error);
         goto out;
     }
     if (got < 0) {
@@ -521,6 +525,10 @@ static char *ws_run(void *state, const char *workspace, const char *tool, const 
     if (!(net = pic_net_new(neterr, sizeof neterr))) {
         result = ws_fmt(is_error, "web_search: cannot start the network: %s", neterr);
         goto out;
+    }
+    pic_net_limit_until(net, h->deadline_ms);
+    if (PIC_TOOL_DNS_SEQUENTIAL) {
+        pic_net_stop_fd(net, pic_interrupt_fd());
     }
     pic_http_resp_init(&hr, ws_on_body, &b);
     err[0] = '\0';
@@ -620,4 +628,5 @@ static int ws_on(void) { return 1; }
 
 /* A GET that changes nothing here, so a replay after a crash is safe; it still sends words to a
  * third party, so a permission mode counts it as a change (read_only 0), as web_fetch is. */
-const pic_tool_def pic_websearch_tool = {"web_search", ws_schema, 1, 0, PIC_TIER_BUNDLED, 1, ws_on, ws_run, NULL, 0};
+const pic_tool_def pic_websearch_tool = {"web_search", ws_schema, 1, PIC_TOOL_DNS_SEQUENTIAL, PIC_TIER_BUNDLED, 1,
+                                         ws_on, ws_run, NULL, 0};

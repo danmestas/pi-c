@@ -21,6 +21,9 @@ either changes it (Pi queues only edits and writes to one file; pic also keeps a
 in its place). `pic settings toolExecution sequential` (or Tool execution in `/settings`) runs the
 calls one by one instead. A [codemode](codemode.md) script's calls run the same way.
 
+On macOS, a reply that calls web fetch or web search runs its tools one at a time to avoid a
+DNS crash in parallel workers.
+
 ## Web fetch
 
 `web_fetch {url, max_chars}` reads a public web page: pic does the request itself (its own HTTP and

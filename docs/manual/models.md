@@ -158,6 +158,10 @@ listed, or else the first recognized wire (`anthropic-messages`, `openai-respons
 model still appears once under `NAME/MODEL` (noting its wire in `pic models` when it differs from
 the endpoint's default).
 
+For image attachments, pic looks up the model's advertised `owned_by` and exact `id` in the
+catalog. If the catalog does not list image support for that pair, pic treats the model as
+text-only. This lookup never changes where the request goes or which API it uses.
+
 For loopback proxies such as CLIProxyAPI (`127.0.0.1`, `localhost`, `[::1]`), `--mgmt-key` (or RPC
 `mgmtKey`) reads a management key with echo off or from stdin and seals it internally for read-only
 account inspection (`GET /v0/management/auth-files`). Non-loopback URLs reject `--mgmt-key`.
