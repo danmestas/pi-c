@@ -248,8 +248,10 @@ PIC_DEV_V := build/pic/dev/vendor/sqlite3.o build/pic/dev/vendor/libfossil.o \
 	$(PIC_QJS:%=build/pic/dev/vendor/quickjs/%.o)
 
 # BearSSL makes no system call of its own: net.c seeds it and gives it the date.
+# Byte-wise loads on every CPU: x86's unaligned word loads are undefined behaviour UBSan stops on.
 PIC_BRFLAGS := -w -Ivendor/bearssl/inc -Ivendor/bearssl/src -DBR_RDRAND=0 -DBR_USE_URANDOM=0 \
-	-DBR_USE_WIN32_RAND=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_TIME=0
+	-DBR_USE_WIN32_RAND=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_TIME=0 \
+	-DBR_LE_UNALIGNED=0 -DBR_BE_UNALIGNED=0
 PIC_BR_SRC := $(sort $(wildcard vendor/bearssl/src/*.c vendor/bearssl/src/*/*.c))
 PIC_BR_REL := $(PIC_BR_SRC:vendor/bearssl/src/%.c=build/pic/release/vendor/bearssl/%.o)
 PIC_BR_DEV := $(PIC_BR_SRC:vendor/bearssl/src/%.c=build/pic/dev/vendor/bearssl/%.o)
