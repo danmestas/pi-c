@@ -5803,6 +5803,12 @@ static void test_tui_images(void)
 
         check_str("kitty delete all", tui_image_kitty_delete_all(), "\x1b_Ga=d,d=A,q=2\x1b\\");
         check_str("kitty delete placements", tui_image_kitty_delete_placements(), "\x1b_Ga=d,d=a,q=2\x1b\\");
+        {
+            char place[96];
+            check_int("kitty place id=0 rejected", (long)tui_image_kitty_place(0, 20, 5, place, sizeof place), 0);
+            check_int("kitty place ok", tui_image_kitty_place(42, 20, 5, place, sizeof place) > 0, 1);
+            check_str("kitty place format", place, "\x1b_Ga=p,q=2,C=1,c=20,r=5,i=42,p=1\x1b\\");
+        }
 
         /* JPEG -> PNG transcoding on Kitty + LRU cache hit even with codec unregistered */
         check_int("render jpeg kitty", tui_image_render(jpeg, jpeg_len, "image/jpeg", "pic.jpg", 80, 0, 9, 18, TUI_IMG_KITTY, 1, &l), 0);
@@ -5894,6 +5900,65 @@ static void test_tui_images(void)
                         fail("fallback utf8 boundary", "partial/invalid UTF-8 sequence in %s", fb);
                 }
             }
+        }
+
+        /* Compact preview bounds (<= 44x12) and PNG downscaling for oversized images */
+        {
+            pic_rgba hi = {NULL, 960, 720};
+            unsigned char *hi_png = NULL, *fit_png = NULL;
+            size_t hi_len = 0, fit_len = 0;
+            int orig_w = 0, orig_h = 0;
+            pic_image fit_info = {0};
+            tui_lines hl = {NULL, 0, 0};
+            tui_image_meta hm;
+            hi.px = malloc((size_t)(hi.w * hi.h * 4));
+            for (int i = 0; i < hi.w * hi.h; i++) {
+                hi.px[i * 4 + 0] = (unsigned char)((i * 31 + (i / 960) * 17) & 0xff);
+                hi.px[i * 4 + 1] = (unsigned char)((i * 13 + (i % 960) * 7) & 0xff);
+                hi.px[i * 4 + 2] = (unsigned char)((i * 5 ^ (i >> 4)) & 0xff);
+                hi.px[i * 4 + 3] = 255;
+            }
+            pic_image_codec_register(&pic_image_codec);
+            tui_image_cache_clear();
+            check_int("encode 960x720 png", pic_image_encode_png(&hi, &hi_png, &hi_len), 0);
+            pic_rgba_free(&hi);
+            check_int("to_png_fit downscales 960x720 to 480x432",
+                      pic_image_to_png_fit(hi_png, hi_len, 480, 432, &fit_png, &fit_len, &orig_w, &orig_h), 0);
+            check_int("to_png_fit reports orig_w", orig_w, 960);
+            check_int("to_png_fit reports orig_h", orig_h, 720);
+            fit_info.data = fit_png;
+            fit_info.len = fit_len;
+            check_int("to_png_fit output inspects ok", pic_image_inspect(&fit_info, "image/png", NULL, 0), PIC_IMAGE_OK);
+            check_int("to_png_fit scaled width == 480", (int)fit_info.width, 480);
+            check_int("to_png_fit scaled height == 360", (int)fit_info.height, 360);
+            free(fit_png);
+
+            check_int("render 960x720 kitty",
+                      tui_image_render(hi_png, hi_len, "image/png", "photo.png", 80, 0, 9, 18, TUI_IMG_KITTY, 1, &hl), 0);
+            check_int("960x720 rows <= 12", hl.n >= 1 && hl.n <= 12, 1);
+            check_int("960x720 meta parsed", tui_image_line_meta(hl.lines[0], &hm), 1);
+            check_int("960x720 cols <= 44", hm.cols >= 1 && hm.cols <= 44, 1);
+            check_int("960x720 id parsed", hm.id > 0, 1);
+            fs_has("960x720 fallback preserves native dims", hm.fallback, "960x720");
+            /* Verify the encoded Kitty PNG header (first 48 base64 chars -> 36 bytes) has IHDR 480x360 */
+            {
+                const char *gp = strstr(hl.lines[0], "\x1b_G");
+                const char *semi = gp ? strchr(gp, ';') : NULL;
+                unsigned char hdr[40];
+                size_t dn = semi ? pic_base64_decode(semi + 1, 48, hdr) : 0;
+                unsigned long ihdr_w = dn >= 24 ? ((unsigned long)hdr[16] << 24 | (unsigned long)hdr[17] << 16 |
+                                                   (unsigned long)hdr[18] << 8 | hdr[19])
+                                                : 0;
+                unsigned long ihdr_h = dn >= 24 ? ((unsigned long)hdr[20] << 24 | (unsigned long)hdr[21] << 16 |
+                                                   (unsigned long)hdr[22] << 8 | hdr[23])
+                                                : 0;
+                check_int("kitty png ihdr downscaled w == 480", (int)ihdr_w, 480);
+                check_int("kitty png ihdr downscaled h == 360", (int)ihdr_h, 360);
+            }
+            tui_lines_clear(&hl);
+            free(hi_png);
+            tui_image_cache_clear();
+            pic_image_codec_register(NULL);
         }
 
         /* Viewport-aware max_rows cap (Finding 8) */
@@ -6007,15 +6072,27 @@ static void test_tui_images(void)
                 got = fs_read();
                 fs_has("search close restores kitty", got, "\x1b_Ga=T,f=100,q=2,C=1");
 
+                /* While following the bottom, growing the dock by +1 shifts top 1->2: repositions via fast a=p (no a=T) */
+                {
+                    const char *dock3[] = {"ed1", "ed2", "ft"};
+                    check_int("fs follow dock grow", tui_render_draw_split(rr, dock3, 3, 0, 0, 0, 12), 0);
+                    got = fs_read();
+                    fs_has("follow dock grow moves kitty via a=p", got, "\x1b_Ga=p,q=2,C=1,c=20,r=5,i=");
+                    fs_lacks("follow dock grow does not re-transmit a=T", got, "\x1b_Ga=T");
+                    check_int("fs follow dock restore", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                    (void)fs_read();
+                }
+
                 /* Finding 4: Growing the dock shrinks viewport h and clears Kitty placements that fell behind dock */
                 check_int("fs dock grows", tui_render_draw_split(rr, dock_tall, 6, 0, 0, 0, 12), 0);
                 got = fs_read();
                 fs_has("dock growth clears kitty placements", got, "\x1b_Ga=d,d=a,q=2\x1b\\");
                 fs_lacks("dock growth suppresses clipped kitty", got, "\x1b_Ga=T");
-                /* Shrink dock back -> restores Kitty */
+                /* Shrink dock back -> restores Kitty via fast placement (a=p) without re-sending PNG */
                 check_int("fs dock shrinks back", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
                 got = fs_read();
-                fs_has("dock shrink restores kitty", got, "\x1b_Ga=T,f=100,q=2,C=1");
+                fs_has("dock shrink restores kitty via a=p", got, "\x1b_Ga=p,q=2,C=1,c=20,r=5,i=");
+                fs_lacks("dock shrink does not re-transmit a=T", got, "\x1b_Ga=T");
 
                 /* Scroll down (commit more lines so top=4, clipping rows 2..3 off top) */
                 {
@@ -6028,11 +6105,51 @@ static void test_tui_images(void)
                     fs_has("top clip shows fallback", got, "[Image: image/png 180x90");
                 }
 
-                /* Scroll back up to top=0: image [2..7) fully visible again (with jump button on row 9) -> re-emits */
+                /* Scroll back up to top=0: image [2..7) fully visible again (with jump button on row 9) -> fast a=p */
                 check_int("fs scroll top", tui_render_edge(rr, 0), 1);
                 check_int("fs top=0 redraw", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
                 got = fs_read();
-                fs_has("top=0 re-emits kitty", got, "\x1b_Ga=T,f=100,q=2,C=1");
+                fs_has("top=0 re-places kitty via a=p", got, "\x1b_Ga=p,q=2,C=1,c=20,r=5,i=");
+                fs_lacks("top=0 does not re-transmit a=T", got, "\x1b_Ga=T");
+
+                /* Non-overlapping dock growth while scrolled (top stays 0, image [2..7) still above jump row 8) leaves Kitty untouched */
+                {
+                    const char *dock3[] = {"ed1", "ed2", "ft"};
+                    check_int("fs non-overlapping dock grow", tui_render_draw_split(rr, dock3, 3, 0, 0, 0, 12), 0);
+                    got = fs_read();
+                    fs_lacks("non-overlapping dock grow keeps placement", got, "\x1b_Ga=d,d=a,q=2\x1b\\");
+                    fs_lacks("non-overlapping dock grow skips a=T", got, "\x1b_Ga=T");
+                    fs_lacks("non-overlapping dock grow skips a=p", got, "\x1b_Ga=p");
+                    check_int("fs non-overlapping dock restore", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                    (void)fs_read();
+                }
+
+                /* Scrollbar updates while Kitty image stays put touch only column 80, never deleting or re-emitting */
+                tui_render_options(rr, TUI_BAR_ALWAYS, 0);
+                check_int("fs enable scrollbar repaint", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_has("repaint re-transmits kitty a=T", got, "\x1b_Ga=T,f=100,q=2,C=1");
+                {
+                    /* Commit extra lines below the viewport so scrollbar thumb shrinks while top=0 stays fixed */
+                    const char *extra[] = {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+                                           "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "x19"};
+                    (void)tui_render_commit(rr, extra, 20);
+                    check_int("fs bar thumb update only", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                    got = fs_read();
+                    fs_lacks("bar update keeps kitty placements", got, "\x1b_Ga=d,d=a,q=2\x1b\\");
+                    fs_lacks("bar update does not re-transmit a=T", got, "\x1b_Ga=T");
+                    fs_lacks("bar update does not re-place a=p", got, "\x1b_Ga=p");
+                    fs_has("bar update writes right column", got, ";80H");
+                }
+                tui_render_options(rr, TUI_BAR_HIDDEN, 0);
+                check_int("fs disable scrollbar repaint", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                (void)fs_read();
+
+                /* Explicit invalidate (Ctrl+L) clears sent-ID cache and re-transmits full a=T */
+                tui_render_invalidate(rr);
+                check_int("fs invalidate redraw", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
+                got = fs_read();
+                fs_has("invalidate re-transmits full a=T", got, "\x1b_Ga=T,f=100,q=2,C=1");
 
                 /* Open overlay box obscuring middle of viewport -> deletes placements & suppresses kitty */
                 {
@@ -6042,11 +6159,12 @@ static void test_tui_images(void)
                     got = fs_read();
                     fs_has("box clears kitty placements", got, "\x1b_Ga=d,d=a,q=2\x1b\\");
                     fs_lacks("box suppresses obscured kitty", got, "\x1b_Ga=T");
-                    /* Close box -> re-emits kitty */
+                    /* Close box -> restores kitty via fast a=p */
                     check_int("box close", tui_render_box(rr, NULL, 0, 0, -1, 0), 0);
                     check_int("fs after box close", tui_render_draw_split(rr, dock2, 2, 0, 0, 0, 12), 0);
                     got = fs_read();
-                    fs_has("box close restores kitty", got, "\x1b_Ga=T,f=100,q=2,C=1");
+                    fs_has("box close restores kitty via a=p", got, "\x1b_Ga=p,q=2,C=1,c=20,r=5,i=");
+                    fs_lacks("box close does not re-transmit a=T", got, "\x1b_Ga=T");
                 }
 
                 /* Replace emits delete-all */

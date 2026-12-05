@@ -17,8 +17,9 @@
 #define TIMG_CHUNK_SIZE 4096
 #define TIMG_DEFAULT_CELL_W 9
 #define TIMG_DEFAULT_CELL_H 18
-#define TIMG_MAX_COLS 60
-#define TIMG_MAX_ROWS 24
+#define TIMG_MAX_COLS 44
+#define TIMG_MAX_ROWS 12
+#define TIMG_PREVIEW_MAX_PX 480
 #define TIMG_CACHE_CAP 16
 #define TIMG_CACHE_MAX_BYTES (32u * 1024u * 1024u)
 #define TIMG_META_PREFIX "\x1b_Pimg:"
@@ -255,6 +256,7 @@ void tui_image_fit_cells(long w, long h, int cw, int ch, int max_cols, int max_r
 typedef struct {
     uint64_t h1, h2;
     size_t src_len;
+    int max_w, max_h;
     unsigned char *png;
     size_t png_len;
     int w, h;
@@ -298,8 +300,8 @@ void tui_image_cache_clear(void) {
 }
 
 /* Returns a borrowed pointer to cached PNG bytes (or NULL on failure). */
-static const unsigned char *timg_transcode_png(const unsigned char *data, size_t len, size_t *out_len, int *out_w,
-                                               int *out_h) {
+static const unsigned char *timg_transcode_png(const unsigned char *data, size_t len, int max_w, int max_h,
+                                               size_t *out_len, int *out_w, int *out_h) {
     uint64_t h1, h2;
     unsigned char *png = NULL;
     size_t png_len = 0;
@@ -308,7 +310,8 @@ static const unsigned char *timg_transcode_png(const unsigned char *data, size_t
 
     timg_hash_bytes(data, len, &h1, &h2);
     for (size_t i = 0; i < timg_cache_n; i++) {
-        if (timg_cache[i].used && timg_cache[i].src_len == len && timg_cache[i].h1 == h1 && timg_cache[i].h2 == h2) {
+        if (timg_cache[i].used && timg_cache[i].src_len == len && timg_cache[i].h1 == h1 && timg_cache[i].h2 == h2 &&
+            timg_cache[i].max_w == max_w && timg_cache[i].max_h == max_h) {
             if (i > 0) {
                 e = timg_cache[i];
                 memmove(&timg_cache[1], &timg_cache[0], i * sizeof e);
@@ -328,7 +331,7 @@ static const unsigned char *timg_transcode_png(const unsigned char *data, size_t
         }
     }
 
-    if (pic_image_to_png(data, len, &png, &png_len, &w, &h) != 0) {
+    if (pic_image_to_png_fit(data, len, max_w, max_h, &png, &png_len, &w, &h) != 0) {
         failed = 1;
     }
 
@@ -348,6 +351,8 @@ static const unsigned char *timg_transcode_png(const unsigned char *data, size_t
     timg_cache[0].h1 = h1;
     timg_cache[0].h2 = h2;
     timg_cache[0].src_len = len;
+    timg_cache[0].max_w = max_w;
+    timg_cache[0].max_h = max_h;
     timg_cache[0].png = png;
     timg_cache[0].png_len = png_len;
     timg_cache[0].w = w;
@@ -382,6 +387,28 @@ unsigned tui_image_next_id(void) {
 const char *tui_image_kitty_delete_all(void) { return "\x1b_Ga=d,d=A,q=2\x1b\\"; }
 
 const char *tui_image_kitty_delete_placements(void) { return "\x1b_Ga=d,d=a,q=2\x1b\\"; }
+
+size_t tui_image_kitty_place(unsigned image_id, int cols, int rows, char *out, size_t cap) {
+    int n;
+    if (!image_id || !out || cap == 0) {
+        return 0;
+    }
+    n = snprintf(out, cap, "\x1b_Ga=p,q=2,C=1");
+    if (cols > 0 && n > 0 && (size_t)n < cap) {
+        n += snprintf(out + n, cap - (size_t)n, ",c=%d", cols);
+    }
+    if (rows > 0 && n > 0 && (size_t)n < cap) {
+        n += snprintf(out + n, cap - (size_t)n, ",r=%d", rows);
+    }
+    if (n > 0 && (size_t)n < cap) {
+        n += snprintf(out + n, cap - (size_t)n, ",i=%u,p=1\x1b\\", image_id);
+    }
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return 0;
+    }
+    return (size_t)n;
+}
 
 typedef struct {
     char *p;
@@ -770,17 +797,31 @@ int tui_image_render(const unsigned char *data, size_t len, const char *mime, co
         size_t png_len = len;
         char *seq;
         unsigned id;
+        int is_png = inspect_rc == PIC_IMAGE_OK && sniffed && strcmp(sniffed, "image/png") == 0;
+        int px_scale = cell_w < 16 ? 2 : 1;
+        int max_px_w = max_cols * cell_w * px_scale;
+        int max_px_h = max_rows * cell_h * px_scale;
 
-        if (!(inspect_rc == PIC_IMAGE_OK && sniffed && strcmp(sniffed, "image/png") == 0)) {
+        if (max_px_w > TIMG_PREVIEW_MAX_PX) {
+            max_px_w = TIMG_PREVIEW_MAX_PX;
+        }
+        if (max_px_h > TIMG_PREVIEW_MAX_PX) {
+            max_px_h = TIMG_PREVIEW_MAX_PX;
+        }
+        if (!is_png || w > max_px_w || h > max_px_h) {
             int pw = 0, ph = 0;
-            png = timg_transcode_png(data, len, &png_len, &pw, &ph);
-            if (!png) {
+            size_t scaled_len = 0;
+            const unsigned char *scaled = timg_transcode_png(data, len, max_px_w, max_px_h, &scaled_len, &pw, &ph);
+            if (scaled) {
+                png = scaled;
+                png_len = scaled_len;
+                if (pw > 0 && ph > 0) {
+                    w = pw;
+                    h = ph;
+                    tui_image_fallback(eff_mime ? eff_mime : "image", w, h, len, filename, fb, sizeof fb);
+                }
+            } else if (!is_png) {
                 return timg_emit_fallback(fb, out);
-            }
-            if (pw > 0 && ph > 0) {
-                w = pw;
-                h = ph;
-                tui_image_fallback(eff_mime ? eff_mime : "image", w, h, len, filename, fb, sizeof fb);
             }
         }
 
@@ -811,7 +852,7 @@ int tui_image_render(const unsigned char *data, size_t len, const char *mime, co
 
         if (is_bmp) {
             int pw = 0, ph = 0;
-            const unsigned char *png = timg_transcode_png(data, len, &raw_len, &pw, &ph);
+            const unsigned char *png = timg_transcode_png(data, len, 0, 0, &raw_len, &pw, &ph);
             if (!png) {
                 return timg_emit_fallback(fb, out);
             }
@@ -862,7 +903,7 @@ static int timg_parse_int(const char *s, const char **endp) {
     int v = 0;
     const char *p = s;
     while (*p >= '0' && *p <= '9') {
-        if (v < 100000) {
+        if (v < 100000000) {
             v = v * 10 + (*p - '0');
         }
         p++;
@@ -927,6 +968,18 @@ int tui_image_line_meta(const char *line, tui_image_meta *meta) {
                 meta->rows = rows;
                 meta->offset = offset;
                 meta->cols = cols > 0 ? cols : 0;
+                meta->id = 0;
+                if (kind == TUI_IMG_KITTY && role == 1) {
+                    const char *gp = strstr(st + 2, "\x1b_G");
+                    if (gp) {
+                        const char *semi = strchr(gp + 3, ';');
+                        const char *stop = semi ? semi : line + strlen(line);
+                        int id = timg_ctrl_int(gp + 3, stop, "i", ',');
+                        if (id > 0) {
+                            meta->id = (unsigned)id;
+                        }
+                    }
+                }
                 memcpy(meta->fallback, q + 1, flen);
                 meta->fallback[flen] = '\0';
                 return 1;
@@ -939,11 +992,13 @@ int tui_image_line_meta(const char *line, tui_image_meta *meta) {
         const char *stop = semi ? semi : line + strlen(line);
         int r = timg_ctrl_int(p + 3, stop, "r", ',');
         int c = timg_ctrl_int(p + 3, stop, "c", ',');
+        int id = timg_ctrl_int(p + 3, stop, "i", ',');
         meta->kind = TUI_IMG_KITTY;
         meta->role = 1;
         meta->rows = r > 0 ? r : 1;
         meta->offset = 0;
         meta->cols = c > 0 ? c : 0;
+        meta->id = id > 0 ? (unsigned)id : 0;
         (void)snprintf(meta->fallback, sizeof meta->fallback, "[Image]");
         return 1;
     }
