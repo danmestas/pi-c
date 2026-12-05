@@ -164,6 +164,8 @@ static const char macos_script[] =
     "else{var ts=['public.png','public.jpeg','com.compuserve.gif','org.webmproject.webp'];var d=null;"
     "for(var j=0;j<ts.length&&!d;j++){d=pb.dataForType(ts[j]);}"
     "if(!d||d.isNil()){var t=pb.dataForType('public.tiff');"
+    "if(!t||t.isNil()){var ni=$.NSImage.alloc.initWithPasteboard(pb);"
+    "if(ni&&!ni.isNil()){t=ni.TIFFRepresentation;}}"
     "if(t&&!t.isNil()){var r=$.NSBitmapImageRep.imageRepWithData(t);"
     "if(r&&!r.isNil()){d=r.representationUsingTypeProperties($.NSBitmapImageFileTypePNG,$());}}}"
     "if(d&&!d.isNil()&&d.length>0){out='image\\n'+ObjC.unwrap(d.base64EncodedStringWithOptions(0));}}"
@@ -378,6 +380,63 @@ static int feed(char *const *argv, const char *t, size_t n)
         ;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
+
+#ifdef __APPLE__
+static const char macos_file_to_png_script[] =
+    "ObjC.import('AppKit');"
+    "function run(argv){"
+    "var p=argv[0];"
+    "var ni=$.NSImage.alloc.initWithContentsOfFile(p);"
+    "if(!ni||ni.isNil()){return '';}"
+    "var t=ni.TIFFRepresentation;"
+    "if(!t||t.isNil()){return '';}"
+    "var r=$.NSBitmapImageRep.imageRepWithData(t);"
+    "if(!r||r.isNil()){return '';}"
+    "var d=r.representationUsingTypeProperties($.NSBitmapImageFileTypePNG,$());"
+    "if(!d||d.isNil()||d.length==0){return '';}"
+    "return ObjC.unwrap(d.base64EncodedStringWithOptions(0));"
+    "}";
+
+int tui_clipboard_file_to_png(const char *path, unsigned char **out, size_t *out_len)
+{
+    char *const av[] = {"osascript", "-l", "JavaScript", "-e", (char *)(uintptr_t)macos_file_to_png_script,
+                        (char *)(uintptr_t)path, NULL};
+    size_t n = 0;
+    unsigned char *o, *img;
+    size_t m;
+    *out = NULL;
+    *out_len = 0;
+    if (!path || !*path || getenv("PIC_NO_NATIVE_CLIPBOARD"))
+        return -1;
+    o = capture(av, 8000, &n);
+    if (!o)
+        return -1;
+    while (n > 0 && (o[n - 1] == '\n' || o[n - 1] == '\r'))
+        o[--n] = '\0';
+    if (n == 0) {
+        free(o);
+        return -1;
+    }
+    img = malloc(n / 4 * 3 + 3);
+    m = img ? pic_base64_decode((const char *)o, n, img) : (size_t)-1;
+    free(o);
+    if (m == (size_t)-1 || m == 0) {
+        free(img);
+        return -1;
+    }
+    *out = img;
+    *out_len = m;
+    return 0;
+}
+#else
+int tui_clipboard_file_to_png(const char *path, unsigned char **out, size_t *out_len)
+{
+    (void)path;
+    *out = NULL;
+    *out_len = 0;
+    return -1;
+}
+#endif
 
 int tui_clipboard_write(const char *t, size_t n)
 {

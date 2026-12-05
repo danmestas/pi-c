@@ -1,6 +1,6 @@
 /* The ACP stdio transport on a host (acp_wire.h's pipe seam): spawns a harness process in its own
  * process group with pre-fork augmented PATH (async-signal-safe child), NDJSON lines over O_CLOEXEC
- * stdin/stdout pipes, bounded 4 MB line cap, bounded stderr diagnostic ring, poll() with stop_fd,
+ * stdin/stdout pipes, bounded 32 MB line cap, bounded stderr diagnostic ring, poll() with stop_fd,
  * and clean shutdown (close stdin -> SIGTERM -> SIGKILL to process group -> waitpid). */
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
@@ -24,7 +24,7 @@
 
 extern char **environ;
 
-#define AS_LINE_CAP (4u << 20)
+#define AS_LINE_CAP (32u << 20)
 #define AS_STDERR_KEEP 1024
 
 struct pic_acp_pipe {

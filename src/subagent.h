@@ -30,6 +30,9 @@ typedef struct {
                        size_t errcap);
     int (*prompt)(void *conn, const char *session_id, const char *prompt_text, const pic_acp_callbacks *cb, int stop_fd,
                   pic_acp_prompt_result *out_result, char *err, size_t errcap);
+    int (*prompt_ex)(void *conn, const char *session_id, const char *prompt_text, const pic_acp_image *images,
+                     size_t nimages, const pic_acp_callbacks *cb, int stop_fd, pic_acp_prompt_result *out_result,
+                     char *err, size_t errcap);
     int (*cancel)(void *conn, const char *session_id, char *err, size_t errcap);
     void (*close)(void *conn);
     int (*supports_system_prompt)(const void *conn);
@@ -126,6 +129,10 @@ char *pic_subagent_inspect_json(const char *db_path, const char *id, size_t offs
  * STATE_OUT (if non-NULL). Returns 0, or -1 with ERR. */
 int pic_subagent_steer(const char *db_path, const char *id, const char *message, int interrupt, int wait,
                        char *state_out, size_t state_cap, char *err, size_t errcap);
+/* Like pic_subagent_steer, with optional base64 image blocks for live in-process subagents. */
+int pic_subagent_steer_images(const char *db_path, const char *id, const char *message, const pic_acp_image *images,
+                              size_t nimages, int interrupt, int wait, char *state_out, size_t state_cap, char *err,
+                              size_t errcap);
 
 /* Stops subagent ID: ACTION is "cancel" (keeps session idle/steerable) or "terminate" (closes
  * session permanently). Writes resulting state into STATE_OUT (if non-NULL). 0, or -1 with ERR. */
