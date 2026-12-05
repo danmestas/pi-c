@@ -1,0 +1,1 @@
+- pic builds and passes its tests on Linux with gcc 15.

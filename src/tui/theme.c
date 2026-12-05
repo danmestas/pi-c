@@ -265,10 +265,10 @@ void tui_okhsl_to_rgb(double h, double s, double l, int *r, int *g, int *b)
             chroma = fabs(denom) > 1e-12 ? (t * k1) / denom : 0.0;
         } else {
             double t = 5 * (cs - 0.8);
-            double span = st[2] - st[1];
-            if (st[0] > 1e-12 && span > 1e-12) {
+            double chroma_span = st[2] - st[1];
+            if (st[0] > 1e-12 && chroma_span > 1e-12) {
                 double k1 = (0.2 * pow(st[1], 2) * pow(1.25, 2)) / st[0];
-                double denom = 1 - (1 - k1 / span) * t;
+                double denom = 1 - (1 - k1 / chroma_span) * t;
                 chroma = fabs(denom) > 1e-12 ? st[1] + (t * k1) / denom : st[2];
             } else {
                 chroma = st[1];
@@ -304,8 +304,8 @@ static void th_rgb_to_okhsl(tui_rgb c, double *h, double *s, double *l)
     } else {
         double k1 = c0 > 1e-12 ? (0.2 * cmid * cmid * 1.25 * 1.25) / c0 : 1.0;
         double offset = chroma - cmid;
-        double span = cmax - cmid;
-        double denom = span > 1e-12 ? k1 + (1.0 - k1 / span) * offset : k1;
+        double chroma_span = cmax - cmid;
+        double denom = chroma_span > 1e-12 ? k1 + (1.0 - k1 / chroma_span) * offset : k1;
         sat = denom > 1e-12 ? 0.8 + 0.2 * (offset / denom) : 1.0;
     }
     *h = hue;
