@@ -11,7 +11,9 @@
 #define PIC_ACP_FS_READ_CAP (2u << 20)
 
 /* Pluggable stdio pipe seam (registered by the root on hosted builds; NULL in no-OS builds).
- * recv sets *stopped = 1 (when non-NULL) ONLY when cancelled via stop_fd or pic_interrupted. */
+ * recv sets *stopped = 1 (when non-NULL) ONLY when cancelled via stop_fd or pic_interrupted.
+ * timeout_ms < 0 disables the idle timeout (waits until a line, EOF, stop_fd, or interrupt);
+ * timeout_ms == 0 defaults to 30000 ms. */
 typedef struct pic_acp_pipe pic_acp_pipe;
 typedef struct {
     pic_acp_pipe *(*start)(const char *const *argv, const char *const *env, const char *cwd, char *err, size_t errcap);
@@ -33,7 +35,7 @@ typedef struct {
     const char *const *argv; /* NULL-ended program and args */
     const char *const *env;  /* optional NULL-ended "NAME=VALUE" additions */
     const char *cwd;         /* optional working directory */
-    int timeout_ms;          /* idle/request timeout in ms (<= 0 defaults to 30000) */
+    int timeout_ms;          /* control RPC timeout in ms (<= 0 defaults to 30000); session/prompt waits without stdio idle timeout */
 } pic_acp_target;
 
 typedef struct pic_acp_conn pic_acp_conn;
@@ -101,6 +103,7 @@ typedef struct {
     size_t text_len;
     char stop_reason[64];
     int cancelled;
+    int recoverable;         /* nonzero when prompt failed on a synchronized JSON-RPC error and session stays alive */
     double cost_usd;
     int has_cost;
     long long input_tokens;

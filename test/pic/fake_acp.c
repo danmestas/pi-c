@@ -344,6 +344,14 @@ static void handle_prompt(long long id, const char *line) {
         return;
     }
 
+    if (strcmp(prompt, "silent-wait") == 0) {
+        (void)poll(NULL, 0, 450);
+        emit_text_chunk("SILENT_WAIT_OK");
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
     if (strcmp(prompt, "fs-read-nul") == 0) {
         emit("{\"jsonrpc\":\"2.0\",\"id\":905,\"method\":\"fs/read_text_file\","
              "\"params\":{\"sessionId\":\"sess-acp-1\",\"path\":\"hello.txt\\u0000ignored\"}}");

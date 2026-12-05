@@ -497,10 +497,52 @@ int main(int argc, char **argv) {
             expect(pic_acp_prompt(conn, csid, "crash-stopped", NULL, -1, &r3, err, sizeof err) == -1,
                    "crash-stopped returns -1, not clean cancel");
             expect(!r3.cancelled, "crash-stopped did not mark cancelled");
+            expect(!r3.recoverable, "crash-stopped is not recoverable");
             expect(strstr(err, "worker stopped unexpectedly") != NULL, "crash-stopped preserved sanitized stderr");
             expect(strchr(err, '\x1b') == NULL, "crash-stopped stripped ANSI escapes from stderr");
             pic_acp_prompt_result_free(&r3);
             pic_acp_close(conn);
+        }
+        /* Regression: stdio session/prompt must not hit the short control-RPC idle timeout while
+         * a harness waits silently on a long tool or background task; synchronized JSON-RPC prompt
+         * errors mark recoverable=1 and keep the session usable for follow-up turns. */
+        {
+            pic_acp_target st;
+            pic_acp_conn *sconn;
+            memset(&st, 0, sizeof st);
+            st.name = "stdio-silent";
+            st.argv = argv_fake;
+            st.cwd = ws;
+            st.timeout_ms = 200;
+            sconn = pic_acp_open(&st, err, sizeof err);
+            expect(sconn != NULL, "short-timeout stdio open succeeds");
+            if (sconn) {
+                pic_acp_session_opts sopts;
+                char ssid[64];
+                pic_acp_prompt_result sr;
+                memset(&sopts, 0, sizeof sopts);
+                sopts.cwd = ws;
+                expect(pic_acp_session_new(sconn, &sopts, ssid, sizeof ssid, err, sizeof err) == 0,
+                       "short-timeout session/new succeeds");
+                err[0] = '\0';
+                expect(pic_acp_prompt(sconn, ssid, "silent-wait", NULL, -1, &sr, err, sizeof err) == 0,
+                       "silent-wait past timeout_ms completes without timing out");
+                expect(sr.text && strcmp(sr.text, "SILENT_WAIT_OK") == 0, "silent-wait returned expected text");
+                pic_acp_prompt_result_free(&sr);
+
+                err[0] = '\0';
+                expect(pic_acp_prompt(sconn, ssid, "err-code-zero", NULL, -1, &sr, err, sizeof err) == -1,
+                       "json-rpc error returns -1");
+                expect(sr.recoverable == 1, "synchronized json-rpc error marks recoverable");
+                pic_acp_prompt_result_free(&sr);
+
+                err[0] = '\0';
+                expect(pic_acp_prompt(sconn, ssid, "continue", NULL, -1, &sr, err, sizeof err) == 0,
+                       "follow-up prompt succeeds after recoverable json-rpc error");
+                expect(sr.text && strstr(sr.text, "continue") != NULL, "follow-up prompt echoed message");
+                pic_acp_prompt_result_free(&sr);
+                pic_acp_close(sconn);
+            }
         }
         /* Verify log recorded disableBuiltInTools and session/cancel. */
         f = fopen(logp, "r");

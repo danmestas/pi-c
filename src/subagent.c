@@ -3604,6 +3604,7 @@ static void *sa_worker(void *arg) {
             int was_steer_interrupt = 0, has_queued_steer = 0, was_cancel = 0, was_term = 0, turn_num = 0;
             int hit_spend = 0, hit_turns = 0;
             int res_cancelled = res.cancelled;
+            int res_recoverable = res.recoverable;
             char sreason[PIC_ERR_CAP] = "";
             pthread_mutex_lock(&h->mu);
             h->total_turns++;
@@ -3650,18 +3651,35 @@ static void *sa_worker(void *arg) {
             /* Flush latest metrics before checking spend cap. */
             if (rc != 0 && !was_term && !was_cancel && !was_steer_interrupt) {
                 char clean_err[PIC_ERR_CAP];
-                int ring;
                 pic_acp_sanitize(err[0] ? err : "subagent prompt failed", clean_err, sizeof clean_err,
                                  sizeof clean_err - 1);
                 pthread_mutex_lock(&h->mu);
                 sa_tx_append_text_locked(h, "error", clean_err, strlen(clean_err), 0);
-                pthread_mutex_unlock(&h->mu);
-                ring = sa_notify_parent_done_ex(h, "failed", clean_err, turn_num, 0);
-                sa_db_update_live(h, "failed", clean_err, 1);
-                if (ring) {
-                    sa_ring_parent_inbox(h->db_path, h->parent_session);
+                if (h->is_portal && res_recoverable && !hit_turns) {
+                    sa_q_clear_locked(h);
                 }
-                sa_fire_stop_hook(h, "failed", clean_err);
+                pthread_mutex_unlock(&h->mu);
+                if (h->is_portal && res_recoverable && !hit_turns) {
+                    /* Interactive Portal Mode: keep the live ACP session open after a synchronized
+                     * JSON-RPC turn error so the user can retry or send "continue". */
+                    sa_db_update_live_ex(h, "idle", clean_err, 0, "error", clean_err);
+                    pthread_mutex_lock(&h->mu);
+                    h->busy = 0;
+                    h->turn_finishing = 0;
+                    h->completed_turns++;
+                    pthread_cond_broadcast(&h->turn_cond);
+                    sa_pipe_signal(h->turn_pipe[1]);
+                    pthread_mutex_unlock(&h->mu);
+                    continue;
+                }
+                {
+                    int ring = sa_notify_parent_done_ex(h, "failed", clean_err, turn_num, 0);
+                    sa_db_update_live(h, "failed", clean_err, 1);
+                    if (ring) {
+                        sa_ring_parent_inbox(h->db_path, h->parent_session);
+                    }
+                    sa_fire_stop_hook(h, "failed", clean_err);
+                }
                 pthread_mutex_lock(&h->mu);
                 h->busy = 0;
                 h->turn_finishing = 0;

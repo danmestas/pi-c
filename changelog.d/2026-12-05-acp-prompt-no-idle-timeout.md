@@ -1,0 +1,1 @@
+- ACP subharnesses no longer time out during long silent turns (such as background builds or tests), the reference HTTP sidecar sends SSE keepalives while streaming prompts, and Portal Mode keeps the session alive to continue after recoverable turn errors.
