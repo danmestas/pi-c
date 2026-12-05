@@ -612,9 +612,10 @@ int pic_image_process(const unsigned char *data, size_t len, const char *declare
     }
 }
 
-int pic_image_to_png(const unsigned char *data, size_t len, unsigned char **out, size_t *out_len, int *w, int *h) {
+int pic_image_to_png_fit(const unsigned char *data, size_t len, int max_w, int max_h, unsigned char **out,
+                         size_t *out_len, int *w, int *h) {
     unsigned char *px = NULL;
-    int dw = 0, dh = 0;
+    int dw = 0, dh = 0, orig_w = 0, orig_h = 0;
     if (!data || !len || !out || !out_len || !img_codec || !img_codec->decode || !img_codec->encode_png) {
         return -1;
     }
@@ -622,6 +623,34 @@ int pic_image_to_png(const unsigned char *data, size_t len, unsigned char **out,
     *out_len = 0;
     if (img_codec->decode(data, len, &px, &dw, &dh) != 0) {
         return -1;
+    }
+    orig_w = dw;
+    orig_h = dh;
+    if (max_w > 0 && max_h > 0 && (dw > max_w || dh > max_h) && img_codec->scale) {
+        double sx = (double)max_w / (double)dw;
+        double sy = (double)max_h / (double)dh;
+        double s = sx < sy ? sx : sy;
+        int sw = (int)((double)dw * s + 0.5);
+        int sh = (int)((double)dh * s + 0.5);
+        unsigned char *scaled = NULL;
+        if (sw < 1) {
+            sw = 1;
+        }
+        if (sh < 1) {
+            sh = 1;
+        }
+        if (sw > max_w) {
+            sw = max_w;
+        }
+        if (sh > max_h) {
+            sh = max_h;
+        }
+        if (img_codec->scale(px, dw, dh, sw, sh, &scaled) == 0 && scaled) {
+            free(px);
+            px = scaled;
+            dw = sw;
+            dh = sh;
+        }
     }
     if (img_codec->encode_png(px, dw, dh, out, out_len) != 0) {
         free(px);
@@ -631,12 +660,16 @@ int pic_image_to_png(const unsigned char *data, size_t len, unsigned char **out,
     }
     free(px);
     if (w) {
-        *w = dw;
+        *w = orig_w;
     }
     if (h) {
-        *h = dh;
+        *h = orig_h;
     }
     return 0;
+}
+
+int pic_image_to_png(const unsigned char *data, size_t len, unsigned char **out, size_t *out_len, int *w, int *h) {
+    return pic_image_to_png_fit(data, len, 0, 0, out, out_len, w, h);
 }
 
 const char *pic_image_note(int rc) {

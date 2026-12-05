@@ -1176,15 +1176,23 @@ static void commit_user(app *a, const char *msg) {
     commit_lines(a, &l);
 }
 
-/* Viewport-aware height cap for inline image previews on short fullscreen terminals. */
+/* Viewport-aware height cap for inline image previews. */
 static int app_image_max_rows(const app *a) {
-    int avail;
-    if (!a->r || !tui_render_is_fullscreen(a->r)) {
-        return 0; /* default cap (24) in inline scrollback */
+    int vp, avail;
+    if (a->r && tui_render_is_fullscreen(a->r)) {
+        vp = a->rows > 6 ? a->rows - 6 : 1;
+    } else {
+        if (a->rows <= 0) {
+            return 0; /* default cap (12) */
+        }
+        vp = a->rows;
     }
-    avail = a->rows > 12 ? a->rows - 8 : (a->rows > 5 ? a->rows - 4 : 1);
-    if (avail > 24) {
-        avail = 24;
+    avail = vp / 3;
+    if (avail < 4 && vp >= 4) {
+        avail = 4;
+    }
+    if (avail > 12) {
+        avail = 12;
     }
     return avail > 0 ? avail : 1;
 }
