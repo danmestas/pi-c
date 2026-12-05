@@ -14414,6 +14414,15 @@ static void portal_on_update(app *a, const char *ev) {
                 }
             }
         }
+    } else if (dk && strcmp(dk, "error") == 0) {
+        pt_flush_live(a);
+        a->pt.live_tool_on = 0;
+        a->pt.live_tool_title[0] = '\0';
+        pt_qfree(a);
+        if (delta && *delta) {
+            ag_sanitize_impl(delta, a->pt.error, sizeof a->pt.error, sizeof a->pt.error - 1, 0);
+            pt_notice(a, RED, "Error: %s", a->pt.error);
+        }
     } else {
         /* State or usage transition */
         int settled = strcmp(a->pt.state, "idle") == 0 || strcmp(a->pt.state, "done") == 0 ||

@@ -1126,6 +1126,12 @@ static int aw_http_exchange(pic_acp_conn *c, const char *body, long long id, int
     long long d_ll = (long long)idle_s > 60LL ? (long long)idle_s * 10LL : 600LL;
     int deadline_s = d_ll > 86400LL ? 86400 : (int)d_ll;
     int rc;
+    if (out) {
+        if (idle_s < 3600) {
+            idle_s = 3600;
+        }
+        deadline_s = 86400;
+    }
     memset(rep, 0, sizeof *rep);
     if (stopped) {
         *stopped = 0;
@@ -1208,7 +1214,8 @@ static int aw_pipe_exchange(pic_acp_conn *c, const char *body, long long id, int
     if (notify) {
         return 0;
     }
-    while ((line = aw_pipes->recv(c->pipe, c->timeout_ms, stop_fd, stopped, err, errcap))) {
+    int recv_timeout = out ? -1 : c->timeout_ms;
+    while ((line = aw_pipes->recv(c->pipe, recv_timeout, stop_fd, stopped, err, errcap))) {
         if ((rep->msg = aw_answer_to(c->db, line, id))) {
             free(line);
             return 0;
@@ -2360,6 +2367,9 @@ int pic_acp_prompt(pic_acp_conn *c, const char *session_id, const char *prompt_t
         return -1;
     }
     if (!rep.msg || aw_has_error(c->db, rep.msg)) {
+        if (rep.msg && aw_has_error(c->db, rep.msg)) {
+            out->recoverable = 1;
+        }
         aw_say_refusal(c, &rep, err, errcap);
         aw_reply_free(&rep);
         if (!out_result) {

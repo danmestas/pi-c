@@ -427,8 +427,8 @@ static int as_stop_ready(int stop_fd) {
 }
 
 static char *as_recv(pic_acp_pipe *p, int timeout_ms, int stop_fd, int *stopped, char *err, size_t errcap) {
-    long long limit_ms = timeout_ms > 0 ? (long long)timeout_ms : 30000;
-    long long idle_end = as_now() + limit_ms;
+    long long limit_ms = timeout_ms < 0 ? -1 : (timeout_ms > 0 ? (long long)timeout_ms : 30000);
+    long long idle_end = limit_ms > 0 ? as_now() + limit_ms : 0;
     if (stopped) {
         *stopped = 0;
     }
@@ -436,7 +436,6 @@ static char *as_recv(pic_acp_pipe *p, int timeout_ms, int stop_fd, int *stopped,
         char *nl;
         struct pollfd fds[3];
         nfds_t nfds = 2;
-        long long rem;
         int wait_ms, r;
         if (pic_interrupted) {
             if (stopped) {
@@ -475,12 +474,17 @@ static char *as_recv(pic_acp_pipe *p, int timeout_ms, int stop_fd, int *stopped,
             p->len -= n + 1;
             return line;
         }
-        rem = idle_end - as_now();
-        if (rem <= 0) {
-            if (err && errcap) {
-                (void)snprintf(err, errcap, "timed out (no answer within %lld ms)", limit_ms);
+        if (limit_ms > 0) {
+            long long rem = idle_end - as_now();
+            if (rem <= 0) {
+                if (err && errcap) {
+                    (void)snprintf(err, errcap, "timed out (no answer within %lld ms)", limit_ms);
+                }
+                return NULL;
             }
-            return NULL;
+            wait_ms = rem > 200 ? 200 : (int)rem;
+        } else {
+            wait_ms = 200;
         }
         fds[0].fd = p->out;
         fds[0].events = POLLIN;
@@ -494,7 +498,6 @@ static char *as_recv(pic_acp_pipe *p, int timeout_ms, int stop_fd, int *stopped,
             fds[2].revents = 0;
             nfds = 3;
         }
-        wait_ms = rem > 200 ? 200 : (int)rem;
         r = poll(fds, nfds, wait_ms);
         if (r < 0 && errno != EINTR) {
             if (err && errcap) {
@@ -546,7 +549,9 @@ static char *as_recv(pic_acp_pipe *p, int timeout_ms, int stop_fd, int *stopped,
                     }
                     return NULL;
                 }
-                idle_end = as_now() + limit_ms;
+                if (limit_ms > 0) {
+                    idle_end = as_now() + limit_ms;
+                }
             } else if (got == 0 || errno != EINTR) {
                 char clean_tail[320] = "";
                 as_keep_stderr(p);
