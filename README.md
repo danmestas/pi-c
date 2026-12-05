@@ -1,3 +1,5 @@
+<img src="docs/logo/pic-logo.svg" alt="pic logo: a pixel P and i, the i dotted with a small c" width="96">
+
 # pic
 
 A durable coding agent in C.
