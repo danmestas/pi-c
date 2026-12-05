@@ -1,0 +1,1 @@
+- The skills test runs its later checks on every machine.
