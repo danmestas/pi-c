@@ -1183,16 +1183,13 @@ static int app_image_max_rows(const app *a) {
         vp = a->rows > 6 ? a->rows - 6 : 1;
     } else {
         if (a->rows <= 0) {
-            return 0; /* default cap (12) */
+            return 0; /* default cap (16) */
         }
         vp = a->rows;
     }
-    avail = vp / 3;
-    if (avail < 4 && vp >= 4) {
-        avail = 4;
-    }
-    if (avail > 12) {
-        avail = 12;
+    avail = (vp * 3) / 5;
+    if (avail > 16) {
+        avail = 16;
     }
     return avail > 0 ? avail : 1;
 }

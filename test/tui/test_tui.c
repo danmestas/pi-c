@@ -5902,7 +5902,7 @@ static void test_tui_images(void)
             }
         }
 
-        /* Compact preview bounds (<= 44x12) and PNG downscaling for oversized images */
+        /* Balanced preview bounds (<= 52x16) and PNG downscaling for oversized images */
         {
             pic_rgba hi = {NULL, 960, 720};
             unsigned char *hi_png = NULL, *fit_png = NULL;
@@ -5922,25 +5922,25 @@ static void test_tui_images(void)
             tui_image_cache_clear();
             check_int("encode 960x720 png", pic_image_encode_png(&hi, &hi_png, &hi_len), 0);
             pic_rgba_free(&hi);
-            check_int("to_png_fit downscales 960x720 to 480x432",
-                      pic_image_to_png_fit(hi_png, hi_len, 480, 432, &fit_png, &fit_len, &orig_w, &orig_h), 0);
+            check_int("to_png_fit downscales 960x720 to 640x576",
+                      pic_image_to_png_fit(hi_png, hi_len, 640, 576, &fit_png, &fit_len, &orig_w, &orig_h), 0);
             check_int("to_png_fit reports orig_w", orig_w, 960);
             check_int("to_png_fit reports orig_h", orig_h, 720);
             fit_info.data = fit_png;
             fit_info.len = fit_len;
             check_int("to_png_fit output inspects ok", pic_image_inspect(&fit_info, "image/png", NULL, 0), PIC_IMAGE_OK);
-            check_int("to_png_fit scaled width == 480", (int)fit_info.width, 480);
-            check_int("to_png_fit scaled height == 360", (int)fit_info.height, 360);
+            check_int("to_png_fit scaled width == 640", (int)fit_info.width, 640);
+            check_int("to_png_fit scaled height == 480", (int)fit_info.height, 480);
             free(fit_png);
 
             check_int("render 960x720 kitty",
                       tui_image_render(hi_png, hi_len, "image/png", "photo.png", 80, 0, 9, 18, TUI_IMG_KITTY, 1, &hl), 0);
-            check_int("960x720 rows <= 12", hl.n >= 1 && hl.n <= 12, 1);
+            check_int("960x720 rows <= 16", hl.n >= 1 && hl.n <= 16, 1);
             check_int("960x720 meta parsed", tui_image_line_meta(hl.lines[0], &hm), 1);
-            check_int("960x720 cols <= 44", hm.cols >= 1 && hm.cols <= 44, 1);
+            check_int("960x720 cols <= 52", hm.cols >= 1 && hm.cols <= 52, 1);
             check_int("960x720 id parsed", hm.id > 0, 1);
             fs_has("960x720 fallback preserves native dims", hm.fallback, "960x720");
-            /* Verify the encoded Kitty PNG header (first 48 base64 chars -> 36 bytes) has IHDR 480x360 */
+            /* Verify the encoded Kitty PNG header (first 48 base64 chars -> 36 bytes) has IHDR 640x480 */
             {
                 const char *gp = strstr(hl.lines[0], "\x1b_G");
                 const char *semi = gp ? strchr(gp, ';') : NULL;
@@ -5952,8 +5952,8 @@ static void test_tui_images(void)
                 unsigned long ihdr_h = dn >= 24 ? ((unsigned long)hdr[20] << 24 | (unsigned long)hdr[21] << 16 |
                                                    (unsigned long)hdr[22] << 8 | hdr[23])
                                                 : 0;
-                check_int("kitty png ihdr downscaled w == 480", (int)ihdr_w, 480);
-                check_int("kitty png ihdr downscaled h == 360", (int)ihdr_h, 360);
+                check_int("kitty png ihdr downscaled w == 640", (int)ihdr_w, 640);
+                check_int("kitty png ihdr downscaled h == 480", (int)ihdr_h, 480);
             }
             tui_lines_clear(&hl);
             free(hi_png);
