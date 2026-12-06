@@ -58,7 +58,7 @@ size_t tui_image_fallback(const char *mime, long w, long h, size_t bytes, const 
  * internal metadata markers for fullscreen clipping) or a single muted fallback
  * line when show_images == 0, protocol == TUI_IMG_NONE, input is invalid, or
  * transcoding fails. max_rows > 0 caps height for short viewports (<= 0 uses
- * the default cap of 12). Returns 0 on success, -1 on OOM. */
+ * the default cap of 16). Returns 0 on success, -1 on OOM. */
 int tui_image_render(const unsigned char *data, size_t len, const char *mime, const char *filename, int term_cols,
                      int max_rows, int cell_w, int cell_h, int protocol, int show_images, tui_lines *out);
 
