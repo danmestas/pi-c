@@ -183,3 +183,19 @@ a side or 4.5 MB are then refused or omitted instead of scaled.
 Setting `images.blockImages` to `true` (`pic settings images.blockImages true`) prevents images
 from being attached by tools or user inputs and strips any images already stored in the
 conversation before sending requests to the model, replacing them with `Image reading is disabled.`.
+
+## Alpha
+
+`alpha {action, target, path, rev_a, rev_b, version, under, repo, lang, clones, no_noise, limit}`
+runs `zit alpha --json` for structural clone lookup and dual-hash semantic blame or history over a
+zit repository (standard source trees and Layout A MAST repositories alike). It is off by default;
+enable it with `--tools +alpha` or `defaultTools`. Set `PIC_ZIT_BIN` to point at a specific `zit`
+binary instead of `zit` on `PATH`.
+
+- `index` builds `.zit-cache/alpha`; `locate` finds clones by `alpha_hash` prefix, file or leaf
+  path, or `clones: true`; `blame` classifies `rev_a..rev_b` changes to `path` as `UNTOUCHED`,
+  `NOISE`, `LITERAL/CALLEE`, or `STRUCTURAL_LOGIC`; `log` walks `path`'s history newest-first
+  (`no_noise: true` omits pure format, comment, and rename commits).
+- The tool runs `zit` directly with no shell, times out after 30 seconds, caps returned text at
+  50 KB (keeping full output for `read`), is read-only under [permission modes](permissions.md),
+  and is replay-safe after a crash.
