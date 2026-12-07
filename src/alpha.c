@@ -1,6 +1,7 @@
-/* The alpha tool: runs `zit alpha <action> --json` directly through pic_platform.run_program
- * (no shell interpolation) so a model can locate renamed/reformatted structural clones in
- * microseconds and inspect semantic commit history without reading whole files.
+/* The alpha tool: runs `zit alpha <action> --json` and native `zit diff --semantic` /
+ * `zit blame --semantic` directly through pic_platform.run_program (no shell interpolation) so a
+ * model can locate renamed/reformatted structural clones in microseconds and inspect noise-free
+ * semantic diffs, per-line blame, and commit history without reading whole files.
  *
  * Tier: bundled (tool seam). Clock: os. Record: one replay-safe read-only effect per call.
  * Default: off (enable with `--tools +alpha` or `defaultTools`). */
@@ -24,27 +25,31 @@
 #define ALPHA_TIMEOUT_S 30
 
 static const char alpha_schema[] =
-    "{\"name\":\"alpha\",\"description\":\"Run zit alpha for structural clone search and semantic blame/log over a "
-    "zit repository (standard or Layout A MAST). Returns JSON from zit alpha. Actions: 'index' builds "
-    ".zit-cache/alpha; 'locate' finds clones by alpha_hash prefix, file/leaf path, or clones=true; 'blame' "
-    "classifies rev_a..rev_b changes to path as UNTOUCHED, NOISE, LITERAL/CALLEE, or STRUCTURAL_LOGIC; 'log' walks "
-    "path history newest-first with semantic classes (set no_noise=true to skip pure format/comment/rename "
-    "commits).\","
+    "{\"name\":\"alpha\",\"description\":\"Run zit alpha and native semantic zit diff/blame over a "
+    "zit repository (standard or Layout A MAST). Actions: 'index' builds .zit-cache/alpha (JSON); "
+    "'locate' finds clones by alpha_hash prefix, file/leaf path, or clones=true (JSON); 'diff' runs "
+    "'zit diff --semantic' suppressing pure format/comment/rename noise (working tree by default, or "
+    "rev_a..rev_b, version, or branch; optional path and brief=true); 'blame' runs 'zit blame "
+    "--semantic' for noise-free per-line provenance of path (optional version/limit), or with both "
+    "rev_a and rev_b runs 'zit alpha blame --json' to classify changes as UNTOUCHED, NOISE, "
+    "LITERAL/CALLEE, or STRUCTURAL_LOGIC; 'log' walks path history newest-first with semantic classes "
+    "(JSON; set no_noise=true to skip pure format/comment/rename commits).\","
     "\"input_schema\":{\"type\":\"object\",\"properties\":{"
-    "\"action\":{\"type\":\"string\",\"enum\":[\"index\",\"locate\",\"blame\",\"log\"],\"description\":\"Subcommand "
+    "\"action\":{\"type\":\"string\",\"enum\":[\"index\",\"locate\",\"blame\",\"log\",\"diff\"],\"description\":\"Subcommand "
     "to run\"},"
     "\"target\":{\"type\":\"string\",\"description\":\"alpha_hash prefix or file/leaf path (for locate)\"},"
-    "\"path\":{\"type\":\"string\",\"description\":\"Source file or Layout A MAST directory path (for blame or log)\"},"
-    "\"rev_a\":{\"type\":\"string\",\"description\":\"Base check-in selector (for blame)\"},"
-    "\"rev_b\":{\"type\":\"string\",\"description\":\"Target check-in selector (for blame)\"},"
-    "\"version\":{\"type\":\"string\",\"description\":\"Optional check-in selector (for index or locate)\"},"
+    "\"path\":{\"type\":\"string\",\"description\":\"File or directory path (required for blame/log; optional filter for diff)\"},"
+    "\"rev_a\":{\"type\":\"string\",\"description\":\"Base check-in selector (for diff --from or pairwise alpha blame)\"},"
+    "\"rev_b\":{\"type\":\"string\",\"description\":\"Target check-in selector (for diff --to or pairwise alpha blame)\"},"
+    "\"version\":{\"type\":\"string\",\"description\":\"Optional check-in selector (for index, locate, blame, or diff --checkin)\"},"
+    "\"branch\":{\"type\":\"string\",\"description\":\"Optional branch selector (for diff --branch)\"},"
     "\"under\":{\"type\":\"string\",\"description\":\"Restrict indexing to paths under this prefix\"},"
     "\"repo\":{\"type\":\"string\",\"description\":\"Optional repository directory or .zit path (-R)\"},"
-    "\"lang\":{\"type\":\"string\",\"enum\":[\"zig\",\"c\"],\"description\":\"Override inferred language for blame or "
-    "log\"},"
+    "\"lang\":{\"type\":\"string\",\"enum\":[\"zig\",\"c\"],\"description\":\"Override inferred language for pairwise blame or log\"},"
     "\"clones\":{\"type\":\"boolean\",\"description\":\"List top clone groups instead of one target (for locate)\"},"
     "\"no_noise\":{\"type\":\"boolean\",\"description\":\"Omit NOISE commits (for log)\"},"
-    "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum matches, clone groups, or log entries (default 20)\"}"
+    "\"brief\":{\"type\":\"boolean\",\"description\":\"Name-status output only, skipping noise-only files (for diff)\"},"
+    "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum matches, clone groups, log entries, or blame versions\"}"
     "},\"required\":[\"action\"]}}";
 
 static char *alpha_fmt(int *is_error, const char *fmt, ...) {
@@ -146,6 +151,14 @@ static char *alpha_read_file(const char *path, size_t *out_len) {
     return buf;
 }
 
+static int alpha_semantic_unsupported(const char *out) {
+    if (!out || !strstr(out, "--semantic")) {
+        return 0;
+    }
+    return strstr(out, "unknown option") != NULL || strstr(out, "unrecognized option") != NULL ||
+           strstr(out, "invalid option") != NULL;
+}
+
 static char *alpha_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args,
                        const pic_tool_hooks *hooks, int *is_error) {
     const pic_platform *plat = pic_platform_get();
@@ -153,12 +166,14 @@ static char *alpha_run(void *state, const char *workspace, const char *tool, con
     const char *zit_bin = getenv("PIC_ZIT_BIN");
     sqlite3 *db = NULL;
     char *action = NULL, *target = NULL, *path = NULL, *rev_a = NULL, *rev_b = NULL;
-    char *version = NULL, *under = NULL, *repo = NULL, *lang = NULL;
+    char *version = NULL, *branch = NULL, *under = NULL, *repo = NULL, *lang = NULL;
     char under_flag[PATH_MAX + 16], lang_flag[32], limit_flag[32];
     char tmp_tpl[PATH_MAX];
-    const char *argv[20];
+    const char *argv[24];
     int argc = 0, fd = -1, status = 0;
-    int clones = 0, no_noise = 0;
+    int clones = 0, no_noise = 0, brief = 0;
+    int is_diff = 0, is_blame = 0, is_semantic = 0;
+    int has_rev_a = 0, has_rev_b = 0, has_ver = 0, has_branch = 0;
     long limit = 0;
     char *out = NULL, *res = NULL;
     size_t out_len = 0;
@@ -187,26 +202,58 @@ static char *alpha_run(void *state, const char *workspace, const char *tool, con
     rev_a = alpha_json_str(db, input, "$.rev_a");
     rev_b = alpha_json_str(db, input, "$.rev_b");
     version = alpha_json_str(db, input, "$.version");
+    branch = alpha_json_str(db, input, "$.branch");
     under = alpha_json_str(db, input, "$.under");
     repo = alpha_json_str(db, input, "$.repo");
     lang = alpha_json_str(db, input, "$.lang");
     clones = alpha_json_bool(db, input, "$.clones");
     no_noise = alpha_json_bool(db, input, "$.no_noise");
+    brief = alpha_json_bool(db, input, "$.brief");
     limit = alpha_json_int(db, input, "$.limit", 0);
     sqlite3_close(db);
 
     if (!action || (strcmp(action, "index") != 0 && strcmp(action, "locate") != 0 &&
-                    strcmp(action, "blame") != 0 && strcmp(action, "log") != 0)) {
-        res = alpha_fmt(is_error, "alpha: action must be one of index, locate, blame, or log");
+                    strcmp(action, "blame") != 0 && strcmp(action, "log") != 0 &&
+                    strcmp(action, "diff") != 0)) {
+        res = alpha_fmt(is_error, "alpha: action must be one of index, locate, blame, log, or diff");
         goto done;
     }
+    is_diff = strcmp(action, "diff") == 0;
+    is_blame = strcmp(action, "blame") == 0;
+    has_rev_a = rev_a && *rev_a;
+    has_rev_b = rev_b && *rev_b;
+    has_ver = version && *version;
+    has_branch = branch && *branch;
+
     if (strcmp(action, "locate") == 0 && !clones && (!target || !*target)) {
         res = alpha_fmt(is_error, "alpha: locate needs target or clones=true");
         goto done;
     }
-    if (strcmp(action, "blame") == 0 && (!rev_a || !*rev_a || !rev_b || !*rev_b || !path || !*path)) {
-        res = alpha_fmt(is_error, "alpha: blame needs rev_a, rev_b, and path");
-        goto done;
+    if (is_blame) {
+        if (has_rev_a != has_rev_b) {
+            res = alpha_fmt(is_error,
+                            "alpha: blame needs both rev_a and rev_b for pairwise classification, or omit both for "
+                            "per-line semantic blame");
+            goto done;
+        }
+        if (!path || !*path) {
+            res = alpha_fmt(is_error, "alpha: blame needs path");
+            goto done;
+        }
+    }
+    if (is_diff) {
+        if (has_rev_a != has_rev_b) {
+            res = alpha_fmt(is_error, "alpha: diff needs both rev_a and rev_b");
+            goto done;
+        }
+        if ((has_rev_a ? 1 : 0) + (has_ver ? 1 : 0) + (has_branch ? 1 : 0) > 1) {
+            res = alpha_fmt(is_error, "alpha: diff accepts at most one of rev_a/rev_b, version, or branch");
+            goto done;
+        }
+        if (path && path[0] == '-') {
+            res = alpha_fmt(is_error, "alpha: diff path cannot start with '-'");
+            goto done;
+        }
     }
     if (strcmp(action, "log") == 0 && (!path || !*path)) {
         res = alpha_fmt(is_error, "alpha: log needs path");
@@ -221,50 +268,98 @@ static char *alpha_run(void *state, const char *workspace, const char *tool, con
         goto done;
     }
 
-    argv[argc++] = zit_bin;
-    argv[argc++] = "alpha";
-    if (repo && *repo) {
-        argv[argc++] = "-R";
-        argv[argc++] = repo;
-    }
-    argv[argc++] = action;
-    argv[argc++] = "--json";
-    if (under && *under) {
-        (void)snprintf(under_flag, sizeof under_flag, "--under=%s", under);
-        argv[argc++] = under_flag;
-    }
-    if (lang && *lang) {
-        (void)snprintf(lang_flag, sizeof lang_flag, "--lang=%s", lang);
-        argv[argc++] = lang_flag;
-    }
-    if (limit > 0) {
-        (void)snprintf(limit_flag, sizeof limit_flag, "--limit=%ld", limit);
-        argv[argc++] = limit_flag;
-    }
-    if (clones && strcmp(action, "locate") == 0) {
-        argv[argc++] = "--clones";
-    }
-    if (no_noise && strcmp(action, "log") == 0) {
-        argv[argc++] = "--no-noise";
-    }
-    argv[argc++] = "--";
-    if (strcmp(action, "index") == 0) {
-        if (version && *version) {
+    if (is_diff) {
+        is_semantic = 1;
+        argv[argc++] = zit_bin;
+        argv[argc++] = "diff";
+        if (repo && *repo) {
+            argv[argc++] = "-R";
+            argv[argc++] = repo;
+        }
+        argv[argc++] = "--semantic";
+        if (brief) {
+            argv[argc++] = "--brief";
+        }
+        if (has_rev_a && has_rev_b) {
+            argv[argc++] = "--from";
+            argv[argc++] = rev_a;
+            argv[argc++] = "--to";
+            argv[argc++] = rev_b;
+        } else if (has_ver) {
+            argv[argc++] = "--checkin";
+            argv[argc++] = version;
+        } else if (has_branch) {
+            argv[argc++] = "--branch";
+            argv[argc++] = branch;
+        }
+        if (path && *path) {
+            argv[argc++] = path;
+        }
+    } else if (is_blame && !has_rev_a) {
+        is_semantic = 1;
+        argv[argc++] = zit_bin;
+        argv[argc++] = "blame";
+        if (repo && *repo) {
+            argv[argc++] = "-R";
+            argv[argc++] = repo;
+        }
+        argv[argc++] = "--semantic";
+        if (limit > 0) {
+            (void)snprintf(limit_flag, sizeof limit_flag, "%ld", limit);
+            argv[argc++] = "-n";
+            argv[argc++] = limit_flag;
+        }
+        argv[argc++] = "--";
+        argv[argc++] = path;
+        if (has_ver) {
             argv[argc++] = version;
         }
-    } else if (strcmp(action, "locate") == 0) {
-        if (target && *target) {
-            argv[argc++] = target;
+    } else {
+        argv[argc++] = zit_bin;
+        argv[argc++] = "alpha";
+        if (repo && *repo) {
+            argv[argc++] = "-R";
+            argv[argc++] = repo;
         }
-        if (version && *version) {
-            argv[argc++] = version;
+        argv[argc++] = action;
+        argv[argc++] = "--json";
+        if (under && *under) {
+            (void)snprintf(under_flag, sizeof under_flag, "--under=%s", under);
+            argv[argc++] = under_flag;
         }
-    } else if (strcmp(action, "blame") == 0) {
-        argv[argc++] = rev_a;
-        argv[argc++] = rev_b;
-        argv[argc++] = path;
-    } else if (strcmp(action, "log") == 0) {
-        argv[argc++] = path;
+        if (lang && *lang) {
+            (void)snprintf(lang_flag, sizeof lang_flag, "--lang=%s", lang);
+            argv[argc++] = lang_flag;
+        }
+        if (limit > 0) {
+            (void)snprintf(limit_flag, sizeof limit_flag, "--limit=%ld", limit);
+            argv[argc++] = limit_flag;
+        }
+        if (clones && strcmp(action, "locate") == 0) {
+            argv[argc++] = "--clones";
+        }
+        if (no_noise && strcmp(action, "log") == 0) {
+            argv[argc++] = "--no-noise";
+        }
+        argv[argc++] = "--";
+        if (strcmp(action, "index") == 0) {
+            if (has_ver) {
+                argv[argc++] = version;
+            }
+        } else if (strcmp(action, "locate") == 0) {
+            if (target && *target) {
+                argv[argc++] = target;
+            }
+            if (has_ver) {
+                argv[argc++] = version;
+            }
+        } else if (is_blame) {
+            argv[argc++] = rev_a;
+            argv[argc++] = rev_b;
+            argv[argc++] = path;
+        } else if (strcmp(action, "log") == 0) {
+            argv[argc++] = path;
+        }
     }
     argv[argc] = NULL;
 
@@ -297,11 +392,30 @@ static char *alpha_run(void *state, const char *workspace, const char *tool, con
 
     if (status != 0) {
         *is_error = 1;
-        if (out_len == 0) {
+        if (is_semantic && alpha_semantic_unsupported(out)) {
             free(out);
-            res = alpha_fmt(is_error, "alpha: '%s alpha %s' exited with status %d", zit_bin, action, status);
+            res = alpha_fmt(is_error,
+                            "alpha: '%s %s --semantic' is not supported by this zit binary; "
+                            "upgrade zit or set PIC_ZIT_BIN to a build with --semantic support",
+                            zit_bin, action);
             goto done;
         }
+        if (out_len == 0) {
+            free(out);
+            if (is_semantic) {
+                res = alpha_fmt(is_error, "alpha: '%s %s --semantic' exited with status %d", zit_bin, action, status);
+            } else {
+                res = alpha_fmt(is_error, "alpha: '%s alpha %s' exited with status %d", zit_bin, action, status);
+            }
+            goto done;
+        }
+    } else if (is_diff && out_len == 0) {
+        free(out);
+        res = strdup("(no semantic differences)");
+        if (!res) {
+            res = alpha_fmt(is_error, "alpha: out of memory");
+        }
+        goto done;
     }
 
     if (out_len > ALPHA_MAX_BYTES) {
@@ -332,6 +446,7 @@ done:
     free(rev_a);
     free(rev_b);
     free(version);
+    free(branch);
     free(under);
     free(repo);
     free(lang);

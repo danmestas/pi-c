@@ -186,16 +186,24 @@ conversation before sending requests to the model, replacing them with `Image re
 
 ## Alpha
 
-`alpha {action, target, path, rev_a, rev_b, version, under, repo, lang, clones, no_noise, limit}`
-runs `zit alpha --json` for structural clone lookup and dual-hash semantic blame or history over a
-zit repository (standard source trees and Layout A MAST repositories alike). It is off by default;
+`alpha {action, target, path, rev_a, rev_b, version, branch, under, repo, lang, clones, no_noise,
+brief, limit}` runs `zit alpha --json`, `zit diff --semantic`, and `zit blame --semantic` for
+structural clone lookup, noise-free semantic diffs, per-line blame, and history over a zit
+repository (standard source trees and Layout A MAST repositories alike). It is off by default;
 enable it with `--tools +alpha` or `defaultTools`. Set `PIC_ZIT_BIN` to point at a specific `zit`
 binary instead of `zit` on `PATH`.
 
 - `index` builds `.zit-cache/alpha`; `locate` finds clones by `alpha_hash` prefix, file or leaf
-  path, or `clones: true`; `blame` classifies `rev_a..rev_b` changes to `path` as `UNTOUCHED`,
-  `NOISE`, `LITERAL/CALLEE`, or `STRUCTURAL_LOGIC`; `log` walks `path`'s history newest-first
-  (`no_noise: true` omits pure format, comment, and rename commits).
+  path, or `clones: true`; `log` walks `path`'s history newest-first (`no_noise: true` omits pure
+  format, comment, and rename commits).
+- `diff` runs `zit diff --semantic`, suppressing pure formatting, comment, and local-variable
+  rename noise (working tree by default, or `rev_a`/`rev_b`, `version`, or `branch`; optional
+  `path` filter and `brief: true`).
+- `blame` runs `zit blame --semantic` for noise-free per-line provenance of `path` (optional
+  `version` and `limit`), or with both `rev_a` and `rev_b` runs `zit alpha blame --json` to
+  classify changes to `path` as `UNTOUCHED`, `NOISE`, `LITERAL/CALLEE`, or `STRUCTURAL_LOGIC`.
+- If the configured `zit` binary does not support `--semantic`, `diff` and per-line `blame` return
+  an error pointing to upgrading `zit` or setting `PIC_ZIT_BIN`.
 - The tool runs `zit` directly with no shell, times out after 30 seconds, caps returned text at
   50 KB (keeping full output for `read`), is read-only under [permission modes](permissions.md),
   and is replay-safe after a crash.
