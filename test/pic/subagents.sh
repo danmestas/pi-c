@@ -1167,4 +1167,74 @@ PYEOF
 "$PY" "$T/rpc_polish.py" "$PIC" "$DB" "$WS" "$T/ext-modes.log" | grep -q 'RPC_POLISH_PASS' || fail "RPC polish test failed"
 printf 'PASS: CLI usability (--harness non-TTY, subcommand --help, no double pic:, no ghost rows, set_mode/model/progressive-tool)\n'
 
+# Under `pic acp`, a subagent's permission ask reaches the ACP client as session/request_permission
+# and the client's answer reaches the subagent: during the turn (mode wait, answered Deny), and
+# after it (mode steer: the answer is held until the prompt has ended, so it arrives between turns).
+cat > "$T/acp_subperm.py" <<'PYEOF'
+import json, signal, sqlite3, subprocess, sys, time
+pic, ws, db, script, option, want, after_turn = sys.argv[1:8]
+signal.alarm(60)
+p = subprocess.Popen([pic, "acp", "-C", ws, "--db", db, "--provider-script", script],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+def send(obj):
+    p.stdin.write(json.dumps(obj) + "\n")
+    p.stdin.flush()
+
+def recv():
+    line = p.stdout.readline()
+    assert line, "pic acp closed its output"
+    return json.loads(line)
+
+send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+assert recv().get("id") == 1
+send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": ws, "mcpServers": []}})
+m = recv()
+while m.get("id") != 2:
+    m = recv()
+sid = m["result"]["sessionId"]
+send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+      "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "run it"}]}})
+perm, done = None, False
+while perm is None or not done:
+    m = recv()
+    if m.get("method") == "session/request_permission":
+        perm = m
+        tc = m["params"]["toolCall"]
+        assert m["params"]["sessionId"] == sid, m
+        assert tc["title"].startswith("Subharness ext/"), m
+        assert [o["kind"] for o in m["params"]["options"]] == ["allow_once", "allow_always", "reject_once"], m
+        if after_turn == "no":
+            send({"jsonrpc": "2.0", "id": m["id"], "result": {"outcome": {"outcome": "selected", "optionId": option}}})
+    elif m.get("id") == 3:
+        assert m.get("result", {}).get("stopReason") == "end_turn", m
+        done = True
+if after_turn == "yes":
+    send({"jsonrpc": "2.0", "id": perm["id"], "result": {"outcome": {"outcome": "selected", "optionId": option}}})
+mark = "PERM_RESULT:selected:" + want
+for _ in range(200):
+    con = sqlite3.connect(db)
+    got = con.execute("SELECT count(*) FROM pic_subagent WHERE coalesce(output_text, '') LIKE ?1"
+                      " OR coalesce(transcript_json, '') LIKE ?1", ("%" + mark + "%",)).fetchone()[0]
+    con.close()
+    if got:
+        break
+    time.sleep(0.1)
+else:
+    raise SystemExit("the subagent never got " + mark)
+p.stdin.close()
+p.wait(timeout=20)
+print("ACP_SUBPERM_PASS")
+PYEOF
+mkdir -p "$T/ws_subperm"
+printf '%s\n' 'tool raw agent {"harness":"ext","task":"ask-perm-slow","permissionMode":"ask-user","mode":"wait","title":"Perm in turn"}' \
+    'text wait-turn-done' > "$T/subperm_wait.script"
+printf '%s\n' 'tool raw agent {"harness":"ext","task":"ask-perm-slow","permissionMode":"ask-user","mode":"steer","title":"Perm after turn"}' \
+    'text steer-turn-done' > "$T/subperm_steer.script"
+"$PY" "$T/acp_subperm.py" "$PIC" "$T/ws_subperm" "$T/subperm_wait.sqlite" "$T/subperm_wait.script" \
+    reject_once reject-once no | grep -q ACP_SUBPERM_PASS || fail "acp subagent permission ask during the turn"
+"$PY" "$T/acp_subperm.py" "$PIC" "$T/ws_subperm" "$T/subperm_steer.sqlite" "$T/subperm_steer.script" \
+    allow_once allow-once yes | grep -q ACP_SUBPERM_PASS || fail "acp subagent permission ask after the turn"
+printf 'PASS: pic acp sends a subagent permission ask to the client, during and after the turn\n'
+
 printf 'ALL PASS: subagents end-to-end suite\n'

@@ -298,6 +298,7 @@ typedef struct {
 
 typedef struct {
     int used;
+    int sub; /* a subagent's ask: it can outlive the turn, so a new prompt keeps it */
     char rpc_id[64];
     char ask_id[PIC_ASK_ID_LEN + 1];
     char db_path[PATH_MAX];
@@ -325,6 +326,15 @@ typedef struct {
     asv_line_node *q_head;
     asv_line_node *q_tail;
 } asv_server;
+
+/* Forgets the turn's tool permission requests; a subagent's stay pending. Called with state_mu. */
+static void asv_perms_drop_turn(asv_server *srv) {
+    for (size_t i = 0; i < ASV_PERMS_MAX; i++) {
+        if (!srv->perms[i].sub) {
+            memset(&srv->perms[i], 0, sizeof srv->perms[i]);
+        }
+    }
+}
 
 static void asv_session_clear(asv_session *s) {
     free(s->sys_replace);
@@ -840,12 +850,86 @@ static void asv_on_event(void *ctx, const char *json) {
     free(type);
 }
 
+/* A subagent's permission ask (key "subperm:") goes to the client as session/request_permission,
+ * like a tool's. A steered subagent outlives the turn that started it, so its ask can open while
+ * no prompt runs: the server keeps this path hooked between turns. With no free slot the ask stays
+ * open for pic's other surfaces rather than being denied. */
+static void asv_forward_subperm(asv_server *srv, const char *ask_id, const pic_ask_new *a) {
+    char rpc_id[64] = "", sid[64] = "";
+    char *msg = NULL;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *q = NULL;
+    int stored = 0;
+    if (!srv || !ask_id || !*ask_id || !a || !a->key || strncmp(a->key, "subperm:", 8) != 0 || !a->session) {
+        return;
+    }
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        sqlite3_close(db);
+        return;
+    }
+    pthread_mutex_lock(&srv->state_mu);
+    for (size_t i = 0; i < ASV_SESSIONS_MAX && !sid[0]; i++) {
+        if (srv->sessions[i].used && strcmp(srv->sessions[i].id, a->session) == 0) {
+            (void)snprintf(sid, sizeof sid, "%s", srv->sessions[i].id);
+            for (size_t j = 0; j < ASV_PERMS_MAX; j++) {
+                if (!srv->perms[j].used) {
+                    (void)snprintf(rpc_id, sizeof rpc_id, "perm-%lld", ++srv->next_perm_id);
+                    srv->perms[j].used = 1;
+                    srv->perms[j].sub = 1;
+                    (void)snprintf(srv->perms[j].rpc_id, sizeof srv->perms[j].rpc_id, "%s", rpc_id);
+                    (void)snprintf(srv->perms[j].ask_id, sizeof srv->perms[j].ask_id, "%s", ask_id);
+                    (void)snprintf(srv->perms[j].db_path, sizeof srv->perms[j].db_path, "%s",
+                                   srv->sessions[i].db_path);
+                    stored = 1;
+                    break;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&srv->state_mu);
+    if (stored &&
+        sqlite3_prepare_v2(
+            db,
+            "SELECT json_object('jsonrpc', '2.0', 'id', ?1, 'method', 'session/request_permission',"
+            " 'params', json_object('sessionId', ?2,"
+            "   'toolCall', json_object('toolCallId', ?3, 'title', ?4, 'kind', 'other'),"
+            "   'options', json_array("
+            "     json_object('optionId', 'allow_once', 'name', 'Allow', 'kind', 'allow_once'),"
+            "     json_object('optionId', 'allow_always', 'name', 'Allow for this conversation', 'kind', 'allow_always'),"
+            "     json_object('optionId', 'reject_once', 'name', 'Deny', 'kind', 'reject_once'))))",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, rpc_id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, sid, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 3, ask_id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 4, a->title && *a->title ? a->title : "Allow the subagent's request?", -1,
+                          SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+            msg = strdup((const char *)sqlite3_column_text(q, 0));
+        }
+    }
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    if (msg) {
+        asv_send_raw(srv, msg);
+        free(msg);
+    }
+}
+
+/* The hook between turns: only subagents open asks then. */
+static void asv_on_ask_open_idle(void *ctx, const char *ask_id, const pic_ask_new *a) {
+    asv_forward_subperm(ctx, ask_id, a);
+}
+
 static void asv_on_ask_open(void *ctx, const char *ask_id, const pic_ask_new *a) {
     asv_worker *w = ctx;
     asv_server *srv;
     char rpc_id[64], *call_id = NULL, *tool = NULL, *input = NULL, *msg = NULL;
     sqlite3_stmt *q = NULL;
     int stored = 0;
+    if (w && a && a->key && strncmp(a->key, "subperm:", 8) == 0) {
+        asv_forward_subperm(w->srv, ask_id, a);
+        return;
+    }
     if (!w || !ask_id || !*ask_id || !a || !a->key || strncmp(a->key, "perm:", 5) != 0) {
         return;
     }
@@ -893,6 +977,7 @@ static void asv_on_ask_open(void *ctx, const char *ask_id, const pic_ask_new *a)
     for (size_t i = 0; i < ASV_PERMS_MAX; i++) {
         if (!srv->perms[i].used) {
             srv->perms[i].used = 1;
+            srv->perms[i].sub = 0;
             (void)snprintf(srv->perms[i].rpc_id, sizeof srv->perms[i].rpc_id, "%s", rpc_id);
             (void)snprintf(srv->perms[i].ask_id, sizeof srv->perms[i].ask_id, "%s", ask_id);
             (void)snprintf(srv->perms[i].db_path, sizeof srv->perms[i].db_path, "%s", w->sess->db_path);
@@ -1070,13 +1155,13 @@ static void *asv_prompt_worker(void *arg) {
 
     pic_ask_on_open(asv_on_ask_open, w);
     w->run_rc = pic_run(&s, w->sess->cwd, &provider, opts->exec_seconds);
-    pic_ask_on_open(NULL, NULL);
+    pic_ask_on_open(asv_on_ask_open_idle, w->srv);
     if (w->run_rc != 0 && s.err[0]) {
         (void)snprintf(w->err, sizeof w->err, "%s", s.err);
     }
 
 done:
-    pic_ask_on_open(NULL, NULL);
+    pic_ask_on_open(asv_on_ask_open_idle, w->srv);
     w->store = NULL;
     if (prov_ready && provider.free) {
         provider.free(&provider);
@@ -2395,7 +2480,7 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
     srv->prompt_active = 1;
     srv->cancel_requested = 0;
     (void)snprintf(srv->active_session, sizeof srv->active_session, "%s", sess->id);
-    memset(srv->perms, 0, sizeof srv->perms);
+    asv_perms_drop_turn(srv);
     pthread_mutex_unlock(&srv->state_mu);
 
     if (pthread_create(&th, NULL, asv_prompt_worker, &w) != 0) {
@@ -2476,7 +2561,7 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
     srv->prompt_active = 0;
     srv->cancel_requested = 0;
     srv->active_session[0] = '\0';
-    memset(srv->perms, 0, sizeof srv->perms);
+    asv_perms_drop_turn(srv);
     pthread_mutex_unlock(&srv->state_mu);
 
     pic_interrupt_reset();
@@ -2553,6 +2638,11 @@ static void asv_dispatch_line(asv_server *srv, asv_reader *reader, const char *l
     method = asv_text(srv->db, "SELECT json_extract(?1, '$.method') WHERE json_type(?1, '$.method') = 'text'", line,
                       NULL, NULL);
     if (!method) {
+        /* A subagent's permission request can be answered between turns. */
+        if (asv_try_handle_perm_reply(srv, line)) {
+            free(id_json);
+            return;
+        }
         /* Late response to an already-settled server request: ignore silently. */
         if (has_id && (asv_int(srv->db, "SELECT 1 WHERE json_type(?1, '$.result') IS NOT NULL OR json_type(?1, '$.error') = 'object'",
                                line, 0) == 1)) {
@@ -2641,6 +2731,7 @@ int pic_acp_serve(const pic_acp_serve_opts *opts) {
     pic_par_disable(1); /* multithreaded server: avoid fork()-without-exec() in toolpar */
     pic_store_role("pic acp", 0);
     pic_store_origin("agent", pic_store_parent_get());
+    pic_ask_on_open(asv_on_ask_open_idle, &srv);
 
     asv_reader_init(&reader, STDIN_FILENO);
     while (!eof) {
@@ -2662,6 +2753,7 @@ int pic_acp_serve(const pic_acp_serve_opts *opts) {
         free(line);
     }
 
+    pic_ask_on_open(NULL, NULL);
     while (srv.q_head) {
         free(asv_queue_pop(&srv));
     }

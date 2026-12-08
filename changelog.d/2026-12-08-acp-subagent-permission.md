@@ -1,0 +1,1 @@
+- A subagent's permission request now reaches an editor or other ACP client using `pic acp`.

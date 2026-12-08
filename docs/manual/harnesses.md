@@ -45,7 +45,9 @@ pic acp -C /path/to/workspace
 `pic acp` supports `initialize`, `session/new`, `session/load`, `session/resume`, `session/list`,
 `session/close`, `session/prompt`, mid-task `session/cancel`, live `session/update` notifications
 (text, thinking, tool calls, updates, and token usage), and bidirectional
-`session/request_permission` mapped to `pic`'s durable ask and permission-mode gates.
+`session/request_permission` mapped to `pic`'s durable ask and permission-mode gates. A
+subagent's permission ask reaches the client the same way, also when it comes after the turn that
+started the subagent has ended; the client may answer it between turns.
 
 In `session/new`, `pic acp` advertises and accepts ACP spec top-level `systemPrompt`
 (`{"mode": "append"|"override", "content": [{"type": "text", "text": "..."}]}`), always treated
