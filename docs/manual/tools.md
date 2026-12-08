@@ -186,16 +186,23 @@ conversation before sending requests to the model, replacing them with `Image re
 
 ## Alpha
 
-`alpha {action, target, path, rev_a, rev_b, version, branch, under, repo, lang, clones, no_noise,
-brief, limit}` runs `zit alpha --json`, `zit diff --semantic`, and `zit blame --semantic` for
-structural clone lookup, noise-free semantic diffs, per-line blame, and history over a zit
-repository (standard source trees and Layout A MAST repositories alike). It is off by default;
-enable it with `--tools +alpha` or `defaultTools`. Set `PIC_ZIT_BIN` to point at a specific `zit`
-binary instead of `zit` on `PATH`.
+`alpha {action, target, path, hash, symbol, line, include_headers, rev_a, rev_b, version, branch,
+under, repo, lang, clones, no_noise, brief, limit}` runs `zit alpha --json`, `zit diff --semantic`,
+and `zit blame --semantic` for structural clone lookup, sparse declaration slicing, noise-free
+semantic diffs, per-line blame, and history over a zit repository (standard source trees and
+Layout A MAST repositories alike). It is off by default; enable it with `--tools +alpha` or
+`defaultTools`. Set `PIC_ZIT_BIN` to point at a specific `zit` binary instead of `zit` on `PATH`.
 
 - `index` builds `.zit-cache/alpha`; `locate` finds clones by `alpha_hash` prefix, file or leaf
   path, or `clones: true`; `log` walks `path`'s history newest-first (`no_noise: true` omits pure
   format, comment, and rename commits).
+- `slice` calls `zit alpha locate --json` for `target` (or `path` with optional `line`, `hash`, or
+  `symbol`), reads only the matched declaration line ranges from disk inside the repository root,
+  and when `include_headers` is `true` (the default) prefixes each touched file once with a
+  compact read-only file-header closure (up to 4 KB per file: top-level `#include`, `#define`,
+  `typedef`, `struct`/`enum`/`union`, and `static const`/`extern` globals in C/H; top-level
+  `@import`, `const`/`var`, `pub const`/`pub var`, and `struct`/`enum`/`union` declarations in
+  Zig, skipping function bodies). Set `include_headers: false` to return only the matched slices.
 - `diff` runs `zit diff --semantic`, suppressing pure formatting, comment, and local-variable
   rename noise (working tree by default, or `rev_a`/`rev_b`, `version`, or `branch`; optional
   `path` filter and `brief: true`).
