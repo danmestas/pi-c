@@ -47,12 +47,30 @@ static sqlite3 *ah_db(char *err, size_t errcap) {
                      " agent_version TEXT,"
                      " capabilities TEXT,"
                      " checked_ms INTEGER,"
-                     " error TEXT)",
+                     " error TEXT,"
+                     " quota_json TEXT)",
                      NULL, NULL, NULL) != SQLITE_OK) {
         if (err && errcap) {
             (void)snprintf(err, errcap, "cannot prepare picu_harness in ~/.pic/pic.sqlite: %s", sqlite3_errmsg(db));
         }
         return NULL;
+    }
+    {
+        sqlite3_stmt *q = NULL;
+        int has_quota = 0;
+        if (sqlite3_prepare_v2(db, "PRAGMA table_info(picu_harness)", -1, &q, NULL) == SQLITE_OK) {
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                const char *col = (const char *)sqlite3_column_text(q, 1);
+                if (col && strcmp(col, "quota_json") == 0) {
+                    has_quota = 1;
+                    break;
+                }
+            }
+        }
+        sqlite3_finalize(q);
+        if (!has_quota) {
+            (void)sqlite3_exec(db, "ALTER TABLE picu_harness ADD COLUMN quota_json TEXT", NULL, NULL, NULL);
+        }
     }
     return db;
 }
@@ -108,7 +126,8 @@ int pic_acp_harnesses_each(int (*fn)(void *ctx, const pic_acp_harness *h), void 
     sqlite3_stmt *q = NULL;
     if (!db || sqlite3_prepare_v2(db,
                                   "SELECT name, kind, command_json, url, ca_file, basic_user, added_ms,"
-                                  " agent_name, agent_version, capabilities, coalesce(checked_ms, 0), error"
+                                  " agent_name, agent_version, capabilities, coalesce(checked_ms, 0), error,"
+                                  " quota_json"
                                   " FROM picu_harness ORDER BY name",
                                   -1, &q, NULL) != SQLITE_OK) {
         sqlite3_finalize(q);
@@ -128,6 +147,7 @@ int pic_acp_harnesses_each(int (*fn)(void *ctx, const pic_acp_harness *h), void 
         h.capabilities = (const char *)sqlite3_column_text(q, 9);
         h.checked_ms = sqlite3_column_int64(q, 10);
         h.error = (const char *)sqlite3_column_text(q, 11);
+        h.quota_json = (const char *)sqlite3_column_text(q, 12);
         h.has_key = ah_has_key(h.name);
         if (fn(ctx, &h)) {
             break;
@@ -741,8 +761,72 @@ static int ah_rpc_row(void *ctx, const pic_acp_harness *h) {
     } else {
         sqlite3_str_appendall(t, "null");
     }
-    sqlite3_str_appendall(t, "}");
+    sqlite3_str_appendf(t, ",\"quotaWindows\":%s}",
+                        (h->quota_json && h->quota_json[0] == '[') ? h->quota_json : "[]");
     return 0;
+}
+
+int pic_acp_harness_quota_get(const char *name, char *out, size_t cap) {
+    sqlite3 *db;
+    sqlite3_stmt *q = NULL;
+    int got = 0;
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    if (!name || !*name || !out || cap < 3) {
+        return 0;
+    }
+    if (!(db = ah_db(NULL, 0))) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(db, "SELECT coalesce(quota_json, '') FROM picu_harness WHERE name = ?1", -1, &q, NULL) ==
+        SQLITE_OK) {
+        sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            const char *qj = (const char *)sqlite3_column_text(q, 0);
+            if (qj && qj[0] == '[') {
+                (void)snprintf(out, cap, "%s", qj);
+                got = 1;
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    return got;
+}
+
+int pic_acp_harness_quota_merge(const char *name, const char *incoming_json, char *merged_out, size_t cap) {
+    char existing[PIC_ACP_QUOTA_CAP] = "";
+    char merged[PIC_ACP_QUOTA_CAP] = "";
+    int n;
+    if (merged_out && cap) {
+        merged_out[0] = '\0';
+    }
+    if (!incoming_json || incoming_json[0] != '[') {
+        return 0;
+    }
+    if (name && *name) {
+        (void)pic_acp_harness_quota_get(name, existing, sizeof existing);
+    }
+    n = pic_acp_quota_merge_json(existing, incoming_json, merged, sizeof merged);
+    if (n <= 0) {
+        return 0;
+    }
+    if (name && *name) {
+        sqlite3 *db = ah_db(NULL, 0);
+        sqlite3_stmt *q = NULL;
+        if (db &&
+            sqlite3_prepare_v2(db, "UPDATE picu_harness SET quota_json = ?2 WHERE name = ?1", -1, &q, NULL) ==
+                SQLITE_OK) {
+            sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 2, merged, -1, SQLITE_STATIC);
+            (void)sqlite3_step(q);
+        }
+        sqlite3_finalize(q);
+    }
+    if (merged_out && cap) {
+        (void)snprintf(merged_out, cap, "%s", merged);
+    }
+    return n;
 }
 
 static int ah_get_answer(pic_rpc_call *c) {

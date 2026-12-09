@@ -9,6 +9,7 @@
 
 #define PIC_ACP_PROTOCOL_VERSION 1
 #define PIC_ACP_FS_READ_CAP (2u << 20)
+#define PIC_ACP_QUOTA_CAP 2048
 
 /* Pluggable stdio pipe seam (registered by the root on hosted builds; NULL in no-OS builds).
  * recv sets *stopped = 1 (when non-NULL) ONLY when cancelled via stop_fd or pic_interrupted.
@@ -87,6 +88,8 @@ typedef struct {
     void (*on_tool)(void *ctx, const pic_acp_tool_event *ev);
     void (*on_subagent)(void *ctx, const pic_acp_subagent_event *ev);
     void (*on_usage)(void *ctx, long long used, long long size, double cost_usd, int has_cost);
+    /* Optional normalized JSON array of provider quota/rate-limit windows (pic_cred_windows_decode shape). */
+    void (*on_quota)(void *ctx, const char *quota_json);
     /* Server-to-client request callbacks. When read_only != 0 or NULL, writes and permissions fail
      * closed. on_permission receives stop_fd so it may block waiting on a parent LLM or human
      * decision while honoring cancellation; returns PIC_ACP_PERM_SELECT (with option_id_out set)
@@ -115,6 +118,7 @@ typedef struct {
     long long output_tokens;
     long long context_used;
     long long context_size;
+    char quota_json[PIC_ACP_QUOTA_CAP];
 } pic_acp_prompt_result;
 
 void pic_acp_prompt_result_free(pic_acp_prompt_result *r);
@@ -196,5 +200,9 @@ void pic_acp_sanitize(const char *src, char *out, size_t cap, size_t max_bytes);
 
 /* Like pic_acp_sanitize, preserving newline ('\n') and tab ('\t') for multi-line output. */
 void pic_acp_sanitize_multiline(const char *src, char *out, size_t cap, size_t max_bytes);
+
+/* Merges incoming normalized quota windows JSON array into existing_json by label (ordering 5h,
+ * 7d, then other windows, capped at 8 windows and cap bytes). Returns count of windows in out. */
+int pic_acp_quota_merge_json(const char *existing_json, const char *incoming_json, char *out, size_t cap);
 
 #endif

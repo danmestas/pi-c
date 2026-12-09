@@ -290,6 +290,7 @@ typedef struct {
     int (*parse_windows)(const char *provider, const char *ratelimit, const char *source, long long now_ms,
                          char *out_json, size_t cap);
     void (*windows_inline)(const pic_quota_window *w, int n, long long now_ms, int *exhausted, char *out, size_t cap);
+    void (*windows_cli)(const pic_quota_window *w, int n, long long now_ms, char *out, size_t cap);
     void (*windows_detail)(const pic_quota_window *w, int n, long long now_ms, char *out, size_t cap);
     void (*meter)(double rem_pct, int width, char *out, size_t cap);
     void (*age_str)(long long at_ms, long long now_ms, char *out, size_t cap);
@@ -315,6 +316,7 @@ int pic_cred_parse_windows(const char *provider, const char *ratelimit, const ch
 int pic_cred_windows_decode(const char *json, pic_quota_window *out, int max);
 /* Display helpers dispatched through registered health ops. */
 void pic_cred_windows_inline(const pic_quota_window *w, int n, long long now_ms, int *exhausted, char *out, size_t cap);
+void pic_cred_windows_cli(const pic_quota_window *w, int n, long long now_ms, char *out, size_t cap);
 void pic_cred_windows_detail(const pic_quota_window *w, int n, long long now_ms, char *out, size_t cap);
 void pic_cred_meter(double rem_pct, int width, char *out, size_t cap);
 void pic_cred_age_str(long long at_ms, long long now_ms, char *out, size_t cap);

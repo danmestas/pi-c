@@ -31,6 +31,7 @@ typedef struct {
     const char *capabilities; /* JSON object or NULL */
     long long checked_ms;     /* 0: never tested */
     const char *error;        /* last test error, or NULL */
+    const char *quota_json;   /* normalized quota windows JSON array, or NULL */
     int has_key;              /* 1 when sealed credential row exists */
 } pic_acp_harness;
 
@@ -74,6 +75,14 @@ pic_acp_conn *pic_acp_harness_open(const char *name, const char *cwd, int timeou
 /* Connects to NAME, runs ACP initialize, persists agent_name/agent_version/capabilities/checked_ms
  * (or error on failure), and writes a concise summary into SUMMARY (may be NULL). 0, or -1 with err. */
 int pic_acp_harness_test(const char *name, char *summary, size_t scap, char *err, size_t errcap);
+
+/* Reads the last persisted quota windows JSON array for harness NAME into OUT. Returns 1 if non-empty, 0 otherwise. */
+int pic_acp_harness_quota_get(const char *name, char *out, size_t cap);
+
+/* Merges INCOMING_JSON into harness NAME's persisted quota windows (preserving other windows by
+ * label), writes the merged JSON array to picu_harness.quota_json when NAME is saved, and copies
+ * it into MERGED_OUT (if non-NULL). Returns number of windows in the merged array. */
+int pic_acp_harness_quota_merge(const char *name, const char *incoming_json, char *merged_out, size_t cap);
 
 /* The RPC commands: get_harnesses, add_harness, remove_harness, test_harness. */
 extern const pic_rpc_command pic_get_harnesses_rpc, pic_add_harness_rpc, pic_remove_harness_rpc, pic_test_harness_rpc;

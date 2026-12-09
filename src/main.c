@@ -1046,6 +1046,18 @@ static int print_harness(void *ctx, const pic_acp_harness *h) {
     if (h->error && *h->error) {
         printf("%-16s last test failed: %s\n", "", h->error);
     }
+    if (h->quota_json && h->quota_json[0] == '[') {
+        pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+        int nw = pic_cred_windows_decode(h->quota_json, wins, PIC_QUOTA_MAX_WINDOWS);
+        if (nw > 0) {
+            char wtxt[240] = "";
+            pic_keyhealth_windows_cli(wins, nw, (long long)(pic_platform_get()->wall_ns() / 1000000), wtxt,
+                                      sizeof wtxt);
+            if (wtxt[0]) {
+                printf("%-16s quota: %s\n", "", wtxt);
+            }
+        }
+    }
     ++*n;
     return 0;
 }

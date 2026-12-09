@@ -413,6 +413,7 @@ typedef struct {
         int has_cost;
         long long ctx_used;
         long long ctx_size;
+        char quota_json[PIC_CRED_WINDOWS_CAP];
         long long started_ms;
         tui_transcript *tr;
         app_text stream;
@@ -11651,6 +11652,71 @@ static int au_endpoints_for(au_rows *r, const char *ep_data, const char *mprov, 
     return added;
 }
 
+static void au_harnesses(au_rows *r) {
+    char *hdata = cl_ask("get_harnesses", "", NULL, 0);
+    sqlite3_stmt *q = NULL;
+    if (!cl_db || !hdata) {
+        free(hdata);
+        return;
+    }
+    if (sqlite3_prepare_v2(
+            cl_db,
+            "SELECT coalesce(json_extract(value, '$.name'), ''),"
+            " coalesce(json_extract(value, '$.agentName'), ''),"
+            " coalesce(json_extract(value, '$.quotaWindows'), '[]')"
+            " FROM json_each(?1, '$.harnesses') WHERE json_valid(?1)",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, hdata, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *hname = (const char *)sqlite3_column_text(q, 0);
+            const char *aname = (const char *)sqlite3_column_text(q, 1);
+            const char *wjson = (const char *)sqlite3_column_text(q, 2);
+            pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+            int nw = (hname && *hname && wjson && wjson[0] == '[')
+                         ? pic_cred_windows_decode(wjson, wins, PIC_QUOTA_MAX_WINDOWS)
+                         : 0;
+            if (nw <= 0) {
+                continue;
+            }
+            tui_setting *row = au_row(r);
+            if (!row) {
+                break;
+            }
+            char idbuf[96], namebuf[128], win_in[220] = "", win_det[300] = "", age[48] = "", val[320], det[512];
+            int win_exh = 0, is_active_portal = r->a->pt.on && strcmp(r->a->pt.harness, hname) == 0;
+            long long as_of = 0;
+            for (int i = 0; i < nw; i++) {
+                if (wins[i].observed_ms > as_of) {
+                    as_of = wins[i].observed_ms;
+                }
+            }
+            pic_cred_windows_inline(wins, nw, r->now, &win_exh, win_in, sizeof win_in);
+            pic_cred_windows_detail(wins, nw, r->now, win_det, sizeof win_det);
+            if (as_of > 0) {
+                char a_s[32];
+                pic_cred_age_str(as_of, r->now, a_s, sizeof a_s);
+                if (a_s[0]) {
+                    (void)snprintf(age, sizeof age, " \xc2\xb7 %s", a_s);
+                }
+            }
+            (void)snprintf(idbuf, sizeof idbuf, "ep:harness:%s", hname);
+            (void)snprintf(namebuf, sizeof namebuf, "%s%s", hname, is_active_portal ? "  \xe2\x86\x90 this portal" : "");
+            (void)snprintf(val, sizeof val, "%s%s%s", win_exh ? "! " : "", win_in[0] ? win_in : win_det, age);
+            (void)snprintf(det, sizeof det, "%s%s%s", (aname && *aname) ? aname : "ACP harness",
+                           (aname && *aname && win_det[0]) ? " \xc2\xb7 " : "", win_det);
+            row->id = strdup(idbuf);
+            row->group = strdup("portals");
+            row->name = strdup(namebuf);
+            row->value = strdup(val);
+            row->valid = !win_exh;
+            row->description = strdup(det);
+            row->applies = strdup("portal harness quota (observed from live turns)");
+        }
+    }
+    sqlite3_finalize(q);
+    free(hdata);
+}
+
 /* The rows and the line above them again, from what pic knows now; the selected row stays. */
 static void au_build(app *a) {
     au_rows r = {a, &a->au.l, 0, key_wall_ms(), "", NULL};
@@ -11699,6 +11765,7 @@ static void au_build(app *a) {
     /* saved endpoints: their keys and any Valet / CLIProxyAPI management status */
     (void)au_endpoints_for(&r, ep_data, mprov, 0);
     free(ep_data);
+    au_harnesses(&r);
     if ((row = au_row(&r)) != NULL) {
         row->id = strdup("+");
         row->group = strdup("");
@@ -11740,10 +11807,19 @@ static void au_open(app *a, const char *note) {
     a->au.spend_at = 0;
     a->au.on = 1;
     au_build(a);
-    (void)key_model_provider(a->model, mprov, sizeof mprov, &m);
-    for (size_t i = 0; i < a->au.l.n; i++) { /* the model's key, or the first refused one */
-        if (strcmp(a->au.l.s[i].group, mprov) == 0 && strstr(a->au.l.s[i].name, "this model")) {
-            (void)snprintf(a->au.p.sel, sizeof a->au.p.sel, "%s", a->au.l.s[i].id);
+    if (a->pt.on && a->pt.harness[0]) {
+        char pid[96];
+        (void)snprintf(pid, sizeof pid, "ep:harness:%s", a->pt.harness);
+        if (tui_settings_get(&a->au.l, pid)) {
+            (void)snprintf(a->au.p.sel, sizeof a->au.p.sel, "%s", pid);
+        }
+    }
+    if (!a->au.p.sel[0]) {
+        (void)key_model_provider(a->model, mprov, sizeof mprov, &m);
+        for (size_t i = 0; i < a->au.l.n; i++) { /* the model's key, or the first refused one */
+            if (strcmp(a->au.l.s[i].group, mprov) == 0 && strstr(a->au.l.s[i].name, "this model")) {
+                (void)snprintf(a->au.p.sel, sizeof a->au.p.sel, "%s", a->au.l.s[i].id);
+            }
         }
     }
     if (note) {
@@ -11769,6 +11845,10 @@ static void au_fix(app *a) {
     if (strcmp(id, "+") == 0) {
         au_close(a);
         login_picker(a);
+        return;
+    }
+    if (strncmp(id, "ep:harness:", 11) == 0) {
+        au_note(a, 0, "%s%sPortal harness quota is read-only and updates on each turn.", "", "");
         return;
     }
     if (strncmp(id, "ep:", 3) == 0) {
@@ -14037,7 +14117,7 @@ static void pt_hydrate(app *a, const char *data) {
          *cost_s = cl_get(data, "$.subagent.costUsd");
     char *tc_s = cl_get(data, "$.subagent.toolCount"), *hc_s = cl_get(data, "$.subagent.hasCost"),
          *cu_s = cl_get(data, "$.subagent.contextUsed"), *cs_s = cl_get(data, "$.subagent.contextSize"),
-         *sm_s = cl_get(data, "$.subagent.startedMs");
+         *sm_s = cl_get(data, "$.subagent.startedMs"), *qw_s = cl_get(data, "$.subagent.quotaWindows");
     char hdr[512];
     int tx_count = 0;
 
@@ -14063,6 +14143,10 @@ static void pt_hydrate(app *a, const char *data) {
     a->pt.cost_usd = cost_s ? strtod(cost_s, NULL) : 0.0;
     a->pt.ctx_used = cu_s ? strtoll(cu_s, NULL, 10) : 0;
     a->pt.ctx_size = cs_s ? strtoll(cs_s, NULL, 10) : 0;
+    a->pt.quota_json[0] = '\0';
+    if (qw_s && qw_s[0] == '[' && strcmp(qw_s, "[]") != 0) {
+        (void)snprintf(a->pt.quota_json, sizeof a->pt.quota_json, "%s", qw_s);
+    }
     a->pt.started_ms = sm_s ? strtoll(sm_s, NULL, 10) : 0;
 
     if (!a->pt.tr) {
@@ -14212,6 +14296,7 @@ static void pt_hydrate(app *a, const char *data) {
     free(cu_s);
     free(cs_s);
     free(sm_s);
+    free(qw_s);
 }
 
 static void portal_enter_data(app *a, const char *data, int standalone) {
@@ -14417,7 +14502,8 @@ static void portal_on_update(app *a, const char *ev) {
          *ptitle = jget(a, ev, "$.pendingPermTitle"), *dk = jget(a, ev, "$.deltaKind"),
          *delta = jget(a, ev, "$.delta"), *cost_s = jget(a, ev, "$.costUsd"),
          *mdl = jget(a, ev, "$.model"), *eff = jget(a, ev, "$.thinking"),
-         *pm = jget(a, ev, "$.permissionMode"), *tit = jget(a, ev, "$.title");
+         *pm = jget(a, ev, "$.permissionMode"), *tit = jget(a, ev, "$.title"),
+         *qw = jget(a, ev, "$.quotaWindows");
     long long tc = jnum(a, ev, "$.toolCount"), cu = jnum(a, ev, "$.contextUsed"), cs = jnum(a, ev, "$.contextSize");
     int hc = (int)jnum(a, ev, "$.hasCost");
     char prev_state[24];
@@ -14452,6 +14538,9 @@ static void portal_on_update(app *a, const char *ev) {
     if (hc) {
         a->pt.has_cost = 1;
         a->pt.cost_usd = cost_s ? strtod(cost_s, NULL) : a->pt.cost_usd;
+    }
+    if (qw && qw[0] == '[' && strcmp(qw, "[]") != 0) {
+        (void)snprintf(a->pt.quota_json, sizeof a->pt.quota_json, "%s", qw);
     }
 
     if (dk && strcmp(dk, "user") == 0) {
@@ -14621,6 +14710,7 @@ static void portal_on_update(app *a, const char *ev) {
     free(eff);
     free(pm);
     free(tit);
+    free(qw);
 }
 
 static void ag_on_update(app *a, const char *ev) {
@@ -14682,7 +14772,8 @@ static void ag_on_update(app *a, const char *ev) {
     free(st);
 }
 
-static void pt_footer_row(tui_lines *tail, const char *left, const char *right, int cols) {
+static void pt_footer_row_ex(tui_lines *tail, const char *left, const char *qtxt, const char *qcol, const char *right,
+                             int cols) {
     size_t c = cols > 1 ? (size_t)cols : 1;
     size_t rw = right ? tui_width(right, strlen(right)) : 0;
     app_text t = {NULL, 0, 0};
@@ -14694,18 +14785,46 @@ static void pt_footer_row(tui_lines *tail, const char *left, const char *right, 
         if (lfit > 0) {
             (void)text_add(&t, left, lfit);
         }
+        if (qtxt && *qtxt && lfw < maxl) {
+            const char *sep = lfw > 0 ? " \xc2\xb7 " : "";
+            size_t sepw = lfw > 0 ? 3u : 0u;
+            if (lfw + sepw + 4 <= maxl) {
+                size_t qmax = maxl - lfw - sepw;
+                size_t qfit = tui_fit(qtxt, strlen(qtxt), qmax);
+                size_t qfw = tui_width(qtxt, qfit);
+                if (qfit > 0) {
+                    if (sepw) {
+                        (void)text_add(&t, sep, strlen(sep));
+                    }
+                    if (qcol && *qcol && strcmp(qcol, DIM) != 0) {
+                        (void)text_add(&t, RESET, strlen(RESET));
+                        (void)text_add(&t, qcol, strlen(qcol));
+                    }
+                    (void)text_add(&t, qtxt, qfit);
+                    if (qcol && *qcol && strcmp(qcol, DIM) != 0) {
+                        (void)text_add(&t, RESET, strlen(RESET));
+                        (void)text_add(&t, DIM, strlen(DIM));
+                    }
+                    lfw += sepw + qfw;
+                }
+            }
+        }
         for (size_t i = lfw + rw; i < c; i++) {
             (void)text_add(&t, " ", 1);
         }
         (void)text_add(&t, right, strlen(right));
     } else {
-        const char *s = (left && *left) ? left : (right ? right : "");
+        const char *s = (left && *left) ? left : ((qtxt && *qtxt) ? qtxt : (right ? right : ""));
         size_t fit = tui_fit(s, strlen(s), c);
         (void)text_add(&t, s, fit);
     }
     (void)text_add(&t, RESET, strlen(RESET));
     (void)tui_lines_add(tail, t.buf ? t.buf : "", t.len);
     free(t.buf);
+}
+
+static void pt_footer_row(tui_lines *tail, const char *left, const char *right, int cols) {
+    pt_footer_row_ex(tail, left, NULL, NULL, right, cols);
 }
 
 static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, const char *spinner) {
@@ -14813,7 +14932,43 @@ static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, cons
                 }
             }
         }
-        pt_footer_row(tail, f2l, f2r, a->cols);
+        {
+            char qtxt[280] = "";
+            const char *qcol = DIM;
+            if (a->pt.quota_json[0] == '[') {
+                pic_quota_window wins[PIC_QUOTA_MAX_WINDOWS];
+                int nw = pic_cred_windows_decode(a->pt.quota_json, wins, PIC_QUOTA_MAX_WINDOWS);
+                if (nw > 0) {
+                    long long now = key_wall_ms();
+                    int exh = 0, warn = 0;
+                    for (int i = 0; i < nw; i++) {
+                        int expired = wins[i].reset_ms > 0 && wins[i].reset_ms <= now;
+                        if (!expired) {
+                            if (wins[i].used_pct >= 100.0) {
+                                exh = 1;
+                            } else if (wins[i].used_pct >= 75.0) {
+                                warn = 1;
+                            }
+                        }
+                    }
+                    qcol = exh ? RED : (warn ? YELLOW : DIM);
+                    pic_cred_windows_detail(wins, nw, now, qtxt, sizeof qtxt);
+                    size_t c = a->cols > 1 ? (size_t)a->cols : 1;
+                    size_t rw = tui_width(f2r, strlen(f2r));
+                    size_t lw = tui_width(f2l, strlen(f2l));
+                    size_t sepw = lw > 0 ? 3u : 0u;
+                    size_t avail = c > rw + 2 + lw + sepw ? c - rw - 2 - lw - sepw : 0;
+                    if (qtxt[0] && tui_width(qtxt, strlen(qtxt)) > avail) {
+                        char qshort[220] = "";
+                        pic_cred_windows_cli(wins, nw, now, qshort, sizeof qshort);
+                        if (qshort[0] && tui_width(qshort, strlen(qshort)) < tui_width(qtxt, strlen(qtxt))) {
+                            (void)snprintf(qtxt, sizeof qtxt, "%s", qshort);
+                        }
+                    }
+                }
+            }
+            pt_footer_row_ex(tail, f2l, qtxt[0] ? qtxt : NULL, qcol, f2r, a->cols);
+        }
     }
 }
 

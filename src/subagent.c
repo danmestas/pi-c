@@ -100,7 +100,8 @@ static const char sa_table_sql[] =
     "  started_ms INTEGER NOT NULL DEFAULT 0,"
     "  context_used INTEGER NOT NULL DEFAULT 0,"
     "  context_size INTEGER NOT NULL DEFAULT 0,"
-    "  transcript_json TEXT);"
+    "  transcript_json TEXT,"
+    "  quota_json TEXT);"
     "CREATE INDEX IF NOT EXISTS pic_subagent_parent_idx ON pic_subagent(parent_session, created_ms);"
     "CREATE TABLE IF NOT EXISTS pic_subagent_ctrl("
     "  seq INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -233,6 +234,7 @@ static const struct {
     {"context_used", "ALTER TABLE pic_subagent ADD COLUMN context_used INTEGER NOT NULL DEFAULT 0"},
     {"context_size", "ALTER TABLE pic_subagent ADD COLUMN context_size INTEGER NOT NULL DEFAULT 0"},
     {"transcript_json", "ALTER TABLE pic_subagent ADD COLUMN transcript_json TEXT"},
+    {"quota_json", "ALTER TABLE pic_subagent ADD COLUMN quota_json TEXT"},
 };
 
 #define SA_MIG_ALL_MASK ((1u << (sizeof sa_mig_cols / sizeof sa_mig_cols[0])) - 1u)
@@ -1165,6 +1167,7 @@ typedef struct {
     long long output_tokens;
     long long context_used;
     long long context_size;
+    char quota_json[PIC_ACP_QUOTA_CAP];
     double turn_base_cost;
     double cost_usd;
     int has_cost;
@@ -2009,6 +2012,7 @@ static void sa_wire_push_event(void) {
 static void sa_ev_emit_ex(sa_live *h, const char *state_override, const char *delta_kind, const char *delta_text) {
     char id[PIC_SUBAGENT_ID_CAP], psess[64], kind[16], harness[64], transport[16], ctxm[16];
     char title[160], model[160], thinking[64], pmode[24], st[24], active_tool[180], pperm_title[256];
+    char quota_json[PIC_ACP_QUOTA_CAP];
     int running = 0, pending_perm = 0, tool_count = 0, has_cost = 0;
     long long started_ms = 0, updated_ms = 0, ctx_used = 0, ctx_size = 0;
     double cost_usd = 0.0;
@@ -2039,6 +2043,7 @@ static void sa_ev_emit_ex(sa_live *h, const char *state_override, const char *de
     has_cost = h->has_cost;
     ctx_used = h->context_used;
     ctx_size = h->context_size;
+    (void)snprintf(quota_json, sizeof quota_json, "%s", h->quota_json);
     pthread_mutex_unlock(&h->mu);
 
     for (size_t i = 0; i < SA_LIVE_MAX; i++) {
@@ -2097,8 +2102,9 @@ static void sa_ev_emit_ex(sa_live *h, const char *state_override, const char *de
     }
     sqlite3_str_appendf(t,
                         ",\"toolCount\":%d,\"startedMs\":%lld,\"updatedMs\":%lld,\"costUsd\":%.6f,\"hasCost\":%s,"
-                        "\"contextUsed\":%lld,\"contextSize\":%lld,\"pendingPermTitle\":",
-                        tool_count, started_ms, updated_ms, cost_usd, has_cost ? "true" : "false", ctx_used, ctx_size);
+                        "\"contextUsed\":%lld,\"contextSize\":%lld,\"quotaWindows\":%s,\"pendingPermTitle\":",
+                        tool_count, started_ms, updated_ms, cost_usd, has_cost ? "true" : "false", ctx_used, ctx_size,
+                        quota_json[0] == '[' ? quota_json : "[]");
     if (pperm_title[0]) {
         pic_rpc_quote(t, pperm_title);
     } else {
@@ -2304,7 +2310,7 @@ static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_
     pic_store s;
     sqlite3_stmt *q = NULL;
     char *out_copy = NULL, *desc_json = NULL, *tx_json = NULL, tool_copy[SA_TOOLS_SUMMARY_CAP];
-    char active_tool[180], title_copy[160], model_copy[160], pmode_copy[24];
+    char active_tool[180], title_copy[160], model_copy[160], pmode_copy[24], quota_copy[PIC_ACP_QUOTA_CAP];
     int out_trunc = 0, turns = 0, has_cost = 0, tool_count = 0;
     long long in_tok = 0, out_tok = 0, ctx_used = 0, ctx_size = 0, now = sa_now_ms();
     double cost = 0.0;
@@ -2332,6 +2338,7 @@ static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_
     out_tok = h->output_tokens;
     ctx_used = h->context_used;
     ctx_size = h->context_size;
+    (void)snprintf(quota_copy, sizeof quota_copy, "%s", h->quota_json);
     cost = h->cost_usd;
     has_cost = h->has_cost;
     tx_json = sa_tx_to_json_locked(h);
@@ -2371,7 +2378,8 @@ static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_
                     " active_tool = ?17, tool_count = ?18, context_used = ?19, context_size = ?20,"
                     " transcript_json = ?21, title = COALESCE(NULLIF(?22,''), title),"
                     " model = COALESCE(NULLIF(?23,''), model),"
-                    " permission_mode = COALESCE(NULLIF(?24,''), permission_mode) WHERE id = ?1",
+                    " permission_mode = COALESCE(NULLIF(?24,''), permission_mode),"
+                    " quota_json = ?25 WHERE id = ?1",
                     -1, &q, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(q, 1, h->id, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 2, aname, -1, SQLITE_STATIC);
@@ -2407,6 +2415,7 @@ static void sa_db_update_live_ex(sa_live *h, const char *state, const char *err_
                 sqlite3_bind_text(q, 22, title_copy, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 23, model_copy, -1, SQLITE_STATIC);
                 sqlite3_bind_text(q, 24, pmode_copy, -1, SQLITE_STATIC);
+                sqlite3_bind_text(q, 25, quota_copy[0] == '[' ? quota_copy : "[]", -1, SQLITE_STATIC);
                 (void)sqlite3_step(q);
             }
             sqlite3_finalize(q);
@@ -2811,6 +2820,30 @@ static void sa_on_usage(void *ctx, long long used, long long size, double cost_u
     }
     h->updated_ms = sa_now_ms();
     pthread_mutex_unlock(&h->mu);
+    sa_db_update_live_ex(h, NULL, NULL, 0, "state", NULL);
+}
+
+static void sa_on_quota(void *ctx, const char *quota_json) {
+    sa_live *h = ctx;
+    char harness[64], merged[PIC_ACP_QUOTA_CAP] = "";
+    if (!h || !quota_json || quota_json[0] != '[') {
+        return;
+    }
+    pthread_mutex_lock(&h->mu);
+    (void)snprintf(harness, sizeof harness, "%s", h->harness);
+    if (pic_acp_quota_merge_json(h->quota_json, quota_json, merged, sizeof merged) > 0) {
+        (void)snprintf(h->quota_json, sizeof h->quota_json, "%s", merged);
+    }
+    h->updated_ms = sa_now_ms();
+    pthread_mutex_unlock(&h->mu);
+    if (harness[0] && strcmp(harness, "pic") != 0) {
+        char db_merged[PIC_ACP_QUOTA_CAP] = "";
+        if (pic_acp_harness_quota_merge(harness, quota_json, db_merged, sizeof db_merged) > 0) {
+            pthread_mutex_lock(&h->mu);
+            (void)snprintf(h->quota_json, sizeof h->quota_json, "%s", db_merged);
+            pthread_mutex_unlock(&h->mu);
+        }
+    }
     sa_db_update_live_ex(h, NULL, NULL, 0, "state", NULL);
 }
 
@@ -3663,6 +3696,7 @@ static void *sa_worker(void *arg) {
         cb.on_tool = sa_on_tool;
         cb.on_subagent = sa_on_subagent;
         cb.on_usage = sa_on_usage;
+        cb.on_quota = sa_on_quota;
         cb.on_permission = sa_on_permission;
         cb.on_fs_read = sa_on_fs_read;
 
@@ -3714,6 +3748,12 @@ static void *sa_worker(void *arg) {
             if (res.has_cost && isfinite(res.cost_usd) && res.cost_usd >= 0.0) {
                 h->cost_usd = h->turn_base_cost + res.cost_usd;
                 h->has_cost = 1;
+            }
+            if (res.quota_json[0] == '[') {
+                char merged[PIC_ACP_QUOTA_CAP] = "";
+                if (pic_acp_quota_merge_json(h->quota_json, res.quota_json, merged, sizeof merged) > 0) {
+                    (void)snprintf(h->quota_json, sizeof h->quota_json, "%s", merged);
+                }
             }
             was_steer_interrupt = h->cancel_for_steer;
             has_queued_steer = (h->prompt_q_count > 0);
@@ -5025,6 +5065,9 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
                 h = NULL;
                 goto fail;
             }
+            if (h->harness[0] && strcmp(h->harness, "pic") != 0) {
+                (void)pic_acp_harness_quota_get(h->harness, h->quota_json, sizeof h->quota_json);
+            }
             for (int tries = 0; tries < 115; tries++) {
                 sqlite3_stmt *q = NULL;
                 int step_rc = SQLITE_ERROR;
@@ -5036,8 +5079,9 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
                         s.db,
                         "INSERT INTO pic_subagent(id, parent_session, parent_effect, harness, protocol, title, task,"
                         " role_name, model, context_mode, permission_mode, deliver_mode, state, output_text,"
-                        " descendants_json, created_ms, updated_ms, kind, transport, started_ms, transcript_json)"
-                        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'','[]',?14,?14,?15,?16,?14,'[]')",
+                        " descendants_json, created_ms, updated_ms, kind, transport, started_ms, transcript_json,"
+                        " quota_json)"
+                        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'','[]',?14,?14,?15,?16,?14,'[]',?17)",
                         -1, &q, NULL) == SQLITE_OK) {
                     sqlite3_bind_text(q, 1, h->id, -1, SQLITE_STATIC);
                     sqlite3_bind_text(q, 2, h->parent_session, -1, SQLITE_STATIC);
@@ -5063,6 +5107,7 @@ int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_c
                     sqlite3_bind_int64(q, 14, started_ms);
                     sqlite3_bind_text(q, 15, h->kind, -1, SQLITE_STATIC);
                     sqlite3_bind_text(q, 16, h->transport, -1, SQLITE_STATIC);
+                    sqlite3_bind_text(q, 17, h->quota_json[0] == '[' ? h->quota_json : "[]", -1, SQLITE_STATIC);
                     step_rc = sqlite3_step(q);
                 }
                 sqlite3_finalize(q);
@@ -5232,6 +5277,7 @@ static void sa_append_row_json(sqlite3_str *t, sqlite3_stmt *q, int include_full
     long long ctx_used = sqlite3_column_int64(q, 35);
     long long ctx_size = sqlite3_column_int64(q, 36);
     const char *tx_json = (const char *)sqlite3_column_text(q, 37);
+    const char *quota_json = (const char *)sqlite3_column_text(q, 38);
     const char *eff_kind = (kind_col && *kind_col) ? kind_col : sa_kind_for(harness);
     const char *eff_transport = (transport_col && *transport_col) ? transport_col : "stdio";
     long long eff_started = started_ms > 0 ? started_ms : created;
@@ -5342,6 +5388,7 @@ static void sa_append_row_json(sqlite3_str *t, sqlite3_stmt *q, int include_full
     sqlite3_str_appendf(t, ",\"toolCount\":%d", tool_count);
     sqlite3_str_appendf(t, ",\"descendants\":%s", (desc && *desc == '[') ? desc : "[]");
     sqlite3_str_appendf(t, ",\"transcript\":%s", (tx_json && *tx_json == '[') ? tx_json : "[]");
+    sqlite3_str_appendf(t, ",\"quotaWindows\":%s", (quota_json && *quota_json == '[') ? quota_json : "[]");
     sqlite3_str_appendf(t, ",\"pendingPermission\":%s", (pperm && *pperm == '{') ? pperm : "null");
     sqlite3_str_appendall(t, ",\"pendingAskId\":");
     if (pask && *pask) {
@@ -5374,14 +5421,14 @@ static void sa_append_row_json(sqlite3_str *t, sqlite3_stmt *q, int include_full
     " output_truncated, tool_summary, descendants_json, pending_perm_json, pending_ask_id, error, turns,"              \
     " input_tokens, output_tokens, cost_usd, has_cost, created_ms, updated_ms, finished_ms,"                           \
     " coalesce(length(CAST(output_text AS BLOB)), 0), kind, transport, active_tool, tool_count, started_ms,"           \
-    " context_used, context_size, coalesce(transcript_json, '[]') FROM pic_subagent"
+    " context_used, context_size, coalesce(transcript_json, '[]'), coalesce(quota_json, '[]') FROM pic_subagent"
 
 #define SA_SELECT_LIST_COLS_LEGACY                                                                                     \
     "SELECT id, parent_session, harness, protocol, agent_name, title, task, role_name, model, context_mode,"           \
     " permission_mode, deliver_mode, state, child_session_id, substr(coalesce(output_text,''), 1, 512),"               \
     " output_truncated, tool_summary, descendants_json, pending_perm_json, pending_ask_id, error, turns,"              \
     " input_tokens, output_tokens, cost_usd, has_cost, created_ms, updated_ms, finished_ms,"                           \
-    " coalesce(length(CAST(output_text AS BLOB)), 0), '', 'stdio', NULL, 0, 0, 0, 0, '[]' FROM pic_subagent"
+    " coalesce(length(CAST(output_text AS BLOB)), 0), '', 'stdio', NULL, 0, 0, 0, 0, '[]', '[]' FROM pic_subagent"
 
 #define SA_SELECT_FULL_COLS                                                                                            \
     "SELECT id, parent_session, harness, protocol, agent_name, title, task, role_name, model, context_mode,"           \
@@ -5389,14 +5436,14 @@ static void sa_append_row_json(sqlite3_str *t, sqlite3_stmt *q, int include_full
     " descendants_json, pending_perm_json, pending_ask_id, error, turns, input_tokens, output_tokens, cost_usd,"       \
     " has_cost, created_ms, updated_ms, finished_ms, coalesce(length(CAST(output_text AS BLOB)), 0),"                  \
     " kind, transport, active_tool, tool_count, started_ms, context_used, context_size,"                               \
-    " coalesce(transcript_json, '[]') FROM pic_subagent"
+    " coalesce(transcript_json, '[]'), coalesce(quota_json, '[]') FROM pic_subagent"
 
 #define SA_SELECT_FULL_COLS_LEGACY                                                                                     \
     "SELECT id, parent_session, harness, protocol, agent_name, title, task, role_name, model, context_mode,"           \
     " permission_mode, deliver_mode, state, child_session_id, output_text, output_truncated, tool_summary,"           \
     " descendants_json, pending_perm_json, pending_ask_id, error, turns, input_tokens, output_tokens, cost_usd,"       \
     " has_cost, created_ms, updated_ms, finished_ms, coalesce(length(CAST(output_text AS BLOB)), 0),"                  \
-    " '', 'stdio', NULL, 0, 0, 0, 0, '[]' FROM pic_subagent"
+    " '', 'stdio', NULL, 0, 0, 0, 0, '[]', '[]' FROM pic_subagent"
 
 char *pic_subagent_list_json(const char *db_path, const char *session, int all, char *err, size_t errcap) {
     pic_store s;
