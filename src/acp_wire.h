@@ -142,6 +142,8 @@ const char *pic_acp_available_efforts(const pic_acp_conn *c);
 int pic_acp_supports_spec_system_prompt(const pic_acp_conn *c);
 /* 1 when agentCapabilities advertises native systemPrompt / _meta.systemPrompt support, else 0. */
 int pic_acp_supports_system_prompt(const pic_acp_conn *c);
+/* 1 when agentCapabilities advertises session/resume or session/load support, else 0. */
+int pic_acp_supports_session_load(const pic_acp_conn *c);
 /* Returns a malloc'd prompt text: prepends PRE when non-empty and the agent does not
  * advertise native systemPrompt support, else returns a copy of PROMPT. NULL on OOM. */
 char *pic_acp_prepend_preamble(const pic_acp_conn *c, const char *pre, const char *prompt);
@@ -152,6 +154,11 @@ char *pic_acp_prepend_preamble(const pic_acp_conn *c, const char *pre, const cha
  * session_id_out (cap bytes). 0 or -1. */
 int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char *session_id_out, size_t cap, char *err,
                         size_t errcap);
+
+/* Reattaches an existing ACP session (prefers session/resume when advertised, falling back to
+ * session/load) and applies optional model/thinking/permission_mode when advertised. 0 or -1. */
+int pic_acp_session_load(pic_acp_conn *c, const char *session_id, const pic_acp_session_opts *opts, char *err,
+                         size_t errcap);
 
 /* Runs session/set_mode for session_id. 0, or -1 with err. */
 int pic_acp_set_mode(pic_acp_conn *c, const char *session_id, const char *mode_id, char *err, size_t errcap);

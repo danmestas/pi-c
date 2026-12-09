@@ -237,6 +237,7 @@ typedef struct {
      * of archived ones (pick_archived: a unarchives) */
     char **pick_ids, **pick_rows;
     char *pick_mark; /* rows marked with space, deleted together by d */
+    unsigned char *pick_portal; /* 1 when row is a resumable/live portal */
     int npick, pick_at, picking, pick_trash, pick_archived;
     char pick_filter[64]; /* what / typed in the picker: only the rows with it are listed */
     int pick_filtering;   /* keys type into pick_filter */
@@ -392,7 +393,9 @@ typedef struct {
      * wired live to a subagent/subharness via subagent_update push events. */
     struct {
         int on;
-        int standalone; /* 1 when started via `pic --harness NAME` */
+        int standalone; /* 1 when started via `pic --harness NAME` or `pic --portal ID` without parent */
+        int live;       /* 1 when a live worker process is currently attached */
+        int resumable;  /* 1 when persisted ACP session can be resumed */
         char id[65];
         char kind[16];
         char harness[64];
@@ -586,6 +589,8 @@ static int ag_has_running(const app *a);
 static void ag_hud_lines(app *a, tui_lines *tail, const char *spinner);
 static void ag_on_update(app *a, const char *ev);
 static int portal_open(app *a, const char *id, int in_panel);
+static int portal_open_start(app *a, const char *id, int standalone);
+static int portal_ensure_live(app *a);
 static void startup_header(app *a);
 static void warn_flush(app *a);
 
@@ -4329,6 +4334,7 @@ static void pick_free(app *a) {
     free(a->pick_ids);
     free(a->pick_rows);
     free(a->pick_mark);
+    free(a->pick_portal);
     for (int i = 0; a->pick_ws && i < a->npick; i++) {
         free(a->pick_ws[i]);
     }
@@ -4336,6 +4342,7 @@ static void pick_free(app *a) {
     a->pick_ws = NULL;
     a->pick_ids = a->pick_rows = NULL;
     a->pick_mark = NULL;
+    a->pick_portal = NULL;
     a->npick = a->pick_at = a->picking = a->pick_trash = a->pick_archived = 0;
 }
 
@@ -4368,6 +4375,7 @@ typedef struct {
     int *first, *next, *key, *order, n, out;
     char **ids, **rows, **parents;
     char **nids, **nrows;
+    unsigned char *portal, *nportal;
 } pick_tree_ctx;
 
 static void pick_walk(pick_tree_ctx *c, int node, int depth, const char *anc, int last) {
@@ -4377,6 +4385,9 @@ static void pick_walk(pick_tree_ctx *c, int node, int depth, const char *anc, in
     }
     (void)snprintf(row, sizeof row, "%s%s", prefix, c->rows[node]);
     c->nids[c->out] = c->ids[node];
+    if (c->nportal) {
+        c->nportal[c->out] = c->portal ? c->portal[node] : 0;
+    }
     c->nrows[c->out++] = strdup(row);
     for (int ch = c->first[node]; ch >= 0; ch = c->next[ch]) {
         char sub[256];
@@ -4400,9 +4411,11 @@ static void pick_tree(app *a, char **parents) {
     c.key = n ? malloc((size_t)n * sizeof *c.key) : NULL;
     c.nids = n ? malloc((size_t)n * sizeof *c.nids) : NULL;
     c.nrows = n ? malloc((size_t)n * sizeof *c.nrows) : NULL;
+    c.nportal = n && a->pick_portal ? malloc((size_t)n * sizeof *c.nportal) : NULL;
     c.ids = a->pick_ids;
     c.rows = a->pick_rows;
-    if (n && par && tail && ord && c.first && c.next && c.key && c.nids && c.nrows) {
+    c.portal = a->pick_portal;
+    if (n && par && tail && ord && c.first && c.next && c.key && c.nids && c.nrows && (!a->pick_portal || c.nportal)) {
         for (int i = 0; i < n; i++) {
             par[i] = -1;
             for (int j = 0; j < n && parents[i]; j++) {
@@ -4454,6 +4467,9 @@ static void pick_tree(app *a, char **parents) {
             }
             memcpy(a->pick_ids, c.nids, (size_t)n * sizeof *c.nids);
             memcpy(a->pick_rows, c.nrows, (size_t)n * sizeof *c.nrows);
+            if (a->pick_portal && c.nportal) {
+                memcpy(a->pick_portal, c.nportal, (size_t)n * sizeof *c.nportal);
+            }
         } else { /* a cycle left rows out: keep the flat list */
             for (int i = 0; i < c.out; i++) {
                 free(c.nrows[i]);
@@ -4468,6 +4484,7 @@ static void pick_tree(app *a, char **parents) {
     free(c.key);
     free(c.nids);
     free(c.nrows);
+    free(c.nportal);
 }
 
 enum { LIST_RESUME, LIST_TRASH, LIST_ARCHIVED };
@@ -4489,6 +4506,7 @@ static void open_list(app *a, int mode) {
     const char *args[] = {"sessions", all ? "--all" : trash ? "trash" : mode == LIST_ARCHIVED ? "archived" : "--json",
                           all || mode ? "--json" : NULL, NULL};
     char *out = NULL, **parents = NULL, here[PATH_MAX];
+    long long *updated = NULL;
     pick_free(a);
     if (all && !realpath(a->o->workspace, here)) {
         (void)snprintf(here, sizeof here, "%s", a->o->workspace);
@@ -4501,6 +4519,8 @@ static void open_list(app *a, int mode) {
     if (out) {
         for (char *line = out, *nl; line && *line; line = nl ? nl + 1 : NULL) {
             char *id, *title, *forked, *ws = NULL, row[512], **ids, **rows, **pp, **wss, when[32] = "";
+            unsigned char *pts;
+            long long *ups, ums = 0;
             nl = strchr(line, '\n');
             if (nl) {
                 *nl = '\0';
@@ -4509,7 +4529,8 @@ static void open_list(app *a, int mode) {
             title = jget(a, line, "$.title");
             forked = trash || all ? NULL : jget(a, line, "$.forkedFrom");
             if (!trash) {
-                time_t t = (time_t)(jnum(a, line, "$.updatedMs") / 1000);
+                ums = jnum(a, line, "$.updatedMs");
+                time_t t = (time_t)(ums / 1000);
                 struct tm tmv;
                 if (t > 0 && localtime_r(&t, &tmv)) {
                     (void)strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
@@ -4560,14 +4581,24 @@ static void open_list(app *a, int mode) {
             if (pp) {
                 parents = pp;
             }
+            pts = id ? realloc(a->pick_portal, (size_t)(a->npick + 1) * sizeof *pts) : NULL;
+            if (pts) {
+                a->pick_portal = pts;
+            }
+            ups = id ? realloc(updated, (size_t)(a->npick + 1) * sizeof *ups) : NULL;
+            if (ups) {
+                updated = ups;
+            }
             wss = id && all ? realloc(a->pick_ws, (size_t)(a->npick + 1) * sizeof *wss) : NULL;
             if (wss) {
                 a->pick_ws = wss;
             }
-            if (id && ids && rows && pp && (!all || wss)) {
+            if (id && ids && rows && pp && pts && ups && (!all || wss)) {
                 a->pick_ids[a->npick] = id;
                 a->pick_rows[a->npick] = strdup(row);
                 parents[a->npick] = forked;
+                a->pick_portal[a->npick] = 0;
+                updated[a->npick] = ums;
                 if (all) {
                     a->pick_ws[a->npick] = ws;
                     ws = NULL;
@@ -4582,6 +4613,111 @@ static void open_list(app *a, int mode) {
         }
     }
     free(out);
+    if (mode == LIST_RESUME && !all && cl_db) {
+        char *sdata = cl_ask("get_subagents", "\"all\":true", NULL, 0);
+        sqlite3_stmt *q = NULL;
+        int added_portal = 0;
+        if (sdata &&
+            sqlite3_prepare_v2(
+                cl_db,
+                "SELECT json_extract(value,'$.id'), coalesce(json_extract(value,'$.harness'),'pic'),"
+                " coalesce(json_extract(value,'$.title'),''), coalesce(json_extract(value,'$.turns'),0),"
+                " coalesce(json_extract(value,'$.updatedMs'),0), coalesce(json_extract(value,'$.live'),0)"
+                " FROM json_each(?1, '$.subagents')"
+                " WHERE json_extract(value,'$.deliverMode') = 'portal'"
+                "   AND (coalesce(json_extract(value,'$.live'),0) = 1"
+                "        OR coalesce(json_extract(value,'$.resumable'),0) = 1)"
+                " ORDER BY coalesce(json_extract(value,'$.updatedMs'),0) DESC",
+                -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, sdata, -1, SQLITE_STATIC);
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                const char *pid = (const char *)sqlite3_column_text(q, 0);
+                const char *har = (const char *)sqlite3_column_text(q, 1);
+                const char *tit = (const char *)sqlite3_column_text(q, 2);
+                long long turns = sqlite3_column_int64(q, 3);
+                long long ums = sqlite3_column_int64(q, 4);
+                int is_live = sqlite3_column_int(q, 5) == 1;
+                char when[32] = "", row[512], c_tit[200], c_har[64];
+                char **ids, **rows, **pp;
+                unsigned char *pts;
+                long long *ups;
+                if (!pid || !*pid) {
+                    continue;
+                }
+                {
+                    time_t t = (time_t)(ums / 1000);
+                    struct tm tmv;
+                    if (t > 0 && localtime_r(&t, &tmv)) {
+                        (void)strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
+                    }
+                }
+                ag_sanitize_1line(har && *har ? har : "pic", c_har, sizeof c_har, 32);
+                ag_sanitize_1line(tit && *tit ? tit : "-", c_tit, sizeof c_tit, 120);
+                (void)snprintf(row, sizeof row, "%s  %3lld  %s  [portal \xc2\xb7 %s] %s%s", pid, turns, when, c_har, c_tit,
+                               is_live ? "  \xe2\x97\x8f live" : "");
+                for (char *c = row; *c; c++) {
+                    *c = *c == '\n' ? ' ' : *c;
+                }
+                if (a->pick_filter[0] && !has_ci(row, a->pick_filter)) {
+                    continue;
+                }
+                ids = realloc(a->pick_ids, (size_t)(a->npick + 1) * sizeof *ids);
+                if (ids) {
+                    a->pick_ids = ids;
+                }
+                rows = realloc(a->pick_rows, (size_t)(a->npick + 1) * sizeof *rows);
+                if (rows) {
+                    a->pick_rows = rows;
+                }
+                pp = realloc(parents, (size_t)(a->npick + 1) * sizeof *pp);
+                if (pp) {
+                    parents = pp;
+                }
+                pts = realloc(a->pick_portal, (size_t)(a->npick + 1) * sizeof *pts);
+                if (pts) {
+                    a->pick_portal = pts;
+                }
+                ups = realloc(updated, (size_t)(a->npick + 1) * sizeof *ups);
+                if (ups) {
+                    updated = ups;
+                }
+                if (ids && rows && pp && pts && ups) {
+                    a->pick_ids[a->npick] = strdup(pid);
+                    a->pick_rows[a->npick] = strdup(row);
+                    parents[a->npick] = NULL;
+                    a->pick_portal[a->npick] = 1;
+                    updated[a->npick] = ums;
+                    a->npick++;
+                    added_portal = 1;
+                }
+            }
+        }
+        sqlite3_finalize(q);
+        free(sdata);
+        if (added_portal && a->npick > 1 && updated) {
+            /* Stable insertion sort by updatedMs descending so portals interleave chronologically. */
+            for (int i = 1; i < a->npick; i++) {
+                char *tid = a->pick_ids[i], *trow = a->pick_rows[i], *tpar = parents[i];
+                unsigned char tpt = a->pick_portal[i];
+                long long tu = updated[i];
+                int j = i - 1;
+                while (j >= 0 && updated[j] < tu) {
+                    a->pick_ids[j + 1] = a->pick_ids[j];
+                    a->pick_rows[j + 1] = a->pick_rows[j];
+                    parents[j + 1] = parents[j];
+                    a->pick_portal[j + 1] = a->pick_portal[j];
+                    updated[j + 1] = updated[j];
+                    j--;
+                }
+                a->pick_ids[j + 1] = tid;
+                a->pick_rows[j + 1] = trow;
+                parents[j + 1] = tpar;
+                a->pick_portal[j + 1] = tpt;
+                updated[j + 1] = tu;
+            }
+        }
+    }
+    free(updated);
     if (!trash && !all) {
         pick_tree(a, parents);
     }
@@ -4662,6 +4798,10 @@ static void pick_reload(app *a, const char *id) {
 /* d in the picker: the marked conversations, or the selected one, deleted; u undoes it. */
 /* a in the picker: the selected conversation archived (in /resume) or unarchived (in /archived). */
 static void pick_archive(app *a) {
+    if (a->pick_portal && a->pick_portal[a->pick_at]) {
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, "Portals cannot be archived here; use /agents to manage them.");
+        return;
+    }
     const char *args[] = {a->pick_archived ? "unarchive" : "archive", a->pick_ids[a->pick_at], NULL};
     char *out = NULL, *err = NULL, id[64], title[200], why[256] = "";
     char *at = a->npick > a->pick_at + 1 ? strdup(a->pick_ids[a->pick_at + 1]) : NULL;
@@ -4682,6 +4822,9 @@ static void pick_archive(app *a) {
 }
 
 static void pick_delete(app *a) {
+    if (a->npick <= 0) {
+        return;
+    }
     const char **args = calloc((size_t)a->npick + 3, sizeof *args);
     char *out = NULL, *err = NULL, id[64], title[200], why[256] = "";
     int n = 0, marked = 0, current = 0;
@@ -4694,9 +4837,14 @@ static void pick_delete(app *a) {
         marked += a->pick_mark && a->pick_mark[i];
     }
     for (int i = 0; i < a->npick; i++) {
-        if (marked ? a->pick_mark[i] : i == a->pick_at) {
+        if ((marked ? a->pick_mark[i] : i == a->pick_at) && !(a->pick_portal && a->pick_portal[i])) {
             args[n++] = a->pick_ids[i];
         }
+    }
+    if (n == 2) {
+        free(args);
+        (void)snprintf(a->pick_msg, sizeof a->pick_msg, "Portals cannot be deleted here; use /agents to manage them.");
+        return;
     }
     (void)run_capture(a, args, &out, &err);
     free(args);
@@ -4931,6 +5079,20 @@ static void resume_word(app *a, const char *word) {
     if (resume_find(a, word, id, sizeof id, &ambiguous)) {
         resume(a, id);
         return;
+    }
+    if (!ambiguous) {
+        char *m = cl_member("subagentId", word);
+        char *data = m ? cl_ask("inspect_subagent", m, NULL, 0) : NULL;
+        free(m);
+        if (data) {
+            char *dm = cl_get(data, "$.subagent.deliverMode");
+            int is_portal = dm && strcmp(dm, "portal") == 0;
+            free(dm);
+            free(data);
+            if (is_portal && portal_open(a, word, 0) == 0) {
+                return;
+            }
+        }
     }
     if (ambiguous) {
         notice(a, RED, "ambiguous: %d conversations start with %s", ambiguous, word);
@@ -5481,7 +5643,13 @@ static void open_models(app *a, const char *filter) {
 static void portal_open_models(app *a) {
     char copy[1024];
     const char *items[128];
-    size_t count = pt_csv_split(a->pt.available_models, copy, sizeof copy, items, sizeof items / sizeof items[0]);
+    size_t count;
+    if (!a->pt.live && a->pt.resumable && !a->pt.available_models[0]) {
+        if (portal_ensure_live(a) != 0) {
+            return;
+        }
+    }
+    count = pt_csv_split(a->pt.available_models, copy, sizeof copy, items, sizeof items / sizeof items[0]);
     if (count == 0) {
         const char *cur = a->pt.model[0] ? a->pt.model : "(default)";
         pt_notice(a, DIM, "model: %s (harness lists no selectable models)", cur);
@@ -14124,7 +14292,8 @@ static void pt_hydrate(app *a, const char *data) {
          *cost_s = cl_get(data, "$.subagent.costUsd");
     char *tc_s = cl_get(data, "$.subagent.toolCount"), *hc_s = cl_get(data, "$.subagent.hasCost"),
          *cu_s = cl_get(data, "$.subagent.contextUsed"), *cs_s = cl_get(data, "$.subagent.contextSize"),
-         *sm_s = cl_get(data, "$.subagent.startedMs"), *qw_s = cl_get(data, "$.subagent.quotaWindows");
+         *sm_s = cl_get(data, "$.subagent.startedMs"), *qw_s = cl_get(data, "$.subagent.quotaWindows"),
+         *lv_s = cl_get(data, "$.subagent.live"), *res_s = cl_get(data, "$.subagent.resumable");
     char hdr[512];
     int tx_count = 0;
 
@@ -14155,6 +14324,8 @@ static void pt_hydrate(app *a, const char *data) {
         (void)snprintf(a->pt.quota_json, sizeof a->pt.quota_json, "%s", qw_s);
     }
     a->pt.started_ms = sm_s ? strtoll(sm_s, NULL, 10) : 0;
+    a->pt.live = lv_s && (strcmp(lv_s, "1") == 0 || strcmp(lv_s, "true") == 0);
+    a->pt.resumable = res_s && (strcmp(res_s, "1") == 0 || strcmp(res_s, "true") == 0);
 
     if (!a->pt.tr) {
         a->pt.tr = tui_transcript_new();
@@ -14304,6 +14475,8 @@ static void pt_hydrate(app *a, const char *data) {
     free(cs_s);
     free(sm_s);
     free(qw_s);
+    free(lv_s);
+    free(res_s);
 }
 
 static void portal_enter_data(app *a, const char *data, int standalone) {
@@ -14343,24 +14516,126 @@ static void portal_enter_data(app *a, const char *data, int standalone) {
     (void)tui_render_edge(a->r, 1);
 }
 
-static int portal_open(app *a, const char *id, int in_panel) {
+static int portal_ensure_live(app *a) {
     char err[PIC_ERR_CAP] = "";
+    char *m, *data;
+    if (!a->pt.on || !a->pt.id[0]) {
+        return -1;
+    }
+    if (a->pt.live && strcmp(a->pt.state, "stopped") != 0 && strcmp(a->pt.state, "failed") != 0) {
+        return 0;
+    }
+    if (!a->pt.resumable) {
+        pt_notice(a, RED, "This session cannot be resumed; start a new one with /portal %s",
+                  a->pt.harness[0] ? a->pt.harness : "pic");
+        return -1;
+    }
+    m = cl_member("subagentId", a->pt.id);
+    data = m ? cl_ask("resume_subagent", m, err, sizeof err) : NULL;
+    free(m);
+    if (!data) {
+        pt_notice(a, RED, "Could not resume session: %s", err[0] ? err : "resume failed");
+        return -1;
+    }
+    {
+        char *st = cl_get(data, "$.subagent.state"), *mdl = cl_get(data, "$.subagent.model"),
+             *eff = cl_get(data, "$.subagent.thinking"), *pm = cl_get(data, "$.subagent.permissionMode"),
+             *avm = cl_get(data, "$.subagent.availableModels"), *ave = cl_get(data, "$.subagent.availableEfforts");
+        a->pt.live = 1;
+        a->pt.resumable = 0;
+        a->pt.error[0] = '\0';
+        ag_sanitize_impl(st && *st ? st : "idle", a->pt.state, sizeof a->pt.state, sizeof a->pt.state - 1, 0);
+        if (mdl && *mdl) {
+            ag_sanitize_impl(mdl, a->pt.model, sizeof a->pt.model, sizeof a->pt.model - 1, 0);
+        }
+        if (eff && *eff) {
+            ag_sanitize_impl(eff, a->pt.effort, sizeof a->pt.effort, sizeof a->pt.effort - 1, 0);
+        }
+        if (pm && *pm) {
+            ag_sanitize_impl(pm, a->pt.perm_mode, sizeof a->pt.perm_mode, sizeof a->pt.perm_mode - 1, 0);
+        }
+        if (avm && *avm) {
+            ag_sanitize_impl(avm, a->pt.available_models, sizeof a->pt.available_models,
+                             sizeof a->pt.available_models - 1, 0);
+        }
+        if (ave && *ave) {
+            ag_sanitize_impl(ave, a->pt.available_efforts, sizeof a->pt.available_efforts,
+                             sizeof a->pt.available_efforts - 1, 0);
+        }
+        free(st);
+        free(mdl);
+        free(eff);
+        free(pm);
+        free(avm);
+        free(ave);
+    }
+    free(data);
+    sync_progress(a);
+    ag_drain_push(a);
+    return 0;
+}
+
+static int portal_open_ex(app *a, const char *id, int in_panel, int standalone, int is_start, int quiet_not_found,
+                          char *err_out, size_t err_cap) {
+    char err[PIC_ERR_CAP] = "";
+    char rerr[PIC_ERR_CAP] = "";
     char *m = cl_member("subagentId", id);
     char *data = m ? cl_ask("inspect_subagent", m, err, sizeof err) : NULL;
     free(m);
     if (!data) {
-        if (in_panel) {
-            ag_note(a, 1, "%s%s", err[0] ? err : "cannot open portal", "");
-        } else if (a->pt.on) {
-            pt_notice(a, RED, "%s", err[0] ? err : "cannot open portal");
-        } else {
-            notice(a, RED, "%s", err[0] ? err : "cannot open portal");
+        if (err_out && err_cap) {
+            (void)snprintf(err_out, err_cap, "%s", err);
+        }
+        if (!quiet_not_found) {
+            if (in_panel) {
+                ag_note(a, 1, "%s%s", err[0] ? err : "cannot open portal", "");
+            } else if (a->pt.on) {
+                pt_notice(a, RED, "%s", err[0] ? err : "cannot open portal");
+            } else {
+                int had_hdr = a->header_shown;
+                ensure_header(a);
+                notice(a, RED, "%s", err[0] ? err : "cannot open portal");
+                if (had_hdr && is_start) {
+                    redraw_transcript(a);
+                }
+            }
         }
         return -1;
     }
-    portal_enter_data(a, data, 0);
+    {
+        char *lv_s = cl_get(data, "$.subagent.live"), *res_s = cl_get(data, "$.subagent.resumable"),
+             *cid = cl_get(data, "$.subagent.id");
+        int is_live = lv_s && (strcmp(lv_s, "1") == 0 || strcmp(lv_s, "true") == 0);
+        int is_resumable = res_s && (strcmp(res_s, "1") == 0 || strcmp(res_s, "true") == 0);
+        if (!is_live && is_resumable) {
+            char *rm = cl_member("subagentId", cid && *cid ? cid : id);
+            char *rdata = rm ? cl_ask("resume_subagent", rm, rerr, sizeof rerr) : NULL;
+            free(rm);
+            if (rdata) {
+                free(data);
+                data = rdata;
+                rerr[0] = '\0';
+                ag_drain_push(a);
+            }
+        }
+        free(lv_s);
+        free(res_s);
+        free(cid);
+    }
+    portal_enter_data(a, data, standalone);
     free(data);
+    if (rerr[0]) {
+        pt_notice(a, YELLOW, "Could not resume session (%s); showing saved transcript.", rerr);
+    }
     return 0;
+}
+
+static int portal_open(app *a, const char *id, int in_panel) {
+    return portal_open_ex(a, id, in_panel, 0, 0, 0, NULL, 0);
+}
+
+static int portal_open_start(app *a, const char *id, int standalone) {
+    return portal_open_ex(a, id, 0, standalone, 1, 0, NULL, 0);
 }
 
 static const char *pt_map_perm(const char *raw) {
@@ -14463,6 +14738,8 @@ static void portal_close(app *a) {
     ensure_header(a);
     a->pt.on = 0;
     a->pt.standalone = 0;
+    a->pt.live = 0;
+    a->pt.resumable = 0;
     a->pt.id[0] = '\0';
     a->pt.effort[0] = '\0';
     a->pt.available_models[0] = '\0';
@@ -14518,6 +14795,13 @@ static void portal_on_update(app *a, const char *ev) {
 
     if (st && *st) {
         ag_sanitize_impl(st, a->pt.state, sizeof a->pt.state, sizeof a->pt.state - 1, 0);
+        if (strcmp(st, "running") == 0 || strcmp(st, "requires_action") == 0 || strcmp(st, "idle") == 0) {
+            a->pt.live = 1;
+            a->pt.resumable = 0;
+        } else if (strcmp(st, "stopped") == 0 || strcmp(st, "failed") == 0) {
+            a->pt.live = 0;
+            a->pt.resumable = 1;
+        }
     }
     if (mdl && *mdl) {
         ag_sanitize_impl(mdl, a->pt.model, sizeof a->pt.model, sizeof a->pt.model - 1, 0);
@@ -15025,9 +15309,15 @@ static void pt_commit_image(app *a, const unsigned char *data, size_t len, const
 
 static void portal_send_prompt(app *a, const char *msg, int interrupt, const tui_attachment *images, size_t nimages) {
     char err[PIC_ERR_CAP] = "";
-    sqlite3_str *t = sqlite3_str_new(NULL);
+    sqlite3_str *t;
     char *m, *data;
-    int was_running = strcmp(a->pt.state, "running") == 0 || strcmp(a->pt.state, "requires_action") == 0;
+    int was_running;
+    if (portal_ensure_live(a) != 0) {
+        tui_editor_set(a->ed, msg);
+        return;
+    }
+    t = sqlite3_str_new(NULL);
+    was_running = strcmp(a->pt.state, "running") == 0 || strcmp(a->pt.state, "requires_action") == 0;
     sqlite3_str_appendall(t, "\"subagentId\":");
     cl_quote_to(t, a->pt.id);
     sqlite3_str_appendall(t, ",\"message\":");
@@ -15256,8 +15546,12 @@ static int portal_handle_key(app *a, const tui_key *k) {
 
 static int portal_configure(app *a, const char *model, const char *thinking, const char *perm_mode) {
     char err[PIC_ERR_CAP] = "";
-    sqlite3_str *t = sqlite3_str_new(NULL);
+    sqlite3_str *t;
     char *m, *data;
+    if (portal_ensure_live(a) != 0) {
+        return -1;
+    }
+    t = sqlite3_str_new(NULL);
     sqlite3_str_appendall(t, "\"subagentId\":");
     cl_quote_to(t, a->pt.id);
     if (model && *model) {
@@ -15483,6 +15777,8 @@ static void portal_submit(app *a, const char *msg, int interrupt, const tui_atta
                 "  /cancel, /stop       cancel the running turn (esc)\n"
                 "  /agents              open the subagents panel\n"
                 "  /portal [TARGET]     switch to another subagent or harness\n"
+                "  /resume [ID]         resume another conversation or portal\n"
+                "  /restart             restart pic and resume this portal\n"
                 "  /back                return to parent conversation (ctrl+b)\n"
                 "  /auth, /settings     open Auth or Settings panel\n"
                 "  /copy, /hotkeys      copy last reply or show keyboard shortcuts\n"
@@ -15509,6 +15805,19 @@ static void portal_submit(app *a, const char *msg, int interrupt, const tui_atta
         }
         if (strcmp(pcmd, "/portal") == 0) {
             portal_command(a, rest);
+            return;
+        }
+        if (strcmp(pcmd, "/resume") == 0) {
+            portal_close(a);
+            if (*rest) {
+                resume_word(a, rest);
+            } else {
+                open_picker(a);
+            }
+            return;
+        }
+        if (strcmp(pcmd, "/restart") == 0) {
+            up_restart_ask(a);
             return;
         }
         if (strcmp(pcmd, "/settings") == 0 || strcmp(pcmd, "/config") == 0) {
@@ -15585,18 +15894,11 @@ static void portal_command(app *a, const char *arg) {
         (void)portal_spawn_and_open(a, target, mode_tok[0] ? mode_tok : NULL, 0);
         return;
     }
-    /* Otherwise try opening an existing subagent by exact id, unique suffix, or unique prefix. */
+    /* Otherwise try opening (and resuming) an existing subagent by exact id, unique suffix, or unique prefix. */
     {
         char err[PIC_ERR_CAP] = "";
-        if (!mode_tok[0]) {
-            char *m = cl_member("subagentId", target);
-            char *data = m ? cl_ask("inspect_subagent", m, err, sizeof err) : NULL;
-            free(m);
-            if (data) {
-                portal_enter_data(a, data, 0);
-                free(data);
-                return;
-            }
+        if (!mode_tok[0] && portal_open_ex(a, target, 0, 0, 0, 1, err, sizeof err) == 0) {
+            return;
         }
         if (a->pt.on) {
             pt_notice(a, RED, "%s", err[0] ? err : "no subagent or harness with that name");
@@ -18068,11 +18370,14 @@ static void on_key(app *a, tui_key *k) {
         } else if (k->kind == TUI_KEY_ENTER && a->npick > 0) {
             char *id = strdup(a->pick_ids[a->pick_at]), *ws = a->pick_ws && a->pick_ws[a->pick_at] ? strdup(a->pick_ws[a->pick_at]) : NULL;
             int trash = a->pick_trash;
+            int is_portal = a->pick_portal && a->pick_portal[a->pick_at];
             pick_close(a);
             if (id && ws) { /* another folder's: this pic is bound to its own */
                 notice(a, DIM, "That conversation is in %s: cd there and run\n  pic tui --session %s", ws, id);
             } else if (id && trash) {
                 trash_restore(a, id);
+            } else if (id && is_portal) {
+                (void)portal_open(a, id, 0);
             } else if (id) {
                 resume(a, id);
             }
@@ -18096,7 +18401,9 @@ static void on_key(app *a, tui_key *k) {
         } else if (!a->pick_trash && k->kind == TUI_KEY_CHAR && strcmp(k->text, "a") == 0) {
             pick_archive(a);
         } else if (!a->pick_trash && !a->pick_archived && k->kind == TUI_KEY_CHAR && strcmp(k->text, " ") == 0 && a->pick_mark) {
-            a->pick_mark[a->pick_at] = !a->pick_mark[a->pick_at];
+            if (!(a->pick_portal && a->pick_portal[a->pick_at])) {
+                a->pick_mark[a->pick_at] = !a->pick_mark[a->pick_at];
+            }
             if (a->pick_at + 1 < a->npick) {
                 a->pick_at++;
             }
@@ -18637,14 +18944,30 @@ static void up_tick(app *a) {
     }
 }
 
+static int portal_busy(const app *a) {
+    return a->pt.on && (strcmp(a->pt.state, "running") == 0 || strcmp(a->pt.state, "requires_action") == 0 || a->pt.nqueued > 0);
+}
+
 static void up_restart_ask(app *a) {
     if (!a->up_stamp[0]) {
-        notice(a, RED, "/restart is not available here: this platform cannot find pic's own file");
+        if (a->pt.on) {
+            pt_notice(a, RED, "/restart is not available here: this platform cannot find pic's own file");
+        } else {
+            notice(a, RED, "/restart is not available here: this platform cannot find pic's own file");
+        }
     } else if (a->up_want) {
-        notice(a, DIM, "Already restarting after this reply");
-    } else if (a->working || a->bash.running || a->nqueue) {
+        if (a->pt.on) {
+            pt_notice(a, DIM, "Already restarting after this reply");
+        } else {
+            notice(a, DIM, "Already restarting after this reply");
+        }
+    } else if (a->working || a->bash.running || a->nqueue || portal_busy(a)) {
         a->up_want = 1;
-        notice(a, DIM, "restarting after this reply");
+        if (a->pt.on) {
+            pt_notice(a, DIM, "restarting after this reply");
+        } else {
+            notice(a, DIM, "restarting after this reply");
+        }
     } else {
         a->up_want = 1;
     }
@@ -18652,7 +18975,7 @@ static void up_restart_ask(app *a) {
 
 /* The loop's end: a restart asked for and nothing left running. */
 static void up_pump(app *a) {
-    if (a->up_want && !a->working && !a->bash.running && !a->nqueue) {
+    if (a->up_want && !a->working && !a->bash.running && !a->nqueue && !portal_busy(a)) {
         const char *draft = a->ed ? tui_editor_text(a->ed) : NULL; /* the editor is freed before the exec */
         if (draft && *draft && strlen(draft) <= UP_DRAFT_MAX) {
             (void)setenv("PIC_RESTART_DRAFT", draft, 1);
@@ -18664,9 +18987,9 @@ static void up_pump(app *a) {
 
 /* Starts the file again on the conversation (the draft is already in PIC_RESTART_DRAFT), with the store's key
  * in a pipe (cred.h's pic_cred_handoff, as pic remote does). Returns only when it could not. */
-static void up_exec(const app *a) {
+static void up_exec(const app *a, const char *portal_id) {
     const pic_tui_options *o = a->o;
-    size_t n = 0, cap = 32 + 2 * o->nskills + 2 * o->nprompt_templates + 2 * o->nscoped_models;
+    size_t n = 0, cap = 36 + 2 * o->nskills + 2 * o->nprompt_templates + 2 * o->nscoped_models;
     const char **argv = malloc(cap * sizeof *argv);
     int keyfd;
     if (!argv) {
@@ -18730,6 +19053,10 @@ static void up_exec(const app *a) {
         argv[n++] = "--session";
         argv[n++] = a->conversation;
     }
+    if (portal_id && *portal_id) {
+        argv[n++] = "--portal";
+        argv[n++] = portal_id;
+    }
     argv[n] = NULL;
     if ((keyfd = pic_cred_handoff()) >= 0) {
         char num[16];
@@ -18747,12 +19074,67 @@ static void up_exec(const app *a) {
     }
 }
 
+static int latest_portal_info(char *id_out, size_t id_cap, char *parent_out, size_t parent_cap, long long *updated_out) {
+    char *sdata;
+    sqlite3_stmt *q = NULL;
+    int found = 0;
+    if (id_out && id_cap) {
+        id_out[0] = '\0';
+    }
+    if (parent_out && parent_cap) {
+        parent_out[0] = '\0';
+    }
+    if (updated_out) {
+        *updated_out = 0;
+    }
+    if (!cl_db) {
+        return 0;
+    }
+    sdata = cl_ask("get_subagents", "\"all\":true", NULL, 0);
+    if (sdata &&
+        sqlite3_prepare_v2(
+            cl_db,
+            "SELECT json_extract(value,'$.id'), coalesce(json_extract(value,'$.parentSession'),''),"
+            " coalesce(json_extract(value,'$.updatedMs'),0)"
+            " FROM json_each(?1, '$.subagents')"
+            " WHERE json_extract(value,'$.deliverMode') = 'portal'"
+            "   AND (coalesce(json_extract(value,'$.live'),0) = 1"
+            "        OR coalesce(json_extract(value,'$.resumable'),0) = 1)"
+            " ORDER BY coalesce(json_extract(value,'$.updatedMs'),0) DESC"
+            " LIMIT 1",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, sdata, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            const char *pid = (const char *)sqlite3_column_text(q, 0);
+            const char *par = (const char *)sqlite3_column_text(q, 1);
+            if (pid && *pid) {
+                if (id_out && id_cap) {
+                    (void)snprintf(id_out, id_cap, "%s", pid);
+                }
+                if (parent_out && parent_cap) {
+                    (void)snprintf(parent_out, parent_cap, "%s", par ? par : "");
+                }
+                if (updated_out) {
+                    *updated_out = sqlite3_column_int64(q, 2);
+                }
+                found = 1;
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    free(sdata);
+    return found;
+}
+
 /* ---- main loop -------------------------------------------------------- */
 
 int pic_tui_main(const pic_tui_options *o) {
     app a;
     int rc = 0;
     pid_t left_pid = 0; /* the request quit left running */
+    char restart_portal[65] = "";
+    char auto_portal[65] = "";
+    char auto_portal_parent[64] = "";
     memset(&a, 0, sizeof a);
     a.o = o;
     a.trust_override = o->trust_override;
@@ -18835,41 +19217,80 @@ int pic_tui_main(const pic_tui_options *o) {
     sync_image_opts(&a);
     (void)tui_git_branch(o->workspace, a.branch, sizeof a.branch);
     launch_model(&a);
-    if (!(o->harness && *o->harness)) {
-        ensure_header(&a);
-        char *told = full && mouse_left ? cl_setting("mouseNoticeShown") : NULL;
-        if (full && mouse_left && !(told && strcmp(told, "true") == 0) && cl_setting_set("mouseNoticeShown", "true") == 0) {
-            notice(&a, DIM,
-                   "Terminal.app: the mouse is left to the terminal, so its selection and Cmd-C work; /mouse on gives pic "
-                   "the wheel and drag-to-copy. pic settings mouse on keeps it.");
-        }
-        free(told);
-    } else if (o->resume) {
-        /* Keep header above resumed lines in a.tr without rendering before Portal Mode opens. */
-        a.quiet_commit = 1;
-        ensure_header(&a);
-    }
-    if (o->resume) {
-        const char *args[] = {"sessions", "--json", NULL};
-        char *out = NULL;
-        if (strcmp(o->resume, "latest") == 0) {
+    {
+        int start_portal = (o->harness && *o->harness) || (o->portal && *o->portal);
+        char *latest_conv_id = NULL;
+        long long latest_conv_ms = 0;
+        if (!start_portal && o->resume && strcmp(o->resume, "latest") == 0) {
+            const char *args[] = {"sessions", "--json", NULL};
+            char *out = NULL;
+            char pt_id[65] = "", pt_parent[64] = "";
+            long long pt_ms = 0;
             if (run_sync(&a, args, &out) == 0 && out && *out) {
-                char *nl = strchr(out, '\n'), *id;
+                char *nl = strchr(out, '\n');
                 if (nl) {
                     *nl = '\0';
                 }
-                id = jget(&a, out, "$.id");
-                if (id) {
-                    resume(&a, id);
-                }
-                free(id);
+                latest_conv_id = jget(&a, out, "$.id");
+                latest_conv_ms = jnum(&a, out, "$.updatedMs");
             }
             free(out);
-        } else {
-            resume_word(&a, o->resume);
+            if (latest_portal_info(pt_id, sizeof pt_id, pt_parent, sizeof pt_parent, &pt_ms) &&
+                (!latest_conv_id || pt_ms > latest_conv_ms)) {
+                (void)snprintf(auto_portal, sizeof auto_portal, "%s", pt_id);
+                (void)snprintf(auto_portal_parent, sizeof auto_portal_parent, "%s", pt_parent);
+                free(latest_conv_id);
+                latest_conv_id = NULL;
+                start_portal = 1;
+            }
         }
-    } else {
-        history_seed(&a);
+        if (!start_portal) {
+            ensure_header(&a);
+            char *told = full && mouse_left ? cl_setting("mouseNoticeShown") : NULL;
+            if (full && mouse_left && !(told && strcmp(told, "true") == 0) && cl_setting_set("mouseNoticeShown", "true") == 0) {
+                notice(&a, DIM,
+                       "Terminal.app: the mouse is left to the terminal, so its selection and Cmd-C work; /mouse on gives pic "
+                       "the wheel and drag-to-copy. pic settings mouse on keeps it.");
+            }
+            free(told);
+        } else if ((o->resume && !auto_portal[0]) || auto_portal_parent[0]) {
+            /* Keep header above resumed lines in a.tr without rendering before Portal Mode opens. */
+            a.quiet_commit = 1;
+            ensure_header(&a);
+        }
+        if (auto_portal[0]) {
+            if (auto_portal_parent[0]) {
+                resume(&a, auto_portal_parent);
+            } else {
+                history_seed(&a);
+            }
+        } else if (o->resume) {
+            if (strcmp(o->resume, "latest") == 0) {
+                if (latest_conv_id) {
+                    resume(&a, latest_conv_id);
+                } else if (o->harness || o->portal) {
+                    const char *args[] = {"sessions", "--json", NULL};
+                    char *out = NULL;
+                    if (run_sync(&a, args, &out) == 0 && out && *out) {
+                        char *nl = strchr(out, '\n'), *id;
+                        if (nl) {
+                            *nl = '\0';
+                        }
+                        id = jget(&a, out, "$.id");
+                        if (id) {
+                            resume(&a, id);
+                        }
+                        free(id);
+                    }
+                    free(out);
+                }
+            } else {
+                resume_word(&a, o->resume);
+            }
+        } else {
+            history_seed(&a);
+        }
+        free(latest_conv_id);
     }
     a.quiet_commit = 0;
     if (o->name && *o->name) {
@@ -18890,6 +19311,10 @@ int pic_tui_main(const pic_tui_options *o) {
     }
     if (o->harness && *o->harness) {
         (void)portal_spawn_and_open(&a, o->harness, NULL, 1);
+    } else if (o->portal && *o->portal) {
+        (void)portal_open_start(&a, o->portal, a.conversation[0] == '\0');
+    } else if (auto_portal[0]) {
+        (void)portal_open_start(&a, auto_portal, a.conversation[0] == '\0');
     }
     keychk_startup(&a);
     up_start(&a);
@@ -19234,8 +19659,14 @@ int pic_tui_main(const pic_tui_options *o) {
     (void)tui_render_finish(a.r);
 done:
     tui_term_restore();
+    if (a.pt.on && a.pt.id[0]) {
+        (void)snprintf(restart_portal, sizeof restart_portal, "%s", a.pt.id);
+    }
     if (a.conversation[0] && rc == 0 && !a.restart) { /* first, and flushed: what follows may be slow on a busy machine */
         printf("pic: conversation %s (pic chat --session %s, or pic tui -c)\n", a.conversation, a.conversation);
+        (void)fflush(stdout);
+    } else if (restart_portal[0] && rc == 0 && !a.restart) {
+        printf("pic: portal %s (pic --portal %s, or pic -c)\n", restart_portal, restart_portal);
         (void)fflush(stdout);
     }
     pick_close(&a);
@@ -19281,7 +19712,10 @@ done:
     sqlite3_finalize(a.get);
     sqlite3_close(a.db);
     if (a.restart) {
-        up_exec(&a);
+        if (o->shutdown_subagents) {
+            o->shutdown_subagents();
+        }
+        up_exec(&a, restart_portal);
         fputs("pic: could not start the newer pic; the conversation is saved: pic tui -c\n", stderr);
         rc = 1;
     }

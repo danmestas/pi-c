@@ -68,6 +68,8 @@ static struct {
     char last_env_depth[64];
     char last_perm_opt[64];
     int last_perm_outcome;
+    int fail_resume;
+    char last_resumed_sid[128];
     int opens;
     int closes;
     int use_gate;
@@ -125,6 +127,21 @@ static int mock_session_new(void *conn, const pic_acp_session_opts *opts, char *
     (void)snprintf(mock_cfg.last_sys_mode, sizeof mock_cfg.last_sys_mode, "%s", c->seen_sys_mode);
     pthread_mutex_unlock(&mock_mu);
     (void)snprintf(sid, cap, "a2a-sess-1");
+    return 0;
+}
+
+static int mock_session_load(void *conn, const char *session_id, const pic_acp_session_opts *opts, char *err,
+                             size_t errcap) {
+    (void)conn;
+    (void)opts;
+    pthread_mutex_lock(&mock_mu);
+    if (mock_cfg.fail_resume) {
+        pthread_mutex_unlock(&mock_mu);
+        (void)snprintf(err, errcap, "mock resume refused");
+        return -1;
+    }
+    (void)snprintf(mock_cfg.last_resumed_sid, sizeof mock_cfg.last_resumed_sid, "%s", session_id ? session_id : "");
+    pthread_mutex_unlock(&mock_mu);
     return 0;
 }
 
@@ -335,6 +352,7 @@ static const pic_sub_driver mock_a2a_driver = {
     .name = "a2a-mock",
     .open = mock_open,
     .session_new = mock_session_new,
+    .session_load = mock_session_load,
     .prompt = mock_prompt,
     .cancel = mock_cancel,
     .close = mock_close,
@@ -1868,6 +1886,92 @@ static void test_usability_polish(const char *tmp) {
     printf("PASS: usability polish (no ghost DB row, progressive tool title & dedup, active_model, portal auto-title)\n");
 }
 
+static void test_portal_resume(const char *tmp) {
+    char home[PATH_MAX], ws[PATH_MAX], db[PATH_MAX];
+    char id1[PIC_SUBAGENT_ID_CAP], canon[PIC_SUBAGENT_ID_CAP], st[32], err[PIC_ERR_CAP];
+    pic_sub_spawn_opts o;
+    char *json;
+
+    (void)snprintf(home, sizeof home, "%s/home-resume", tmp);
+    (void)snprintf(ws, sizeof ws, "%s/ws-resume", tmp);
+    (void)snprintf(db, sizeof db, "%s/journal-resume.db", tmp);
+    mkdir(home, 0700);
+    mkdir(ws, 0700);
+    setenv("HOME", home, 1);
+    pic_userdb_close();
+    assert(pic_sub_driver_register(&mock_a2a_driver) == 0);
+
+    memset(&mock_cfg, 0, sizeof mock_cfg);
+    (void)snprintf(mock_cfg.active_model, sizeof mock_cfg.active_model, "opus");
+
+    memset(&o, 0, sizeof o);
+    o.db_path = db;
+    o.workspace = ws;
+    o.parent_session = "sess-resume";
+    o.harness = "a2a-endpoint";
+    o.protocol = "a2a-mock";
+    o.portal = 1;
+    assert(pic_subagent_spawn(&o, id1, sizeof id1, err, sizeof err) == 0);
+    assert(pic_subagent_steer(db, id1, "turn one before restart", 0, 1, st, sizeof st, err, sizeof err) == 0);
+    assert(strcmp(st, "idle") == 0);
+
+    json = pic_subagent_inspect_json(db, id1, 0, 0, err, sizeof err);
+    assert(json != NULL);
+    assert(strstr(json, "\"live\":true") != NULL);
+    assert(strstr(json, "\"resumable\":false") != NULL);
+    assert(strstr(json, "turn one before restart") != NULL);
+    free(json);
+
+    /* Simulate pic exit: worker shuts down cleanly and row becomes stopped + resumable. */
+    pic_subagent_shutdown();
+    json = pic_subagent_inspect_json(db, id1, 0, 0, err, sizeof err);
+    assert(json != NULL);
+    assert(strstr(json, "\"state\":\"stopped\"") != NULL);
+    assert(strstr(json, "\"live\":false") != NULL);
+    assert(strstr(json, "\"resumable\":true") != NULL);
+    free(json);
+
+    /* Failed resume must NOT overwrite the persisted row or wipe transcript. */
+    mock_cfg.fail_resume = 1;
+    assert(pic_subagent_resume(db, ws, id1, canon, sizeof canon, err, sizeof err) == -1);
+    assert(strstr(err, "mock resume refused") != NULL);
+    json = pic_subagent_inspect_json(db, id1, 0, 0, err, sizeof err);
+    assert(json != NULL);
+    assert(strstr(json, "\"state\":\"stopped\"") != NULL);
+    assert(strstr(json, "\"resumable\":true") != NULL);
+    assert(strstr(json, "turn one before restart") != NULL);
+    free(json);
+
+    /* Successful resume reconnects the exact ACP sessionId and preserves prior transcript across turn 2. */
+    mock_cfg.fail_resume = 0;
+    assert(pic_subagent_resume(db, ws, id1, canon, sizeof canon, err, sizeof err) == 0);
+    assert(strcmp(canon, id1) == 0);
+    assert(strcmp(mock_cfg.last_resumed_sid, "a2a-sess-1") == 0);
+    /* Idempotent when already live. */
+    assert(pic_subagent_resume(db, ws, id1, canon, sizeof canon, err, sizeof err) == 0);
+
+    json = pic_subagent_inspect_json(db, id1, 0, 0, err, sizeof err);
+    assert(json != NULL);
+    assert(strstr(json, "\"state\":\"idle\"") != NULL);
+    assert(strstr(json, "\"live\":true") != NULL);
+    assert(strstr(json, "\"resumable\":false") != NULL);
+    assert(strstr(json, "turn one before restart") != NULL);
+    free(json);
+
+    assert(pic_subagent_steer(db, id1, "turn two after resume", 0, 1, st, sizeof st, err, sizeof err) == 0);
+    assert(strcmp(st, "idle") == 0);
+    json = pic_subagent_inspect_json(db, id1, 0, 0, err, sizeof err);
+    assert(json != NULL);
+    assert(strstr(json, "\"turns\":2") != NULL);
+    assert(strstr(json, "turn one before restart") != NULL);
+    assert(strstr(json, "turn two after resume") != NULL);
+    free(json);
+
+    pic_subagent_shutdown();
+    assert(mock_cfg.opens == mock_cfg.closes);
+    printf("PASS: portal resume (shutdown -> resume -> hydrated transcript -> turn 2, failed-resume preserves DB)\n");
+}
+
 int main(int argc, char **argv) {
     char tmpl[PATH_MAX];
     char *tmp;
@@ -1884,6 +1988,7 @@ int main(int argc, char **argv) {
     test_review_regressions(tmp);
     test_slice_a_ux_wire(tmp);
     test_usability_polish(tmp);
+    test_portal_resume(tmp);
     pic_subagent_shutdown();
     pic_userdb_close();
     return 0;

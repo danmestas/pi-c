@@ -573,3 +573,53 @@ expect 7d: 6% left (resets
 send \x04\x04
 EOF15B
 printf 'PASS: Portal Mode displays live ACP quota left and reset time, surfaces it in /auth and pic harnesses list, and persists across new portals\n'
+
+# 16. Resuming & continuing a portal across pic exits via pic -c, pic --portal ID, and /resume picker.
+"$PIC" harnesses add fake-acp-res -- "$FAKE_ACP" --modes --resume > /dev/null
+drive portal_resume_flow --harness fake-acp-res <<'EOF16A'
+expect portal
+expect subharness fake-acp-res/
+send first before exit\r
+expect Echo: first before exit
+send \x04\x04
+EOF16A
+res_id=$("$SQL" "$T/portal_resume_flow.j" "SELECT id FROM pic_subagent WHERE harness = 'fake-acp-res' LIMIT 1")
+[ -n "$res_id" ] || fail "portal_resume_flow: no subagent row created"
+res_slug=${res_id#*/}
+
+# 16b. pic -c resumes the newest portal automatically and continues the exact ACP session.
+drive portal_resume_flow -c <<'EOF16B'
+expect portal
+expect Echo: first before exit
+send which-session\r
+expect SESSION:sess-acp-1
+send continued via -c\r
+expect Echo: continued via -c
+send \x04\x04
+EOF16B
+
+# 16c. pic --portal SLUG resumes by unique suffix and preserves full prior transcript.
+drive portal_resume_flow --portal "$res_slug" <<'EOF16C'
+expect portal
+expect Echo: first before exit
+expect Echo: continued via -c
+send continued via flag\r
+expect Echo: continued via flag
+send \x04\x04
+EOF16C
+
+# 16d. /resume picker lists the resumable portal and Enter resumes & continues it.
+drive portal_resume_flow <<'EOF16D'
+expect pic fake/m
+send /resume\r
+expect [portal · fake-acp-res]
+send \r
+expect portal
+expect Echo: continued via flag
+send continued via picker\r
+expect Echo: continued via picker
+send \x04\x04
+EOF16D
+res_turns=$("$SQL" "$T/portal_resume_flow.j" "SELECT turns FROM pic_subagent WHERE id = '$res_id'")
+[ "$res_turns" = 5 ] || fail "portal_resume_flow: expected 5 turns across resumes, got '$res_turns'"
+printf 'PASS: portals resume and continue seamlessly via pic -c, pic --portal ID, and /resume picker\n'

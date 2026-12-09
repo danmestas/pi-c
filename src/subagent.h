@@ -28,6 +28,7 @@ typedef struct {
                   char *err, size_t errcap);
     int (*session_new)(void *conn, const pic_acp_session_opts *opts, char *session_id_out, size_t cap, char *err,
                        size_t errcap);
+    int (*session_load)(void *conn, const char *session_id, const pic_acp_session_opts *opts, char *err, size_t errcap);
     int (*prompt)(void *conn, const char *session_id, const char *prompt_text, const pic_acp_callbacks *cb, int stop_fd,
                   pic_acp_prompt_result *out_result, char *err, size_t errcap);
     int (*prompt_ex)(void *conn, const char *session_id, const char *prompt_text, const pic_acp_image *images,
@@ -115,6 +116,12 @@ typedef struct {
  * first turn finishes. Returns 0 on success, -1 with ERR on refusal/error. */
 int pic_subagent_spawn(const pic_sub_spawn_opts *opts, char *id_out, size_t id_cap, char *err, size_t errcap);
 
+/* Reattaches a persisted non-live subagent/portal ID by reopening its harness and calling ACP
+ * session/resume (falling back to session/load) on its saved child_session_id. Idempotent when
+ * already live in this process. Writes canonical ID into CANON_OUT when non-NULL. 0 or -1. */
+int pic_subagent_resume(const char *db_path, const char *workspace, const char *id, char *canon_out, size_t canon_cap,
+                        char *err, size_t errcap);
+
 /* Lists subagents in DB_PATH as a JSON array string (malloc'd): for SESSION when non-NULL and
  * ALL == 0, else every session. Returns NULL on error (err). */
 char *pic_subagent_list_json(const char *db_path, const char *session, int all, char *err, size_t errcap);
@@ -175,8 +182,9 @@ void pic_subagent_event_drain_cb(void (*cb)(void *ctx, const char *json), void *
  * call multiple times and registered via atexit on first spawn. */
 void pic_subagent_shutdown(void);
 
-/* The 7 RPC commands (all PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE). */
-extern const pic_rpc_command pic_spawn_subagent_rpc, pic_get_subagents_rpc, pic_inspect_subagent_rpc,
-    pic_steer_subagent_rpc, pic_stop_subagent_rpc, pic_decide_subagent_permission_rpc, pic_configure_subagent_rpc;
+/* The 8 RPC commands (all PIC_RPC_JOURNAL_FREE | PIC_RPC_IMMEDIATE). */
+extern const pic_rpc_command pic_spawn_subagent_rpc, pic_resume_subagent_rpc, pic_get_subagents_rpc,
+    pic_inspect_subagent_rpc, pic_steer_subagent_rpc, pic_stop_subagent_rpc, pic_decide_subagent_permission_rpc,
+    pic_configure_subagent_rpc;
 
 #endif

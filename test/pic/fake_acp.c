@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 static FILE *logf;
+static char cur_session_id[128] = "sess-acp-1";
 
 static void log_line(const char *line) {
     if (logf) {
@@ -487,6 +488,14 @@ static void handle_prompt(long long id, const char *line) {
         return;
     }
 
+    if (strcmp(cmd, "which-session") == 0) {
+        (void)snprintf(msg, sizeof msg, "SESSION:%s", cur_session_id);
+        emit_text_chunk(msg);
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
     (void)snprintf(msg, sizeof msg, "Echo: %s", prompt);
     emit_text_chunk(msg);
     (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
@@ -511,6 +520,9 @@ int main(int argc, char **argv) {
     int reject_bypass = 0;
     int reject_config_model = 0;
     int grouped_models = 0;
+    int with_resume = 0;
+    int load_only = 0;
+    int resume_fallback = 0;
     char cur_model[128] = "opus", cur_effort[128] = "medium";
     char line[16384], out[2048];
     for (int i = 1; i < argc; i++) {
@@ -540,6 +552,13 @@ int main(int argc, char **argv) {
             reject_config_model = 1;
         } else if (strcmp(argv[i], "--grouped-models") == 0) {
             grouped_models = 1;
+        } else if (strcmp(argv[i], "--resume") == 0) {
+            with_resume = 1;
+        } else if (strcmp(argv[i], "--load-only") == 0) {
+            load_only = 1;
+        } else if (strcmp(argv[i], "--resume-fallback") == 0) {
+            with_resume = 1;
+            resume_fallback = 1;
         }
     }
     (void)alarm(60);
@@ -582,6 +601,21 @@ int main(int argc, char **argv) {
                     "\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"embeddedContext\":true},"
                     "\"_meta\":{\"systemPrompt\":true}}}}",
                     id);
+            } else if (with_resume) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"protocolVersion\":1,"
+                    "\"agentInfo\":{\"name\":\"fake-acp\",\"version\":\"1.2.3\"},"
+                    "\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true},"
+                    "\"sessionCapabilities\":{\"resume\":{}}}}}",
+                    id);
+            } else if (load_only) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"protocolVersion\":1,"
+                    "\"agentInfo\":{\"name\":\"fake-acp\",\"version\":\"1.2.3\"},"
+                    "\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}}}}",
+                    id);
             } else {
                 (void)snprintf(out, sizeof out,
                                "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"protocolVersion\":1,"
@@ -591,6 +625,7 @@ int main(int argc, char **argv) {
             }
             emit(out);
         } else if (strcmp(method, "session/new") == 0 && has_id) {
+            (void)snprintf(cur_session_id, sizeof cur_session_id, "sess-acp-1");
             if (modes_auto_only) {
                 (void)snprintf(
                     out, sizeof out,
@@ -661,6 +696,48 @@ int main(int argc, char **argv) {
                                "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\"}}", id);
             }
             emit(out);
+        } else if ((strcmp(method, "session/resume") == 0 || strcmp(method, "session/load") == 0) && has_id) {
+            char sid[128] = "";
+            int is_resume = strcmp(method, "session/resume") == 0;
+            (void)extract_str_field(line, "sessionId", sid, sizeof sid);
+            if (!with_resume && !load_only) {
+                (void)snprintf(out, sizeof out,
+                               "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
+                               id);
+                emit(out);
+            } else if (is_resume && (load_only || resume_fallback)) {
+                (void)snprintf(out, sizeof out,
+                               "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32601,\"message\":\"session/resume not supported\"}}",
+                               id);
+                emit(out);
+            } else if (!sid[0] || strcmp(sid, "missing") == 0) {
+                (void)snprintf(out, sizeof out,
+                               "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32002,\"message\":\"session not found\"}}",
+                               id);
+                emit(out);
+            } else {
+                (void)snprintf(cur_session_id, sizeof cur_session_id, "%s", sid);
+                if (!is_resume) {
+                    /* session/load replays prior history notifications before responding. */
+                    emit_text_chunk("REPLAY_IGNORED_DURING_LOAD");
+                }
+                if (with_modes) {
+                    (void)snprintf(
+                        out, sizeof out,
+                        "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{"
+                        "\"modes\":{\"currentModeId\":\"auto\",\"availableModes\":["
+                        "{\"id\":\"default\",\"name\":\"Default\"},{\"id\":\"acceptEdits\",\"name\":\"Accept Edits\"},"
+                        "{\"id\":\"plan\",\"name\":\"Plan\"},{\"id\":\"auto\",\"name\":\"Auto\"},"
+                        "{\"id\":\"bypassPermissions\",\"name\":\"Bypass\"}]},"
+                        "\"configOptions\":["
+                        "{\"id\":\"model\",\"name\":\"Model\",\"currentValue\":\"%s\",\"options\":[{\"value\":\"opus\"},{\"value\":\"sonnet\"}]},"
+                        "{\"id\":\"effort\",\"name\":\"Effort\",\"currentValue\":\"%s\",\"options\":[{\"value\":\"low\"},{\"value\":\"medium\"},{\"value\":\"high\"}]}]}}",
+                        id, cur_model, cur_effort);
+                } else {
+                    (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{}}", id);
+                }
+                emit(out);
+            }
         } else if (strcmp(method, "session/set_mode") == 0 && has_id) {
             char mid[64] = "";
             (void)extract_str_field(line, "modeId", mid, sizeof mid);

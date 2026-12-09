@@ -38,7 +38,7 @@ and Enter runs it; `/login opnrouter` opens the provider list filtered by the wo
 | `/reload` | | reload project instructions, skills, prompt templates, the model catalog, keybindings and themes |
 | `/trust` | [yes or no] | save the workspace trust decision |
 | `/changelog` | | show what changed |
-| `/restart` | | start the newer pic that was installed over this one, on this conversation, once no reply is running; the draft stays in the editor |
+| `/restart` | | start the newer pic that was installed over this one, on this conversation (or active portal), once no reply is running; the draft stays in the editor |
 | `/bug` | TEXT | record a bug report (kept locally, sent nowhere) |
 | `/login` | [PROVIDER] | sign in with PROVIDER's subscription or store its API key, sealed; without one, the providers to choose from (`a` in `/auth`) |
 | `/logout` | [PROVIDER] | remove PROVIDER's stored sign-in or API key; without one, `/auth` |
@@ -48,7 +48,7 @@ and Enter runs it; `/login opnrouter` opens the provider list filtered by the wo
 | `/codemode` | [on\|off] | switch the codemode tool for this session, the open conversation included ([codemode](../manual/codemode.md)) |
 | `/mcp` | [add ARGS \| login NAME \| logout NAME] | the MCP servers, those needing sign-in or attention first, with their tools and revision; Enter lists a server's tools, `l` signs in, `o` signs out, `r` reconnects, `e` turns one off or on, `d` removes, `a` adds; `/mcp add` takes `pic mcp add`'s arguments, `/mcp login` and `/mcp logout` manage OAuth sign-in ([MCP servers](../manual/mcp.md)) |
 | `/agents` | [inspect\|steer\|stop\|allow\|deny ID ...] | live and recent subagents pushed via `subagent_update` events; Enter opens Portal Mode, `s` steers (interrupt), `q` queues, `x` cancels or stops, `X` terminates, `a`/`A`/`d` allow, allow always or deny pending permission requests, `r` refreshes ([subagents](../manual/subagents.md)) |
-| `/portal` | [SLUG\|HARNESS [MODE]] | zoom into an existing subagent or subharness by slug (exact id, suffix or prefix), or open a fresh interactive ACP Portal Mode session on a saved harness (or `pic`, optional `allow`, `ask-user` or `read-only` mode); alone, portals into the sole active subagent or opens `/agents` ([subagents](../manual/subagents.md#portal-mode)) |
+| `/portal` | [SLUG\|HARNESS [MODE]] | zoom into and resume an existing subagent or subharness by slug (exact id, suffix or prefix), or open a fresh interactive ACP Portal Mode session on a saved harness (or `pic`, optional `allow`, `ask-user` or `read-only` mode); alone, portals into the sole active subagent or opens `/agents` ([subagents](../manual/subagents.md#portal-mode)) |
 | `/back` | | leave Portal Mode and return to the parent conversation with its transcript untouched |
 | `/to` | SLUG [--interrupt] MSG | send MSG directly to live subagent SLUG (queues in FIFO order by default; `--interrupt` cancels its running turn and runs immediately) |
 | `/hotkeys` | | show keyboard shortcuts |

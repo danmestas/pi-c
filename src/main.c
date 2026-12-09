@@ -1494,7 +1494,7 @@ static void print_usage(FILE *out) {
     fputs("usage: pic [options] [COMMAND]\n"
           "\n"
           "  pic                        the terminal interface in the current directory (tui)\n"
-          "  pic tui [-c | --session ID | --harness NAME]   continue a session or portal into a harness\n"
+          "  pic tui [-c | --session ID | --harness NAME | --portal ID]   continue a session or portal\n"
           "  pic ask [-c] TEXT          run TEXT and print the answer\n"
           "  pic -p TEXT [@FILE]...     Pi's print mode: one prompt, the answer on stdout\n"
           "  pic chat                   a plain line prompt\n"
@@ -6377,7 +6377,8 @@ static const pic_rpc_command *const rpc_commands[] = {
     &pic_remove_mcp_server_rpc, &pic_refresh_mcp_servers_rpc, &pic_set_mcp_server_enabled_rpc,
     &pic_set_mcp_tool_exposure_rpc, &pic_logout_mcp_server_rpc,
     &pic_get_harnesses_rpc, &pic_add_harness_rpc, &pic_remove_harness_rpc, &pic_test_harness_rpc,
-    &pic_spawn_subagent_rpc, &pic_get_subagents_rpc, &pic_inspect_subagent_rpc, &pic_steer_subagent_rpc,
+    &pic_spawn_subagent_rpc, &pic_resume_subagent_rpc, &pic_get_subagents_rpc, &pic_inspect_subagent_rpc,
+    &pic_steer_subagent_rpc,
     &pic_stop_subagent_rpc, &pic_decide_subagent_permission_rpc, &pic_configure_subagent_rpc,
     &pic_get_wakes_rpc, &pic_create_wake_rpc, &pic_pause_wake_rpc, &pic_resume_wake_rpc,
     &pic_stop_wake_rpc, &pic_pause_wakes_rpc, &pic_approve_wake_rpc, &pic_decline_wake_rpc, &pic_set_codemode_rpc,
@@ -6686,7 +6687,7 @@ static int usage_lapse_all(int json) {
 }
 
 int main(int argc, char **argv) {
-    const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL, *harness_opt = NULL;
+    const char *db = NULL, *workspace = NULL, *model = NULL, *tui_mode = NULL, *theme = NULL, *harness_opt = NULL, *portal_opt = NULL;
     char cwd[PATH_MAX], db_path[PATH_MAX], claude_cwd[PATH_MAX];
     const char *claude_path = NULL, *claude_until = NULL, *claude_url = NULL;
     int claude_count = 0;
@@ -7055,6 +7056,12 @@ int main(int argc, char **argv) {
                 return 2;
             }
             harness_opt = argv[i + 1];
+        } else if (strcmp(argv[i], "--portal") == 0) {
+            if (!argv[i + 1][0]) {
+                fputs("pic: --portal requires a portal id\n", stderr);
+                return 2;
+            }
+            portal_opt = argv[i + 1];
         } else if (strcmp(argv[i], "--exec-timeout") == 0) {
             char *end = NULL;
             long v = strtol(argv[i + 1], &end, 10);
@@ -7511,6 +7518,10 @@ int main(int argc, char **argv) {
             fputs("pic: --harness requires a terminal\n", stderr);
             return 2;
         }
+        if (portal_opt) {
+            fputs("pic: --portal requires a terminal\n", stderr);
+            return 2;
+        }
         return usage();
     }
     /* import --claude: the transcript's cwd is the workspace unless one is named. */
@@ -7744,6 +7755,15 @@ int main(int argc, char **argv) {
                     }
                     harness_opt = argv[j + 1];
                     j += 2;
+                } else if (strcmp(argv[j], "--portal") == 0 && j + 1 < argc) {
+                    if (!argv[j + 1][0]) {
+                        fputs("pic: --portal requires a portal id\n", stderr);
+                        pic_hooks_free(hooks);
+                        free(verify_command);
+                        return 2;
+                    }
+                    portal_opt = argv[j + 1];
+                    j += 2;
                 } else {
                     pic_hooks_free(hooks);
                     free(verify_command);
@@ -7751,8 +7771,14 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        if (harness_opt && !(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
-            fputs("pic: --harness requires a terminal\n", stderr);
+        if (harness_opt && portal_opt) {
+            fputs("pic: --harness and --portal cannot be combined\n", stderr);
+            pic_hooks_free(hooks);
+            free(verify_command);
+            return 2;
+        }
+        if ((harness_opt || portal_opt) && !(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))) {
+            fprintf(stderr, "pic: %s requires a terminal\n", harness_opt ? "--harness" : "--portal");
             pic_hooks_free(hooks);
             free(verify_command);
             return 2;
@@ -7819,6 +7845,7 @@ int main(int argc, char **argv) {
         t.nscoped_models = models_n;
         t.name = name_opt;
         t.harness = harness_opt;
+        t.portal = portal_opt;
         t.verbose = verbose_opt;
         t.model_named = model_flag != NULL;
         tui_host.db = db;
@@ -7830,10 +7857,11 @@ int main(int argc, char **argv) {
         t.ask = tui_ask;
         t.event_fd = pic_subagent_event_fd;
         t.drain_events = pic_subagent_event_drain_cb;
+        t.shutdown_subagents = pic_subagent_shutdown;
         { /* the line under the banner: no key yet, or why this model */
             static char note[512];
             char name[256];
-            if (!harness_opt) {
+            if (!harness_opt && !portal_opt) {
                 if (!model_with_key(model, name, sizeof name)) {
                     (void)snprintf(note, sizeof note,
                                    "No key yet: /login, or export a provider key such as OPENROUTER_API_KEY.");

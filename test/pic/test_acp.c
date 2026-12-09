@@ -1269,6 +1269,92 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* 7. ACP session/resume & session/load capability detection, fallback, and errors. */
+    {
+        pic_acp_conn *conn;
+        pic_acp_target tgt;
+        pic_acp_session_opts sopts;
+        pic_acp_prompt_result res;
+        const char *argv_no[] = {fake_acp, NULL};
+        const char *argv_res[] = {fake_acp, "--resume", "--modes", NULL};
+        const char *argv_load[] = {fake_acp, "--load-only", NULL};
+        const char *argv_fb[] = {fake_acp, "--resume-fallback", NULL};
+
+        pic_acp_pipe_register(&pic_acp_host_pipes);
+        memset(&sopts, 0, sizeof sopts);
+        sopts.cwd = ws;
+        sopts.permission_mode = "allow";
+
+        memset(&tgt, 0, sizeof tgt);
+        tgt.name = "resume-no";
+        tgt.argv = argv_no;
+        tgt.cwd = ws;
+        tgt.timeout_ms = 5000;
+        conn = pic_acp_open(&tgt, err, sizeof err);
+        expect(conn != NULL, "resume-test: open unsupported agent");
+        if (conn) {
+            expect(pic_acp_supports_session_load(conn) == 0, "unsupported agent reports supports_session_load == 0");
+            expect(pic_acp_session_load(conn, "sess-acp-1", &sopts, err, sizeof err) == -1,
+                   "session_load fails cleanly when unsupported");
+            pic_acp_close(conn);
+        }
+
+        tgt.name = "resume-yes";
+        tgt.argv = argv_res;
+        conn = pic_acp_open(&tgt, err, sizeof err);
+        expect(conn != NULL, "resume-test: open --resume --modes agent");
+        if (conn) {
+            expect(pic_acp_supports_session_load(conn) == 1, "--resume agent reports supports_session_load == 1");
+            expect(pic_acp_session_load(conn, "sess-resumed-42", &sopts, err, sizeof err) == 0,
+                   "session/resume succeeds");
+            expect(strcmp(pic_acp_active_model(conn), "opus") == 0, "session/resume populates active model");
+            expect(strstr(pic_acp_available_models(conn), "sonnet") != NULL,
+                   "session/resume populates available models");
+            memset(&res, 0, sizeof res);
+            expect(pic_acp_prompt(conn, "sess-resumed-42", "which-session", NULL, -1, &res, err, sizeof err) == 0,
+                   "prompt on resumed session succeeds");
+            expect(res.text && strcmp(res.text, "SESSION:sess-resumed-42") == 0,
+                   "prompt after session/resume runs on exact resumed sessionId");
+            pic_acp_prompt_result_free(&res);
+            expect(pic_acp_session_load(conn, "missing", &sopts, err, sizeof err) == -1,
+                   "session/resume surfaces missing session error");
+            pic_acp_close(conn);
+        }
+
+        tgt.name = "resume-load";
+        tgt.argv = argv_load;
+        conn = pic_acp_open(&tgt, err, sizeof err);
+        expect(conn != NULL, "resume-test: open --load-only agent");
+        if (conn) {
+            expect(pic_acp_supports_session_load(conn) == 1, "--load-only agent reports supports_session_load == 1");
+            expect(pic_acp_session_load(conn, "sess-loaded-7", &sopts, err, sizeof err) == 0,
+                   "session/load succeeds directly when resume is not advertised");
+            memset(&res, 0, sizeof res);
+            expect(pic_acp_prompt(conn, "sess-loaded-7", "which-session", NULL, -1, &res, err, sizeof err) == 0,
+                   "prompt after session/load succeeds");
+            expect(res.text && strcmp(res.text, "SESSION:sess-loaded-7") == 0,
+                   "prompt after session/load runs on exact loaded sessionId");
+            pic_acp_prompt_result_free(&res);
+            pic_acp_close(conn);
+        }
+
+        tgt.name = "resume-fb";
+        tgt.argv = argv_fb;
+        conn = pic_acp_open(&tgt, err, sizeof err);
+        expect(conn != NULL, "resume-test: open --resume-fallback agent");
+        if (conn) {
+            expect(pic_acp_session_load(conn, "sess-fb-9", &sopts, err, sizeof err) == 0,
+                   "session/resume -32601 falls back cleanly to session/load");
+            memset(&res, 0, sizeof res);
+            expect(pic_acp_prompt(conn, "sess-fb-9", "which-session", NULL, -1, &res, err, sizeof err) == 0,
+                   "prompt after -32601 fallback succeeds");
+            expect(res.text && strcmp(res.text, "SESSION:sess-fb-9") == 0,
+                   "prompt after fallback runs on exact loaded sessionId");
+            pic_acp_prompt_result_free(&res);
+            pic_acp_close(conn);
+        }
+    }
+
     if (failures == 0) {
         puts("PASS: ACP wire (stdio + HTTP+SSE noos), path containment, read-only guard, cancellation, and registry");
     }

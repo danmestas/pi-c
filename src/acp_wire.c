@@ -51,6 +51,8 @@ struct pic_acp_conn {
     char *capabilities;
     int supports_spec_system_prompt;
     int supports_meta_system_prompt;
+    int supports_load_session;
+    int supports_resume_session;
     char active_model[128];
     char active_effort[64];
     char available_models[1024];
@@ -1840,6 +1842,22 @@ static int aw_initialize(pic_acp_conn *c, char *err, size_t errcap) {
                " OR coalesce(json_extract(?1, '$._meta.antigravity.systemPrompt'), 0) != 0 THEN 1 ELSE 0 END"
                " WHERE json_valid(?1)",
                c->capabilities, 0) == 1;
+    c->supports_resume_session =
+        c->capabilities &&
+        aw_int(c->db,
+               "SELECT CASE WHEN json_type(?1, '$.sessionCapabilities.resume') IN ('object', 'true')"
+               " OR json_type(?1, '$.session_capabilities.resume') IN ('object', 'true') THEN 1 ELSE 0 END"
+               " WHERE json_valid(?1)",
+               c->capabilities, 0) == 1;
+    c->supports_load_session =
+        c->capabilities &&
+        aw_int(c->db,
+               "SELECT CASE WHEN coalesce(json_extract(?1, '$.loadSession'), 0) != 0"
+               " OR coalesce(json_extract(?1, '$.load_session'), 0) != 0"
+               " OR json_type(?1, '$.sessionCapabilities.load') IN ('object', 'true')"
+               " OR json_type(?1, '$.session_capabilities.load') IN ('object', 'true') THEN 1 ELSE 0 END"
+               " WHERE json_valid(?1)",
+               c->capabilities, 0) == 1;
     free(aname);
     free(aver);
     aw_reply_free(&rep);
@@ -2761,6 +2779,112 @@ int pic_acp_session_new(pic_acp_conn *c, const pic_acp_session_opts *opts, char 
         free(sid);
         return 0;
     }
+}
+
+int pic_acp_supports_session_load(const pic_acp_conn *c) {
+    return c && (c->supports_resume_session || c->supports_load_session) ? 1 : 0;
+}
+
+int pic_acp_session_load(pic_acp_conn *c, const char *session_id, const pic_acp_session_opts *opts, char *err,
+                         size_t errcap) {
+    char *params = NULL, *meta = NULL;
+    aw_reply rep;
+    const char *cwd = opts ? opts->cwd : NULL;
+    const char *mcp_arr = opts && opts->mcp_servers_json && *opts->mcp_servers_json ? opts->mcp_servers_json : "[]";
+    const char *model = opts && opts->model && *opts->model ? opts->model : NULL;
+    const char *thinking = opts && opts->thinking && *opts->thinking ? opts->thinking : NULL;
+    const char *perm_mode = opts && opts->permission_mode && *opts->permission_mode ? opts->permission_mode : NULL;
+    const char *db_path = opts && opts->db_path && *opts->db_path ? opts->db_path : NULL;
+    const char *methods[2];
+    int nmethods = 0;
+
+    if (err && errcap) {
+        err[0] = '\0';
+    }
+    if (!c || !session_id || !*session_id || !cwd || !*cwd) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "session/load requires a connection, sessionId, and cwd");
+        }
+        return -1;
+    }
+    if (c->supports_resume_session) {
+        methods[nmethods++] = "session/resume";
+    }
+    if (c->supports_load_session) {
+        methods[nmethods++] = "session/load";
+    }
+    if (nmethods == 0) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "%s does not support resuming sessions", c->name);
+        }
+        return -1;
+    }
+    if (db_path) {
+        meta = aw_text(c->db, "SELECT json_object('pic', json_object('db', ?1))", db_path, NULL);
+        if (!meta) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "out of memory");
+            }
+            return -1;
+        }
+    }
+    {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(
+                c->db,
+                "SELECT json_patch("
+                "  json_object('sessionId', ?1, 'cwd', ?2, 'mcpServers', json(?3)),"
+                "  json_patch('{}', json_object('_meta', CASE WHEN ?4 IS NOT NULL THEN json(?4) ELSE NULL END)))"
+                " WHERE json_valid(?3) AND json_type(?3) = 'array'",
+                -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, session_id, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 2, cwd, -1, SQLITE_STATIC);
+            sqlite3_bind_text(q, 3, mcp_arr, -1, SQLITE_STATIC);
+            if (meta) {
+                sqlite3_bind_text(q, 4, meta, -1, SQLITE_STATIC);
+            } else {
+                sqlite3_bind_null(q, 4);
+            }
+            if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+                params = strdup((const char *)sqlite3_column_text(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+        free(meta);
+    }
+    if (!params) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "invalid mcpServers JSON array");
+        }
+        return -1;
+    }
+
+    for (int i = 0; i < nmethods; i++) {
+        memset(&rep, 0, sizeof rep);
+        if (aw_send(c, methods[i], params, 0, NULL, NULL, -1, NULL, &rep, err, errcap) != 0) {
+            aw_reply_free(&rep);
+            free(params);
+            return -1;
+        }
+        if (rep.msg && !aw_has_error(c->db, rep.msg)) {
+            aw_parse_session_meta(c, rep.msg);
+            aw_reply_free(&rep);
+            free(params);
+            return aw_configure_impl(c, session_id, model, thinking, perm_mode, 0, err, errcap);
+        }
+        /* Fall back from session/resume to session/load if method not found (-32601). */
+        if (i + 1 < nmethods && rep.msg &&
+            aw_int(c->db, "SELECT coalesce(json_extract(?1, '$.error.code'), 0)", rep.msg, 0) == -32601) {
+            aw_reply_free(&rep);
+            continue;
+        }
+        aw_say_refusal(c, &rep, err, errcap);
+        aw_reply_free(&rep);
+        free(params);
+        return -1;
+    }
+    free(params);
+    return -1;
 }
 
 int pic_acp_cancel(pic_acp_conn *c, const char *session_id, char *err, size_t errcap) {
