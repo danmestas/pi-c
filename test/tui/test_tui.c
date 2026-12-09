@@ -2769,6 +2769,26 @@ static void test_keys_fullscreen(void)
     mouse_is("wheel down", "\x1b[<65;3;2M", TUI_MOUSE_WHEEL, 1, 2, 1, 0);
     mouse_is("alt wheel", "\x1b[<72;3;2M", TUI_MOUSE_WHEEL, -1, 2, 1, 1);
     mouse_is("right press", "\x1b[<2;3;2M", TUI_MOUSE_PRESS, 2, 2, 1, 0);
+    {
+        /* Horizontal trackpad wheel (66 left, 67 right, with any modifiers), wheel releases,
+         * and extra mouse buttons (128+) are ignored rather than scrolling vertically or aliasing. */
+        tui_keys *k = tui_keys_new();
+        tui_key key;
+        const char *seq = "\x1b[<66;3;2M\x1b[<67;3;2M\x1b[<74;3;2M\x1b[<75;3;2M\x1b[<64;1;1m\x1b[<128;3;2M\x1b[<129;3;2m";
+        tui_keys_feed(k, seq, strlen(seq));
+        if (tui_keys_next(k, &key))
+            fail("ignored mouse events", "unexpected event kind=%d mouse=%d btn=%d", (int)key.kind, key.mouse, key.button);
+        /* Interleaved horizontal drift during a slow vertical scroll yields only the vertical steps. */
+        const char *drift = "\x1b[<64;5;5M\x1b[<67;5;5M\x1b[<64;5;5M\x1b[<66;5;5M";
+        tui_keys_feed(k, drift, strlen(drift));
+        for (int i = 0; i < 2; i++) {
+            if (!tui_keys_next(k, &key) || key.kind != TUI_KEY_MOUSE || key.mouse != TUI_MOUSE_WHEEL || key.button != -1)
+                fail("vertical scroll with horizontal drift", "step %d mismatch", i);
+        }
+        if (tui_keys_next(k, &key))
+            fail("vertical scroll with horizontal drift", "extra event emitted");
+        tui_keys_free(k);
+    }
     pass("term: ctrl+home/end and SGR mouse reports decode");
 }
 

@@ -374,13 +374,19 @@ static const char *code_base(long code, char buf[2])
 
 /* An SGR mouse report: CSI < b ; x ; y M (press, drag, wheel) or m (release).
  * b: low bits the button (3: none), +4 shift, +8 alt, +16 ctrl, +32 motion,
- * +64 wheel (button 0 up, 1 down). x and y count from 1. */
+ * +64 wheel (0 up, 1 down, 2 left, 3 right), +128 extra buttons. x and y count from 1. */
 static void on_mouse(tui_keys *k, long v[3], char fin)
 {
+    long b = v[0];
+    if (b < 0 || b >= 128)
+        return; /* ignore extra buttons (8-11) and out-of-range codes rather than aliasing onto 0-3 */
+    if (b & 64) {
+        if ((b & 2) || fin == 'm')
+            return; /* ignore horizontal wheel (66 left, 67 right) and wheel releases */
+    }
     tui_key *e = term_push(k, TUI_KEY_MOUSE);
     if (!e)
         return;
-    long b = v[0];
     e->mx = v[1] > 0 ? (int)v[1] - 1 : 0;
     e->my = v[2] > 0 ? (int)v[2] - 1 : 0;
     e->alt = (b & 8) != 0;
