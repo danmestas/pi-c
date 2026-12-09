@@ -14,7 +14,7 @@ start=$(date +%s)
 env PIC_TEST_PRIVATE_HOME=1 "$@" > "$log" 2>&1
 rc=$?
 # macOS's sh (bash 3.2) exits 0 when set -u stops a script that has an EXIT trap; dash exits 2.
-if [ "$rc" = 0 ] && grep -qE '^[^ ]*\.sh: (line )?[0-9]+: [A-Za-z_][A-Za-z0-9_]*: (unbound variable|parameter not set)$' "$log"; then
+if [ "$rc" = 0 ] && grep -qE '^[^:]*\.sh: (line )?[0-9]+: [A-Za-z_][A-Za-z0-9_]*: (unbound variable|parameter not set)$' "$log"; then
     rc=1
 fi
 secs=$(($(date +%s) - start))
