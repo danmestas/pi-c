@@ -1,0 +1,1 @@
+- A test stopped by an unset variable now fails on macOS too.

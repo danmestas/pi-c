@@ -1,0 +1,31 @@
+# pic logo on a clean pixel grid. One pixel = $u.
+# Charcoal letters and an orange dot. pic-logo.svg is this file's render with each fill replaced by
+# class="ink" or class="dot" and a <style> that sets them: #232323 and #c96d38, or in dark mode
+# #f2e3c4 and #e08a52.
+# Shapes meet edge to edge: no outline stroke (a stroke would widen each shape and make neighbours overlap),
+# and the P is a single outline so no seams show inside it.
+$u = 0.6
+$ink = 0x232323
+$dot = 0xc96d38
+thickness = 0
+margin = 0
+
+# P: three pixels wide, four tall, with the pixel above the right leg taken out.
+# (Pikchr skips a line with zero thickness, so here it gets a hair-thin stroke of 0.0001 inch; the SVG drops it.)
+# The outline runs round the outside and loops round the counter where the two meet at one corner.
+P: line from (0, 0) \
+     then to (3*$u, 0) then to (3*$u, -2*$u) then to (2*$u, -2*$u) \
+     then to (2*$u, -$u) then to ($u, -$u) then to ($u, -2*$u) then to (2*$u, -2*$u) \
+     then to (2*$u, -3*$u) then to ($u, -3*$u) then to ($u, -4*$u) then to (0, -4*$u) \
+     close fill $ink color $ink thickness 0.0001
+
+# i: one pixel wide, two tall, its left wall on the P's right wall
+I: box wid $u ht 2*$u fill $ink color $ink with .nw at (3*$u, -2*$u)
+
+# c as the dot of the i: one pixel square, built from thirds ($t), as wide as the i,
+# centred vertically in the empty space between the top of the P and the top of the i.
+$t = $u/3
+$mid = (0 + I.n.y)/2
+CV: box wid $t   ht $t fill $dot color $dot with .w at (I.w.x, $mid)
+CT: box wid 2*$t ht $t fill $dot color $dot with .sw at CV.ne
+CB: box wid 2*$t ht $t fill $dot color $dot with .nw at CV.se

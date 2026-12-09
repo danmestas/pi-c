@@ -291,6 +291,13 @@ expect permissions: read-only
 expect (read-only)
 send ask-perm\r
 expect PERM:cancelled
+expect idle
+send /permissions allow\r
+expect permissions: allow
+expect (allow)
+send ask-perm\r
+expect PERM:selected:allow-once
+expect idle
 send \x04\x04
 EOF6
 printf 'PASS: live Portal Mode /model, /thinking, and /permissions switch cleanly and enforce immediately\n'
@@ -465,3 +472,33 @@ if printf '%s' "$plain_nm" | grep -q 'Select a model'; then
     fail "portal_no_models: opened parent model picker when harness listed no selectable models"
 fi
 printf 'PASS: harness with empty availableModels/availableEfforts shows clean notices without opening parent picker\n'
+
+# 13. Portal Mode: pasting images (Ctrl+V & bracketed file path) reaches the portaled ACP harness,
+#     and an agy-style harness switches cleanly from read-only to allow.
+PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='
+printf '%s' "$PNG_B64" | base64 -d > "$T/dot.png" 2>/dev/null || printf '%s' "$PNG_B64" | base64 -D > "$T/dot.png"
+"$PIC" harnesses add fake-agy -- "$FAKE_ACP" --modes-agy > /dev/null
+(
+    export PIC_CLIPBOARD_IMAGE_FILE="$T/dot.png"
+    drive portal_img_and_allow --model fake/m <<EOS13
+expect pic fake/m
+send /portal fake-agy read-only\r
+expect subharness fake-agy/
+expect (read-only)
+send /permissions allow\r
+expect permissions: allow
+expect (allow)
+send look \x16
+expect [image #1]
+send \r
+expect IMAGE_SEEN:image/png:look [image #1]
+send drag \e[200~$T/dot.png\e[201~
+expect [image #1]
+send \r
+expect IMAGE_SEEN:image/png:drag [image #1]
+send /back\r
+expect pic fake/m
+send \x04\x04
+EOS13
+)
+printf 'PASS: Portal Mode pastes images (Ctrl+V and path paste) to ACP harness and switches agy-style read-only -> allow\n'

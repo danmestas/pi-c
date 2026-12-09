@@ -319,7 +319,9 @@ class SidecarState:
             expired: list[AcpSession] = []
             with self.lock:
                 for sid, sess in list(self.sessions.items()):
-                    if sess.closed or (now - sess.last_used) > self.idle_timeout:
+                    with sess.lock:
+                        streaming = sess.stream_q is not None
+                    if sess.closed or (not streaming and (now - sess.last_used) > self.idle_timeout):
                         expired.append(self.sessions.pop(sid))
             for sess in expired:
                 sess.close()
@@ -478,6 +480,7 @@ def make_handler(state: SidecarState) -> type[http.server.BaseHTTPRequestHandler
                     self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                     self.wfile.flush()
 
+                last_send = time.monotonic()
                 try:
                     while True:
                         try:
@@ -485,11 +488,19 @@ def make_handler(state: SidecarState) -> type[http.server.BaseHTTPRequestHandler
                         except queue.Empty:
                             if sess.closed:
                                 break
+                            now = time.monotonic()
+                            sess.last_used = now
+                            if now - last_send >= 15.0:
+                                send_chunk(b": keepalive\n\n")
+                                last_send = now
                             continue
                         if item is None:
                             break
                         frame = f"data: {json.dumps(item, separators=(',', ':'))}\n\n".encode("utf-8")
                         send_chunk(frame)
+                        now = time.monotonic()
+                        last_send = now
+                        sess.last_used = now
                         if "id" in item and "method" not in item and item["id"] == req_id:
                             break
                     self.wfile.write(b"0\r\n\r\n")
@@ -568,7 +579,7 @@ def main() -> int:
     ap.add_argument("--cert", default=None, help="TLS certificate PEM file")
     ap.add_argument("--key", default=None, help="TLS private key PEM file")
     ap.add_argument("--idle-timeout", type=float, default=600.0, help="idle session timeout in seconds")
-    ap.add_argument("--max-line-bytes", type=int, default=4 * 1024 * 1024, help="max NDJSON line/body size")
+    ap.add_argument("--max-line-bytes", type=int, default=32 * 1024 * 1024, help="max NDJSON line/body size")
     ap.add_argument("--max-sessions", type=int, default=64, help="max concurrent active sessions")
     args = ap.parse_args()
 

@@ -80,6 +80,7 @@ struct pic_net {
     int web, web_port, refused;
     int stop_fd; /* readable: every wait ends at once (pic_net_stop_fd), or -1 */
     uint64_t deadline; /* CLOCK_MONOTONIC ns */
+    uint64_t limit; /* absolute caller's deadline, including across reconnects; 0: none */
     /* The last connect's steps, CLOCK_MONOTONIC ns: its start, the name looked up, the socket
      * connected, the TLS handshake done (0: not reached); pic_net_phases reads them. */
     uint64_t t_start, t_dns, t_tcp, t_tls;
@@ -805,6 +806,10 @@ pic_net *pic_net_new(char *err, size_t cap) { return pic_net_new_ca(NULL, err, c
 
 void pic_net_stop_fd(pic_net *n, int fd) { n->stop_fd = fd; }
 
+void pic_net_limit_until(pic_net *n, long long deadline_ms) {
+    n->limit = deadline_ms > 0 && (uint64_t)deadline_ms <= UINT64_MAX / 1000000u ? (uint64_t)deadline_ms * 1000000u : 0;
+}
+
 void pic_net_free(pic_net *n) {
     if (n) {
         pic_net_close(n);
@@ -1117,6 +1122,12 @@ int pic_net_connect(pic_net *n, const char *host, int port, int tls, int idle_se
     n->t_start = now_ns();
     n->t_dns = n->t_tcp = n->t_tls = 0;
     n->deadline = n->t_start + (uint64_t)deadline_seconds * 1000000000u;
+    if (n->limit && n->limit < n->deadline) {
+        n->deadline = n->limit;
+    }
+    if (n->deadline <= n->t_start) {
+        return why(n, "the request ran past its deadline");
+    }
     if (!tls && !is_loopback(host) && !n->web) {
         return why(n, "refusing plain HTTP to %s: only loopback may skip TLS", host);
     }
@@ -1201,6 +1212,9 @@ void pic_net_set_idle(pic_net *n, int idle_seconds) { n->idle_ms = idle_seconds 
 
 void pic_net_set_deadline(pic_net *n, int deadline_seconds) {
     n->deadline = now_ns() + (uint64_t)deadline_seconds * 1000000000u;
+    if (n->limit && n->limit < n->deadline) {
+        n->deadline = n->limit;
+    }
 }
 
 void pic_net_phases(const pic_net *n, long ms[3]) {

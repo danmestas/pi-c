@@ -583,6 +583,10 @@ static char *wf_run(void *state, const char *workspace, const char *tool, const 
     if (!net) {
         return wf_fmt(is_error, "web_fetch: cannot start the network: %s", neterr);
     }
+    pic_net_limit_until(net, h->deadline_ms);
+    if (PIC_TOOL_DNS_SEQUENTIAL) {
+        pic_net_stop_fd(net, pic_interrupt_fd());
+    }
     pic_net_web(net, 1, loopback);
     t0 = wf_now_ms();
     for (;;) {
@@ -744,4 +748,5 @@ static int wf_on(void) { return 1; }
 
 /* A GET: the same call run again has the same effect, so a replay after a crash is safe. */
 /* Not read-only: a request leaves the machine, so ask-all asks and read-only refuses it. */
-const pic_tool_def pic_webfetch_tool = {"web_fetch", wf_schema, 1, 0, PIC_TIER_BUNDLED, 1, wf_on, wf_run, NULL, 0};
+const pic_tool_def pic_webfetch_tool = {"web_fetch", wf_schema, 1, PIC_TOOL_DNS_SEQUENTIAL, PIC_TIER_BUNDLED, 1,
+                                       wf_on, wf_run, NULL, 0};

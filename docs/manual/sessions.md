@@ -48,7 +48,8 @@ other pic is working; name yours with `--session ID`.
 
 If a pic is killed, its conversation is free again as soon as its running command has been stopped.
 The next pic to open the journal settles what it left ([durability](../dev/durability.md)); nothing
-another pic is doing is touched.
+another pic is doing is touched. If an interrupted request blocks a new message in the terminal,
+press Enter at the empty prompt to resume it, or Esc to drop it.
 
 Two conversations can change the same file. pic does not merge their work; [tools](tools.md) says
 what an edit or write that meets the other's change is told. Upgrading pic to a version with a new
