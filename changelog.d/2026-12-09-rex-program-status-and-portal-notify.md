@@ -1,0 +1,1 @@
+- Terminal interface: report live OSC 7501 program status (`idle`, `working`, `blocked`, `done`, `error`) to Rex and supporting terminals, and send completion and permission notifications in Portal Mode.

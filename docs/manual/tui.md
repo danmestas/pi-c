@@ -145,13 +145,17 @@ to override protocol detection, or toggle `terminal.showImages` in `/settings`.
 
 ## When a reply is ready
 
-When a reply finishes (or a request fails) and pic is waiting for you, it rings the terminal's bell
-and asks for a desktop notification ("pic: reply ready"), so the dock icon bounces or a notification
-appears while you are in another window. It does this only when the terminal has reported that the
-window lost focus, or, in a terminal that never reports focus, after a turn of 10 seconds or more.
-Nothing is sent after Esc stops a reply. Ghostty, iTerm2, kitty and WezTerm show the notification;
-foot and VTE terminals get theirs in the form they understand; Terminal.app and others ring the bell
-only. `pic settings notifyWhenDone false` turns it off.
+When a reply finishes (or a request fails), or when a portal session or approval prompt waits for
+you, pic rings the terminal's bell and asks for a desktop notification ("pic: reply ready"), so the
+dock icon bounces or a notification appears while you are in another window. It does this only when
+the terminal has reported that the window lost focus, or, in a terminal that never reports focus,
+after a turn of 10 seconds or more. Nothing is sent after Esc stops a reply. Ghostty, iTerm2, kitty
+and WezTerm show the notification; foot and VTE terminals get theirs in the form they understand;
+Terminal.app and others ring the bell only. `pic settings notifyWhenDone false` turns it off.
+
+Terminals that speak the OSC 7501 program status protocol (such as Rex) also receive live state
+updates (`idle`, `working`, `blocked`, `done`, `error`) for both native conversations and portal
+sessions, and a `clear` when pic exits.
 
 ## Emoji and keys in capable terminals
 

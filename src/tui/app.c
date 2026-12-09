@@ -425,6 +425,8 @@ typedef struct {
         char *saved_draft;
         char *saved_last_reply;
         int last_blank;
+        long turn_t0;
+        int cancelled;
     } pt;
     /* an overlay: /scoped-models, /thinking, /tree, /trust, /share, the theme picker */
     int ov;
@@ -544,6 +546,8 @@ typedef struct {
     int done_kind;       /* the request ended waiting for the user: 1, or 2 when it failed; 0 otherwise */
     int skill_commands;  /* enableSkillCommands setting cache */
     int show_progress;   /* terminal.showTerminalProgress setting cache */
+    int prog_status_on;  /* terminal supports OSC 7501 Program Status Protocol (probed or Rex) */
+    int prog_done_shown; /* last OSC 7501 status was done or error; clear to idle on user activity */
     int show_images;     /* terminal.showImages setting cache */
     int img_proto;       /* detected TUI_IMG_* protocol */
     int cell_w, cell_h;  /* terminal cell pixel dimensions */
@@ -2693,9 +2697,42 @@ static void compact_start(app *a, const char *focus) {
     a->compacting = 1;
 }
 
-/* The bookkeeping of a request child just started (a->run). */
+static void term_status_set(app *a, const char *state, const char *kind, const char *msg) {
+    if (!a->prog_status_on) {
+        return;
+    }
+    tui_term_program_status_write(STDOUT_FILENO, state, kind, msg);
+    a->prog_done_shown = strcmp(state, "done") == 0 || strcmp(state, "error") == 0;
+}
+
+static void term_status_restore(app *a) {
+    if (a->ov == OV_APPROVE) {
+        term_status_set(a, "blocked", "permission", a->ov_title[0] ? a->ov_title : "approval needed");
+    } else if (a->ov == OV_ASK) {
+        const char *bkind = (strstr(a->ov_title, "Allow") || strstr(a->ov_title, "permission") ||
+                             strstr(a->ov_title, "Permission"))
+                                ? "permission"
+                                : "question";
+        term_status_set(a, "blocked", bkind, a->ov_title[0] ? a->ov_title : "input needed");
+    } else if (a->pt.on && strcmp(a->pt.state, "requires_action") == 0) {
+        term_status_set(a, "blocked", "permission",
+                        a->pt.perm_title[0] ? a->pt.perm_title : "permission required");
+    } else if (a->working || a->bash.running || (a->pt.on && strcmp(a->pt.state, "running") == 0)) {
+        term_status_set(a, "working", NULL, NULL);
+    } else {
+        term_status_set(a, "idle", NULL, NULL);
+    }
+}
+
+/* The bookkeeping of a request or portal turn's terminal progress and OSC 7501 status. */
 static void sync_progress(app *a) {
-    tui_term_progress_write(STDOUT_FILENO, a->show_progress && a->working);
+    int busy = a->working || (a->pt.on && strcmp(a->pt.state, "running") == 0);
+    int blocked = (a->ov == OV_ASK || a->ov == OV_APPROVE) ||
+                  (a->pt.on && strcmp(a->pt.state, "requires_action") == 0);
+    tui_term_progress_write(STDOUT_FILENO, a->show_progress && busy);
+    if (busy && !blocked) {
+        term_status_set(a, "working", NULL, NULL);
+    }
 }
 
 static void request_started(app *a, const char *what) {
@@ -3915,6 +3952,7 @@ static void on_event(app *a, const char *ev) {
 
 static void app_command(app *a, char *line);
 static void done_signal(app *a);
+static void done_signal_for(app *a, long started_ms, const char *what);
 
 /* Queued commands, then the next message, once nothing holds the journal. */
 static void run_queued(app *a) {
@@ -4056,7 +4094,11 @@ static void app_pump(app *a) {
         a->status[0] = '\0';
         run_queued(a);
         if (a->done_kind && !a->working && !a->bash.running) { /* nothing queued ran: pic waits for the user */
+            term_status_set(a, a->done_kind == 2 ? "error" : "done", NULL,
+                            a->done_kind == 2 ? "request failed" : "reply ready");
             done_signal(a);
+        } else if (!a->working && !a->bash.running) {
+            term_status_set(a, "idle", NULL, NULL);
         }
         a->done_kind = 0;
     }
@@ -6214,6 +6256,7 @@ static void ep_refresh(app *a) {
 /* ---- overlays: lists that take the keys until chosen or closed ------------- */
 
 static void ov_free(app *a) {
+    int was_ask = a->ov == OV_ASK || a->ov == OV_APPROVE;
     for (int i = 0; i < a->ov_n; i++) {
         free(a->ov_label[i]);
         free(a->ov_id[i]);
@@ -6232,6 +6275,13 @@ static void ov_free(app *a) {
     a->ov_n = a->ov_sel = a->ov = 0;
     a->ov_m = 0;
     a->ov_filter[0] = '\0';
+    if (was_ask) {
+        if (a->working || (a->pt.on && strcmp(a->pt.state, "running") == 0)) {
+            term_status_set(a, "working", NULL, NULL);
+        } else if (!a->prog_done_shown) {
+            term_status_set(a, "idle", NULL, NULL);
+        }
+    }
 }
 
 static void ov_open(app *a, int kind, const char *title, const char *hint) {
@@ -6404,6 +6454,18 @@ static void themes_load(app *a) {
     free(set);
 }
 
+static int term_is_rex(void) {
+    const char *tp = getenv("TERM_PROGRAM");
+    return tp && (strcmp(tp, "rex") == 0 || strcmp(tp, "Rex") == 0 || strcmp(tp, "REX") == 0);
+}
+
+static void prog_status_detect(app *a, const tui_term_replies *r) {
+    if (!a->prog_status_on && (r->program_status == 1 || (r->program_status != 0 && term_is_rex()))) {
+        a->prog_status_on = 1;
+        term_status_restore(a);
+    }
+}
+
 /* The probe (TUI_TERM_PROBE), once raw mode is on, and a short wait for its answers before anything is
  * drawn, so the first frame already has the terminal's light or dark theme. A terminal that answers
  * nothing costs PROBE_WAIT_MS; answers that come later, within PROBE_WINDOW_MS, still apply. */
@@ -6457,6 +6519,7 @@ static void probe_start(app *a) {
     a->focus_in = r->focus_in;
     tui_term_alt_scroll_was(r->alt_scroll);
     modes_apply(r);
+    prog_status_detect(a, r);
 }
 
 /* After the decoder took in replies: a background or palette answer that changes a terminal-following
@@ -6484,7 +6547,11 @@ static void replies_apply(app *a) {
     if (r->focus_in != a->focus_in) { /* back from the terminal's menu, a browser, another split */
         a->focus_in = r->focus_in;
         mouse_take_back(a);
+        if (a->prog_done_shown && !a->working && !(a->pt.on && strcmp(a->pt.state, "running") == 0)) {
+            term_status_set(a, "idle", NULL, NULL);
+        }
     }
+    prog_status_detect(a, r);
     {
         int light_changed = r->light >= 0 && r->light != tui_terminal_light(NULL);
         int pal_changed = system_theme_refresh(a);
@@ -6513,9 +6580,9 @@ static void replies_apply(app *a) {
     }
 }
 
-/* A request ended and pic waits for the user: tell the terminal (tui_term_done_signal), unless the
- * notifyWhenDone setting is false. */
-static void done_signal(app *a) {
+/* A turn ended (or asks for input) and pic waits for the user: tell the terminal
+ * (tui_term_done_signal), unless the notifyWhenDone setting is false. */
+static void done_signal_for(app *a, long started_ms, const char *what) {
     char *set = cl_setting("notifyWhenDone"), out[160];
     int off = set && strcmp(set, "false") == 0;
     size_t n;
@@ -6523,11 +6590,15 @@ static void done_signal(app *a) {
     if (off) {
         return;
     }
-    n = tui_term_done_signal(out, sizeof out, tui_keys_replies(a->keys)->focus, now_ms() - a->turn_t0,
-                             a->done_kind == 2 ? "request failed" : "reply ready");
+    n = tui_term_done_signal(out, sizeof out, tui_keys_replies(a->keys)->focus,
+                             started_ms > 0 ? now_ms() - started_ms : 0, what);
     if (n && write(STDOUT_FILENO, out, n) < 0) {
         /* a notification is a courtesy */
     }
+}
+
+static void done_signal(app *a) {
+    done_signal_for(a, a->turn_t0, a->done_kind == 2 ? "request failed" : "reply ready");
 }
 
 /* The first key an action is bound to as Pi's search box shows it ("Shift+Enter", "Option+x" on a Mac), or "Unbound". */
@@ -8388,6 +8459,8 @@ static void wk_load(app *a, const char *data, int tell) {
                 ov_add(a, "No", "no", 0);
                 ov_refilter(a);
                 a->ov_data = strdup(w->name);
+                term_status_set(a, "blocked", "permission", title);
+                done_signal_for(a, a->turn_t0, "approval needed");
             }
         } else if (strcmp(w->state, "needs") == 0 && strcmp(was, "needs") != 0) {
             notice(a, YELLOW, "\xe2\x96\xa0 %s %s needs you: %s.  /loop resume %s \xc2\xb7 /loop stop %s", wk_Word(w->kind), w->name,
@@ -8519,6 +8592,14 @@ static void ask_tick(app *a) {
         }
         ov_refilter(a);
         a->ov_data = strdup(id);
+        {
+            const char *bkind = (kind && strcmp(kind, "select") == 0 && title &&
+                                 (strstr(title, "Allow") || strstr(title, "permission") || strstr(title, "Permission")))
+                                    ? "permission"
+                                    : "question";
+            term_status_set(a, "blocked", bkind, title && *title ? title : "input needed");
+            done_signal_for(a, a->turn_t0, strcmp(bkind, "permission") == 0 ? "permission required" : "input needed");
+        }
         free(kind);
         free(title);
         free(body);
@@ -14157,6 +14238,15 @@ static void portal_enter_data(app *a, const char *data, int standalone) {
     pt_hydrate(a, data);
     a->pt.standalone = standalone;
     a->pt.on = 1;
+    a->pt.turn_t0 = strcmp(a->pt.state, "running") == 0 ? now_ms() : 0;
+    a->pt.cancelled = 0;
+    sync_progress(a);
+    if (strcmp(a->pt.state, "requires_action") == 0) {
+        term_status_set(a, "blocked", "permission",
+                        a->pt.perm_title[0] ? a->pt.perm_title : "permission required");
+    } else if (!a->working && strcmp(a->pt.state, "running") != 0) {
+        term_status_set(a, "idle", NULL, NULL);
+    }
     redraw_transcript(a);
     (void)tui_render_edge(a->r, 1);
 }
@@ -14287,9 +14377,15 @@ static void portal_close(app *a) {
     a->pt.available_efforts[0] = '\0';
     a->pt.live_tool_on = 0;
     a->pt.live_tool_title[0] = '\0';
+    a->pt.turn_t0 = 0;
+    a->pt.cancelled = 0;
     text_clear(&a->pt.stream);
     text_clear(&a->pt.thinking);
     pt_qfree(a);
+    sync_progress(a);
+    if (!a->working && !a->prog_done_shown) {
+        term_status_set(a, "idle", NULL, NULL);
+    }
     free(a->last_reply);
     a->last_reply = a->pt.saved_last_reply;
     a->pt.saved_last_reply = NULL;
@@ -14469,6 +14565,49 @@ static void portal_on_update(app *a, const char *ev) {
                 free(em);
                 free(data);
             }
+        }
+    }
+
+    if (strcmp(a->pt.state, prev_state) != 0) {
+        int was_busy = strcmp(prev_state, "running") == 0 || strcmp(prev_state, "requires_action") == 0;
+        if (strcmp(a->pt.state, "running") == 0) {
+            if (!was_busy || !a->pt.turn_t0) {
+                a->pt.turn_t0 = now_ms();
+            }
+            a->pt.cancelled = 0;
+            sync_progress(a);
+        } else if (strcmp(a->pt.state, "requires_action") == 0) {
+            sync_progress(a);
+            term_status_set(a, "blocked", "permission",
+                            a->pt.perm_title[0] ? a->pt.perm_title : "permission required");
+            done_signal_for(a, a->pt.turn_t0, "permission required");
+        } else if (was_busy && (strcmp(a->pt.state, "idle") == 0 || strcmp(a->pt.state, "done") == 0)) {
+            int was_cancel = a->pt.cancelled;
+            a->pt.cancelled = 0;
+            sync_progress(a);
+            if (was_cancel) {
+                term_status_set(a, "idle", NULL, NULL);
+            } else {
+                term_status_set(a, "done", NULL, "reply ready");
+                done_signal_for(a, a->pt.turn_t0, "reply ready");
+            }
+            a->pt.turn_t0 = 0;
+        } else if (was_busy && strcmp(a->pt.state, "failed") == 0) {
+            int was_cancel = a->pt.cancelled;
+            a->pt.cancelled = 0;
+            sync_progress(a);
+            if (was_cancel) {
+                term_status_set(a, "idle", NULL, NULL);
+            } else {
+                term_status_set(a, "error", NULL, a->pt.error[0] ? a->pt.error : "request failed");
+                done_signal_for(a, a->pt.turn_t0, "request failed");
+            }
+            a->pt.turn_t0 = 0;
+        } else if (was_busy && strcmp(a->pt.state, "stopped") == 0) {
+            a->pt.cancelled = 0;
+            sync_progress(a);
+            term_status_set(a, "idle", NULL, NULL);
+            a->pt.turn_t0 = 0;
         }
     }
 
@@ -14769,6 +14908,9 @@ static void portal_send_prompt(app *a, const char *msg, int interrupt, const tui
     if (interrupt) {
         pt_qfree(a);
         (void)snprintf(a->pt.state, sizeof a->pt.state, "running");
+        a->pt.turn_t0 = now_ms();
+        a->pt.cancelled = 0;
+        sync_progress(a);
         flash_for(a, "Interrupted and steered", 1500);
     } else if (was_running) {
         if (a->pt.nqueued < MAX_QUEUED) {
@@ -14779,6 +14921,9 @@ static void portal_send_prompt(app *a, const char *msg, int interrupt, const tui
         }
     } else {
         (void)snprintf(a->pt.state, sizeof a->pt.state, "running");
+        a->pt.turn_t0 = now_ms();
+        a->pt.cancelled = 0;
+        sync_progress(a);
     }
     ag_drain_push(a);
 }
@@ -14820,6 +14965,8 @@ static void portal_cancel_turn(app *a, const char *flash_msg) {
     } else {
         free(data);
         pt_qfree(a);
+        a->pt.cancelled = 1;
+        term_status_set(a, "idle", NULL, NULL);
         flash_for(a, flash_msg ? flash_msg : "Cancelled turn", 1500);
     }
     ag_drain_push(a);
@@ -16643,6 +16790,7 @@ static void reset_screen(app *a) {
     (void)tui_render_resume(a->r);
     a->title[0] = '\0';
     sync_progress(a);
+    term_status_restore(a);
 }
 
 /* Ctrl+Z: put the terminal back, stop, and come back on SIGCONT. */
@@ -18724,6 +18872,10 @@ int pic_tui_main(const pic_tui_options *o) {
             tui_keys_flush(a.keys);
         }
         while (tui_keys_next(a.keys, &k)) {
+            if (a.prog_done_shown && k.kind != TUI_KEY_MOUSE && !a.working &&
+                !(a.pt.on && strcmp(a.pt.state, "running") == 0)) {
+                term_status_set(&a, "idle", NULL, NULL);
+            }
             if (a.mouse_released && k.kind != TUI_KEY_MOUSE && !(a.km && tui_keymap_has(a.km, "app.mouse.toggle", &k))) {
                 mouse_take_back(&a); /* and the key does what it does */
             }
@@ -18796,6 +18948,9 @@ int pic_tui_main(const pic_tui_options *o) {
         if (a.bash.running) {
             bash_pump(&a);
             run_queued(&a);
+            if (!a.bash.running && !a.working && !(a.pt.on && strcmp(a.pt.state, "running") == 0) && !a.prog_done_shown) {
+                term_status_restore(&a);
+            }
         }
         if (a.refreshing) {
             pump_refresh(&a);
