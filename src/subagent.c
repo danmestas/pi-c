@@ -24,6 +24,7 @@
 #include "ask.h"
 #include "events.h"
 #include "hooks.h"
+#include "image.h"
 #include "inbox.h"
 #include "input.h"
 #include "net.h"
@@ -677,6 +678,13 @@ static int sa_acp_prompt(void *ac, const char *session_id, const char *prompt_te
     return pic_acp_prompt((pic_acp_conn *)ac, session_id, prompt_text, cb, stop_fd, out_result, err, errcap);
 }
 
+static int sa_acp_prompt_ex(void *ac, const char *session_id, const char *prompt_text, const pic_acp_image *images,
+                            size_t nimages, const pic_acp_callbacks *cb, int stop_fd, pic_acp_prompt_result *out_result,
+                            char *err, size_t errcap) {
+    return pic_acp_prompt_ex((pic_acp_conn *)ac, session_id, prompt_text, images, nimages, cb, stop_fd, out_result, err,
+                             errcap);
+}
+
 static int sa_acp_cancel(void *ac, const char *session_id, char *err, size_t errcap) {
     return pic_acp_cancel((pic_acp_conn *)ac, session_id, err, errcap);
 }
@@ -711,6 +719,7 @@ static const pic_sub_driver sa_default_acp_driver = {
     .open = sa_acp_open,
     .session_new = sa_acp_session_new,
     .prompt = sa_acp_prompt,
+    .prompt_ex = sa_acp_prompt_ex,
     .cancel = sa_acp_cancel,
     .close = sa_acp_close,
     .supports_system_prompt = sa_acp_supports_sys,
@@ -1027,6 +1036,17 @@ typedef struct {
 } sa_descendant;
 
 typedef struct {
+    char *mime;
+    char *data_b64;
+} sa_img_owned;
+
+typedef struct {
+    char *text;
+    sa_img_owned *images;
+    size_t nimages;
+} sa_prompt_item;
+
+typedef struct {
     char kind[16];   /* "user", "assistant", "thought", "tool", "permission", "error" */
     char id[128];    /* toolCallId for "tool" */
     char title[256]; /* tool or permission title */
@@ -1090,7 +1110,7 @@ typedef struct {
     char ready_err[PIC_ERR_CAP];
 
     /* Turn FIFO queue & stop controls (protected by mu) */
-    char *prompt_q[SA_QUEUE_MAX];
+    sa_prompt_item prompt_q[SA_QUEUE_MAX];
     size_t prompt_q_head;
     size_t prompt_q_count;
     int pending_wait_ack;
@@ -1177,56 +1197,99 @@ static void sa_start_watcher_locked(void);
 static void sa_free_live(sa_live *h);
 static sa_live *sa_find_live_locked(const char *id);
 
+static void sa_prompt_item_free(sa_prompt_item *it) {
+    if (!it) {
+        return;
+    }
+    free(it->text);
+    for (size_t i = 0; i < it->nimages; i++) {
+        free(it->images[i].mime);
+        free(it->images[i].data_b64);
+    }
+    free(it->images);
+    memset(it, 0, sizeof *it);
+}
+
+static int sa_prompt_item_make(sa_prompt_item *out, const char *msg, const pic_acp_image *images, size_t nimages) {
+    memset(out, 0, sizeof *out);
+    out->text = strdup(msg ? msg : "");
+    if (!out->text) {
+        return -1;
+    }
+    if (nimages > 0 && images) {
+        out->images = calloc(nimages, sizeof *out->images);
+        if (!out->images) {
+            sa_prompt_item_free(out);
+            return -1;
+        }
+        out->nimages = nimages;
+        for (size_t i = 0; i < nimages; i++) {
+            out->images[i].mime = images[i].mime ? strdup(images[i].mime) : NULL;
+            out->images[i].data_b64 = images[i].data_b64 ? strdup(images[i].data_b64) : NULL;
+            if (!out->images[i].mime || !out->images[i].data_b64) {
+                sa_prompt_item_free(out);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
 static void sa_q_clear_locked(sa_live *h) {
     for (size_t i = 0; i < h->prompt_q_count; i++) {
         size_t idx = (h->prompt_q_head + i) % SA_QUEUE_MAX;
-        free(h->prompt_q[idx]);
-        h->prompt_q[idx] = NULL;
+        sa_prompt_item_free(&h->prompt_q[idx]);
     }
     h->prompt_q_head = 0;
     h->prompt_q_count = 0;
 }
 
-static int sa_q_push_back_locked(sa_live *h, const char *msg) {
-    char *copy;
-    if (!msg || h->prompt_q_count >= SA_QUEUE_MAX) {
+static int sa_q_push_back_ex_locked(sa_live *h, const char *msg, const pic_acp_image *images, size_t nimages) {
+    sa_prompt_item item;
+    if ((!msg && nimages == 0) || h->prompt_q_count >= SA_QUEUE_MAX) {
         return -1;
     }
-    copy = strdup(msg);
-    if (!copy) {
+    if (sa_prompt_item_make(&item, msg, images, nimages) != 0) {
         return -1;
     }
-    h->prompt_q[(h->prompt_q_head + h->prompt_q_count) % SA_QUEUE_MAX] = copy;
+    h->prompt_q[(h->prompt_q_head + h->prompt_q_count) % SA_QUEUE_MAX] = item;
     h->prompt_q_count++;
     return 0;
 }
 
-static int sa_q_push_interrupt_locked(sa_live *h, const char *msg) {
-    char *copy;
-    if (!msg) {
+static int sa_q_push_back_locked(sa_live *h, const char *msg) {
+    return sa_q_push_back_ex_locked(h, msg, NULL, 0);
+}
+
+static int sa_q_push_interrupt_ex_locked(sa_live *h, const char *msg, const pic_acp_image *images, size_t nimages) {
+    sa_prompt_item item;
+    if (!msg && nimages == 0) {
         return -1;
     }
-    copy = strdup(msg);
-    if (!copy) {
+    if (sa_prompt_item_make(&item, msg, images, nimages) != 0) {
         return -1;
     }
     sa_q_clear_locked(h);
-    h->prompt_q[0] = copy;
+    h->prompt_q[0] = item;
     h->prompt_q_head = 0;
     h->prompt_q_count = 1;
     return 0;
 }
 
-static char *sa_q_pop_front_locked(sa_live *h) {
-    char *out;
+static int sa_q_push_interrupt_locked(sa_live *h, const char *msg) {
+    return sa_q_push_interrupt_ex_locked(h, msg, NULL, 0);
+}
+
+static int sa_q_pop_front_ex_locked(sa_live *h, sa_prompt_item *out) {
+    memset(out, 0, sizeof *out);
     if (h->prompt_q_count == 0) {
-        return NULL;
+        return 0;
     }
-    out = h->prompt_q[h->prompt_q_head];
-    h->prompt_q[h->prompt_q_head] = NULL;
+    *out = h->prompt_q[h->prompt_q_head];
+    memset(&h->prompt_q[h->prompt_q_head], 0, sizeof h->prompt_q[h->prompt_q_head]);
     h->prompt_q_head = (h->prompt_q_head + 1) % SA_QUEUE_MAX;
     h->prompt_q_count--;
-    return out;
+    return 1;
 }
 
 /* ---- structured live transcript helpers (bounded at SA_TRANSCRIPT_CAP, caller holds h->mu) - */
@@ -3358,12 +3421,14 @@ static void *sa_worker(void *arg) {
     }
 
     for (;;) {
+        sa_prompt_item item;
         char *prompt_raw = NULL;
         char *prompt_send = NULL;
         char *clean_user = NULL;
         pic_acp_callbacks cb;
         pic_acp_prompt_result res;
         int rc;
+        memset(&item, 0, sizeof item);
 
         pthread_mutex_lock(&h->mu);
         while (!h->terminate_requested && !h->shutdown_requested && !h->cfg_pending && h->prompt_q_count == 0) {
@@ -3501,8 +3566,14 @@ static void *sa_worker(void *arg) {
             continue;
         }
         int had_backlog = 0;
-        prompt_raw = sa_q_pop_front_locked(h);
+        if (!sa_q_pop_front_ex_locked(h, &item)) {
+            pthread_mutex_unlock(&h->mu);
+            continue;
+        }
+        prompt_raw = item.text;
+        item.text = NULL;
         if (!prompt_raw) {
+            sa_prompt_item_free(&item);
             pthread_mutex_unlock(&h->mu);
             continue;
         }
@@ -3564,6 +3635,7 @@ static void *sa_worker(void *arg) {
         first_turn = 0;
 
         if (!prompt_send) {
+            sa_prompt_item_free(&item);
             pthread_mutex_lock(&h->mu);
             sa_tx_append_text_locked(h, "error", "out of memory", 13, 0);
             pthread_mutex_unlock(&h->mu);
@@ -3596,7 +3668,24 @@ static void *sa_worker(void *arg) {
 
         memset(&res, 0, sizeof res);
         err[0] = '\0';
-        rc = h->drv->prompt(ac, h->child_session_id, prompt_send, &cb, h->stop_pipe[0], &res, err, sizeof err);
+        if (item.nimages > 0) {
+            if (!h->drv->prompt_ex) {
+                sa_errf(err, sizeof err, "protocol driver '%s' does not support image prompts", h->protocol);
+                rc = -1;
+            } else {
+                pic_acp_image imgs[PIC_REQUEST_IMAGES];
+                size_t ni = item.nimages < PIC_REQUEST_IMAGES ? item.nimages : PIC_REQUEST_IMAGES;
+                for (size_t i = 0; i < ni; i++) {
+                    imgs[i].mime = item.images[i].mime;
+                    imgs[i].data_b64 = item.images[i].data_b64;
+                }
+                rc = h->drv->prompt_ex(ac, h->child_session_id, prompt_send, imgs, ni, &cb, h->stop_pipe[0], &res, err,
+                                       sizeof err);
+            }
+        } else {
+            rc = h->drv->prompt(ac, h->child_session_id, prompt_send, &cb, h->stop_pipe[0], &res, err, sizeof err);
+        }
+        sa_prompt_item_free(&item);
         free(prompt_send);
 
         /* Record usage & turn stats. */
@@ -3604,6 +3693,7 @@ static void *sa_worker(void *arg) {
             int was_steer_interrupt = 0, has_queued_steer = 0, was_cancel = 0, was_term = 0, turn_num = 0;
             int hit_spend = 0, hit_turns = 0;
             int res_cancelled = res.cancelled;
+            int res_recoverable = res.recoverable;
             char sreason[PIC_ERR_CAP] = "";
             pthread_mutex_lock(&h->mu);
             h->total_turns++;
@@ -3650,18 +3740,35 @@ static void *sa_worker(void *arg) {
             /* Flush latest metrics before checking spend cap. */
             if (rc != 0 && !was_term && !was_cancel && !was_steer_interrupt) {
                 char clean_err[PIC_ERR_CAP];
-                int ring;
                 pic_acp_sanitize(err[0] ? err : "subagent prompt failed", clean_err, sizeof clean_err,
                                  sizeof clean_err - 1);
                 pthread_mutex_lock(&h->mu);
                 sa_tx_append_text_locked(h, "error", clean_err, strlen(clean_err), 0);
-                pthread_mutex_unlock(&h->mu);
-                ring = sa_notify_parent_done_ex(h, "failed", clean_err, turn_num, 0);
-                sa_db_update_live(h, "failed", clean_err, 1);
-                if (ring) {
-                    sa_ring_parent_inbox(h->db_path, h->parent_session);
+                if (h->is_portal && res_recoverable && !hit_turns) {
+                    sa_q_clear_locked(h);
                 }
-                sa_fire_stop_hook(h, "failed", clean_err);
+                pthread_mutex_unlock(&h->mu);
+                if (h->is_portal && res_recoverable && !hit_turns) {
+                    /* Interactive Portal Mode: keep the live ACP session open after a synchronized
+                     * JSON-RPC turn error so the user can retry or send "continue". */
+                    sa_db_update_live_ex(h, "idle", clean_err, 0, "error", clean_err);
+                    pthread_mutex_lock(&h->mu);
+                    h->busy = 0;
+                    h->turn_finishing = 0;
+                    h->completed_turns++;
+                    pthread_cond_broadcast(&h->turn_cond);
+                    sa_pipe_signal(h->turn_pipe[1]);
+                    pthread_mutex_unlock(&h->mu);
+                    continue;
+                }
+                {
+                    int ring = sa_notify_parent_done_ex(h, "failed", clean_err, turn_num, 0);
+                    sa_db_update_live(h, "failed", clean_err, 1);
+                    if (ring) {
+                        sa_ring_parent_inbox(h->db_path, h->parent_session);
+                    }
+                    sa_fire_stop_hook(h, "failed", clean_err);
+                }
                 pthread_mutex_lock(&h->mu);
                 h->busy = 0;
                 h->turn_finishing = 0;
@@ -5408,14 +5515,20 @@ char *pic_subagent_inspect_json(const char *db_path, const char *id, size_t offs
     return out;
 }
 
-static int sa_steer_ex(const char *db_path, const char *id, const char *message, int interrupt, int wait,
-                       int stop_on_perm, char *state_out, size_t state_cap, char *canon_out, size_t canon_cap,
-                       char *err, size_t errcap) {
+static int sa_steer_ex(const char *db_path, const char *id, const char *message, const pic_acp_image *images,
+                       size_t nimages, int interrupt, int wait, int stop_on_perm, char *state_out, size_t state_cap,
+                       char *canon_out, size_t canon_cap, char *err, size_t errcap) {
     sa_live *h;
     int target_turn = 0;
     char resolved[PIC_SUBAGENT_ID_CAP] = "";
-    if (!id || !*id || !message || !*message) {
+    const char *msg_use = (message && *message) ? message : (nimages > 0 ? "[image]" : NULL);
+    if (!id || !*id || !msg_use) {
         sa_errf(err, errcap, "steer requires subagent id and message");
+        return -1;
+    }
+    message = msg_use;
+    if (nimages > PIC_REQUEST_IMAGES) {
+        sa_errf(err, errcap, "at most %d images go with a message", PIC_REQUEST_IMAGES);
         return -1;
     }
     if (sa_resolve_id(db_path, id, NULL, resolved, sizeof resolved, err, errcap) != 0) {
@@ -5446,7 +5559,7 @@ static int sa_steer_ex(const char *db_path, const char *id, const char *message,
             return -1;
         }
         if (interrupt) {
-            if (sa_q_push_interrupt_locked(h, message) != 0) {
+            if (sa_q_push_interrupt_ex_locked(h, message, images, nimages) != 0) {
                 pthread_mutex_unlock(&h->mu);
                 pthread_mutex_unlock(&sa_reg_mu);
                 sa_release(h);
@@ -5475,7 +5588,7 @@ static int sa_steer_ex(const char *db_path, const char *id, const char *message,
                 sa_errf(err, errcap, "subagent %s message queue is full (%d messages waiting)", id, SA_QUEUE_MAX);
                 return -1;
             }
-            if (sa_q_push_back_locked(h, message) != 0) {
+            if (sa_q_push_back_ex_locked(h, message, images, nimages) != 0) {
                 pthread_mutex_unlock(&h->mu);
                 pthread_mutex_unlock(&sa_reg_mu);
                 sa_release(h);
@@ -5524,6 +5637,11 @@ static int sa_steer_ex(const char *db_path, const char *id, const char *message,
         char st[24] = "";
         long long now = sa_now_ms();
         int ok = 0;
+        if (nimages > 0) {
+            sa_errf(err, errcap, "subagent %s is not live in this process; images cannot be sent over cross-process control",
+                    id);
+            return -1;
+        }
         if (sa_open_db(db_path, &s, err, errcap) != 0) {
             return -1;
         }
@@ -5618,9 +5736,16 @@ static int sa_steer_ex(const char *db_path, const char *id, const char *message,
     }
 }
 
+int pic_subagent_steer_images(const char *db_path, const char *id, const char *message, const pic_acp_image *images,
+                              size_t nimages, int interrupt, int wait, char *state_out, size_t state_cap, char *err,
+                              size_t errcap) {
+    return sa_steer_ex(db_path, id, message, images, nimages, interrupt, wait, 0, state_out, state_cap, NULL, 0, err,
+                       errcap);
+}
+
 int pic_subagent_steer(const char *db_path, const char *id, const char *message, int interrupt, int wait,
                        char *state_out, size_t state_cap, char *err, size_t errcap) {
-    return sa_steer_ex(db_path, id, message, interrupt, wait, 0, state_out, state_cap, NULL, 0, err, errcap);
+    return sa_steer_ex(db_path, id, message, NULL, 0, interrupt, wait, 0, state_out, state_cap, NULL, 0, err, errcap);
 }
 
 static int sa_stop_ex(const char *db_path, const char *id, const char *action, char *state_out, size_t state_cap,
@@ -6749,10 +6874,159 @@ static int sa_rpc_inspect(pic_rpc_call *c) {
     return c->data ? 0 : -1;
 }
 
+static void sa_free_acp_images(sa_img_owned *owned, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        free(owned[i].mime);
+        free(owned[i].data_b64);
+    }
+    free(owned);
+}
+
+static int sa_rpc_parse_images(sqlite3 *mem, const char *line, sa_img_owned **owned_out, size_t *n_out, char *err,
+                               size_t errcap) {
+    sqlite3_stmt *q = NULL;
+    sa_img_owned *owned = NULL;
+    size_t n = 0;
+    char *blk = NULL, *ar = NULL;
+    int blocked = 0, auto_resize = 1;
+    *owned_out = NULL;
+    *n_out = 0;
+    if (!mem || !line) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(mem, "SELECT json_type(?1, '$.images')", -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, line, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            const char *ty = (const char *)sqlite3_column_text(q, 0);
+            if (!ty || strcmp(ty, "null") == 0) {
+                sqlite3_finalize(q);
+                return 0;
+            }
+            if (strcmp(ty, "array") != 0) {
+                sqlite3_finalize(q);
+                sa_errf(err, errcap, "images must be an array");
+                return -1;
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+
+    blk = pic_setting("images.blockImages");
+    ar = pic_setting("images.autoResize");
+    blocked = blk && strcmp(blk, "true") == 0;
+    auto_resize = !ar || strcmp(ar, "false") != 0;
+    free(blk);
+    free(ar);
+
+    if (sqlite3_prepare_v2(mem,
+                           "SELECT json_extract(value, '$.mimeType'), json_extract(value, '$.data')"
+                           " FROM json_each(?1, '$.images') WHERE json_type(value) = 'object'",
+                           -1, &q, NULL) != SQLITE_OK) {
+        return 0;
+    }
+    sqlite3_bind_text(q, 1, line, -1, SQLITE_STATIC);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *decl_mime = (const char *)sqlite3_column_text(q, 0);
+        const char *b64 = (const char *)sqlite3_column_text(q, 1);
+        size_t blen, raw_len;
+        unsigned char *raw = NULL;
+        pic_image_result pr;
+        char why[160] = "";
+        int irc;
+        char *out_b64 = NULL, *out_mime = NULL;
+        sa_img_owned *grown;
+        if (blocked) {
+            sa_errf(err, errcap, "%s", PIC_IMAGE_BLOCKED);
+            sqlite3_finalize(q);
+            sa_free_acp_images(owned, n);
+            return -1;
+        }
+        if (n >= PIC_REQUEST_IMAGES) {
+            sa_errf(err, errcap, "at most %d images go with a message", PIC_REQUEST_IMAGES);
+            sqlite3_finalize(q);
+            sa_free_acp_images(owned, n);
+            return -1;
+        }
+        if (!b64 || !*b64) {
+            sa_errf(err, errcap, "image entry is missing base64 data");
+            sqlite3_finalize(q);
+            sa_free_acp_images(owned, n);
+            return -1;
+        }
+        blen = strlen(b64);
+        raw = malloc((blen / 4) * 3 + 4);
+        if (!raw) {
+            sa_errf(err, errcap, "out of memory");
+            sqlite3_finalize(q);
+            sa_free_acp_images(owned, n);
+            return -1;
+        }
+        raw_len = pic_base64_decode(b64, blen, raw);
+        if (raw_len == (size_t)-1 || raw_len == 0) {
+            free(raw);
+            sa_errf(err, errcap, "image entry has invalid base64 data");
+            sqlite3_finalize(q);
+            sa_free_acp_images(owned, n);
+            return -1;
+        }
+        memset(&pr, 0, sizeof pr);
+        irc = pic_image_process(raw, raw_len, (decl_mime && *decl_mime) ? decl_mime : NULL, auto_resize, &pr, why,
+                                sizeof why);
+        if (irc != PIC_IMAGE_OK) {
+            pic_image_result_free(&pr);
+            free(raw);
+            sa_errf(err, errcap, "%s", why[0] ? why : "invalid image");
+            sqlite3_finalize(q);
+            sa_free_acp_images(owned, n);
+            return -1;
+        }
+        out_mime = strdup(pr.mime ? pr.mime : "image/png");
+        if (pr.owned) {
+            out_b64 = malloc(4 * ((pr.len + 2) / 3) + 1);
+            if (out_b64) {
+                (void)pic_base64_encode(pr.data, pr.len, out_b64);
+            }
+        } else {
+            out_b64 = strdup(b64);
+        }
+        pic_image_result_free(&pr);
+        free(raw);
+        if (!out_mime || !out_b64) {
+            free(out_mime);
+            free(out_b64);
+            sa_errf(err, errcap, "out of memory");
+            sqlite3_finalize(q);
+            sa_free_acp_images(owned, n);
+            return -1;
+        }
+        grown = realloc(owned, (n + 1) * sizeof *owned);
+        if (!grown) {
+            free(out_mime);
+            free(out_b64);
+            sa_errf(err, errcap, "out of memory");
+            sqlite3_finalize(q);
+            sa_free_acp_images(owned, n);
+            return -1;
+        }
+        owned = grown;
+        owned[n].mime = out_mime;
+        owned[n].data_b64 = out_b64;
+        n++;
+    }
+    sqlite3_finalize(q);
+    *owned_out = owned;
+    *n_out = n;
+    return 0;
+}
+
 static int sa_rpc_steer(pic_rpc_call *c) {
     sqlite3 *mem = NULL;
     char *id = NULL, *msg = NULL, *deliv = NULL, *intr_s = NULL, *wait_ty = NULL;
-    int intr = 1, wait_flag = 0, rc = -1;
+    sa_img_owned *img_owned = NULL;
+    size_t nimages = 0;
+    pic_acp_image imgs[PIC_REQUEST_IMAGES];
+    int intr = 1, wait_flag = 0, rc = -1, img_rc = 0;
     char st[24] = "", canon[PIC_SUBAGENT_ID_CAP] = "";
     sqlite3_str *t;
     if (c->line && sqlite3_open(":memory:", &mem) == SQLITE_OK) {
@@ -6764,7 +7038,15 @@ static int sa_rpc_steer(pic_rpc_call *c) {
             NULL, NULL);
         intr_s = sa_sql_text(mem, "SELECT json_extract(?1,'$.interrupt')", c->line, NULL, NULL);
         wait_ty = sa_sql_text(mem, "SELECT json_type(?1,'$.wait')", c->line, NULL, NULL);
+        img_rc = sa_rpc_parse_images(mem, c->line, &img_owned, &nimages, c->err, sizeof c->err);
         sqlite3_close(mem);
+    }
+    if (img_rc != 0) {
+        goto done;
+    }
+    for (size_t i = 0; i < nimages; i++) {
+        imgs[i].mime = img_owned[i].mime;
+        imgs[i].data_b64 = img_owned[i].data_b64;
     }
     if (deliv && *deliv) {
         if (strcmp(deliv, "queue") == 0) {
@@ -6793,8 +7075,8 @@ static int sa_rpc_steer(pic_rpc_call *c) {
                 "wait:true is only allowed when idle; omit wait and listen for subagent_update events");
         goto done;
     }
-    rc = sa_steer_ex(c->db, id, msg, intr, wait_flag, wait_flag, st, sizeof st, canon, sizeof canon, c->err,
-                     sizeof c->err);
+    rc = sa_steer_ex(c->db, id, msg, nimages ? imgs : NULL, nimages, intr, wait_flag, wait_flag, st, sizeof st, canon,
+                     sizeof canon, c->err, sizeof c->err);
     if (rc == 0) {
         int settled = wait_flag && (strcmp(st, "idle") == 0 || strcmp(st, "done") == 0 ||
                                     strcmp(st, "stopped") == 0 || strcmp(st, "failed") == 0);
@@ -6816,6 +7098,7 @@ static int sa_rpc_steer(pic_rpc_call *c) {
         sqlite3_free(res);
     }
 done:
+    sa_free_acp_images(img_owned, nimages);
     free(id);
     free(msg);
     free(deliv);

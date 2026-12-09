@@ -23,7 +23,7 @@
 #include "sse.h"
 #include "stripctl.h"
 
-#define AW_BODY_CAP (16u << 20)
+#define AW_BODY_CAP (32u << 20)
 #define AW_TEXT_CAP (16u << 20)
 #define AW_CAPS_CAP 65536u
 #define AW_DEFAULT_TIMEOUT_MS 30000
@@ -1126,6 +1126,12 @@ static int aw_http_exchange(pic_acp_conn *c, const char *body, long long id, int
     long long d_ll = (long long)idle_s > 60LL ? (long long)idle_s * 10LL : 600LL;
     int deadline_s = d_ll > 86400LL ? 86400 : (int)d_ll;
     int rc;
+    if (out) {
+        if (idle_s < 3600) {
+            idle_s = 3600;
+        }
+        deadline_s = 86400;
+    }
     memset(rep, 0, sizeof *rep);
     if (stopped) {
         *stopped = 0;
@@ -1208,7 +1214,8 @@ static int aw_pipe_exchange(pic_acp_conn *c, const char *body, long long id, int
     if (notify) {
         return 0;
     }
-    while ((line = aw_pipes->recv(c->pipe, c->timeout_ms, stop_fd, stopped, err, errcap))) {
+    int recv_timeout = out ? -1 : c->timeout_ms;
+    while ((line = aw_pipes->recv(c->pipe, recv_timeout, stop_fd, stopped, err, errcap))) {
         if ((rep->msg = aw_answer_to(c->db, line, id))) {
             free(line);
             return 0;
@@ -1561,7 +1568,8 @@ static int aw_is_auto_approve_mode(const char *mode_id) {
         return 0;
     }
     return strcmp(mode_id, "bypassPermissions") == 0 || strcmp(mode_id, "auto") == 0 ||
-           strcmp(mode_id, "dontAsk") == 0 || strcmp(mode_id, "acceptEdits") == 0;
+           strcmp(mode_id, "dontAsk") == 0 || strcmp(mode_id, "acceptEdits") == 0 ||
+           strcmp(mode_id, "accept-edits") == 0;
 }
 
 static int aw_has_mode(const pic_acp_conn *c, const char *mode_id) {
@@ -1957,11 +1965,41 @@ static int aw_configure_impl(pic_acp_conn *c, const char *session_id, const char
                 want_mode = "default";
             }
         } else if (strcmp(permission_mode, "allow") == 0) {
-            if (aw_has_mode(c, "bypassPermissions")) {
-                want_mode = "bypassPermissions";
-            } else if (aw_has_mode(c, "acceptEdits")) {
-                want_mode = "acceptEdits";
+            static const char *const allow_modes[] = {"bypassPermissions", "dontAsk",      "acceptEdits",
+                                                      "auto",              "accept-edits", "default"};
+            int ok = 0, tried = 0;
+            const char *last_mode = NULL;
+            char merr[256] = "";
+            for (size_t i = 0; i < sizeof allow_modes / sizeof allow_modes[0]; i++) {
+                const char *cand = allow_modes[i];
+                if (!aw_has_mode(c, cand)) {
+                    continue;
+                }
+                tried = 1;
+                last_mode = cand;
+                if (strcmp(c->current_mode, cand) == 0 ||
+                    pic_acp_set_mode(c, session_id, cand, merr, sizeof merr) == 0) {
+                    ok = 1;
+                    break;
+                }
             }
+            if (!ok) {
+                if (tried) {
+                    if (strict_cfg) {
+                        if (err && errcap) {
+                            (void)snprintf(err, errcap, "session/set_mode(%s) failed: %s",
+                                           last_mode ? last_mode : "allow", merr[0] ? merr : "refused");
+                        }
+                        return -1;
+                    }
+                } else if (strict_cfg && strcmp(c->current_mode, "plan") == 0) {
+                    if (err && errcap) {
+                        (void)snprintf(err, errcap, "%s has no writable mode to leave plan", c->name);
+                    }
+                    return -1;
+                }
+            }
+            return 0;
         }
         if (want_mode) {
             if (strcmp(c->current_mode, want_mode) != 0) {
@@ -1974,32 +2012,12 @@ static int aw_configure_impl(pic_acp_conn *c, const char *session_id, const char
                         }
                         return -1;
                     }
-                    int fb_ok = 0;
-                    if (strcmp(want_mode, "bypassPermissions") == 0 && aw_has_mode(c, "acceptEdits")) {
-                        if (strcmp(c->current_mode, "acceptEdits") == 0 ||
-                            pic_acp_set_mode(c, session_id, "acceptEdits", merr, sizeof merr) == 0) {
-                            fb_ok = 1;
-                        }
-                    }
-                    if (!fb_ok && strict_cfg) {
-                        if (err && errcap) {
-                            (void)snprintf(err, errcap, "session/set_mode(%s) failed: %s", want_mode,
-                                           merr[0] ? merr : "refused");
-                        }
-                        return -1;
-                    }
                 }
             }
         } else if (strict_mode && aw_is_auto_approve_mode(c->current_mode)) {
             if (err && errcap) {
                 (void)snprintf(err, errcap, "%s opened in %s mode with no safe mode available for %s", c->name,
                                c->current_mode, permission_mode);
-            }
-            return -1;
-        } else if (!strict_mode && strict_cfg && c->navailable_modes > 0 && !aw_is_auto_approve_mode(c->current_mode)) {
-            if (err && errcap) {
-                (void)snprintf(err, errcap, "%s does not advertise an allow mode (current mode: %s)", c->name,
-                               c->current_mode[0] ? c->current_mode : "unknown");
             }
             return -1;
         }
@@ -2291,8 +2309,76 @@ void pic_acp_prompt_result_free(pic_acp_prompt_result *r) {
     memset(r, 0, sizeof *r);
 }
 
-int pic_acp_prompt(pic_acp_conn *c, const char *session_id, const char *prompt_text, const pic_acp_callbacks *cb,
-                   int stop_fd, pic_acp_prompt_result *out_result, char *err, size_t errcap) {
+static char *aw_build_prompt_params(sqlite3 *db, const char *session_id, const char *prompt_text,
+                                    const pic_acp_image *images, size_t nimages, char *err, size_t errcap) {
+    sqlite3_str *arr = NULL;
+    char *blocks = NULL, *params = NULL;
+    int any = 0;
+    arr = sqlite3_str_new(NULL);
+    if (!arr) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "out of memory");
+        }
+        return NULL;
+    }
+    sqlite3_str_appendall(arr, "[");
+    if ((prompt_text && *prompt_text) || nimages == 0) {
+        char *tb = aw_text(db, "SELECT json_object('type', 'text', 'text', ?1)", prompt_text ? prompt_text : "", NULL);
+        if (!tb) {
+            sqlite3_free(sqlite3_str_finish(arr));
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "out of memory");
+            }
+            return NULL;
+        }
+        sqlite3_str_appendall(arr, tb);
+        free(tb);
+        any = 1;
+    }
+    for (size_t i = 0; i < nimages; i++) {
+        char *ib;
+        if (!images[i].mime || !*images[i].mime || !images[i].data_b64 || !*images[i].data_b64) {
+            sqlite3_free(sqlite3_str_finish(arr));
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "image block requires mime and base64 data");
+            }
+            return NULL;
+        }
+        ib = aw_text(db, "SELECT json_object('type', 'image', 'data', ?1, 'mimeType', ?2)", images[i].data_b64,
+                     images[i].mime);
+        if (!ib) {
+            sqlite3_free(sqlite3_str_finish(arr));
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "out of memory");
+            }
+            return NULL;
+        }
+        if (any) {
+            sqlite3_str_appendall(arr, ",");
+        }
+        sqlite3_str_appendall(arr, ib);
+        free(ib);
+        any = 1;
+    }
+    sqlite3_str_appendall(arr, "]");
+    blocks = sqlite3_str_finish(arr);
+    if (!blocks) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "out of memory");
+        }
+        return NULL;
+    }
+    params = aw_text(db, "SELECT json_object('sessionId', ?1, 'prompt', json(?2))", session_id, blocks);
+    sqlite3_free(blocks);
+    if (!params && err && errcap) {
+        (void)snprintf(err, errcap, "out of memory");
+    }
+    return params;
+}
+
+int pic_acp_prompt_ex(pic_acp_conn *c, const char *session_id, const char *prompt_text, const pic_acp_image *images,
+                      size_t nimages, const pic_acp_callbacks *cb, int stop_fd, pic_acp_prompt_result *out_result,
+                      char *err, size_t errcap) {
     char *params, *res_obj = NULL, *stop_reason = NULL;
     aw_reply rep;
     pic_acp_prompt_result local;
@@ -2303,20 +2389,14 @@ int pic_acp_prompt(pic_acp_conn *c, const char *session_id, const char *prompt_t
     if (err && errcap) {
         err[0] = '\0';
     }
-    if (!c || !session_id || !*session_id || !prompt_text) {
+    if (!c || !session_id || !*session_id || (!prompt_text && nimages == 0)) {
         if (err && errcap) {
             (void)snprintf(err, errcap, "session/prompt requires connection, sessionId, and prompt");
         }
         return -1;
     }
-    params = aw_text(c->db,
-                     "SELECT json_object('sessionId', ?1,"
-                     " 'prompt', json_array(json_object('type', 'text', 'text', ?2)))",
-                     session_id, prompt_text);
+    params = aw_build_prompt_params(c->db, session_id, prompt_text ? prompt_text : "", images, nimages, err, errcap);
     if (!params) {
-        if (err && errcap) {
-            (void)snprintf(err, errcap, "out of memory");
-        }
         return -1;
     }
     req_id = c->next_id;
@@ -2360,6 +2440,9 @@ int pic_acp_prompt(pic_acp_conn *c, const char *session_id, const char *prompt_t
         return -1;
     }
     if (!rep.msg || aw_has_error(c->db, rep.msg)) {
+        if (rep.msg && aw_has_error(c->db, rep.msg)) {
+            out->recoverable = 1;
+        }
         aw_say_refusal(c, &rep, err, errcap);
         aw_reply_free(&rep);
         if (!out_result) {
@@ -2385,6 +2468,11 @@ int pic_acp_prompt(pic_acp_conn *c, const char *session_id, const char *prompt_t
         pic_acp_prompt_result_free(&local);
     }
     return 0;
+}
+
+int pic_acp_prompt(pic_acp_conn *c, const char *session_id, const char *prompt_text, const pic_acp_callbacks *cb,
+                   int stop_fd, pic_acp_prompt_result *out_result, char *err, size_t errcap) {
+    return pic_acp_prompt_ex(c, session_id, prompt_text, NULL, 0, cb, stop_fd, out_result, err, errcap);
 }
 
 void pic_acp_close(pic_acp_conn *c) {

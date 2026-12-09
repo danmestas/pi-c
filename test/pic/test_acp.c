@@ -497,10 +497,65 @@ int main(int argc, char **argv) {
             expect(pic_acp_prompt(conn, csid, "crash-stopped", NULL, -1, &r3, err, sizeof err) == -1,
                    "crash-stopped returns -1, not clean cancel");
             expect(!r3.cancelled, "crash-stopped did not mark cancelled");
+            expect(!r3.recoverable, "crash-stopped is not recoverable");
             expect(strstr(err, "worker stopped unexpectedly") != NULL, "crash-stopped preserved sanitized stderr");
             expect(strchr(err, '\x1b') == NULL, "crash-stopped stripped ANSI escapes from stderr");
             pic_acp_prompt_result_free(&r3);
             pic_acp_close(conn);
+        }
+        /* Regression: stdio session/prompt must not hit the short control-RPC idle timeout while
+         * a harness waits silently on a long tool or background task; synchronized JSON-RPC prompt
+         * errors mark recoverable=1 and keep the session usable for follow-up turns. */
+        {
+            pic_acp_target st;
+            pic_acp_conn *sconn;
+            memset(&st, 0, sizeof st);
+            st.name = "stdio-silent";
+            st.argv = argv_fake;
+            st.cwd = ws;
+            st.timeout_ms = 200;
+            sconn = pic_acp_open(&st, err, sizeof err);
+            expect(sconn != NULL, "short-timeout stdio open succeeds");
+            if (sconn) {
+                pic_acp_session_opts sopts;
+                char ssid[64];
+                pic_acp_prompt_result sr;
+                memset(&sopts, 0, sizeof sopts);
+                sopts.cwd = ws;
+                expect(pic_acp_session_new(sconn, &sopts, ssid, sizeof ssid, err, sizeof err) == 0,
+                       "short-timeout session/new succeeds");
+                err[0] = '\0';
+                expect(pic_acp_prompt(sconn, ssid, "silent-wait", NULL, -1, &sr, err, sizeof err) == 0,
+                       "silent-wait past timeout_ms completes without timing out");
+                expect(sr.text && strcmp(sr.text, "SILENT_WAIT_OK") == 0, "silent-wait returned expected text");
+                pic_acp_prompt_result_free(&sr);
+
+                err[0] = '\0';
+                expect(pic_acp_prompt(sconn, ssid, "err-code-zero", NULL, -1, &sr, err, sizeof err) == -1,
+                       "json-rpc error returns -1");
+                expect(sr.recoverable == 1, "synchronized json-rpc error marks recoverable");
+                pic_acp_prompt_result_free(&sr);
+
+                err[0] = '\0';
+                expect(pic_acp_prompt(sconn, ssid, "continue", NULL, -1, &sr, err, sizeof err) == 0,
+                       "follow-up prompt succeeds after recoverable json-rpc error");
+                expect(sr.text && strstr(sr.text, "continue") != NULL, "follow-up prompt echoed message");
+                pic_acp_prompt_result_free(&sr);
+
+                {
+                    pic_acp_image im = {
+                        .mime = "image/png",
+                        .data_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+                    };
+                    err[0] = '\0';
+                    expect(pic_acp_prompt_ex(sconn, ssid, "describe", &im, 1, NULL, -1, &sr, err, sizeof err) == 0,
+                           "pic_acp_prompt_ex with image succeeds");
+                    expect(sr.text && strcmp(sr.text, "IMAGE_SEEN:image/png:describe") == 0,
+                           "pic_acp_prompt_ex transmitted image block and mimeType");
+                    pic_acp_prompt_result_free(&sr);
+                }
+                pic_acp_close(sconn);
+            }
         }
         /* Verify log recorded disableBuiltInTools and session/cancel. */
         f = fopen(logp, "r");
@@ -1049,11 +1104,45 @@ int main(int argc, char **argv) {
                     if (mc) {
                         memset(&msopts, 0, sizeof msopts);
                         msopts.cwd = ws;
+                        msopts.permission_mode = "read-only";
                         expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == 0,
-                               "session/new succeeds on plan/default-only harness");
-                        expect(pic_acp_configure(mc, msid, NULL, NULL, "allow", err, sizeof err) == -1,
-                               "live configure allow rejects when harness advertises no allow mode");
+                               "session/new read-only succeeds on plan/default-only harness");
+                        expect(pic_acp_configure(mc, msid, NULL, NULL, "allow", err, sizeof err) == 0,
+                               "live configure allow leaves plan for default on plan/default-only harness");
                         pic_acp_close(mc);
+                    }
+
+                    {
+                        char agy_log[700];
+                        const char *argv_agy[] = {fake_acp, "--modes-agy", "--log", agy_log, NULL};
+                        (void)snprintf(agy_log, sizeof agy_log, "%s/modes-agy.log", dir);
+                        memset(&mt, 0, sizeof mt);
+                        mt.name = "fake-agy";
+                        mt.argv = argv_agy;
+                        mt.cwd = ws;
+                        mt.timeout_ms = 5000;
+                        mc = pic_acp_open(&mt, err, sizeof err);
+                        expect(mc != NULL, "open fake_acp --modes-agy");
+                        if (mc) {
+                            memset(&msopts, 0, sizeof msopts);
+                            msopts.cwd = ws;
+                            msopts.permission_mode = "read-only";
+                            expect(pic_acp_session_new(mc, &msopts, msid, sizeof msid, err, sizeof err) == 0,
+                                   "session/new read-only succeeds on agy-style harness");
+                            expect(pic_acp_configure(mc, msid, NULL, NULL, "allow", err, sizeof err) == 0,
+                                   "live configure allow from read-only succeeds on agy-style harness");
+                            pic_acp_close(mc);
+                            f = fopen(agy_log, "r");
+                            expect(f != NULL, "agy-style log written");
+                            if (f) {
+                                char abuf[4096];
+                                size_t n = fread(abuf, 1, sizeof abuf - 1, f);
+                                abuf[n] = '\0';
+                                fclose(f);
+                                expect(strstr(abuf, "\"modeId\":\"plan\"") != NULL, "agy read-only set plan");
+                                expect(strstr(abuf, "\"modeId\":\"auto\"") != NULL, "agy allow from read-only set auto");
+                            }
+                        }
                     }
                 }
             }

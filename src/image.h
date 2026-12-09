@@ -89,10 +89,15 @@ int pic_image_check(pic_image *img, const char *declared, char *why, size_t cap)
  * orientation > 1) to fit 2000x2000 and < 4.5MB base64. */
 int pic_image_process(const unsigned char *data, size_t len, const char *declared, int auto_resize,
                       pic_image_result *out, char *why, size_t cap);
-/* Decodes DATA through the registered codec (applying EXIF orientation) and
- * encodes an 8-bit PNG into *OUT (*OUT_LEN bytes); W and H receive the decoded
- * dimensions when non-NULL. Returns 0 on success, -1 without a codec or on
- * decode/encode failure. Caller frees *OUT. */
+/* Decodes DATA through the registered codec (applying EXIF orientation),
+ * downscales proportionally to fit MAX_W x MAX_H when both are > 0 and the
+ * decoded image exceeds them, and encodes an 8-bit PNG into *OUT (*OUT_LEN
+ * bytes); W and H receive the pre-scale decoded dimensions when non-NULL.
+ * Returns 0 on success, -1 without a codec or on decode/scale/encode failure.
+ * Caller frees *OUT. */
+int pic_image_to_png_fit(const unsigned char *data, size_t len, int max_w, int max_h, unsigned char **out,
+                         size_t *out_len, int *w, int *h);
+/* Same as pic_image_to_png_fit without downscaling. */
 int pic_image_to_png(const unsigned char *data, size_t len, unsigned char **out, size_t *out_len, int *w, int *h);
 /* Pi's note for an image that cannot go inline (the read tool's). */
 const char *pic_image_note(int rc);

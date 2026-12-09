@@ -21,6 +21,9 @@ either changes it (Pi queues only edits and writes to one file; pic also keeps a
 in its place). `pic settings toolExecution sequential` (or Tool execution in `/settings`) runs the
 calls one by one instead. A [codemode](codemode.md) script's calls run the same way.
 
+On macOS, a reply that calls web fetch or web search runs its tools one at a time to avoid a
+DNS crash in parallel workers.
+
 ## Web fetch
 
 `web_fetch {url, max_chars}` reads a public web page: pic does the request itself (its own HTTP and
@@ -180,3 +183,34 @@ a side or 4.5 MB are then refused or omitted instead of scaled.
 Setting `images.blockImages` to `true` (`pic settings images.blockImages true`) prevents images
 from being attached by tools or user inputs and strips any images already stored in the
 conversation before sending requests to the model, replacing them with `Image reading is disabled.`.
+
+## Alpha
+
+`alpha {action, target, path, hash, symbol, line, include_headers, rev_a, rev_b, version, branch,
+under, repo, lang, clones, no_noise, brief, limit}` runs `zit alpha --json`, `zit diff --semantic`,
+and `zit blame --semantic` for structural clone lookup, sparse declaration slicing, noise-free
+semantic diffs, per-line blame, and history over a zit repository (standard source trees and
+Layout A MAST repositories alike). It is off by default; enable it with `--tools +alpha` or
+`defaultTools`. Set `PIC_ZIT_BIN` to point at a specific `zit` binary instead of `zit` on `PATH`.
+
+- `index` builds `.zit-cache/alpha`; `locate` finds clones by `alpha_hash` prefix, file or leaf
+  path, or `clones: true`; `log` walks `path`'s history newest-first (`no_noise: true` omits pure
+  format, comment, and rename commits).
+- `slice` calls `zit alpha locate --json` for `target` (or `path` with optional `line`, `hash`, or
+  `symbol`), reads only the matched declaration line ranges from disk inside the repository root,
+  and when `include_headers` is `true` (the default) prefixes each touched file once with a
+  compact read-only file-header closure (up to 4 KB per file: top-level `#include`, `#define`,
+  `typedef`, `struct`/`enum`/`union`, and `static const`/`extern` globals in C/H; top-level
+  `@import`, `const`/`var`, `pub const`/`pub var`, and `struct`/`enum`/`union` declarations in
+  Zig, skipping function bodies). Set `include_headers: false` to return only the matched slices.
+- `diff` runs `zit diff --semantic`, suppressing pure formatting, comment, and local-variable
+  rename noise (working tree by default, or `rev_a`/`rev_b`, `version`, or `branch`; optional
+  `path` filter and `brief: true`).
+- `blame` runs `zit blame --semantic` for noise-free per-line provenance of `path` (optional
+  `version` and `limit`), or with both `rev_a` and `rev_b` runs `zit alpha blame --json` to
+  classify changes to `path` as `UNTOUCHED`, `NOISE`, `LITERAL/CALLEE`, or `STRUCTURAL_LOGIC`.
+- If the configured `zit` binary does not support `--semantic`, `diff` and per-line `blame` return
+  an error pointing to upgrading `zit` or setting `PIC_ZIT_BIN`.
+- The tool runs `zit` directly with no shell, times out after 30 seconds, caps returned text at
+  50 KB (keeping full output for `read`), is read-only under [permission modes](permissions.md),
+  and is replay-safe after a crash.
