@@ -31,6 +31,7 @@
 #include "perm.h"
 #include "platform.h"
 #include "sqlite3.h"
+#include "subagent.h"
 #include "toolpar.h"
 #include "userdb.h"
 
@@ -301,6 +302,7 @@ typedef struct {
     int sub; /* a subagent's ask: it can outlive the turn, so a new prompt keeps it */
     char rpc_id[64];
     char ask_id[PIC_ASK_ID_LEN + 1];
+    char session_id[64];
     char db_path[PATH_MAX];
 } asv_pending_perm;
 
@@ -308,6 +310,8 @@ typedef struct asv_line_node {
     char *line;
     struct asv_line_node *next;
 } asv_line_node;
+
+typedef struct asv_worker asv_worker;
 
 typedef struct {
     const pic_acp_serve_opts *opts;
@@ -322,7 +326,9 @@ typedef struct {
     int initialized;
     int prompt_active;
     char active_session[64];
+    asv_worker *active_worker;
     int cancel_requested;
+    int closing;
     asv_line_node *q_head;
     asv_line_node *q_tail;
 } asv_server;
@@ -334,6 +340,73 @@ static void asv_perms_drop_turn(asv_server *srv) {
             memset(&srv->perms[i], 0, sizeof srv->perms[i]);
         }
     }
+}
+
+/* Forgets pending permission requests for a closed session. Called with state_mu. */
+static void asv_perms_drop_session(asv_server *srv, const char *sid) {
+    if (!sid || !*sid) {
+        return;
+    }
+    for (size_t i = 0; i < ASV_PERMS_MAX; i++) {
+        if (srv->perms[i].used && strcmp(srv->perms[i].session_id, sid) == 0) {
+            memset(&srv->perms[i], 0, sizeof srv->perms[i]);
+        }
+    }
+}
+
+/* Reclaims subagent permission slots whose durable asks were settled elsewhere (or expired).
+ * Must NOT be called with state_mu held. */
+static void asv_perms_reap_settled(asv_server *srv) {
+    typedef struct {
+        char rpc_id[64];
+        char ask_id[PIC_ASK_ID_LEN + 1];
+        char db_path[PATH_MAX];
+        int settled;
+    } asv_perm_probe;
+    asv_perm_probe *pending = calloc(ASV_PERMS_MAX, sizeof *pending);
+    size_t n = 0;
+    if (!pending) {
+        return;
+    }
+    pthread_mutex_lock(&srv->state_mu);
+    for (size_t i = 0; i < ASV_PERMS_MAX; i++) {
+        if (srv->perms[i].used && srv->perms[i].sub) {
+            (void)snprintf(pending[n].rpc_id, sizeof pending[n].rpc_id, "%s", srv->perms[i].rpc_id);
+            (void)snprintf(pending[n].ask_id, sizeof pending[n].ask_id, "%s", srv->perms[i].ask_id);
+            (void)snprintf(pending[n].db_path, sizeof pending[n].db_path, "%s", srv->perms[i].db_path);
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&srv->state_mu);
+    if (n == 0) {
+        free(pending);
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        pic_store ps;
+        char st[32] = "";
+        if (pending[i].db_path[0]) {
+            if (pic_open_narrow(&ps, pending[i].db_path) == 0 &&
+                pic_ask_state(&ps, pending[i].ask_id, st, sizeof st, NULL) == 0 && strcmp(st, "open") != 0) {
+                pending[i].settled = 1;
+            }
+            pic_close(&ps);
+        }
+    }
+    pthread_mutex_lock(&srv->state_mu);
+    for (size_t i = 0; i < n; i++) {
+        if (!pending[i].settled) {
+            continue;
+        }
+        for (size_t j = 0; j < ASV_PERMS_MAX; j++) {
+            if (srv->perms[j].used && srv->perms[j].sub && strcmp(srv->perms[j].rpc_id, pending[i].rpc_id) == 0) {
+                memset(&srv->perms[j], 0, sizeof srv->perms[j]);
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&srv->state_mu);
+    free(pending);
 }
 
 static void asv_session_clear(asv_session *s) {
@@ -622,7 +695,7 @@ static int asv_resolve_db(const pic_acp_serve_opts *opts, const char *cwd, const
 
 /* ---- prompt worker & live event / permission translation ----------------------------------- */
 
-typedef struct {
+struct asv_worker {
     asv_server *srv;
     const asv_session *sess;
     char *prompt_text;
@@ -642,7 +715,7 @@ typedef struct {
     char agent_stop_reason[32];
     int run_rc;
     char err[PIC_ERR_CAP];
-} asv_worker;
+};
 
 static void asv_emit_chunk(asv_worker *w, const char *update_kind, const char *text) {
     char *msg;
@@ -852,8 +925,8 @@ static void asv_on_event(void *ctx, const char *json) {
 
 /* A subagent's permission ask (key "subperm:") goes to the client as session/request_permission,
  * like a tool's. A steered subagent outlives the turn that started it, so its ask can open while
- * no prompt runs: the server keeps this path hooked between turns. With no free slot the ask stays
- * open for pic's other surfaces rather than being denied. */
+ * no prompt runs: the server keeps pic_ask_on_open hooked for its whole lifetime. With no free
+ * slot the ask stays open for pic's other surfaces rather than being denied. */
 static void asv_forward_subperm(asv_server *srv, const char *ask_id, const pic_ask_new *a) {
     char rpc_id[64] = "", sid[64] = "";
     char *msg = NULL;
@@ -863,31 +936,42 @@ static void asv_forward_subperm(asv_server *srv, const char *ask_id, const pic_a
     if (!srv || !ask_id || !*ask_id || !a || !a->key || strncmp(a->key, "subperm:", 8) != 0 || !a->session) {
         return;
     }
-    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
-        sqlite3_close(db);
-        return;
-    }
-    pthread_mutex_lock(&srv->state_mu);
-    for (size_t i = 0; i < ASV_SESSIONS_MAX && !sid[0]; i++) {
-        if (srv->sessions[i].used && strcmp(srv->sessions[i].id, a->session) == 0) {
-            (void)snprintf(sid, sizeof sid, "%s", srv->sessions[i].id);
-            for (size_t j = 0; j < ASV_PERMS_MAX; j++) {
-                if (!srv->perms[j].used) {
-                    (void)snprintf(rpc_id, sizeof rpc_id, "perm-%lld", ++srv->next_perm_id);
-                    srv->perms[j].used = 1;
-                    srv->perms[j].sub = 1;
-                    (void)snprintf(srv->perms[j].rpc_id, sizeof srv->perms[j].rpc_id, "%s", rpc_id);
-                    (void)snprintf(srv->perms[j].ask_id, sizeof srv->perms[j].ask_id, "%s", ask_id);
-                    (void)snprintf(srv->perms[j].db_path, sizeof srv->perms[j].db_path, "%s",
-                                   srv->sessions[i].db_path);
-                    stored = 1;
+    for (int attempt = 0; attempt < 2 && !stored; attempt++) {
+        int found_sess = 0;
+        pthread_mutex_lock(&srv->state_mu);
+        if (!srv->closing) {
+            for (size_t i = 0; i < ASV_SESSIONS_MAX; i++) {
+                if (srv->sessions[i].used && strcmp(srv->sessions[i].id, a->session) == 0) {
+                    found_sess = 1;
+                    (void)snprintf(sid, sizeof sid, "%s", srv->sessions[i].id);
+                    for (size_t j = 0; j < ASV_PERMS_MAX; j++) {
+                        if (!srv->perms[j].used) {
+                            (void)snprintf(rpc_id, sizeof rpc_id, "perm-%lld", ++srv->next_perm_id);
+                            srv->perms[j].used = 1;
+                            srv->perms[j].sub = 1;
+                            (void)snprintf(srv->perms[j].rpc_id, sizeof srv->perms[j].rpc_id, "%s", rpc_id);
+                            (void)snprintf(srv->perms[j].ask_id, sizeof srv->perms[j].ask_id, "%s", ask_id);
+                            (void)snprintf(srv->perms[j].session_id, sizeof srv->perms[j].session_id, "%s", sid);
+                            (void)snprintf(srv->perms[j].db_path, sizeof srv->perms[j].db_path, "%s",
+                                           srv->sessions[i].db_path);
+                            stored = 1;
+                            break;
+                        }
+                    }
                     break;
                 }
             }
         }
+        pthread_mutex_unlock(&srv->state_mu);
+        if (!found_sess || stored || attempt > 0) {
+            break;
+        }
+        asv_perms_reap_settled(srv);
     }
-    pthread_mutex_unlock(&srv->state_mu);
-    if (stored &&
+    if (!stored) {
+        return;
+    }
+    if (sqlite3_open(":memory:", &db) == SQLITE_OK &&
         sqlite3_prepare_v2(
             db,
             "SELECT json_object('jsonrpc', '2.0', 'id', ?1, 'method', 'session/request_permission',"
@@ -910,33 +994,55 @@ static void asv_forward_subperm(asv_server *srv, const char *ask_id, const pic_a
     sqlite3_finalize(q);
     sqlite3_close(db);
     if (msg) {
-        asv_send_raw(srv, msg);
+        int still_live = 0;
+        pthread_mutex_lock(&srv->state_mu);
+        if (!srv->closing) {
+            for (size_t j = 0; j < ASV_PERMS_MAX; j++) {
+                if (srv->perms[j].used && strcmp(srv->perms[j].rpc_id, rpc_id) == 0) {
+                    still_live = 1;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&srv->state_mu);
+        if (still_live) {
+            asv_send_raw(srv, msg);
+        }
         free(msg);
+    } else {
+        pthread_mutex_lock(&srv->state_mu);
+        for (size_t j = 0; j < ASV_PERMS_MAX; j++) {
+            if (srv->perms[j].used && strcmp(srv->perms[j].rpc_id, rpc_id) == 0) {
+                memset(&srv->perms[j], 0, sizeof srv->perms[j]);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&srv->state_mu);
     }
-}
-
-/* The hook between turns: only subagents open asks then. */
-static void asv_on_ask_open_idle(void *ctx, const char *ask_id, const pic_ask_new *a) {
-    asv_forward_subperm(ctx, ask_id, a);
 }
 
 static void asv_on_ask_open(void *ctx, const char *ask_id, const pic_ask_new *a) {
-    asv_worker *w = ctx;
-    asv_server *srv;
-    char rpc_id[64], *call_id = NULL, *tool = NULL, *input = NULL, *msg = NULL;
+    asv_server *srv = ctx;
+    asv_worker *w = NULL;
+    char rpc_id[64] = "", *call_id = NULL, *tool = NULL, *input = NULL, *msg = NULL;
     sqlite3_stmt *q = NULL;
-    int stored = 0;
-    if (w && a && a->key && strncmp(a->key, "subperm:", 8) == 0) {
-        asv_forward_subperm(w->srv, ask_id, a);
+    int stored = 0, cancelled = 0;
+    if (!srv || !ask_id || !*ask_id || !a || !a->key) {
         return;
     }
-    if (!w || !ask_id || !*ask_id || !a || !a->key || strncmp(a->key, "perm:", 5) != 0) {
+    if (strncmp(a->key, "subperm:", 8) == 0) {
+        asv_forward_subperm(srv, ask_id, a);
         return;
     }
-    if (!a->session || strcmp(a->session, w->sess->id) != 0) {
+    if (strncmp(a->key, "perm:", 5) != 0) {
         return;
     }
-    srv = w->srv;
+    pthread_mutex_lock(&srv->state_mu);
+    w = srv->active_worker;
+    pthread_mutex_unlock(&srv->state_mu);
+    if (!w || !a->session || strcmp(a->session, w->sess->id) != 0) {
+        return;
+    }
     if (w->store && w->store->db) {
         int nested = strncmp(a->key, "perm:n:", 7) == 0;
         long long row = strtoll(a->key + (nested ? 7 : 5), NULL, 10);
@@ -962,9 +1068,34 @@ static void asv_on_ask_open(void *ctx, const char *ask_id, const pic_ask_new *a)
         q = NULL;
     }
 
-    pthread_mutex_lock(&srv->state_mu);
-    if (srv->cancel_requested) {
+    for (int attempt = 0; attempt < 2 && !stored; attempt++) {
+        pthread_mutex_lock(&srv->state_mu);
+        if (srv->cancel_requested || srv->closing) {
+            cancelled = 1;
+            pthread_mutex_unlock(&srv->state_mu);
+            break;
+        }
+        for (size_t i = 0; i < ASV_PERMS_MAX; i++) {
+            if (!srv->perms[i].used) {
+                (void)snprintf(rpc_id, sizeof rpc_id, "perm-%lld", ++srv->next_perm_id);
+                srv->perms[i].used = 1;
+                srv->perms[i].sub = 0;
+                (void)snprintf(srv->perms[i].rpc_id, sizeof srv->perms[i].rpc_id, "%s", rpc_id);
+                (void)snprintf(srv->perms[i].ask_id, sizeof srv->perms[i].ask_id, "%s", ask_id);
+                (void)snprintf(srv->perms[i].session_id, sizeof srv->perms[i].session_id, "%s", w->sess->id);
+                (void)snprintf(srv->perms[i].db_path, sizeof srv->perms[i].db_path, "%s", w->sess->db_path);
+                stored = 1;
+                break;
+            }
+        }
         pthread_mutex_unlock(&srv->state_mu);
+        if (stored || attempt > 0) {
+            break;
+        }
+        asv_perms_reap_settled(srv);
+    }
+
+    if (cancelled) {
         if (w->store) {
             (void)pic_ask_withdraw(w->store, a->key);
         }
@@ -973,19 +1104,6 @@ static void asv_on_ask_open(void *ctx, const char *ask_id, const pic_ask_new *a)
         free(input);
         return;
     }
-    (void)snprintf(rpc_id, sizeof rpc_id, "perm-%lld", ++srv->next_perm_id);
-    for (size_t i = 0; i < ASV_PERMS_MAX; i++) {
-        if (!srv->perms[i].used) {
-            srv->perms[i].used = 1;
-            srv->perms[i].sub = 0;
-            (void)snprintf(srv->perms[i].rpc_id, sizeof srv->perms[i].rpc_id, "%s", rpc_id);
-            (void)snprintf(srv->perms[i].ask_id, sizeof srv->perms[i].ask_id, "%s", ask_id);
-            (void)snprintf(srv->perms[i].db_path, sizeof srv->perms[i].db_path, "%s", w->sess->db_path);
-            stored = 1;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&srv->state_mu);
 
     if (!stored) {
         if (w->store) {
@@ -997,8 +1115,7 @@ static void asv_on_ask_open(void *ctx, const char *ask_id, const pic_ask_new *a)
         return;
     }
 
-    if (stored &&
-        sqlite3_prepare_v2(
+    if (sqlite3_prepare_v2(
             w->json_db,
             "SELECT json_object('jsonrpc', '2.0', 'id', ?1, 'method', 'session/request_permission',"
             " 'params', json_object('sessionId', ?2,"
@@ -1021,8 +1138,33 @@ static void asv_on_ask_open(void *ctx, const char *ask_id, const pic_ask_new *a)
     }
     sqlite3_finalize(q);
     if (msg) {
-        asv_send_raw(srv, msg);
+        int still_live = 0;
+        pthread_mutex_lock(&srv->state_mu);
+        if (!srv->closing) {
+            for (size_t j = 0; j < ASV_PERMS_MAX; j++) {
+                if (srv->perms[j].used && strcmp(srv->perms[j].rpc_id, rpc_id) == 0) {
+                    still_live = 1;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&srv->state_mu);
+        if (still_live) {
+            asv_send_raw(srv, msg);
+        }
         free(msg);
+    } else {
+        pthread_mutex_lock(&srv->state_mu);
+        for (size_t i = 0; i < ASV_PERMS_MAX; i++) {
+            if (srv->perms[i].used && strcmp(srv->perms[i].rpc_id, rpc_id) == 0) {
+                memset(&srv->perms[i], 0, sizeof srv->perms[i]);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&srv->state_mu);
+        if (w->store) {
+            (void)pic_ask_answer(w->store, ask_id, "\"Deny\"", "rpc", NULL);
+        }
     }
     free(call_id);
     free(tool);
@@ -1153,15 +1295,21 @@ static void *asv_prompt_worker(void *arg) {
     s.running = sub_id;
     s.session_only = 1;
 
-    pic_ask_on_open(asv_on_ask_open, w);
+    pthread_mutex_lock(&w->srv->state_mu);
+    w->srv->active_worker = w;
+    pthread_mutex_unlock(&w->srv->state_mu);
     w->run_rc = pic_run(&s, w->sess->cwd, &provider, opts->exec_seconds);
-    pic_ask_on_open(asv_on_ask_open_idle, w->srv);
+    pthread_mutex_lock(&w->srv->state_mu);
+    w->srv->active_worker = NULL;
+    pthread_mutex_unlock(&w->srv->state_mu);
     if (w->run_rc != 0 && s.err[0]) {
         (void)snprintf(w->err, sizeof w->err, "%s", s.err);
     }
 
 done:
-    pic_ask_on_open(asv_on_ask_open_idle, w->srv);
+    pthread_mutex_lock(&w->srv->state_mu);
+    w->srv->active_worker = NULL;
+    pthread_mutex_unlock(&w->srv->state_mu);
     w->store = NULL;
     if (prov_ready && provider.free) {
         provider.free(&provider);
@@ -1198,7 +1346,7 @@ static int asv_try_handle_perm_reply(asv_server *srv, const char *line) {
         if (srv->perms[i].used && strcmp(srv->perms[i].rpc_id, rid) == 0) {
             (void)snprintf(ask_id, sizeof ask_id, "%s", srv->perms[i].ask_id);
             (void)snprintf(db_path, sizeof db_path, "%s", srv->perms[i].db_path);
-            srv->perms[i].used = 0;
+            memset(&srv->perms[i], 0, sizeof srv->perms[i]);
             matched = 1;
             break;
         }
@@ -1851,8 +1999,10 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
     }
     pic_close(&s);
 
+    pthread_mutex_lock(&srv->state_mu);
     slot = asv_session_alloc(srv);
     if (!slot) {
+        pthread_mutex_unlock(&srv->state_mu);
         asv_send_error(srv, srv->db, id_json, -32000, "too many open ACP sessions");
         goto cleanup;
     }
@@ -1870,6 +2020,7 @@ static void asv_handle_session_new(asv_server *srv, const char *id_json, const c
     slot->sys_append = sys_append;
     sys_replace = NULL;
     sys_append = NULL;
+    pthread_mutex_unlock(&srv->state_mu);
 
     {
         asv_model_list ml;
@@ -1970,6 +2121,7 @@ static void asv_handle_session_load(asv_server *srv, const char *id_json, const 
     }
     pic_close(&s);
 
+    pthread_mutex_lock(&srv->state_mu);
     slot = asv_session_find(srv, resolved);
     if (slot) {
         asv_session_clear(slot);
@@ -1978,6 +2130,7 @@ static void asv_handle_session_load(asv_server *srv, const char *id_json, const 
     } else {
         slot = asv_session_alloc(srv);
         if (!slot) {
+            pthread_mutex_unlock(&srv->state_mu);
             asv_send_error(srv, srv->db, id_json, -32000, "too many open ACP sessions");
             goto cleanup;
         }
@@ -1985,6 +2138,7 @@ static void asv_handle_session_load(asv_server *srv, const char *id_json, const 
     }
     (void)snprintf(slot->cwd, sizeof slot->cwd, "%s", use_cwd);
     (void)snprintf(slot->db_path, sizeof slot->db_path, "%s", db_path);
+    pthread_mutex_unlock(&srv->state_mu);
 
     res = asv_text(srv->db, "SELECT json_object('sessionId', ?1)", resolved, NULL, NULL);
     if (res) {
@@ -2176,11 +2330,14 @@ static void asv_handle_session_close(asv_server *srv, const char *id_json, const
         asv_send_error(srv, srv->db, id_json, -32602, "sessionId is required");
         return;
     }
+    pthread_mutex_lock(&srv->state_mu);
     slot = asv_session_find(srv, req_sid);
-    free(req_sid);
     if (slot) {
         asv_session_clear(slot);
     }
+    asv_perms_drop_session(srv, req_sid);
+    pthread_mutex_unlock(&srv->state_mu);
+    free(req_sid);
     asv_send_result(srv, srv->db, id_json, "{}");
 }
 
@@ -2731,7 +2888,7 @@ int pic_acp_serve(const pic_acp_serve_opts *opts) {
     pic_par_disable(1); /* multithreaded server: avoid fork()-without-exec() in toolpar */
     pic_store_role("pic acp", 0);
     pic_store_origin("agent", pic_store_parent_get());
-    pic_ask_on_open(asv_on_ask_open_idle, &srv);
+    pic_ask_on_open(asv_on_ask_open, &srv);
 
     asv_reader_init(&reader, STDIN_FILENO);
     while (!eof) {
@@ -2753,6 +2910,10 @@ int pic_acp_serve(const pic_acp_serve_opts *opts) {
         free(line);
     }
 
+    pthread_mutex_lock(&srv.state_mu);
+    srv.closing = 1;
+    pthread_mutex_unlock(&srv.state_mu);
+    pic_subagent_shutdown();
     pic_ask_on_open(NULL, NULL);
     while (srv.q_head) {
         free(asv_queue_pop(&srv));

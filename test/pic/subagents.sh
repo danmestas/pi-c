@@ -1223,7 +1223,7 @@ for _ in range(200):
 else:
     raise SystemExit("the subagent never got " + mark)
 p.stdin.close()
-p.wait(timeout=20)
+assert p.wait(timeout=20) == 0
 print("ACP_SUBPERM_PASS")
 PYEOF
 mkdir -p "$T/ws_subperm"
