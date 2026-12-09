@@ -4793,6 +4793,42 @@ static void test_replies(void)
                 /* 119 'a's -> 119/3=39*4 + 4 = 160 b64 chars, ending in "YWE=" */
                 check_int("OSC 7501 utf8 split dropped cleanly", strstr(ps, "YWE=\x1b\\") != NULL, 1);
             }
+            /* Exact-capacity heap sweep: whole sequence or nothing, never writes past cap. */
+            {
+                static const struct {
+                    const char *state;
+                    const char *kind;
+                    const char *msg;
+                } ps_cases[] = {
+                    {"clear", NULL, NULL},
+                    {"idle", NULL, NULL},
+                    {"working", NULL, NULL},
+                    {"done", NULL, "reply ready"},
+                    {"blocked", "permission", "Allow bash tool"},
+                    {"error", NULL, "a very long error message that spans well past one hundred twenty bytes of text to exercise truncation and base64 output cleanly"},
+                };
+                for (size_t i = 0; i < sizeof ps_cases / sizeof ps_cases[0]; i++) {
+                    char pbig[384];
+                    size_t want = tui_term_program_status(pbig, sizeof pbig, ps_cases[i].state, ps_cases[i].kind, ps_cases[i].msg);
+                    check_int("OSC 7501 cap want > 0", want > 0 && strlen(pbig) == want, 1);
+                    for (size_t cap = want + 2;; cap--) {
+                        char *out = malloc(cap ? cap : 1);
+                        check_int("malloc", out != NULL, 1);
+                        memset(out, 0xa5, cap ? cap : 1);
+                        size_t got = tui_term_program_status(out, cap, ps_cases[i].state, ps_cases[i].kind, ps_cases[i].msg);
+                        if (cap == 0) {
+                            check_int("cap 0 untouched", got == 0 && (unsigned char)out[0] == 0xa5, 1);
+                        } else if (cap > want) {
+                            check_int("cap fits", got == want && strcmp(out, pbig) == 0, 1);
+                        } else {
+                            check_int("cap short returns 0", got == 0 && out[0] == '\0', 1);
+                        }
+                        free(out);
+                        if (cap == 0)
+                            break;
+                    }
+                }
+            }
         }
         REPLY("OSC 10 ST", k, "\x1b]10;rgb:ebeb/dbdb/b2b2\x1b\\", "");
         check_int("OSC 10 parsed", r->palette.has_fg && r->palette.fg.r == 0xeb && r->palette.fg.g == 0xdb && r->palette.fg.b == 0xb2, 1);

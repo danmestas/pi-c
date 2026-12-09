@@ -1314,41 +1314,6 @@ static void term_and_keys(void) {
         }
     }
     unsetenv("VTE_VERSION");
-    /* tui_term_program_status: whole OSC 7501 sequence or nothing, never a byte past CAP */
-    {
-        static const struct {
-            const char *state;
-            const char *kind;
-            const char *msg;
-        } ps_cases[] = {
-            {"clear", NULL, NULL},
-            {"idle", NULL, NULL},
-            {"working", NULL, NULL},
-            {"done", NULL, "reply ready"},
-            {"blocked", "permission", "Allow bash tool"},
-            {"error", NULL, "a very long error message that spans well past one hundred twenty bytes of text to exercise truncation and base64 output cleanly"},
-        };
-        for (size_t i = 0; i < sizeof ps_cases / sizeof ps_cases[0]; i++) {
-            char pbig[384];
-            size_t want = tui_term_program_status(pbig, sizeof pbig, ps_cases[i].state, ps_cases[i].kind, ps_cases[i].msg);
-            assert(want > 0 && strlen(pbig) == want);
-            for (size_t cap = want + 2;; cap--) {
-                char *out = (char *)hb(cap);
-                size_t got = tui_term_program_status(out, cap, ps_cases[i].state, ps_cases[i].kind, ps_cases[i].msg);
-                if (cap == 0) {
-                    assert(got == 0 && (unsigned char)out[0] == 0xa5);
-                } else if (cap > want) {
-                    assert(got == want && strcmp(out, pbig) == 0);
-                } else {
-                    assert(got == 0 && out[0] == '\0');
-                }
-                free(out);
-                if (cap == 0) {
-                    break;
-                }
-            }
-        }
-    }
     /* tui_keymap_keys: each action's keys, ", " between them */
     for (size_t i = 0; i < 400; i++) {
         tui_keymap_keys(m, i, big, sizeof big);

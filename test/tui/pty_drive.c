@@ -17,7 +17,6 @@
  *   answer off      stop answering queries: a terminal that answers nothing
  *   cluster         answer the grapheme clustering query (DECRQM 2027) as a terminal that has it, reset
  *   kitty           answer the kitty keyboard flags query (CSI ? u) with no flags set
- *   progstatus      answer the OSC 7501 program status query (OSC 7501 ; ?) as supported
  *   bg SPEC         answer the background colour query (OSC 11) with SPEC
  *                   ("rgb:ffff/ffff/ffff"); unanswered by default
  *   fg SPEC         answer the foreground colour query (OSC 10) with SPEC
@@ -50,7 +49,7 @@ static char *seen;
 static size_t seen_len, seen_cap, mark;
 static size_t scanned;  /* the output searched for queries so far */
 static int answering = 1;
-static int answer_cluster, answer_kitty, answer_progstatus; /* unanswered by default, as in terminals that lack them */
+static int answer_cluster, answer_kitty; /* unanswered by default, as in terminals that lack them */
 static char bg_spec[128]; /* "": OSC 11 goes unanswered */
 static char fg_spec[128]; /* "": OSC 10 goes unanswered */
 static char pal_spec[16][64]; /* "": OSC 4;i goes unanswered */
@@ -65,8 +64,7 @@ static void reply(const char *s) {
 /* Answers the queries that arrived in the output, in order. */
 static void answer(void) {
     static const char da1[] = "\x1b[c", osc10[] = "\x1b]10;?", osc11[] = "\x1b]11;?", osc4[] = "\x1b]4;",
-                      osc7501[] = "\x1b]7501;?", decrqm[] = "\x1b[?1007$p", decrqm2027[] = "\x1b[?2027$p",
-                      kitty_q[] = "\x1b[?u";
+                      decrqm[] = "\x1b[?1007$p", decrqm2027[] = "\x1b[?2027$p", kitty_q[] = "\x1b[?u";
     while (scanned < seen_len) {
         size_t left = seen_len - scanned;
         const char *at = seen + scanned;
@@ -127,11 +125,6 @@ static void answer(void) {
                 reply("\x1b[?0u");
             }
             scanned += sizeof kitty_q - 1;
-        } else if (left >= sizeof osc7501 - 1 && memcmp(at, osc7501, sizeof osc7501 - 1) == 0) {
-            if (answering && answer_progstatus) {
-                reply("\x1b]7501;?\x1b\\");
-            }
-            scanned += sizeof osc7501 - 1;
         } else if (*at == '\x1b' && left < 12) {
             break; /* perhaps the start of a query; wait for the rest */
         } else {
@@ -343,10 +336,6 @@ static int apply_setup_line(const char *line) {
     }
     if (strcmp(line, "kitty") == 0) {
         answer_kitty = 1;
-        return 1;
-    }
-    if (strcmp(line, "progstatus") == 0) {
-        answer_progstatus = 1;
         return 1;
     }
     if (strncmp(line, "bg ", 3) == 0) {

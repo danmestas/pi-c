@@ -100,13 +100,13 @@ has nomodes "$(printf '\033[>1u')" && fail "the kitty keyboard flags were pushed
 has nomodes "$(printf '\033]7501;state=')" && fail "OSC 7501 status was sent though the terminal did not answer"
 printf 'PASS: mode 2027 and kitty flag 1 are asked for, set only when answered, put back on exit; Ctrl+D as CSI u quits\n'
 
-say 'progstatus' | drive progstatus
+say 'answer off' | TERM_PROGRAM=rex drive progstatus
 has progstatus "$(printf '\033]7501;?\033\\')" || fail "the probe did not ask for OSC 7501 program status"
 has progstatus "$(printf '\033]7501;state=idle:app=pic\033\\')" || fail "OSC 7501 idle was not sent"
 has progstatus "$(printf '\033]7501;state=working:app=pic\033\\')" || fail "OSC 7501 working was not sent"
 has progstatus "$(printf '\033]7501;state=done:app=pic:msg=cmVwbHkgcmVhZHk=\033\\')" || fail "OSC 7501 done was not sent"
 has progstatus "$(printf '\033]7501;state=clear\033\\')" || fail "OSC 7501 clear was not sent on exit"
-printf 'PASS: OSC 7501 program status reports idle, working, done and clears on exit when answered\n'
+printf 'PASS: OSC 7501 program status reports idle, working, done and clears on exit\n'
 
 # The kitty flags are pushed again when Ctrl+Z hands the terminal back, and popped on a crash.
 count() { perl -0777 -ne 'BEGIN { $s = shift; $s =~ s/\\e/\e/g } $n = () = /\Q$s\E/g; print $n, "\n"' "$2" "$1"; }
