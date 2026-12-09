@@ -1,0 +1,1 @@
+- Added the opt-in `alpha` tool (`--tools +alpha`) to run `zit alpha` structural clone search and dual-hash semantic blame/log directly from a session (`PIC_ZIT_BIN` overrides the `zit` binary).

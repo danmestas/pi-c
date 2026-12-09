@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -599,7 +600,7 @@ static void portal_free(app *a);
 static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, const char *spinner);
 static void portal_draw_live(app *a, tui_lines *live, int budget, const char *spinner);
 static int portal_handle_key(app *a, const tui_key *k);
-static void portal_submit(app *a, const char *msg, int interrupt);
+static void portal_submit(app *a, const char *msg, int interrupt, const tui_attachment *images, size_t nimages);
 static int portal_configure(app *a, const char *model, const char *thinking, const char *perm_mode);
 static size_t pt_csv_split(const char *csv, char *copy, size_t copy_cap, const char **items, size_t max_items);
 static void portal_open_models(app *a);
@@ -1175,21 +1176,29 @@ static void commit_user(app *a, const char *msg) {
     commit_lines(a, &l);
 }
 
-/* Viewport-aware height cap for inline image previews on short fullscreen terminals. */
+/* Viewport-aware height cap for inline image previews. */
 static int app_image_max_rows(const app *a) {
-    int avail;
-    if (!a->r || !tui_render_is_fullscreen(a->r)) {
-        return 0; /* default cap (24) in inline scrollback */
+    int vp, avail;
+    if (a->r && tui_render_is_fullscreen(a->r)) {
+        vp = a->rows > 6 ? a->rows - 6 : 1;
+    } else {
+        if (a->rows <= 0) {
+            return 0; /* default cap (16) */
+        }
+        vp = a->rows;
     }
-    avail = a->rows > 12 ? a->rows - 8 : (a->rows > 5 ? a->rows - 4 : 1);
-    if (avail > 24) {
-        avail = 24;
+    avail = (vp * 3) / 5;
+    if (avail > 16) {
+        avail = 16;
     }
     return avail > 0 ? avail : 1;
 }
 
 static void sync_image_opts(app *a) {
     tui_transcript_image_opts(a->tr, a->img_proto, a->cell_w, a->cell_h, app_image_max_rows(a), a->show_images);
+    if (a->pt.tr) {
+        tui_transcript_image_opts(a->pt.tr, a->img_proto, a->cell_w, a->cell_h, app_image_max_rows(a), a->show_images);
+    }
 }
 
 /* Commits a scaled image preview (or muted fallback) to the transcript and screen. */
@@ -3102,21 +3111,31 @@ static const char *perm_shown(const app *a) {
 static void permissions_command(app *a, const char *arg) {
     static const char *const modes[] = {"allow", "ask-edits", "ask-all", "read-only"};
     char err[PIC_ERR_CAP] = "", *data, *m;
-    int ok = !*arg;
+    const char *norm = arg && strcmp(arg, "ask-user") == 0 ? "ask-all" : arg;
+    int ok = !*norm;
     for (size_t i = 0; i < 4; i++) {
-        ok |= strcmp(arg, modes[i]) == 0;
+        ok |= strcmp(norm, modes[i]) == 0;
     }
     if (!ok) {
         notice(a, RED, "/permissions takes allow, ask-edits, ask-all or read-only");
         return;
     }
-    if (*arg && !a->conversation[0]) {
-        (void)snprintf(a->perm_next, sizeof a->perm_next, "%s", arg);
-        notice(a, DIM, "permission mode %s, from this conversation's first message", arg);
+    if (*norm && !a->conversation[0]) {
+        (void)snprintf(a->perm_next, sizeof a->perm_next, "%s", norm);
+        notice(a, DIM, "permission mode %s, from this conversation's first message", norm);
         return;
     }
-    if (*arg) {
-        m = cl_member("mode", arg);
+    if (!*norm && !a->conversation[0] && a->perm_next[0]) {
+        const char *mode = a->perm_next;
+        const char *what = strcmp(mode, "ask-edits") == 0 ? ": asks before writes and edits"
+                           : strcmp(mode, "ask-all") == 0 ? ": asks before every call that changes something"
+                           : strcmp(mode, "read-only") == 0 ? ": reads only, refuses every change"
+                                                            : ": asks nothing";
+        notice(a, DIM, "permission mode %s%s (/permissions MODE: allow, ask-edits, ask-all, read-only)", mode, what);
+        return;
+    }
+    if (*norm) {
+        m = cl_member("mode", norm);
         data = m ? cl_ask("set_permission_mode", m, err, sizeof err) : NULL;
         free(m);
     } else {
@@ -10334,7 +10353,7 @@ static int menu_key(app *a, const tui_key *k) {
             a->menu_sel = 0;
             if (v) {
                 if (a->pt.on) {
-                    portal_submit(a, v, 0);
+                    portal_submit(a, v, 0, NULL, 0);
                 } else {
                     submit(a, v);
                 }
@@ -10353,7 +10372,7 @@ static int menu_key(app *a, const tui_key *k) {
             a->menu_sel = 0;
             if (v) {
                 if (a->pt.on) {
-                    portal_submit(a, v, 0);
+                    portal_submit(a, v, 0, NULL, 0);
                 } else {
                     submit(a, v);
                 }
@@ -13967,8 +13986,10 @@ static void pt_hydrate(app *a, const char *data) {
 
     if (!a->pt.tr) {
         a->pt.tr = tui_transcript_new();
+        sync_image_opts(a);
     } else {
         tui_transcript_clear(a->pt.tr);
+        sync_image_opts(a);
     }
     text_clear(&a->pt.stream);
     text_clear(&a->pt.thinking);
@@ -14687,7 +14708,21 @@ static void portal_draw_live(app *a, tui_lines *live, int budget, const char *sp
     }
 }
 
-static void portal_send_prompt(app *a, const char *msg, int interrupt) {
+static void pt_commit_image(app *a, const unsigned char *data, size_t len, const char *mime, const char *filename) {
+    tui_lines l = {NULL, 0, 0};
+    if (!a->pt.tr || !data || !len) {
+        return;
+    }
+    (void)tui_transcript_image(a->pt.tr, data, len, mime, filename);
+    if (tui_image_render(data, len, mime, filename, a->cols > 2 ? a->cols : 2, app_image_max_rows(a), a->cell_w,
+                         a->cell_h, a->img_proto, a->show_images, &l) == 0 &&
+        l.n > 0) {
+        pt_commit_lines(a, &l);
+    }
+    tui_lines_clear(&l);
+}
+
+static void portal_send_prompt(app *a, const char *msg, int interrupt, const tui_attachment *images, size_t nimages) {
     char err[PIC_ERR_CAP] = "";
     sqlite3_str *t = sqlite3_str_new(NULL);
     char *m, *data;
@@ -14697,6 +14732,25 @@ static void portal_send_prompt(app *a, const char *msg, int interrupt) {
     sqlite3_str_appendall(t, ",\"message\":");
     cl_quote_to(t, msg);
     sqlite3_str_appendall(t, interrupt ? ",\"delivery\":\"interrupt\"" : ",\"delivery\":\"queue\"");
+    if (nimages > 0 && images) {
+        sqlite3_str_appendall(t, ",\"images\":[");
+        for (size_t i = 0; i < nimages && i < PIC_REQUEST_IMAGES; i++) {
+            const char *mime = pic_image_sniff(images[i].data, images[i].len);
+            char *b64 = malloc(4 * ((images[i].len + 2) / 3) + 1);
+            if (!mime || !b64) {
+                free(b64);
+                sqlite3_free(sqlite3_str_finish(t));
+                pt_notice(a, RED, "%s", !mime ? "attached image is not in a supported format" : "out of memory");
+                tui_editor_set(a->ed, msg);
+                return;
+            }
+            (void)pic_base64_encode(images[i].data, images[i].len, b64);
+            sqlite3_str_appendf(t, "%s{\"type\":\"image\",\"data\":\"%s\",\"mimeType\":\"%s\"}", i ? "," : "", b64,
+                                mime);
+            free(b64);
+        }
+        sqlite3_str_appendall(t, "]");
+    }
     m = sqlite3_str_finish(t);
     data = m ? cl_ask("steer_subagent", m, err, sizeof err) : NULL;
     sqlite3_free(m);
@@ -14706,6 +14760,12 @@ static void portal_send_prompt(app *a, const char *msg, int interrupt) {
         return;
     }
     free(data);
+    if (nimages > 0 && images) {
+        size_t shown = nimages < PIC_REQUEST_IMAGES ? nimages : PIC_REQUEST_IMAGES;
+        for (size_t i = 0; i < shown; i++) {
+            pt_commit_image(a, images[i].data, images[i].len, pic_image_sniff(images[i].data, images[i].len), NULL);
+        }
+    }
     if (interrupt) {
         pt_qfree(a);
         (void)snprintf(a->pt.state, sizeof a->pt.state, "running");
@@ -14977,21 +15037,21 @@ static int pt_scan_tok(const char **pp, char *out, size_t cap, int *too_long) {
     return 1;
 }
 
-static void portal_submit(app *a, const char *msg, int interrupt) {
+static void portal_submit(app *a, const char *msg, int interrupt, const tui_attachment *images, size_t nimages) {
     const char *p = msg ? msg : "";
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
         p++;
     }
-    if (!*p) {
+    if (!*p && nimages == 0) {
         return;
     }
-    if (*p == '/') {
+    if (*p == '/' && nimages == 0) {
         char pcmd[32] = "";
         const char *rest = p;
         int cmd_long = 0;
         (void)pt_scan_tok(&rest, pcmd, sizeof pcmd, &cmd_long);
         if (cmd_long) {
-            portal_send_prompt(a, p, interrupt);
+            portal_send_prompt(a, p, interrupt, images, nimages);
             return;
         }
         if (strcmp(pcmd, "/back") == 0 || strcmp(pcmd, "/exit-portal") == 0) {
@@ -15073,7 +15133,7 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
         }
         if (strcmp(pcmd, "/interrupt") == 0 || strcmp(pcmd, "/steer") == 0) {
             if (*rest) {
-                portal_send_prompt(a, rest, 1);
+                portal_send_prompt(a, rest, 1, NULL, 0);
             } else {
                 pt_notice(a, DIM, "usage: %s MESSAGE", pcmd);
             }
@@ -15157,7 +15217,7 @@ static void portal_submit(app *a, const char *msg, int interrupt) {
             return;
         }
     }
-    portal_send_prompt(a, p, interrupt);
+    portal_send_prompt(a, p, interrupt, images, nimages);
 }
 
 static int ag_harness_known(const char *name) {
@@ -16475,7 +16535,8 @@ static void submit_mode(app *a, char *msg, int follow, const tui_attachment *ima
         stg_open(a, NULL);
         return;
     }
-    if (strcmp(msg, "/model") == 0 || strncmp(msg, "/model ", 7) == 0) { /* at once too: it applies from the next request */
+    if (strcmp(msg, "/model") == 0 || strncmp(msg, "/model ", 7) == 0 || strcmp(msg, "/permissions") == 0 ||
+        strncmp(msg, "/permissions ", 13) == 0) { /* at once too: set_permission_mode and model take effect immediately */
         char *line = strdup(msg);
         if (line) {
             app_command(a, line);
@@ -16953,9 +17014,331 @@ static void paste_into_editor(app *a, char *t, size_t n) {
     (void)tui_editor_key(a->ed, &k);
 }
 
-/* Ctrl+V, Pi's handleClipboardPaste: files copied in Finder go in as their
- * paths (with a space where they would touch a word), an image is attached
- * and shown as "[image #N]", else the clipboard's text is pasted. */
+/* Validates and attaches IMG_DATA (transfers ownership on success, frees on refusal). */
+static void paste_notice_err(app *a, const char *why) {
+    if (a->pt.on) {
+        pt_notice(a, RED, "Failed to paste from clipboard: %s", why);
+    } else {
+        notice(a, RED, "Failed to paste from clipboard: %s", why);
+    }
+}
+
+static int attach_image_bytes(app *a, unsigned char *img_data, size_t img_len) {
+    char *blk = cl_effective("images.blockImages");
+    char *ar = cl_effective("images.autoResize");
+    int blocked = blk && strcmp(blk, "true") == 0;
+    int auto_resize = !ar || strcmp(ar, "false") != 0;
+    pic_image im = {.mime = NULL, .data = img_data, .len = img_len};
+    char why[160] = "";
+    free(blk);
+    free(ar);
+    if (blocked) {
+        paste_notice_err(a, PIC_IMAGE_BLOCKED);
+        free(img_data);
+        return -1;
+    }
+    if (tui_editor_attached(a->ed) >= PIC_REQUEST_IMAGES) {
+        char cap_msg[96];
+        (void)snprintf(cap_msg, sizeof cap_msg, "at most %d images go with a message", PIC_REQUEST_IMAGES);
+        paste_notice_err(a, cap_msg);
+        free(img_data);
+        return -1;
+    }
+    {
+        int rc = pic_image_inspect(&im, NULL, why, sizeof why);
+        if (rc == PIC_IMAGE_OK && !auto_resize) {
+            rc = pic_image_fit(&im, why, sizeof why);
+        }
+        if (rc != PIC_IMAGE_OK && rc != PIC_IMAGE_UNSUPPORTED) {
+            paste_notice_err(a, why[0] ? why : "not a supported image");
+            free(img_data);
+            return -1;
+        }
+    }
+    if (tui_editor_attach(a->ed, img_data, img_len) > 0) {
+        return 0;
+    }
+    free(img_data);
+    return -1;
+}
+
+static int paste_hex(char ch) {
+    if (ch >= '0' && ch <= '9') {
+        return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+        return 10 + (ch - 'a');
+    }
+    if (ch >= 'A' && ch <= 'F') {
+        return 10 + (ch - 'A');
+    }
+    return -1;
+}
+
+/* Normalizes one candidate file path (file:// URL, ~/ expansion, percent decoding). Returns 0 on success. */
+static int normalize_paste_path(const char *raw, size_t raw_len, char *out, size_t cap) {
+    const char *p = raw, *end = raw + raw_len;
+    size_t n = 0;
+    int is_file_url = 0;
+    if (!raw || !out || cap < 2) {
+        return -1;
+    }
+    if (raw_len >= 2 && p[0] == '@' && (p[1] == '/' || p[1] == '~')) {
+        p++;
+        raw_len--;
+    }
+    if (raw_len >= 7 && strncmp(p, "file://", 7) == 0) {
+        is_file_url = 1;
+        p += 7;
+        if ((size_t)(end - p) >= 9 && strncmp(p, "localhost/", 10) == 0) {
+            p += 9;
+        }
+    }
+    if (!is_file_url && end - p >= 2 && p[0] == '~' && p[1] == '/') {
+        const char *home = getenv("HOME");
+        if (home && *home) {
+            size_t hl = strlen(home);
+            if (hl + 1 >= cap) {
+                return -1;
+            }
+            memcpy(out, home, hl);
+            n = hl;
+            p++; /* keep '/' */
+        }
+    }
+    while (p < end) {
+        unsigned char c = (unsigned char)*p++;
+        if (c == '%' && is_file_url && p + 1 < end) {
+            int hi = paste_hex(p[0]), lo = paste_hex(p[1]);
+            if (hi >= 0 && lo >= 0) {
+                c = (unsigned char)((hi << 4) | lo);
+                p += 2;
+            }
+        }
+        if (c == '\0' || c < 0x20 || c == 0x7f) {
+            return -1;
+        }
+        if (n + 1 >= cap) {
+            return -1;
+        }
+        out[n++] = (char)c;
+    }
+    out[n] = '\0';
+    return n > 0 ? 0 : -1;
+}
+
+/* Recognizes HEIC/HEIF and TIFF magic bytes that macOS AppKit can convert to PNG. */
+static int hdr_is_convertible_image(const unsigned char *h, size_t n) {
+    if (n >= 4 && ((h[0] == 'I' && h[1] == 'I' && h[2] == 42 && h[3] == 0) ||
+                   (h[0] == 'M' && h[1] == 'M' && h[2] == 0 && h[3] == 42))) {
+        return 1;
+    }
+    if (n >= 12 && memcmp(h + 4, "ftyp", 4) == 0) {
+        const char *brands[] = {"heic", "heix", "hevc", "hevx", "mif1", "msf1", "heis", "hevm"};
+        for (size_t i = 0; i < sizeof brands / sizeof brands[0]; i++) {
+            if (memcmp(h + 8, brands[i], 4) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Checks whether PATH is an existing regular file whose magic bytes sniff as a supported image.
+ * Returns 1 for natively supported formats, 2 for macOS-convertible formats (HEIC/TIFF), 0 otherwise. */
+static int path_is_image_file(const char *path, size_t *size_out) {
+    struct stat st;
+    unsigned char hdr[64];
+    int fd;
+    ssize_t got;
+    if (!path || !*path || stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (size_t)st.st_size > (32u << 20)) {
+        return 0;
+    }
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    got = read(fd, hdr, sizeof hdr);
+    close(fd);
+    if (got <= 0) {
+        return 0;
+    }
+    if (size_out) {
+        *size_out = (size_t)st.st_size;
+    }
+    if (pic_image_sniff(hdr, (size_t)got)) {
+        return 1;
+    }
+#ifdef __APPLE__
+    if (hdr_is_convertible_image(hdr, (size_t)got)) {
+        return 2;
+    }
+#else
+    (void)hdr_is_convertible_image;
+#endif
+    return 0;
+}
+
+static unsigned char *read_image_file_bytes(const char *path, size_t expect_len) {
+    unsigned char *buf = malloc(expect_len + 1);
+    size_t got = 0;
+    int fd;
+    if (!buf) {
+        return NULL;
+    }
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        free(buf);
+        return NULL;
+    }
+    while (got < expect_len) {
+        ssize_t r = read(fd, buf + got, expect_len - got);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            break;
+        }
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != expect_len) {
+        free(buf);
+        return NULL;
+    }
+    buf[got] = '\0';
+    return buf;
+}
+
+/* If TEXT consists solely of one or more local image file paths (e.g. Finder copy, drag-and-drop,
+ * or terminal Cmd+V temp image path), attaches them as [image #N] and returns 1; else 0. */
+static int try_attach_image_paths(app *a, const char *text, size_t len, int newline_only) {
+    char paths[PIC_REQUEST_IMAGES][PATH_MAX];
+    size_t sizes[PIC_REQUEST_IMAGES];
+    int kinds[PIC_REQUEST_IMAGES];
+    size_t npaths = 0;
+    const char *p = text, *end = text + len;
+    if (!text || len == 0) {
+        return 0;
+    }
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
+        p++;
+    }
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) {
+        end--;
+    }
+    if (p >= end) {
+        return 0;
+    }
+    /* Fast path: the entire trimmed paste is one unquoted image path (including unescaped spaces). */
+    if (!newline_only && !memchr(p, '\n', (size_t)(end - p))) {
+        char single[PATH_MAX];
+        int k;
+        if (normalize_paste_path(p, (size_t)(end - p), single, sizeof single) == 0 &&
+            (k = path_is_image_file(single, &sizes[0])) > 0) {
+            (void)snprintf(paths[0], sizeof paths[0], "%s", single);
+            kinds[0] = k;
+            npaths = 1;
+        }
+    }
+    if (npaths == 0 && newline_only) {
+        const char *q = p;
+        while (q < end) {
+            const char *nl = memchr(q, '\n', (size_t)(end - q));
+            const char *le = nl ? nl : end;
+            while (le > q && le[-1] == '\r') {
+                le--;
+            }
+            if (le > q) {
+                int k;
+                if (npaths >= PIC_REQUEST_IMAGES ||
+                    normalize_paste_path(q, (size_t)(le - q), paths[npaths], sizeof paths[npaths]) != 0 ||
+                    (k = path_is_image_file(paths[npaths], &sizes[npaths])) == 0) {
+                    return 0;
+                }
+                kinds[npaths] = k;
+                npaths++;
+            }
+            q = nl ? nl + 1 : end;
+        }
+    } else if (npaths == 0) {
+        const char *q = p;
+        while (q < end) {
+            char tok[PATH_MAX];
+            size_t tn = 0;
+            int k;
+            while (q < end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) {
+                q++;
+            }
+            if (q >= end) {
+                break;
+            }
+            if (*q == '\'' || *q == '"') {
+                char quote = *q++;
+                while (q < end && *q != quote) {
+                    if (quote == '"' && *q == '\\' && q + 1 < end) {
+                        q++;
+                    }
+                    if (tn + 1 >= sizeof tok) {
+                        return 0;
+                    }
+                    tok[tn++] = *q++;
+                }
+                if (q >= end || *q != quote) {
+                    return 0;
+                }
+                q++;
+            } else {
+                while (q < end && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n') {
+                    if (*q == '\\' && q + 1 < end) {
+                        q++;
+                    }
+                    if (tn + 1 >= sizeof tok) {
+                        return 0;
+                    }
+                    tok[tn++] = *q++;
+                }
+            }
+            tok[tn] = '\0';
+            if (tn == 0 || npaths >= PIC_REQUEST_IMAGES ||
+                normalize_paste_path(tok, tn, paths[npaths], sizeof paths[npaths]) != 0 ||
+                (k = path_is_image_file(paths[npaths], &sizes[npaths])) == 0) {
+                return 0;
+            }
+            kinds[npaths] = k;
+            npaths++;
+        }
+    }
+    if (npaths == 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < npaths; i++) {
+        unsigned char *bytes = NULL;
+        size_t blen = 0;
+        if (kinds[i] == 2) {
+            if (tui_clipboard_file_to_png(paths[i], &bytes, &blen) != 0) {
+                paste_notice_err(a, "could not convert image file to PNG");
+                return 1;
+            }
+        } else {
+            bytes = read_image_file_bytes(paths[i], sizes[i]);
+            blen = sizes[i];
+            if (!bytes) {
+                paste_notice_err(a, "could not read image file");
+                return 1;
+            }
+        }
+        if (attach_image_bytes(a, bytes, blen) != 0) {
+            return 1;
+        }
+    }
+    return 1;
+}
+
+/* Ctrl+V, Pi's handleClipboardPaste: image files and clipboard images attach
+ * as "[image #N]"; other copied files go in as their paths (with a space where
+ * they would touch a word), else the clipboard's text is pasted. */
 static void clipboard_paste(app *a) {
     tui_clip c;
     switch (tui_clipboard_read(&c)) {
@@ -16966,10 +17349,13 @@ static void clipboard_paste(app *a) {
         int lead = at > 0 && !isspace((unsigned char)cur[at - 1]), trail = cur[at] && !isspace((unsigned char)cur[at]);
         for (const char *q = c.text; *q; q++) {
             if (*q != '\n' && iscntrl((unsigned char)*q)) {
-                notice(a, RED, "Failed to paste from clipboard: Clipboard file path contains control characters");
+                paste_notice_err(a, "Clipboard file path contains control characters");
                 tui_clip_free(&c);
                 return;
             }
+        }
+        if (try_attach_image_paths(a, c.text, n, 1)) {
+            break;
         }
         if ((t = malloc(n + 3)) != NULL) {
             (void)snprintf(t, n + 3, "%s%s%s", lead ? " " : "", c.text, trail ? " " : "");
@@ -16978,34 +17364,14 @@ static void clipboard_paste(app *a) {
         }
         break;
     }
-    case TUI_CLIP_IMAGE: {
-        char *blk = cl_effective("images.blockImages");
-        char *ar = cl_effective("images.autoResize");
-        int blocked = blk && strcmp(blk, "true") == 0;
-        int auto_resize = !ar || strcmp(ar, "false") != 0;
-        pic_image im = {.mime = NULL, .data = c.image, .len = c.image_len};
-        char why[160];
-        free(blk);
-        free(ar);
-        if (blocked) {
-            notice(a, RED, "Failed to paste from clipboard: %s", PIC_IMAGE_BLOCKED);
-        } else if (tui_editor_attached(a->ed) >= PIC_REQUEST_IMAGES) {
-            notice(a, RED, "Failed to paste from clipboard: at most %d images go with a message", PIC_REQUEST_IMAGES);
-        } else {
-            int rc = pic_image_inspect(&im, NULL, why, sizeof why);
-            if (rc == PIC_IMAGE_OK && !auto_resize) {
-                rc = pic_image_fit(&im, why, sizeof why);
-            }
-            if (rc != PIC_IMAGE_OK && rc != PIC_IMAGE_UNSUPPORTED) {
-                notice(a, RED, "Failed to paste from clipboard: %s", why);
-            } else if (tui_editor_attach(a->ed, c.image, c.image_len) > 0) {
-                c.image = NULL; /* the editor has it */
-            }
-        }
+    case TUI_CLIP_IMAGE:
+        (void)attach_image_bytes(a, c.image, c.image_len);
+        c.image = NULL; /* attach_image_bytes owns or frees it */
         break;
-    }
     case TUI_CLIP_TEXT:
-        paste_into_editor(a, c.text, strlen(c.text));
+        if (!try_attach_image_paths(a, c.text, strlen(c.text), 0)) {
+            paste_into_editor(a, c.text, strlen(c.text));
+        }
         break;
     default:
         break;
@@ -17675,6 +18041,15 @@ static void on_key(app *a, tui_key *k) {
     case TUI_KEY_CTRL_V:
         clipboard_paste(a);
         return;
+    case TUI_KEY_PASTE:
+        if (k->paste_len == 0) {
+            clipboard_paste(a);
+            return;
+        }
+        if (k->paste && try_attach_image_paths(a, k->paste, k->paste_len, 0)) {
+            return;
+        }
+        break;
     default:
         break;
     }
@@ -17703,7 +18078,7 @@ static void on_key(app *a, tui_key *k) {
         char *msg;
         /* Images go with the message, to a request or to the running one as a steer or follow-up;
          * the queues keep only text, so they wait (the editor is left as it is). */
-        if (tui_editor_attached(a->ed) > 0 &&
+        if (!a->pt.on && tui_editor_attached(a->ed) > 0 &&
             (a->bash.running ||
              (a->working && (a->interrupted || a->finishing || a->nsent + a->nsteer + a->nfollow >= MAX_QUEUED)))) {
             notice(a, RED, "images cannot be queued: send this once the reply has ended");
@@ -17738,7 +18113,7 @@ static void on_key(app *a, tui_key *k) {
             }
             (void)tui_render_edge(a->r, 1); /* sending a message follows the end again */
             if (a->pt.on) {
-                portal_submit(a, msg, follow_next);
+                portal_submit(a, msg, follow_next, images, nimages);
             } else {
                 submit_mode(a, msg, follow_next, images, nimages);
             }
@@ -18398,6 +18773,12 @@ int pic_tui_main(const pic_tui_options *o) {
             if (a.pt.on && !a.lg && !a.ep && !a.ov && !a.picking && !a.hs.on &&
                 k.mods == TUI_MOD_CTRL && strcmp(k.base, "b") == 0) {
                 portal_close(&a);
+                free(k.paste);
+                continue;
+            }
+            if (k.mods == TUI_MOD_SUPER && strcmp(k.base, "v") == 0 && !a.lg && !a.ep && !a.ov && !a.picking &&
+                !a.hs.on) {
+                clipboard_paste(&a);
                 free(k.paste);
                 continue;
             }

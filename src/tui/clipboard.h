@@ -33,5 +33,8 @@ void tui_clip_free(tui_clip *c);
  * there is none (or PIC_NO_NATIVE_CLIPBOARD is set) or it failed. Dev builds
  * run PIC_TEST_CLIPBOARD_CMD instead, the tests' stand-in. */
 int tui_clipboard_write(const char *t, size_t n);
+/* On macOS, converts an OS-supported image file (such as HEIC/HEIF or TIFF from iOS Photos / Rex)
+ * into PNG bytes in memory (*out, *out_len). Returns 0 on success, -1 otherwise. */
+int tui_clipboard_file_to_png(const char *path, unsigned char **out, size_t *out_len);
 
 #endif

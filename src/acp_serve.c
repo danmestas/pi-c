@@ -24,6 +24,7 @@
 #include "endpoints.h"
 #include "events.h"
 #include "help.h"
+#include "image.h"
 #include "model.h"
 #include "models.h"
 #include "net.h"
@@ -33,7 +34,7 @@
 #include "toolpar.h"
 #include "userdb.h"
 
-#define ASV_LINE_CAP (4u << 20)
+#define ASV_LINE_CAP (32u << 20)
 #define ASV_SESSIONS_MAX 64
 #define ASV_PERMS_MAX 16
 
@@ -615,6 +616,8 @@ typedef struct {
     asv_server *srv;
     const asv_session *sess;
     char *prompt_text;
+    pic_image *images;
+    size_t nimages;
     int done_fd;
     sqlite3 *json_db; /* worker-thread :memory: sqlite3 handle */
     pic_store *store; /* valid while pic_run executes */
@@ -1013,7 +1016,37 @@ static void *asv_prompt_worker(void *arg) {
         (void)snprintf(req_key, sizeof req_key, "acp-%lld-%ld-%lld", now_ns, (long)getpid(), seq);
     }
 
-    if (pic_submit(&s, req_key, w->prompt_text, w->sess->id, &dup, chosen, sizeof chosen) != 0) {
+    if (w->nimages > 0) {
+        pic_image prep_imgs[PIC_REQUEST_IMAGES];
+        size_t prep_n = w->nimages < PIC_REQUEST_IMAGES ? w->nimages : PIC_REQUEST_IMAGES;
+        pic_image_prep prep;
+        char *ar = pic_setting("images.autoResize");
+        char *blk = pic_setting("images.blockImages");
+        char *prep_text = NULL;
+        char perr[PIC_ERR_CAP] = "";
+        memset(&prep, 0, sizeof prep);
+        prep.auto_resize = !ar || strcmp(ar, "false") != 0;
+        prep.block_images = blk && strcmp(blk, "true") == 0;
+        free(ar);
+        free(blk);
+        memcpy(prep_imgs, w->images, prep_n * sizeof prep_imgs[0]);
+        prep_text = pic_image_prepare_ex(w->prompt_text ? w->prompt_text : "", prep_imgs, &prep_n, &prep, perr,
+                                         sizeof perr);
+        if (!prep_text) {
+            pic_image_prep_free(&prep);
+            (void)snprintf(w->err, sizeof w->err, "%s", perr[0] ? perr : "invalid image in prompt");
+            goto done;
+        }
+        if (pic_submit_images(&s, req_key, prep_text, prep_imgs, prep_n, w->sess->id, &dup, chosen, sizeof chosen) !=
+            0) {
+            free(prep_text);
+            pic_image_prep_free(&prep);
+            (void)snprintf(w->err, sizeof w->err, "%s", s.err[0] ? s.err : "cannot admit prompt");
+            goto done;
+        }
+        free(prep_text);
+        pic_image_prep_free(&prep);
+    } else if (pic_submit(&s, req_key, w->prompt_text, w->sess->id, &dup, chosen, sizeof chosen) != 0) {
         (void)snprintf(w->err, sizeof w->err, "%s", s.err[0] ? s.err : "cannot admit prompt");
         goto done;
     }
@@ -1131,6 +1164,7 @@ static void asv_handle_initialize(asv_server *srv, const char *id_json, const ch
         " 'agentInfo', json_object('name', 'pic', 'version', ?1),"
         " 'agentCapabilities', json_object("
         "   'loadSession', json('true'),"
+        "   'promptCapabilities', json_object('image', json('true')),"
         "   'sessionCapabilities', json_object('list', json_object(), 'resume', json_object(), 'close', json_object(),"
         "     'systemPrompt', json_object('mode', json_object('override', json_object()))),"
         "   '_meta', json_object('pic', json_object("
@@ -2156,9 +2190,143 @@ static char *asv_extract_prompt(sqlite3 *db, const char *params) {
     return out;
 }
 
+static void asv_free_images(pic_image *imgs, unsigned char **bufs, char **mimes, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        free(bufs ? bufs[i] : NULL);
+        free(mimes ? mimes[i] : NULL);
+    }
+    free(imgs);
+    free(bufs);
+    free(mimes);
+}
+
+/* Extracts {"type":"image","data":BASE64,"mimeType":TYPE} blocks from params.prompt.
+ * Returns 0 on success (with *n_out = 0 when none are present), or -1 with err. */
+static int asv_extract_images(sqlite3 *db, const char *params, pic_image **imgs_out, unsigned char ***bufs_out,
+                              char ***mimes_out, size_t *n_out, char *err, size_t errcap) {
+    sqlite3_stmt *q = NULL;
+    pic_image *imgs = NULL;
+    unsigned char **bufs = NULL;
+    char **mimes = NULL;
+    size_t n = 0;
+    *imgs_out = NULL;
+    *bufs_out = NULL;
+    *mimes_out = NULL;
+    *n_out = 0;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT json_extract(value, '$.mimeType'), json_extract(value, '$.data')"
+            " FROM json_each(?1, '$.prompt')"
+            " WHERE json_type(?1, '$.prompt') = 'array'"
+            " AND json_type(value) = 'object' AND json_extract(value, '$.type') = 'image'",
+            -1, &q, NULL) != SQLITE_OK) {
+        return 0;
+    }
+    sqlite3_bind_text(q, 1, params, -1, SQLITE_STATIC);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *mime = (const char *)sqlite3_column_text(q, 0);
+        const char *b64 = (const char *)sqlite3_column_text(q, 1);
+        size_t blen, raw_len;
+        unsigned char *raw;
+        char *mcopy;
+        pic_image *ni;
+        unsigned char **nb;
+        char **nm;
+        if (n >= PIC_REQUEST_IMAGES) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "at most %d images per prompt", PIC_REQUEST_IMAGES);
+            }
+            sqlite3_finalize(q);
+            asv_free_images(imgs, bufs, mimes, n);
+            return -1;
+        }
+        if (!b64 || !*b64) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "image block is missing base64 data");
+            }
+            sqlite3_finalize(q);
+            asv_free_images(imgs, bufs, mimes, n);
+            return -1;
+        }
+        blen = strlen(b64);
+        raw = malloc((blen / 4) * 3 + 4);
+        if (!raw) {
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "out of memory");
+            }
+            sqlite3_finalize(q);
+            asv_free_images(imgs, bufs, mimes, n);
+            return -1;
+        }
+        raw_len = pic_base64_decode(b64, blen, raw);
+        if (raw_len == (size_t)-1 || raw_len == 0) {
+            free(raw);
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "image block has invalid base64 data");
+            }
+            sqlite3_finalize(q);
+            asv_free_images(imgs, bufs, mimes, n);
+            return -1;
+        }
+        mcopy = (mime && *mime) ? strdup(mime) : NULL;
+        if (mime && *mime && !mcopy) {
+            free(raw);
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "out of memory");
+            }
+            sqlite3_finalize(q);
+            asv_free_images(imgs, bufs, mimes, n);
+            return -1;
+        }
+        ni = realloc(imgs, (n + 1) * sizeof *imgs);
+        nb = realloc(bufs, (n + 1) * sizeof *bufs);
+        nm = realloc(mimes, (n + 1) * sizeof *mimes);
+        if (!ni || !nb || !nm) {
+            if (ni) {
+                imgs = ni;
+            }
+            if (nb) {
+                bufs = nb;
+            }
+            if (nm) {
+                mimes = nm;
+            }
+            free(raw);
+            free(mcopy);
+            if (err && errcap) {
+                (void)snprintf(err, errcap, "out of memory");
+            }
+            sqlite3_finalize(q);
+            asv_free_images(imgs, bufs, mimes, n);
+            return -1;
+        }
+        imgs = ni;
+        bufs = nb;
+        mimes = nm;
+        memset(&imgs[n], 0, sizeof imgs[n]);
+        imgs[n].mime = mcopy;
+        imgs[n].data = raw;
+        imgs[n].len = raw_len;
+        bufs[n] = raw;
+        mimes[n] = mcopy;
+        n++;
+    }
+    sqlite3_finalize(q);
+    *imgs_out = imgs;
+    *bufs_out = bufs;
+    *mimes_out = mimes;
+    *n_out = n;
+    return 0;
+}
+
 static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const char *id_json, const char *params,
                                      int *eof_out) {
     char *req_sid = NULL, *prompt_text = NULL;
+    pic_image *images = NULL;
+    unsigned char **img_bufs = NULL;
+    char **img_mimes = NULL;
+    size_t nimages = 0;
+    char ierr[PIC_ERR_CAP] = "";
     asv_session *sess;
     int done_pipe[2] = {-1, -1};
     pthread_t th;
@@ -2180,13 +2348,28 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
         return 0;
     }
     prompt_text = asv_extract_prompt(srv->db, params);
-    if (!prompt_text || !*prompt_text) {
+    if (asv_extract_images(srv->db, params, &images, &img_bufs, &img_mimes, &nimages, ierr, sizeof ierr) != 0) {
         free(prompt_text);
-        asv_send_error(srv, srv->db, id_json, -32602, "prompt must contain at least one non-empty text block");
+        asv_send_error(srv, srv->db, id_json, -32602, ierr[0] ? ierr : "invalid image in prompt");
         return 0;
+    }
+    if ((!prompt_text || !*prompt_text) && nimages == 0) {
+        free(prompt_text);
+        asv_free_images(images, img_bufs, img_mimes, nimages);
+        asv_send_error(srv, srv->db, id_json, -32602, "prompt must contain at least one non-empty text or image block");
+        return 0;
+    }
+    if (!prompt_text) {
+        prompt_text = strdup("");
+        if (!prompt_text) {
+            asv_free_images(images, img_bufs, img_mimes, nimages);
+            asv_send_error(srv, srv->db, id_json, -32603, "out of memory");
+            return 0;
+        }
     }
     if (pipe(done_pipe) != 0) {
         free(prompt_text);
+        asv_free_images(images, img_bufs, img_mimes, nimages);
         asv_send_error(srv, srv->db, id_json, -32603, "cannot create wakeup pipe");
         return 0;
     }
@@ -2203,6 +2386,8 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
     w.srv = srv;
     w.sess = sess;
     w.prompt_text = prompt_text;
+    w.images = images;
+    w.nimages = nimages;
     w.done_fd = done_pipe[1];
 
     pic_interrupt_reset();
@@ -2222,6 +2407,7 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
         close(done_pipe[0]);
         close(done_pipe[1]);
         free(prompt_text);
+        asv_free_images(images, img_bufs, img_mimes, nimages);
         asv_send_error(srv, srv->db, id_json, -32603, "cannot start prompt worker thread");
         return 0;
     }
@@ -2246,7 +2432,7 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
         if (bad_line) {
             asv_send_error(srv, srv->db, NULL, -32700,
                            bad_line == 2 ? "Parse error: NUL byte in message"
-                                         : "Parse error: message exceeds 4 MB limit");
+                                         : "Parse error: message exceeds 32 MB limit");
             continue;
         }
         if (!line || !*line) {
@@ -2296,6 +2482,7 @@ static int asv_handle_session_prompt(asv_server *srv, asv_reader *reader, const 
     pic_interrupt_reset();
     pic_system_prompt_literal(NULL, NULL, 0);
     free(prompt_text);
+    asv_free_images(images, img_bufs, img_mimes, nimages);
 
     if (*eof_out) {
         return 0;
@@ -2467,7 +2654,7 @@ int pic_acp_serve(const pic_acp_serve_opts *opts) {
             if (bad_line) {
                 asv_send_error(&srv, srv.db, NULL, -32700,
                                bad_line == 2 ? "Parse error: NUL byte in message"
-                                             : "Parse error: message exceeds 4 MB limit");
+                                             : "Parse error: message exceeds 32 MB limit");
                 continue;
             }
         }
