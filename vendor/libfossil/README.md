@@ -1,14 +1,17 @@
-Amalgamations from libfossil check-in 8aa1823ae1 (full hash 8aa1823ae1d0ad08c0408cada7c77035220b187e23aa713a69f24278f1da528b), with the SQLite
+Amalgamations from libfossil check-in 388104b6f3 (full hash 388104b6f3f59adb6fe5ab12226d389bdf20dc5e83bb2572ea5ee1a4ef728ebd), with the SQLite
 3.55.0 (7b0be56e725023da0bb065c89175949b4aba32e768e2a8d5ceaa006371aa8a51) they are built against and its shell.c from the same check-in.
-Vendored 2026-11-22. Update them only with
+Vendored 2026-12-05. Update them only with
 `sh tools/vendor-libfossil.sh [CUT_DIR]` (each new libfossil cut, then the suite and Fil-C);
 do not edit them. libfossil is BSD-2-Clause (see LICENSE); SQLite is public
 domain.
 
-sql-ext-int merges onto trunk (through 7408b4185c): cowoco, onefile, backlinks,
-and the anypipe caller-supplied sync channel API, plus push-unclustered
-129b52a911: every push round sends igot cards for unclustered artifacts, as
-fossil(1)'s send_unclustered() does, so a check-in pushed to one peer reaches a second. Build defines are unchanged:
+sql-ext-int merges onto trunk (through 8d23575b5f): cowoco, onefile, anypipe
+(caller-supplied sync channels), sqlext-malloc64, and fossilsql (SQLite
+extension views fsl_wiki_pages, fsl_tags, fsl_technotes and fsl_tickets;
+fsl_repos.view_suffix; FSL_RC_* prefixes on all extension errors; conflicts and
+pending merges in fsl_status(); ticket field checks against the repository's own
+ticket tables; remembered remote URLs in fsl_clone() and fsl_sync(); and
+same-millisecond wiki version ordering). Build defines are unchanged:
 -DHAVE_LIBFOSSIL_CONFIG_H -DWITHOUT_ICONV (README of the source build).
 
 shell.c is SQLite's command-line shell, generated from the same SQLite check-in

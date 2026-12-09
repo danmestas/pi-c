@@ -16,9 +16,9 @@
 #define FSL_AMALGAMATION_BUILD 1
 #define FSL_PACKAGE_NAME "libfossil"
 #define FSL_LIBRARY_VERSION "0.6.1"
-#define FSL_LIB_VERSION_HASH "8aa1823ae1d0ad08c0408cada7c77035220b187e23aa713a69f24278f1da528b"
-#define FSL_LIB_VERSION_TIMESTAMP "2026-11-22 11:49:10.526 UTC"
-#define FSL_LIB_CONFIG_TIMESTAMP "2026-11-22 12:02 GMT"
+#define FSL_LIB_VERSION_HASH "388104b6f3f59adb6fe5ab12226d389bdf20dc5e83bb2572ea5ee1a4ef728ebd"
+#define FSL_LIB_VERSION_TIMESTAMP "2026-12-05 16:40:47.883 UTC"
+#define FSL_LIB_CONFIG_TIMESTAMP "2026-12-05 16:40 GMT"
 #define FSL_AUX_SCHEMA "2015-01-24"
 #define FSL_CONTENT_SCHEMA "2"
 #define FOSSIL_RELEASE_VERSION_NUMBER 22700
@@ -16069,6 +16069,11 @@ FSL_EXPORT fsl_id_t fsl_repo_filename_fnid( fsl_cx * f, char const * filename );
    - "merge-in:" TODO - document this once its implications are
    understood.
 
+   A symbol longer than 4 bytes which matches nothing and ends with
+   one of the characters ._)>!?, is looked up again without that
+   character. One longer than 5 bytes which ends with two of them is
+   looked up again without both. fossil(1) does the same.
+
    If type is not FSL_SATYPE_ANY then it will only match artifacts of
    the specified type. In order to resolve arbitrary UUIDs, e.g.
    those of arbitrary blob content, type needs to be FSL_SATYPE_ANY.
@@ -22921,6 +22926,68 @@ FSL_EXPORT const fsl_patch_apply_opt fsl_patch_apply_opt_empty;
 */
 FSL_EXPORT int fsl_patch_apply(fsl_cx * const f, fsl_patch * const p,
                                fsl_patch_apply_opt const * opt);
+
+/**
+   Adds or replaces patch alias zName, a short name for the remote
+   checkout zRemote, as (fossil patch alias add) does. A remote
+   checkout is what (fossil patch pull) and (fossil patch push) take:
+   DIRECTORY, HOST:DIRECTORY or USER@HOST:DIRECTORY. zRemote is not
+   checked here.
+
+   Aliases are stored in the repository's config table under the name
+   "patch-alias:zName", with an mtime in Unix epoch seconds, as
+   fossil(1) stores them, so fossil(1) and libfossil share them. They
+   do not sync.
+
+   Returns 0 on success, FSL_RC_MISUSE if zName is NULL or empty or
+   zRemote is NULL, FSL_RC_NOT_A_REPO if no repository is opened, or
+   a db error.
+*/
+FSL_EXPORT int fsl_patch_alias_set(fsl_cx * const f, char const * zName,
+                                   char const * zRemote);
+
+/**
+   Looks up patch alias zName (see fsl_patch_alias_set()). If it is
+   found, *zRemote is set to its value, which the caller must
+   eventually pass to fsl_free(), else *zRemote is set to NULL. A
+   remote checkout which is not an alias is used as-is by fossil(1),
+   so callers resolving one would use zName if *zRemote is NULL.
+
+   Returns 0 on success, including if there is no such alias,
+   FSL_RC_NOT_A_REPO if no repository is opened, FSL_RC_OOM, or a db
+   error.
+*/
+FSL_EXPORT int fsl_patch_alias_get(fsl_cx * const f, char const * zName,
+                                   char ** zRemote);
+
+/**
+   Removes every patch alias (see fsl_patch_alias_set()) whose name
+   matches the SQL GLOB pattern zGlob, as (fossil patch alias rm)
+   does, or every alias if zGlob is NULL, as (fossil patch alias rm
+   --all) does. It is not an error if nothing matches.
+
+   Returns 0 on success, FSL_RC_NOT_A_REPO if no repository is
+   opened, or a db error.
+*/
+FSL_EXPORT int fsl_patch_alias_rm(fsl_cx * const f, char const * zGlob);
+
+/**
+   Callback type for fsl_patch_alias_each(), passed one alias's name
+   and value, which are valid only for the duration of the call. It
+   works as fsl_patch_each_f does.
+*/
+typedef int (*fsl_patch_alias_f)(char const * zName, char const * zRemote,
+                                 void * state);
+
+/**
+   Calls cb once for each patch alias (see fsl_patch_alias_set()),
+   ordered by name, passing it state. Returns 0 on success, including
+   if there are no aliases, FSL_RC_NOT_A_REPO if no repository is
+   opened, the result of cb as described for fsl_patch_each_f, or a
+   db error.
+*/
+FSL_EXPORT int fsl_patch_alias_each(fsl_cx * const f, fsl_patch_alias_f cb,
+                                    void * state);
 
 #if defined(__cplusplus)
 } /*extern "C"*/
@@ -40812,10 +40879,20 @@ int fsl_b_compare_O1(fsl_b const * const lhs, fsl_b const * const rhs){
   return rc;
 }
 
+/**
+   Returns the capacity to grow b to so that it holds at least n
+   bytes: n, b->capacity * 3/2, or 32, whichever is largest. Growing in
+   proportion to the size keeps the number of reallocations
+   logarithmic, rather than linear, in the number of appends.
+*/
+static fsl_size_t b__grow_size(fsl_b const * const b, fsl_size_t n){
+  fsl_size_t const g = b->capacity + b->capacity / 2;
+  if( n < g ) n = g;
+  return n < 32 ? 32 : n;
+}
 
-int fsl_b_append( fsl_b * const b,
-                       void const * const data,
-                       fsl_int_t len ){
+int fsl_b_append( fsl_b * const b, void const * const data,
+                  fsl_int_t len ){
   if(0==b->errCode){
     fsl_size_t sz = b->used;
     if(len<0) len = (fsl_int_t)fsl_strlen((char const *)data);
@@ -40823,10 +40900,19 @@ int fsl_b_append( fsl_b * const b,
     assert(b->capacity ? !!b->mem : !b->mem);
     assert(b->used <= b->capacity);
     sz += len + 1/*NUL*/;
-    if(b->capacity<sz) fsl_b_reserve( b, sz );
+    unsigned char const * src = data;
+    if(b->capacity<sz){
+      /* If src points into b->mem, reserve() may move it, so
+         re-point it at the same offset afterwards. */
+      uintptr_t const p = (uintptr_t)src, m = (uintptr_t)b->mem;
+      bool const isSelf = b->capacity && p>=m && p<m+b->capacity;
+      fsl_size_t const off = isSelf ? (fsl_size_t)(p - m) : 0;
+      fsl_b_reserve( b, b__grow_size(b, sz) );
+      if(isSelf && !b->errCode) src = b->mem + off;
+    }
     if(!b->errCode){
       assert(b->capacity >= sz);
-      if(len>0) memcpy(b->mem + b->used, data, (size_t)len);
+      if(len>0) memcpy(b->mem + b->used, src, (size_t)len);
       b->used += len;
       b->mem[b->used] = 0;
     }
@@ -42010,7 +42096,7 @@ void fsl_b_strip_hash_comments(fsl_b * const b){
     else{
       assert( zo==b->mem+b->used );
       assert( 0==*zo &&
-              "API gurantees to keep cmpp_buffer nul-terminated" );
+              "API guarantees to keep fsl_b nul-terminated" );
     }
 #endif
   }
@@ -51702,6 +51788,74 @@ int fsl_patch_content(fsl_patch * const p, char const * zName,
   fsl_b_clear(&base);
   fsl_b_clear(&data);
   return rc;
+}
+
+/*
+  Patch aliases, as fossil(1)'s patch_cmd() and patch_resolve_remote()
+  store and read them. "patch-alias:" is 12 bytes.
+*/
+int fsl_patch_alias_set(fsl_cx * const f, char const * zName,
+                        char const * zRemote){
+  if(!zName || !*zName || !zRemote){
+    return fsl_cx_err_set(f, FSL_RC_MISUSE,
+                          "A patch alias needs a name and a value.");
+  }
+  if(!fsl_needs_repo(f)) return f->error.code;
+  return fsl_cx_exec(f, "REPLACE INTO {{dbname.repo}}.config"
+                     "(name, value, mtime)"
+                     " VALUES('patch-alias:%q', %Q, unixepoch())",
+                     zName, zRemote);
+}
+
+int fsl_patch_alias_get(fsl_cx * const f, char const * zName,
+                        char ** zRemote){
+  fsl_stmt q = fsl_stmt_empty;
+  int rc;
+  *zRemote = NULL;
+  if(!fsl_needs_repo(f)) return f->error.code;
+  rc = fsl_cx_prepare(f, &q, "SELECT value FROM {{dbname.repo}}.config"
+                      " WHERE name='patch-alias:%q'", zName);
+  if(rc) return rc;
+  rc = fsl_stmt_step(&q);
+  if(FSL_RC_STEP_ROW==rc){
+    fsl_size_t n = 0;
+    char const * const z = fsl_stmt_g_text(&q, 0, &n);
+    rc = 0;
+    if(z){
+      *zRemote = fsl_strndup(z, (fsl_int_t)n);
+      if(!*zRemote) rc = fsl_cx_err_set(f, FSL_RC_OOM, NULL);
+    }
+  }else if(FSL_RC_STEP_DONE==rc){
+    rc = 0;
+  }else{
+    rc = fsl_cx_uplift_db_error2(f, q.db, rc);
+  }
+  fsl_stmt_finalize(&q);
+  return rc;
+}
+
+int fsl_patch_alias_rm(fsl_cx * const f, char const * zGlob){
+  if(!fsl_needs_repo(f)) return f->error.code;
+  return fsl_cx_exec(f, "DELETE FROM {{dbname.repo}}.config"
+                     " WHERE name GLOB 'patch-alias:' || %Q",
+                     zGlob ? zGlob : "*");
+}
+
+int fsl_patch_alias_each(fsl_cx * const f, fsl_patch_alias_f cb,
+                         void * state){
+  fsl_stmt q = fsl_stmt_empty;
+  int rc;
+  if(!fsl_needs_repo(f)) return f->error.code;
+  rc = fsl_cx_prepare(f, &q, "SELECT substr(name,13), value"
+                      " FROM {{dbname.repo}}.config"
+                      " WHERE name GLOB 'patch-alias:*' ORDER BY name");
+  if(rc) return rc;
+  while(fsl__cx_stmt_step_each(f, &q, &rc)){
+    rc = cb(fsl_stmt_g_text(&q, 0, NULL), fsl_stmt_g_text(&q, 1, NULL),
+            state);
+  }
+  fsl_stmt_finalize(&q);
+  return FSL_RC_BREAK==rc ? 0 : rc;
 }
 /* end of file src/patch.c */
 /* start of file src/cli.c */
@@ -76498,7 +76652,7 @@ static int fociConnect(
   (void)argc;
   (void)argv;
   (void)pzErr;
-  pTab = (FociTable *)sqlite3_malloc(sizeof(FociTable));
+  pTab = (FociTable *)sqlite3_malloc64(sizeof(FociTable));
   if( !pTab ){
     return SQLITE_NOMEM;
   }
@@ -76562,7 +76716,7 @@ static int fociBestIndex(
  */
 static int fociOpen(sqlite3_vtab *pVTab, sqlite3_vtab_cursor **ppCursor){
   FociCursor *pCsr;
-  pCsr = (FociCursor *)sqlite3_malloc(sizeof(FociCursor));
+  pCsr = (FociCursor *)sqlite3_malloc64(sizeof(FociCursor));
   if( !pCsr ){
     return SQLITE_NOMEM;
   }
@@ -76655,8 +76809,17 @@ static int fociFilter(
   pCur->idx = 0;
 end:
   if( rc ){
+    sqlite3_vtab * const pTab = pCur->base.pVtab;
+    char const * zMsg = NULL;
     fsl_deck_finalize(&pCur->d);
     pCur->cf = 0;
+    fsl_cx_err_get(f, &zMsg, NULL);
+    sqlite3_free(pTab->zErrMsg);
+    pTab->zErrMsg = (zMsg && *zMsg)
+      ? sqlite3_mprintf("%s", zMsg)
+      : sqlite3_mprintf("libfossil error: %s", fsl_rc_cstr(rc));
+    fsl_cx_err_reset(f);
+    rc = SQLITE_ERROR;
   }
   return rc;
 }
@@ -82742,6 +82905,13 @@ static fsl_id_t fsl__start_of_branch(fsl_cx * const f, fsl_id_t rid,
   return -1;
 }
 
+/* True if c is a character that fossil(1)'s is_trailing_punct() takes
+   to have been appended to a name by accident. */
+static bool fsl__is_trailing_punct(char c){
+  return c=='.' || c=='_' || c==')' || c=='>' || c=='!' || c=='?'
+    || c==',';
+}
+
 int fsl_sym_to_rid( fsl_cx * const f, char const * sym,
                     fsl_satype_e type, fsl_id_t * const rv ){
   fsl_id_t rid = 0;
@@ -82959,6 +83129,28 @@ int fsl_sym_to_rid( fsl_cx * const f, char const * sym,
       if( rid>0 ) goto gotit;
     }
     sym = oldSym;
+  }
+
+  /* As in fossil(1)'s symbolic_name_to_rid(): a name that matches
+     nothing and ends with one or two punctuation characters may come
+     from a URL in plain text, so try the name without them. */
+  if( symLen>4 && fsl__is_trailing_punct(sym[symLen-1]) ){
+    fsl_size_t nTrail = 0;
+    if( !fsl__is_trailing_punct(sym[symLen-2]) ) nTrail = 1;
+    else if( symLen>5 && !fsl__is_trailing_punct(sym[symLen-3]) ) nTrail = 2;
+    if( nTrail ){
+      char * const zNew = fsl_strndup(sym, (fsl_int_t)(symLen - nTrail));
+      if( !zNew ) return fsl_cx_err_set(f, FSL_RC_OOM, NULL);
+      rc = fsl_sym_to_rid(f, zNew, type, &rid);
+      fsl_free(zNew);
+      if( FSL_RC_NOT_FOUND==rc ){
+        fsl_cx_err_reset(f);
+        rc = 0;
+        rid = 0;
+      }else if( rc ){
+        return rc;
+      }
+    }
   }
 
   gotit:
@@ -85748,7 +85940,7 @@ int fsl_cidiff(fsl_cx * const f, fsl_cidiff_opt const * const opt){
           cst.changes |= FSL_CIDIFF_FILE_RENAMED;
         }
       }
-      if(fc1->perm!=fc2->perm){
+      if(0==nameCmp && fc1->perm!=fc2->perm){
         cst.changes |= FSL_CIDIFF_FILE_PERMS;
       }
     }
@@ -85764,7 +85956,7 @@ int fsl_cidiff(fsl_cx * const f, fsl_cidiff_opt const * const opt){
     }else{
       cst.fc1 = fc1; cst.fc2 = fc2;
     }
-    if(fc1 && fc2 && 0!=fsl_strcmp(fc1->uuid, fc2->uuid)){
+    if(0==nameCmp && 0!=fsl_strcmp(fc1->uuid, fc2->uuid)){
       cst.changes |= FSL_CIDIFF_FILE_MODIFIED;
     }
     rc = opt->callback(&cst);
@@ -92346,7 +92538,10 @@ int fsl_branch_create(fsl_cx * f, fsl_branch_opt const * opt, fsl_id_t * newRid 
   rc = fsl_cx_txn_begin_write(f, FSL_DBROLE_REPO);
   if(rc) goto end;
   else{
-    /* cancel all other symbolic tags (branch tags) */
+    /* Cancel all other symbolic tags (branch tags). The new branch's
+       own name is left out where the parent has it, because
+       fsl_deck_save() refuses a deck with two T-cards for one name and
+       target. */
     fsl_stmt q = fsl_stmt_empty;
     rc = fsl_db_prepare(db, &q,
                         "SELECT tagname FROM {{dbname.repo}}.tagxref AS tagxref, {{dbname.repo}}.tag AS tag"
@@ -92358,6 +92553,7 @@ int fsl_branch_create(fsl_cx * f, fsl_branch_opt const * opt, fsl_id_t * newRid 
     /* On error, fall through to end the transaction. */
     while( !rc && fsl__cx_stmt_step_each(f, &q, &rc) ){
       const char *zTag = fsl_stmt_g_text(&q, 0, NULL);
+      if( 0==fsl_strcmp(zTag+4, opt->name) ) continue;
       rc = fsl_deck_T_add(&deck, FSL_TAGTYPE_CANCEL,
                           NULL, zTag, "cancelled by branch.");
       if(rc) break;
@@ -93270,11 +93466,14 @@ static int fsl__ticket_timeline_entry(fsl_deck * const d, bool isNew, fsl_id_t t
     fsl_cx_uplift_db_error(d->f, db);
     goto end;
   }
+  /* fossil(1) writes 16 characters of the ticket's hash in each link
+     and 10 in its text, by its default hash-digits setting.
+     fsl_appendf()'s %!S and %S write the whole hash and 16. */
   if(isNew){
-    rc = fsl_b_appendf(comment, "New ticket [%!S|%S] <i>%h</i>.",
+    rc = fsl_b_appendf(comment, "New ticket [%.16s|%.10s] <i>%h</i>.",
                             d->K, d->K, zTitle);
     if(0==rc){
-      rc = fsl_b_appendf(brief, "New ticket [%!S|%S].",
+      rc = fsl_b_appendf(brief, "New ticket [%.16s|%.10s].",
                               d->K, d->K);
     }
     if(rc) goto end;
@@ -93289,13 +93488,13 @@ static int fsl__ticket_timeline_entry(fsl_deck * const d, bool isNew, fsl_id_t t
       }
     }
     if(zNewStatus){
-      rc = fsl_b_appendf(comment, "%h ticket [%!S|%S]: <i>%h</i>",
+      rc = fsl_b_appendf(comment, "%h ticket [%.16s|%.10s]: <i>%h</i>",
                               zNewStatus, d->K, d->K, zTitle);
       if(!rc && d->J.used>1){
         rc = fsl_b_appendf(comment, " plus %d other change%s",
                                 (int)d->J.used-1, d->J.used==2 ? "" : "s");
       }
-      if(0==rc) rc = fsl_b_appendf(brief, "%h ticket [%!S|%S].",
+      if(0==rc) rc = fsl_b_appendf(brief, "%h ticket [%.16s|%.10s].",
                                         zNewStatus, d->K, d->K);
       if(rc) goto end;
     }else{
@@ -93307,13 +93506,13 @@ static int fsl__ticket_timeline_entry(fsl_deck * const d, bool isNew, fsl_id_t t
         rc = fsl_cx_uplift_db_error2(f, db, rc);
         goto end;
       }
-      rc = fsl_b_appendf(comment, "Ticket [%!S|%S] <i>%h</i> "
+      rc = fsl_b_appendf(comment, "Ticket [%.16s|%.10s] <i>%h</i> "
                               "status still %h with %d other change%s",
                               d->K, d->K, zTitle, zNewStatus, (int)d->J.used,
                               1==d->J.used ? "" : "s");
       fsl_free(zNewStatus);
       if(rc) goto end;
-      rc = fsl_b_appendf(brief, "Ticket [%!S|%S]: %d change%s",
+      rc = fsl_b_appendf(brief, "Ticket [%.16s|%.10s]: %d change%s",
                               d->K, d->K, (int)d->J.used,
                               1==d->J.used ? "" : "s");
       if(rc) goto end;
@@ -95413,10 +95612,12 @@ int fsl_vfile_changes_scan(fsl_cx * const f, fsl_id_t vid, unsigned cksigFlags){
       changed = FSL_VFILE_CHANGE_MOD;
       /* A file size change is definitive - the file has changed. No
          need to check the mtime or hash */
-    }else if( changed==FSL_VFILE_CHANGE_MOD && rid!=0 && !isDeleted ){
+    }else if( changed==FSL_VFILE_CHANGE_MOD && rid!=0 && !isDeleted
+              && (FSL_FSTAT_TYPE_FILE==fst.type
+                  || FSL_FSTAT_TYPE_LINK==fst.type) ){
       /* File is believed to have changed but it is the same size.
          Double check that it really has changed by looking at its
-         content. */
+         content. A directory of that size has no content to hash. */
       fsl_size_t nUuid = 0;
       char const * uuid;
       fsl_b_reuse(fileCksum);
@@ -96365,6 +96566,19 @@ int fsl_wiki_save(fsl_cx * f, char const * pageName,
                             pageName);
     }
     mtime = fsl_db_julian_now(db);
+    if( parentRid ){
+      /* The newest version is the one with the latest time, so a
+         version saved in the same millisecond as its parent would
+         tie with it and either could win. Keep the new one later. */
+      double pmtime = 0;
+      rc = fsl_db_get_double(db, &pmtime,
+                             "SELECT max(x.mtime) FROM "
+                             "{{dbname.repo}}.tag t, {{dbname.repo}}.tagxref x "
+                             "WHERE x.tagid=t.tagid AND t.tagname='wiki-%q'",
+                             pageName);
+      if(rc) return fsl_cx_uplift_db_error2(f, db, rc);
+      if( mtime <= pmtime ) mtime = pmtime + 1.0/86400000;
+    }
     fsl_deck_init(f, &d, FSL_SATYPE_WIKI);
     rc = fsl_deck_D_set(&d, mtime);
     assert(!rc);
@@ -100283,6 +100497,21 @@ int fsl_clone( fsl_clone_config const * const cc_, fsl_error * const err_ ){
       rc = fsl_repo_rebuild(f, &ropt);
     }
   }
+  if( 0==rc ){
+    /* Remember the remote as fossil(1)'s url_remember() does, so that
+       a later sync without a URL, ours or fossil(1)'s, finds it. The
+       password is not part of it: fsl__xfer_pw_save() keeps that. */
+    fsl_b * const b = fsl_cx_b_borrow(f);
+    if( !b ) rc = FSL_RC_OOM;
+    else{
+      rc = fsl_url_render(&chBase.url, b, FSL_URL_RENDER_NO_PASSWORD);
+      if( 0==rc ){
+        rc = fsl_config_set_text(f, FSL_CONFDB_REPO, "last-sync-url",
+                                 fsl_b_cstr(b));
+      }
+      fsl_cx_b_return(f, b);
+    }
+  }
 
 end:
   if( !rc ) rc = xf.rc;
@@ -102843,7 +103072,7 @@ static int fslextLifeConnect(sqlite3 *db, void *pAux, int argc,
   (void)argc; (void)argv; (void)pzErr;
   rc = sqlite3_declare_vtab(db, "CREATE TABLE x(x)");
   if( rc ) return rc;
-  p = sqlite3_malloc(sizeof(*p));
+  p = sqlite3_malloc64(sizeof(*p));
   if( !p ) return SQLITE_NOMEM;
   memset(p, 0, sizeof(*p));
   p->ext = pAux;
@@ -102866,7 +103095,7 @@ static int fslextLifeBestIndex(sqlite3_vtab *tab,
 }
 
 static int fslextLifeOpen(sqlite3_vtab *p, sqlite3_vtab_cursor **ppCur){
-  sqlite3_vtab_cursor * const c = sqlite3_malloc(sizeof(*c));
+  sqlite3_vtab_cursor * const c = sqlite3_malloc64(sizeof(*c));
   (void)p;
   if( !c ) return SQLITE_NOMEM;
   memset(c, 0, sizeof(*c));
@@ -102926,20 +103155,34 @@ static sqlite3_module fslextLifeModule = {
 };
 
 /**
+   Sets cx's error result to zMsg prefixed with the name of result code
+   rc, as in "FSL_RC_NOT_FOUND: No such ticket: 1234". Every error the
+   extension reports has that form, so that a caller can tell the kinds
+   of failure apart without reading the message.
+*/
+static void fslext_err(sqlite3_context * const cx, int rc,
+                       char const * zMsg){
+  char const * zRc = fsl_rc_cstr(rc);
+  char * const z = sqlite3_mprintf("%s: %s", zRc ? zRc : "FSL_RC_ERROR",
+                                   zMsg && *zMsg ? zMsg
+                                   : "libfossil error");
+  if( z ) sqlite3_result_error(cx, z, -1);
+  else sqlite3_result_error_nomem(cx);
+  sqlite3_free(z);
+}
+
+/**
    Sets cx's error result from f's error state, or from rc if f has
    none, then clears f's error state.
 */
 static void fslext_error(sqlite3_context * const cx, fsl_cx * const f,
                          int rc){
   char const * zMsg = NULL;
-  if( f ) fsl_cx_err_get(f, &zMsg, NULL);
+  int const fRc = f ? fsl_cx_err_get(f, &zMsg, NULL) : 0;
   if( zMsg && *zMsg ){
-    sqlite3_result_error(cx, zMsg, -1);
+    fslext_err(cx, fRc ? fRc : rc, zMsg);
   }else{
-    char * const z = sqlite3_mprintf("libfossil error: %s",
-                                     fsl_rc_cstr(rc));
-    sqlite3_result_error(cx, z ? z : "libfossil error", -1);
-    sqlite3_free(z);
+    fslext_err(cx, rc, NULL);
   }
   if( f ) fsl_cx_err_reset(f);
 }
@@ -102950,8 +103193,8 @@ static void fslext_error(sqlite3_context * const cx, fsl_cx * const f,
 static fsl_cx * fslext_cx(sqlite3_context * const cx){
   FslExt * const ext = sqlite3_user_data(cx);
   if( !ext->f ){
-    sqlite3_result_error(cx, "No repository is opened. "
-                         "Use fsl_open() first.", -1);
+    fslext_err(cx, FSL_RC_NOT_A_REPO, "No repository is opened. Use "
+               "fsl_open() first.");
     return NULL;
   }
   if( fsl__cx_host_rollback_check(ext->f) ){
@@ -102981,8 +103224,9 @@ static void fslext_result_hash(sqlite3_context * const cx,
   A TEMP view which fsl_open() creates and fsl_close() drops: one row
   per timeline event of the opened repository, in no particular order.
   Each repository gets views of its own, named after its schema:
-  fsl_timeline, fsl_history and fsl_branches for "repo",
-  fsl_timeline_2 and so on for "repo_2".
+  fsl_timeline, fsl_history, fsl_branches, fsl_wiki_pages, fsl_tags,
+  fsl_technotes and fsl_tickets for "repo", fsl_timeline_2 and so on
+  for "repo_2". fsl_repos reports each repository's suffix.
 
   - hash: the event artifact's full hash.
   - type: "ci" (check-in), "w" (wiki), "e" (tech note), "f" (forum
@@ -103029,6 +103273,63 @@ static void fslext_result_hash(sqlite3_context * const cx,
   - checkins: how many check-ins are on the branch.
 
   SELECT name, time FROM fsl_branches WHERE NOT closed ORDER BY name;
+
+  fsl_wiki_pages
+
+  A TEMP view like fsl_timeline: one row per wiki page, as fossil(1)'s
+  "wiki list --all --show-associated" lists them (listAllWikiPages in
+  fossil's wiki.c), pages such as "branch/NAME" included.
+
+  - name: the page name.
+  - hash, time, mtime, user: the page's newest version.
+  - versions: how many versions the page has.
+  - deleted: 1 if the newest version is empty, which is how fossil(1)
+    deletes a page, else 0. fossil(1) lists such pages only with --all.
+
+  SELECT name FROM fsl_wiki_pages WHERE NOT deleted
+   ORDER BY lower(name);
+
+  fsl_tags
+
+  A TEMP view like fsl_timeline: one row per tag on an artifact, from
+  libfossil's tagxref table, which fossil(1)'s "tag list" and "tag
+  find" read (tag_cmd() in fossil's tag.c).
+
+  - name: the raw tag name: "sym-NAME" for a symbolic tag (what
+    fossil(1)'s tag command calls NAME), "branch", "closed",
+    "wiki-PAGE", "tkt-ID", "event-ID" (technote), ...
+  - hash: the tagged artifact.
+  - value: the tag's value, or NULL.
+  - type: "singleton" (a tag on this artifact only), "propagated" (a
+    tag which descendants inherit) or "cancel" (a cancelled tag, or
+    the cancellation of one inherited). fossil(1) lists only the first
+    two unless --raw is given.
+  - origin: the artifact the tag was set on: hash itself, or the
+    ancestor it propagated from.
+  - time, mtime: when the tag was set.
+
+  SELECT substr(name, 5), value FROM fsl_tags
+   WHERE hash = fsl_resolve('trunk') AND type<>'cancel'
+   AND name GLOB 'sym-*';
+
+  fsl_technotes
+
+  A TEMP view like fsl_timeline: one row per technote, as fossil(1)'s
+  "wiki list --technote" lists them (wiki_cmd() in fossil's wiki.c).
+
+  - id: the technote's id, as fsl_technote() takes it.
+  - hash, user, comment: its newest version.
+  - time, mtime: the time it appears at in the timeline.
+
+  fsl_tickets
+
+  A TEMP view like fsl_timeline: one row per ticket, from the
+  "tkt-ID" tags that each change to a ticket carries. fsl_ticket()
+  reads a ticket's fields.
+
+  - id: the ticket's id.
+  - time, mtime: its newest change.
+  - changes: how many changes it has.
 
   fsl_foci(VERSION)
 
@@ -103103,22 +103404,65 @@ static char const zFslextViews[] =
   "   JOIN {{dbname.repo}}.tag t ON t.tagid=x.tagid AND t.tagname='branch'"
   "   JOIN {{dbname.repo}}.event e ON e.objid=x.rid AND e.type='ci'"
   "   WHERE x.tagtype>0 GROUP BY x.value) br"
-  " JOIN {{dbname.repo}}.blob b ON b.rid=br.rid;";
+  " JOIN {{dbname.repo}}.blob b ON b.rid=br.rid;"
+  "CREATE TEMP VIEW IF NOT EXISTS fsl_wiki_pages%s AS SELECT"
+  " substr(w.tagname,6) AS name, b.uuid AS hash,"
+  " datetime(w.mt) AS time, w.mt AS mtime,"
+  " (SELECT coalesce(e.euser, e.user) FROM {{dbname.repo}}.event e"
+  "   WHERE e.objid=w.rid) AS user,"
+  " w.n AS versions, w.len=0 AS deleted"
+  /* rid and len are those of the row with max(mtime). A wiki tag's
+     value is the length of that version's text. */
+  " FROM (SELECT t.tagname AS tagname, x.rid AS rid,"
+  "   x.value+0 AS len, max(x.mtime) AS mt, count(*) AS n"
+  "   FROM {{dbname.repo}}.tag t JOIN {{dbname.repo}}.tagxref x"
+  "   ON x.tagid=t.tagid WHERE t.tagname GLOB 'wiki-*'"
+  "   AND typeof(x.value+0)='integer' GROUP BY t.tagid) w"
+  " JOIN {{dbname.repo}}.blob b ON b.rid=w.rid;"
+  "CREATE TEMP VIEW IF NOT EXISTS fsl_tags%s AS SELECT"
+  " t.tagname AS name, b.uuid AS hash, x.value AS value,"
+  " CASE x.tagtype WHEN 0 THEN 'cancel' WHEN 1 THEN 'singleton'"
+  "  ELSE 'propagated' END AS type,"
+  " ob.uuid AS origin, datetime(x.mtime) AS time, x.mtime AS mtime"
+  " FROM {{dbname.repo}}.tagxref x"
+  " JOIN {{dbname.repo}}.tag t ON t.tagid=x.tagid"
+  " JOIN {{dbname.repo}}.blob b ON b.rid=x.rid"
+  " LEFT JOIN {{dbname.repo}}.blob ob ON ob.rid=x.origid;"
+  "CREATE TEMP VIEW IF NOT EXISTS fsl_technotes%s AS SELECT"
+  " substr(t.tagname,7) AS id, b.uuid AS hash,"
+  " datetime(e.mtime) AS time, e.mtime AS mtime,"
+  " coalesce(e.euser, e.user) AS user,"
+  " coalesce(e.ecomment, e.comment) AS comment"
+  " FROM {{dbname.repo}}.event e"
+  " JOIN {{dbname.repo}}.tag t ON t.tagid=e.tagid"
+  " JOIN {{dbname.repo}}.blob b ON b.rid=e.objid"
+  " WHERE e.type='e';"
+  "CREATE TEMP VIEW IF NOT EXISTS fsl_tickets%s AS SELECT"
+  " substr(t.tagname,5) AS id,"
+  " datetime(max(x.mtime)) AS time, max(x.mtime) AS mtime,"
+  " count(*) AS changes"
+  " FROM {{dbname.repo}}.tag t JOIN {{dbname.repo}}.tagxref x"
+  " ON x.tagid=t.tagid WHERE t.tagname GLOB 'tkt-*' GROUP BY t.tagid;";
 
 /*
   The views fsl_open() creates for a repository, for fsl_close() to
   drop. Like zFslextViews, a format string taking the views' name
-  suffix (fslext_suffix()) three times.
+  suffix (fslext_suffix()) seven times.
 */
 static char const zFslextViewsDrop[] =
   "DROP VIEW IF EXISTS temp.fsl_timeline%s;"
   "DROP VIEW IF EXISTS temp.fsl_history%s;"
-  "DROP VIEW IF EXISTS temp.fsl_branches%s;";
+  "DROP VIEW IF EXISTS temp.fsl_branches%s;"
+  "DROP VIEW IF EXISTS temp.fsl_wiki_pages%s;"
+  "DROP VIEW IF EXISTS temp.fsl_tags%s;"
+  "DROP VIEW IF EXISTS temp.fsl_technotes%s;"
+  "DROP VIEW IF EXISTS temp.fsl_tickets%s;";
 
 /** Drops the views of the repository whose views carry suffix zSfx
     (fslext_suffix()). Returns 0 or an SQLite result code. */
 static int fslext_views_drop(FslExt * const ext, char const * zSfx){
   char * const zDrop = sqlite3_mprintf(zFslextViewsDrop,
+                                       zSfx, zSfx, zSfx, zSfx,
                                        zSfx, zSfx, zSfx);
   int const rc = zDrop ? sqlite3_exec(ext->db, zDrop, 0, 0, 0)
     : SQLITE_NOMEM;
@@ -103135,7 +103479,8 @@ static int fslext_views_drop(FslExt * const ext, char const * zSfx){
 static int fslext_views_create(FslExt const * const ext, fsl_cx * const f){
   char zSfx[16];
   fslext_suffix(ext, f, zSfx);
-  return fsl_cx_exec_multi(f, zFslextViews, zSfx, zSfx, zSfx);
+  return fsl_cx_exec_multi(f, zFslextViews, zSfx, zSfx, zSfx, zSfx,
+                           zSfx, zSfx, zSfx);
 }
 
 /**
@@ -103152,14 +103497,14 @@ static bool fslext_open_ok(sqlite3_context * const cx,
        state which opening adds. */
     char * const z = sqlite3_mprintf("%s() cannot run inside a "
                                      "transaction.", zFunc);
-    sqlite3_result_error(cx, z ? z : "out of memory", -1);
+    fslext_err(cx, FSL_RC_MISUSE, z ? z : "out of memory");
     sqlite3_free(z);
     return false;
   }else if( fslext_foreign(ext) ){
     /* Its schema names would be the "repo" and "ckout" which the
        views and documentation here assume. */
-    sqlite3_result_error(cx, "A libfossil context which fsl_open() did "
-                         "not open already uses this connection.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "A libfossil context which fsl_open() did "
+               "not open already uses this connection.");
     return false;
   }
   return true;
@@ -103206,8 +103551,8 @@ static void fslext_open_finish(sqlite3_context * const cx,
                       " perm TEXT)", 0, 0, 0);
   }
   if( rc ){
-    sqlite3_result_error(cx, SQLITE_NOMEM==rc
-                         ? "out of memory" : sqlite3_errmsg(ext->db), -1);
+    if( SQLITE_NOMEM==rc ) sqlite3_result_error_nomem(cx);
+    else fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(ext->db));
   }else{
     rc = fslext_views_create(ext, f);
     if( rc ){
@@ -103676,8 +104021,8 @@ static int fslext_close_one(sqlite3_context * const cx,
   fslext_suffix(ext, f, zSfx);
   rc = fslext_views_drop(ext, zSfx);
   if( rc ){
-    sqlite3_result_error(cx, SQLITE_NOMEM==rc
-                         ? "out of memory" : sqlite3_errmsg(ext->db), -1);
+    if( SQLITE_NOMEM==rc ) sqlite3_result_error_nomem(cx);
+    else fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(ext->db));
     return rc;
   }
   rc = fsl_close_dbs(f);
@@ -103712,7 +104057,7 @@ static void fslext_close(sqlite3_context *cx, int argc, sqlite3_value **argv){
       char * const z = sqlite3_mprintf("No repository %Q is opened "
                                        "(see fsl_repos).",
                                        sqlite3_value_text(argv[0]));
-      sqlite3_result_error(cx, z ? z : "No such repository.", -1);
+      fslext_err(cx, FSL_RC_NOT_FOUND, z ? z : "No such repository.");
       sqlite3_free(z);
       return;
     }
@@ -103721,8 +104066,8 @@ static void fslext_close(sqlite3_context *cx, int argc, sqlite3_value **argv){
     sqlite3_result_int(cx, 0);
     return;
   }else if( !sqlite3_get_autocommit(ext->db) ){
-    sqlite3_result_error(cx, "fsl_close() cannot run inside a "
-                         "transaction.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_close() cannot run inside a "
+               "transaction.");
     return;
   }
   if( f ){
@@ -103756,7 +104101,7 @@ static void fslext_use_name(sqlite3_context *cx, int argc,
     char * const z = sqlite3_mprintf("No repository %Q is opened "
                                      "(see fsl_repos).",
                                      sqlite3_value_text(argv[0]));
-    sqlite3_result_error(cx, z ? z : "No such repository.", -1);
+    fslext_err(cx, FSL_RC_NOT_FOUND, z ? z : "No such repository.");
     sqlite3_free(z);
     return;
   }
@@ -103782,7 +104127,7 @@ static void fslext_resolve(sqlite3_context *cx, int argc,
   (void)argc;
   if( !f ) return;
   if( !zSym || !*zSym ){
-    sqlite3_result_error(cx, "fsl_resolve() requires a symbol.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_resolve() requires a symbol.");
     return;
   }
   rc = fsl_sym_to_rid(f, zSym, FSL_SATYPE_ANY, &rid);
@@ -103810,8 +104155,8 @@ static void fslext_file(sqlite3_context *cx, int argc,
   (void)argc;
   if( !f ) return;
   if( !zVersion || !*zVersion || !zName || !*zName ){
-    sqlite3_result_error(cx, "fsl_file() requires a version and a "
-                         "file name.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_file() requires a version and a file "
+               "name.");
     return;
   }
   rc = fsl_deck_load_sym(f, &d, zVersion, FSL_SATYPE_CHECKIN);
@@ -103902,8 +104247,8 @@ static void fslext_extract(sqlite3_context *cx, int argc,
   int rc;
   if( !f || !fslext_autocommit(cx, "fsl_extract") ) return;
   if( !zVersion || !*zVersion || !zDir || !*zDir ){
-    sqlite3_result_error(cx, "fsl_extract() requires a version and a "
-                         "directory.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_extract() requires a version and a "
+               "directory.");
     return;
   }
   st.path = fsl_b_empty;
@@ -103950,8 +104295,8 @@ static void fslext_zip(sqlite3_context *cx, int argc, sqlite3_value **argv){
   int rc;
   if( !f || !fslext_autocommit(cx, "fsl_zip") ) return;
   if( !zVersion || !*zVersion || !zFile || !*zFile ){
-    sqlite3_result_error(cx, "fsl_zip() requires a version and a file "
-                         "name.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_zip() requires a version and a file "
+               "name.");
     return;
   }
   rc = fsl_repo_zip_sym_to_filename(f, zVersion, zRoot, zFile, NULL, NULL);
@@ -103986,7 +104331,7 @@ static void fslext_rebuild(sqlite3_context *cx, int argc,
       rc = SQLITE_ROW==rc ? 0 : rc;
     }
     if( rc ){
-      sqlite3_result_error(cx, sqlite3_errmsg(ext->db), -1);
+      fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(ext->db));
       sqlite3_finalize(q);
       return;
     }
@@ -104012,7 +104357,7 @@ static void fslext_wiki(sqlite3_context *cx, int argc, sqlite3_value **argv){
   (void)argc;
   if( !f ) return;
   if( !zName || !*zName ){
-    sqlite3_result_error(cx, "fsl_wiki() requires a page name.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_wiki() requires a page name.");
     return;
   }
   if( !fsl_wiki_page_exists(f, zName) ){
@@ -104046,8 +104391,8 @@ static void fslext_wiki_save(sqlite3_context *cx, int argc,
   int rc;
   if( !f ) return;
   if( !zName || !*zName || !zText ){
-    sqlite3_result_error(cx, "fsl_wiki_save() requires a page name and "
-                         "text.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_wiki_save() requires a page name and "
+               "text.");
     return;
   }
   fsl_b_external(&body, zText, sqlite3_value_bytes(argv[1]));
@@ -104112,7 +104457,7 @@ static void fslext_technote(sqlite3_context *cx, int argc,
   (void)argc;
   if( !f ) return;
   if( !zId || !*zId ){
-    sqlite3_result_error(cx, "fsl_technote() requires an id.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_technote() requires an id.");
     return;
   }
   rc = fslext_technote_rid(f, zId, &rid, &zFull);
@@ -104164,7 +104509,7 @@ static void fslext_technote_save(sqlite3_context *cx, int argc,
   int rc = 0;
   if( !f ) return;
   if( !zText ){
-    sqlite3_result_error(cx, "fsl_technote_save() requires text.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_technote_save() requires text.");
     return;
   }
   if( argc>1 && SQLITE_NULL!=sqlite3_value_type(argv[1]) ){
@@ -104180,7 +104525,7 @@ static void fslext_technote_save(sqlite3_context *cx, int argc,
       rc = SQLITE_ROW==rc ? 0 : rc;
     }
     if( rc ){
-      sqlite3_result_error(cx, sqlite3_errmsg(ext->db), -1);
+      fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(ext->db));
       sqlite3_finalize(q);
       return;
     }
@@ -104193,8 +104538,8 @@ static void fslext_technote_save(sqlite3_context *cx, int argc,
     if( sqlite3_column_int(q, 4) ){
       if( SQLITE_NULL==sqlite3_column_type(q, 1) ){
         sqlite3_finalize(q);
-        sqlite3_result_error(cx, "fsl_technote_save(): \"time\" is not "
-                             "a date.", -1);
+        fslext_err(cx, FSL_RC_MISUSE, "fsl_technote_save(): \"time\" is not "
+                   "a date.");
         goto end;
       }
       tEvent = sqlite3_column_double(q, 1);
@@ -104241,7 +104586,7 @@ static void fslext_technote_save(sqlite3_context *cx, int argc,
            "SELECT value FROM json_each(?1,'$.tags')"
            " WHERE type='text' ORDER BY value", -1, &q, NULL);
     if( rc ){
-      sqlite3_result_error(cx, sqlite3_errmsg(ext->db), -1);
+      fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(ext->db));
       goto end;
     }
     sqlite3_bind_value(q, 1, argv[1]);
@@ -104312,7 +104657,7 @@ static void fslext_forum(sqlite3_context *cx, int argc,
   (void)argc;
   if( !f ) return;
   if( !zSym || !*zSym ){
-    sqlite3_result_error(cx, "fsl_forum() requires a post hash.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_forum() requires a post hash.");
     return;
   }
   rc = fslext_forum_rid(f, zSym, &rid);
@@ -104358,7 +104703,7 @@ static void fslext_forum_post(sqlite3_context *cx, int argc,
   (void)argc;
   if( !f ) return;
   if( !zText ){
-    sqlite3_result_error(cx, "fsl_forum_post() requires text.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_forum_post() requires text.");
     return;
   }
   rc = sqlite3_prepare_v2(ext->db,
@@ -104371,7 +104716,7 @@ static void fslext_forum_post(sqlite3_context *cx, int argc,
     rc = SQLITE_ROW==rc ? 0 : rc;
   }
   if( rc ){
-    sqlite3_result_error(cx, sqlite3_errmsg(ext->db), -1);
+    fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(ext->db));
     sqlite3_finalize(q);
     return;
   }
@@ -104385,9 +104730,9 @@ static void fslext_forum_post(sqlite3_context *cx, int argc,
   sqlite3_finalize(q);
   if( (zReply && zEdits) || (zReply && zTitle)
       || !(zTitle || zReply || zEdits) ){
-    sqlite3_result_error(cx, "fsl_forum_post() OPTIONS needs \"title\" "
-                         "for a new thread, \"inReplyTo\" for a reply, "
-                         "or \"edits\" for a new version.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_forum_post() OPTIONS needs \"title\" "
+               "for a new thread, \"inReplyTo\" for a reply, or \"edits\" "
+               "for a new version.");
     goto end;
   }
   rc = fsl_repo_install_schema_forum(f);
@@ -104516,7 +104861,7 @@ static void fslext_diff(sqlite3_context *cx, int argc,
   int rc;
   if( !f ) return;
   if( !zFrom || !*zFrom || !zTo || !*zTo ){
-    sqlite3_result_error(cx, "fsl_diff() requires two versions.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_diff() requires two versions.");
     return;
   }
   st.zName = argc>2 ? (char const *)sqlite3_value_text(argv[2]) : NULL;
@@ -104636,7 +104981,7 @@ static int fslextAnnConnect(sqlite3 *db, void *pAux, int argc,
                             " time TEXT, mtime REAL,"
                             " name HIDDEN, version HIDDEN)");
   if( rc ) return rc;
-  p = sqlite3_malloc(sizeof(*p));
+  p = sqlite3_malloc64(sizeof(*p));
   if( !p ) return SQLITE_NOMEM;
   memset(p, 0, sizeof(*p));
   p->ext = pAux;
@@ -104670,8 +105015,8 @@ static int fslextAnnBestIndex(sqlite3_vtab *tab,
     }
   }
   if( iName<0 ){
-    tab->zErrMsg = sqlite3_mprintf("fsl_annotate() requires a file "
-                                   "name.");
+    tab->zErrMsg = sqlite3_mprintf("FSL_RC_MISUSE: fsl_annotate() "
+                                   "requires a file name.");
     return SQLITE_ERROR;
   }
   pIdx->aConstraintUsage[iName].argvIndex = 1;
@@ -104687,7 +105032,7 @@ static int fslextAnnBestIndex(sqlite3_vtab *tab,
 }
 
 static int fslextAnnOpen(sqlite3_vtab *p, sqlite3_vtab_cursor **ppCur){
-  FslextAnnCursor * const c = sqlite3_malloc(sizeof(*c));
+  FslextAnnCursor * const c = sqlite3_malloc64(sizeof(*c));
   (void)p;
   if( !c ) return SQLITE_NOMEM;
   memset(c, 0, sizeof(*c));
@@ -104706,11 +105051,14 @@ static int fslextAnnClose(sqlite3_vtab_cursor *cur){
 static int fslext_vtab_error(sqlite3_vtab * const tab,
                              fsl_cx * const f, int rc){
   char const * zMsg = NULL;
-  if( f ) fsl_cx_err_get(f, &zMsg, NULL);
+  char const * zRc;
+  int const fRc = f ? fsl_cx_err_get(f, &zMsg, NULL) : 0;
+  if( zMsg && *zMsg && fRc ) rc = fRc;
+  zRc = fsl_rc_cstr(rc);
   sqlite3_free(tab->zErrMsg);
-  tab->zErrMsg = (zMsg && *zMsg)
-    ? sqlite3_mprintf("%s", zMsg)
-    : sqlite3_mprintf("libfossil error: %s", fsl_rc_cstr(rc));
+  /* In the form of fslext_err()'s messages. */
+  tab->zErrMsg = sqlite3_mprintf("%s: %s", zRc ? zRc : "FSL_RC_ERROR",
+                                 zMsg && *zMsg ? zMsg : "libfossil error");
   if( f ) fsl_cx_err_reset(f);
   return SQLITE_ERROR;
 }
@@ -104730,8 +105078,8 @@ static int fslextAnnFilter(sqlite3_vtab_cursor *cur, int idxNum,
   fslext_ann_reset(c);
   if( !f ){
     sqlite3_free(tab->zErrMsg);
-    tab->zErrMsg = sqlite3_mprintf("No repository is opened. "
-                                   "Use fsl_open() first.");
+    tab->zErrMsg = sqlite3_mprintf("FSL_RC_NOT_A_REPO: No repository "
+                                   "is opened. Use fsl_open() first.");
     return SQLITE_ERROR;
   }
   if( fsl__cx_host_rollback_check(f) ){
@@ -104740,8 +105088,8 @@ static int fslextAnnFilter(sqlite3_vtab_cursor *cur, int idxNum,
   opt.filename = (char const *)sqlite3_value_text(argv[0]);
   if( !opt.filename || !*opt.filename ){
     sqlite3_free(tab->zErrMsg);
-    tab->zErrMsg = sqlite3_mprintf("fsl_annotate() requires a file "
-                                   "name.");
+    tab->zErrMsg = sqlite3_mprintf("FSL_RC_MISUSE: fsl_annotate() "
+                                   "requires a file name.");
     return SQLITE_ERROR;
   }
   if( zVersion || !fsl_cx_db_ckout(f) ){
@@ -105091,12 +105439,12 @@ static void fslext_commit(sqlite3_context *cx, int argc, sqlite3_value **argv){
          " json_type(?1,'$.files'),"
          " (SELECT count(*) FROM temp.fsl_stage)", -1, &q, NULL);
   if( rc ){
-    sqlite3_result_error(cx, sqlite3_errmsg(db), -1);
+    fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(db));
     return;
   }
   sqlite3_bind_value(q, 1, argv[0]);
   if( SQLITE_ROW!=sqlite3_step(q) ){
-    sqlite3_result_error(cx, sqlite3_errmsg(db), -1);
+    fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(db));
     sqlite3_finalize(q);
     return;
   }
@@ -105219,8 +105567,8 @@ static void fslext_branch_new(sqlite3_context *cx, int argc,
   if( !f ) return;
   opt.name = (char const *)sqlite3_value_text(argv[0]);
   if( !opt.name || !*opt.name || !zFrom || !*zFrom ){
-    sqlite3_result_error(cx, "fsl_branch() requires a name and a "
-                         "starting check-in.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_branch() requires a name and a "
+               "starting check-in.");
     return;
   }
   if( argc>2 && SQLITE_NULL!=sqlite3_value_type(argv[2]) ){
@@ -105234,7 +105582,7 @@ static void fslext_branch_new(sqlite3_context *cx, int argc,
       rc = SQLITE_ROW==rc ? 0 : rc;
     }
     if( rc ){
-      sqlite3_result_error(cx, sqlite3_errmsg(ext->db), -1);
+      fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(ext->db));
       sqlite3_finalize(q);
       return;
     }
@@ -105285,13 +105633,13 @@ static void fslext_setting(sqlite3_context *cx, int argc,
   int rc = 0;
   if( !f ) return;
   if( !zName || !*zName ){
-    sqlite3_result_error(cx, "fsl_setting() requires a name.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_setting() requires a name.");
     return;
   }
   if( zScope && *zScope ){
     if( 0!=fsl_strcmp(zScope, "global") && 0!=fsl_strcmp(zScope, "repo") ){
-      sqlite3_result_error(cx, "fsl_setting(): SCOPE must be \"repo\" "
-                           "or \"global\".", -1);
+      fslext_err(cx, FSL_RC_MISUSE, "fsl_setting(): SCOPE must be \"repo\" "
+                 "or \"global\".");
       return;
     }
     if( 'g'==*zScope ){
@@ -105299,8 +105647,8 @@ static void fslext_setting(sqlite3_context *cx, int argc,
       if( !fsl_cx_db_config(f) ){
         FslExt * const ext = sqlite3_user_data(cx);
         if( !sqlite3_get_autocommit(ext->db) ){
-          sqlite3_result_error(cx, "fsl_setting() cannot open the global "
-                               "configuration inside a transaction.", -1);
+          fslext_err(cx, FSL_RC_MISUSE, "fsl_setting() cannot open the "
+                     "global configuration inside a transaction.");
           return;
         }
         rc = fsl_config_open(f, NULL);
@@ -105346,21 +105694,21 @@ static void fslext_tag(sqlite3_context *cx, int argc, sqlite3_value **argv){
   int rc;
   if( !f ) return;
   if( !zTarget || !zName || !*zName ){
-    sqlite3_result_error(cx, "fsl_tag() requires a target "
-                         "and a tag name.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_tag() requires a target and a tag "
+               "name.");
     return;
   }
   if( zKind && '*'==*zKind ) type = FSL_TAGTYPE_PROPAGATING;
   else if( zKind && '-'==*zKind ) type = FSL_TAGTYPE_CANCEL;
   else if( zKind && *zKind && '+'!=*zKind ){
-    sqlite3_result_error(cx, "fsl_tag() KIND must be "
-                         "\"+\", \"*\", or \"-\".", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_tag() KIND must be \"+\", \"*\", or "
+               "\"-\".");
     return;
   }
   if( !zUser ) zUser = fsl_cx_user_get(f);
   if( !zUser ){
-    sqlite3_result_error(cx, "No user name is known. Pass one to "
-                         "fsl_open() or fsl_tag().", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "No user name is known. Pass one to "
+               "fsl_open() or fsl_tag().");
     return;
   }
   /* Take the write lock first, so that a concurrent writer is waited
@@ -105407,7 +105755,7 @@ static bool fslext_xfer_opts(sqlite3_context * const cx,
     rc = SQLITE_ROW==rc ? 0 : rc;
   }
   if( rc ){
-    sqlite3_result_error(cx, sqlite3_errmsg(ext->db), -1);
+    fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(ext->db));
     sqlite3_finalize(q);
     return false;
   }
@@ -105431,8 +105779,11 @@ static bool fslext_xfer_opts(sqlite3_context * const cx,
   fsl_sync(URL [, MODE])
   fsl_sync(URL, OPTIONS)
 
-  Syncs the opened repository with URL. MODE is "pull", "push", or
-  "sync" (default). OPTIONS is a JSON object with any of:
+  Syncs the opened repository with URL, or, if URL is NULL or empty,
+  with the URL the repository remembers (its "last-sync-url", which
+  fossil(1)'s clone and sync record), as fossil(1)'s sync does without
+  one. MODE is "pull", "push", or "sync" (default). OPTIONS is a JSON
+  object with any of:
 
   - "mode": as MODE.
   - "password": the password for the URL's user, which then trumps a
@@ -105464,10 +105815,6 @@ static void fslext_sync(sqlite3_context *cx, int argc, sqlite3_value **argv){
   fsl_xfer_metrics m = fsl_xfer_metrics_empty;
   int rc;
   if( !f ) return;
-  if( !zUrl || !*zUrl ){
-    sqlite3_result_error(cx, "fsl_sync() requires a URL.", -1);
-    return;
-  }
   if( zMode && '{'==*zMode ){
     if( !fslext_xfer_opts(cx, argv[1], &xc, &zOptMode, &zPw) ) return;
     zMode = zOptMode;
@@ -105479,17 +105826,23 @@ static void fslext_sync(sqlite3_context *cx, int argc, sqlite3_value **argv){
   }else if( 0==strcmp(zMode, "push") ){
     xc.op.push = true;
   }else{
-    sqlite3_result_error(cx, "fsl_sync() MODE must be \"pull\", "
-                         "\"push\", or \"sync\".", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_sync() MODE must be \"pull\", "
+               "\"push\", or \"sync\".");
     fsl_free(zOptMode);
     fsl_free(zPw);
     return;
   }
-  fsl_b_external(&xc.url, zUrl, -1);
+  if( zUrl && *zUrl ){
+    fsl_b_external(&xc.url, zUrl, -1);
+    rc = 0;
+  }else{
+    /* As fossil(1)'s sync without a URL: the remembered one. */
+    rc = fsl_cx_last_sync_url(f, &xc.url);
+  }
   xc.compressTraffic = true;
   xc.metrics.callback = fslext_sync_metrics;
   xc.metrics.state = &m;
-  rc = fsl_sync_client(f, &xc, NULL);
+  if( 0==rc ) rc = fsl_sync_client(f, &xc, NULL);
   fsl_xfer_config_cleanup(&xc);
   fsl_free(zOptMode);
   fsl_free(zPw);
@@ -105545,8 +105898,8 @@ static void fslext_clone(sqlite3_context *cx, int argc, sqlite3_value **argv){
   fsl_cx * f = NULL;
   int rc;
   if( !zUrl || !*zUrl || !zFile || !*zFile ){
-    sqlite3_result_error(cx, "fsl_clone() requires a URL and a "
-                         "file name.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_clone() requires a URL and a file "
+               "name.");
     return;
   }else if( repoKind<0 ){
     sqlite3_result_error(cx, FSLEXT_REPO_NAME_ERR, -1);
@@ -105601,11 +105954,8 @@ static void fslext_clone(sqlite3_context *cx, int argc, sqlite3_value **argv){
   cc.xfer.compressTraffic = true;
   rc = fsl_clone(&cc, &err);
   if( rc ){
-    char * const z = sqlite3_mprintf("%s", err.msg.used
-                                     ? fsl_b_cstr(&err.msg)
-                                     : fsl_rc_cstr(rc));
-    sqlite3_result_error(cx, z ? z : "fsl_clone() failed", -1);
-    sqlite3_free(z);
+    fslext_err(cx, err.code ? err.code : rc,
+               err.msg.used ? fsl_b_cstr(&err.msg) : NULL);
     fsl_cx_finalize(f);
   }else if( zTmp ){
     fslext_open_finish(cx, ext, f, fsl_repo_import(f, zTmp, zPre), argv[1]);
@@ -105628,8 +105978,8 @@ static void fslext_clone(sqlite3_context *cx, int argc, sqlite3_value **argv){
 static fsl_cx * fslext_ckout_cx(sqlite3_context * const cx){
   fsl_cx * const f = fslext_cx(cx);
   if( f && !fsl_cx_db_ckout(f) ){
-    sqlite3_result_error(cx, "No checkout is opened. Use fsl_open(DIR) "
-                         "or fsl_checkout(DIR) first.", -1);
+    fslext_err(cx, FSL_RC_NOT_A_CKOUT, "No checkout is opened. Use "
+               "fsl_open(DIR) or fsl_checkout(DIR) first.");
     return NULL;
   }
   return f;
@@ -105648,8 +105998,7 @@ static bool fslext_autocommit(sqlite3_context * const cx,
   z = sqlite3_mprintf("%s() cannot run inside a transaction: it "
                       "writes files, which a ROLLBACK cannot undo.",
                       zFunc);
-  sqlite3_result_error(cx, z ? z : "Cannot run inside a transaction.",
-                       -1);
+  fslext_err(cx, FSL_RC_MISUSE, z ? z : "Cannot run inside a transaction.");
   sqlite3_free(z);
   return false;
 }
@@ -105987,8 +106336,8 @@ static void fslext_checkout(sqlite3_context *cx, int argc,
   int rc;
   if( !f || (!wcKind && !fslext_autocommit(cx, "fsl_checkout")) ) return;
   if( fsl_cx_db_ckout(f) ){
-    sqlite3_result_error(cx, "A checkout is already opened. Use "
-                         "fsl_close() first.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "A checkout is already opened. Use "
+               "fsl_close() first.");
     return;
   }else if( wcKind<0 ){
     sqlite3_result_error(cx, FSLEXT_WC_NAME_ERR, -1);
@@ -105997,7 +106346,7 @@ static void fslext_checkout(sqlite3_context *cx, int argc,
     fslext_checkout_wc(cx, f, zWc, zVersion);
     return;
   }else if( !zDir || !*zDir ){
-    sqlite3_result_error(cx, "fsl_checkout() requires a directory.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_checkout() requires a directory.");
     return;
   }
   rc = fsl_file_canonical_name(zDir, &absDir, false);
@@ -106128,12 +106477,14 @@ static void fslext_files_add(FslExtFiles * const p, char const * zName,
 }
 
 /**
-   Sets cx's result to {"checkout":HASH,"KEY":[p's files]}. Frees p's
+   Sets cx's result to {"checkout":HASH,"KEY":[p's files]}, followed by
+   zMore (text which starts with a comma) if it is not NULL. Frees p's
    text.
 */
-static void fslext_result_files(sqlite3_context * const cx,
-                                fsl_cx * const f, char const * zKey,
-                                FslExtFiles * const p){
+static void fslext_result_files2(sqlite3_context * const cx,
+                                 fsl_cx * const f, char const * zKey,
+                                 FslExtFiles * const p,
+                                 char const * zMore){
   sqlite3_str * const s = sqlite3_str_new(NULL);
   fsl_uuid_cstr zHash = NULL;
   int const nFiles = sqlite3_str_length(p->s);
@@ -106145,9 +106496,18 @@ static void fslext_result_files(sqlite3_context * const cx,
   else sqlite3_str_appendall(s, "null");
   sqlite3_str_appendf(s, ",\"%s\":[", zKey);
   if( nFiles ) sqlite3_str_append(s, zFiles, nFiles);
-  sqlite3_str_appendall(s, "]}");
+  sqlite3_str_appendall(s, "]");
+  if( zMore ) sqlite3_str_appendall(s, zMore);
+  sqlite3_str_appendall(s, "}");
   sqlite3_free(zFiles);
   fslext_result_str(cx, s);
+}
+
+/** As fslext_result_files2() without zMore. */
+static void fslext_result_files(sqlite3_context * const cx,
+                                fsl_cx * const f, char const * zKey,
+                                FslExtFiles * const p){
+  fslext_result_files2(cx, f, zKey, p, NULL);
 }
 
 /**
@@ -106198,7 +106558,7 @@ static bool fslext_dry_run_opt(sqlite3_context * const cx,
     rc = sqlite3_step(q);
     rc = SQLITE_ROW==rc ? 0 : rc;
   }
-  if( rc ) sqlite3_result_error(cx, sqlite3_errmsg(ext->db), -1);
+  if( rc ) fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(ext->db));
   else *pDryRun = 0!=sqlite3_column_int(q, 0);
   sqlite3_finalize(q);
   return 0==rc;
@@ -106332,7 +106692,7 @@ static void fslext_merge(sqlite3_context *cx, int argc,
   if( !f || !fslext_autocommit(cx, "fsl_merge") ) return;
   if( argc>2 && !fslext_dry_run_opt(cx, argv[2], &dryRun) ) return;
   if( !zVersion || !*zVersion ){
-    sqlite3_result_error(cx, "fsl_merge() requires a version.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_merge() requires a version.");
     return;
   }
   if( !zKind || 0==strcmp(zKind, "merge") ){
@@ -106344,9 +106704,8 @@ static void fslext_merge(sqlite3_context *cx, int argc,
   }else if( 0==strcmp(zKind, "backout") ){
     mOpt.mergeType = FSL_MERGE_TYPE_BACKOUT;
   }else{
-    sqlite3_result_error(cx, "fsl_merge() KIND must be \"merge\", "
-                         "\"integrate\", \"cherrypick\", or "
-                         "\"backout\".", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_merge() KIND must be \"merge\", "
+               "\"integrate\", \"cherrypick\", or \"backout\".");
     return;
   }
   files.s = sqlite3_str_new(NULL);
@@ -106379,18 +106738,47 @@ static void fslext_merge(sqlite3_context *cx, int argc,
   }
 }
 
+/** fsl_status()'s state: its files, and the checkout to read them in. */
+typedef struct {
+  FslExtFiles files;
+  fsl_cx * f;
+  /* Scratch buffers for a file's name and contents. */
+  fsl_b path;
+  fsl_b content;
+} FslExtStatus;
+
+/**
+   Returns true if checkout file zName holds a merge conflict marker,
+   as fossil(1)'s status_report() checks before it calls a file
+   CONFLICT: a file, not a symlink, which it can read.
+*/
+static bool fslext_status_conflict(FslExtStatus * const st,
+                                   char const * zName){
+  fsl_b * const p = fsl_b_reuse(&st->path);
+  if( fsl_b_appendf(p, "%s%s", fsl_cx_ckout_dir_name(st->f, NULL), zName)
+      || fsl_is_symlink(fsl_b_cstr(p)) ){
+    return false;
+  }
+  return 0==fsl_b_fill_from_filename(fsl_b_reuse(&st->content),
+                                     fsl_b_cstr(p))
+    && fsl_b_contains_merge_marker(&st->content);
+}
+
 /**
    fsl_ckout_changes_f() for fsl_status().
 */
 static int fslext_status_f(void * state, fsl_ckout_change_e change,
                            char const * zName, char const * zOrig){
+  FslExtStatus * const st = state;
   char const * zChange;
   switch( change ){
     case FSL_CKOUT_CHANGE_ADDED: zChange = "added"; break;
     case FSL_CKOUT_CHANGE_REMOVED: zChange = "deleted"; break;
     case FSL_CKOUT_CHANGE_MISSING: zChange = "missing"; break;
     case FSL_CKOUT_CHANGE_NOT_A_FILE: zChange = "not_a_file"; break;
-    case FSL_CKOUT_CHANGE_MOD: zChange = "edited"; break;
+    case FSL_CKOUT_CHANGE_MOD:
+      zChange = fslext_status_conflict(st, zName) ? "conflict" : "edited";
+      break;
     case FSL_CKOUT_CHANGE_RENAMED: zChange = "renamed"; break;
     case FSL_CKOUT_CHANGE_IS_EXEC: zChange = "executable"; break;
     case FSL_CKOUT_CHANGE_NOT_EXEC: zChange = "unexec"; break;
@@ -106404,42 +106792,89 @@ static int fslext_status_f(void * state, fsl_ckout_change_e change,
       zChange = "updated_by_integrate"; break;
     default: return 0;
   }
-  fslext_files_add(state, zName, zChange,
+  fslext_files_add(&st->files, zName, zChange,
                    zOrig && 0!=fsl_strcmp(zOrig, zName) ? zOrig : NULL);
   return 0;
+}
+
+/**
+   Appends to s the checkout's pending merges, as fossil(1)'s status
+   lists them from vmerge (status_report() in its checkin.c): a JSON
+   array of {"hash":H,"kind":K}, K being "merge", "integrate",
+   "cherrypick" or "backout". Returns 0 or an FSL_RC_ code.
+*/
+static int fslext_status_merges(fsl_cx * const f, sqlite3_str * const s){
+  fsl_stmt q = fsl_stmt_empty;
+  int n = 0;
+  int rc = fsl_cx_prepare(f, &q, "SELECT mhash, id FROM "
+                          "{{dbname.ckout}}.vmerge WHERE id<=0 "
+                          "ORDER BY rowid");
+  sqlite3_str_appendall(s, "[");
+  while( 0==rc && FSL_RC_STEP_ROW==fsl_stmt_step(&q) ){
+    char const * zKind;
+    switch( fsl_stmt_g_int32(&q, 1) ){
+      case FSL_MERGE_TYPE_CHERRYPICK: zKind = "cherrypick"; break;
+      case FSL_MERGE_TYPE_BACKOUT: zKind = "backout"; break;
+      case FSL_MERGE_TYPE_INTEGRATE: zKind = "integrate"; break;
+      default: zKind = "merge"; break;
+    }
+    sqlite3_str_appendall(s, n++ ? ",{\"hash\":" : "{\"hash\":");
+    fslext_json_str(s, fsl_stmt_g_text(&q, 0, NULL));
+    sqlite3_str_appendf(s, ",\"kind\":\"%s\"}", zKind);
+  }
+  sqlite3_str_appendall(s, "]");
+  fsl_stmt_finalize(&q);
+  return rc;
 }
 
 /*
   fsl_status()
 
   Compares the opened checkout's files with its version and returns a
-  JSON object with the version's "checkout" hash and the "changes",
-  each with its "name" and "change", named as fossil(1)'s status
-  names them: "added", "deleted", "missing", "not_a_file", "edited",
-  "renamed",
-  "executable", "unexec", "symlink", "unlink", "added_by_merge",
-  "updated_by_merge", "added_by_integrate", or "updated_by_integrate".
-  A renamed file also has "from", its old name. Files not in the
-  checkout are not listed.
+  JSON object with the version's "checkout" hash, the "changes", and
+  the pending "merges". Each change has its "name" and "change", named
+  as fossil(1)'s status names them: "added", "deleted", "missing",
+  "not_a_file", "edited", "conflict" (edited, with a merge conflict
+  marker), "renamed", "executable", "unexec", "symlink", "unlink",
+  "added_by_merge", "updated_by_merge", "added_by_integrate", or
+  "updated_by_integrate". A renamed file also has "from", its old
+  name. Files not in the checkout are not listed. Each merge, which
+  the next commit will record, has the "hash" of the version merged in
+  and its "kind": "merge", "integrate", "cherrypick" or "backout", as
+  fossil(1)'s status lists them (MERGED_WITH, INTEGRATE, CHERRYPICK,
+  BACKOUT).
 */
 static void fslext_status(sqlite3_context *cx, int argc,
                           sqlite3_value **argv){
   fsl_cx * const f = fslext_ckout_cx(cx);
-  FslExtFiles files = {NULL, 0};
+  FslExtStatus st = {{NULL, 0}, NULL, fsl_b_empty_m, fsl_b_empty_m};
+  sqlite3_str * merges = NULL;
   int rc;
   (void)argc; (void)argv;
   if( !f ) return;
-  files.s = sqlite3_str_new(NULL);
-  rc = fsl_ckout_changes_visit(f, -1, true, fslext_status_f, &files);
-  if( 0==rc && SQLITE_OK!=sqlite3_str_errcode(files.s) ){
+  st.f = f;
+  st.files.s = sqlite3_str_new(NULL);
+  merges = sqlite3_str_new(NULL);
+  rc = fsl_ckout_changes_visit(f, -1, true, fslext_status_f, &st);
+  if( 0==rc ){
+    sqlite3_str_appendall(merges, ",\"merges\":");
+    rc = fslext_status_merges(f, merges);
+  }
+  if( 0==rc && (SQLITE_OK!=sqlite3_str_errcode(st.files.s)
+                || SQLITE_OK!=sqlite3_str_errcode(merges)) ){
     rc = FSL_RC_OOM;
   }
   if( 0==rc ){
-    fslext_result_files(cx, f, "changes", &files);
+    char * const zMerges = sqlite3_str_finish(merges);
+    fslext_result_files2(cx, f, "changes", &st.files, zMerges);
+    sqlite3_free(zMerges);
   }else{
     fslext_error(cx, f, rc);
-    sqlite3_free(sqlite3_str_finish(files.s));
+    sqlite3_free(sqlite3_str_finish(st.files.s));
+    sqlite3_free(sqlite3_str_finish(merges));
   }
+  fsl_b_clear(&st.path);
+  fsl_b_clear(&st.content);
 }
 
 /**
@@ -106453,7 +106888,7 @@ static char const * fslext_name_arg(sqlite3_context * const cx,
   if( !z || !*z ){
     char * const zMsg = sqlite3_mprintf("%s() requires a file or "
                                         "directory name.", zFunc);
-    sqlite3_result_error(cx, zMsg ? zMsg : "A name is required.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, zMsg ? zMsg : "A name is required.");
     sqlite3_free(zMsg);
     return NULL;
   }
@@ -106479,8 +106914,8 @@ static void fslext_add(sqlite3_context *cx, int argc,
   (void)argc;
   if( !f || !zName ) return;
   if( fsl_is_absolute_path(zName) ){
-    sqlite3_result_error(cx, "fsl_add() takes a name relative to the "
-                         "checkout's top directory.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_add() takes a name relative to the "
+               "checkout's top directory.");
     return;
   }
   /* fsl_ckout_manage() resolves the name from the cwd regardless of
@@ -106672,7 +107107,7 @@ static void fslext_undo_impl(sqlite3_context *cx, int argc,
   if( 0==rc && (redo ? FSL_UNDO_REDO : FSL_UNDO_UNDO)!=state ){
     char * const z = sqlite3_mprintf("%s(): there is nothing to %s.",
                                      zFunc, redo ? "redo" : "undo");
-    sqlite3_result_error(cx, z ? z : "Nothing to do.", -1);
+    fslext_err(cx, FSL_RC_NOOP, z ? z : "Nothing to do.");
     sqlite3_free(z);
     fsl_free(zLabel);
     return;
@@ -106715,8 +107150,8 @@ static void fslext_stash_save(sqlite3_context *cx, int argc,
   rc = fsl_stash_save(f, &opt, &id);
   if( FSL_RC_NOOP==rc ){
     fsl_cx_err_reset(f);
-    sqlite3_result_error(cx, "fsl_stash_save(): there are no changes "
-                         "to stash.", -1);
+    fslext_err(cx, FSL_RC_NOOP, "fsl_stash_save(): there are no changes to "
+               "stash.");
   }else if( rc ){
     fslext_error(cx, f, rc);
   }else{
@@ -106783,7 +107218,7 @@ static void fslext_stash_drop(sqlite3_context *cx, int argc,
   (void)argc;
   if( !f ) return;
   if( SQLITE_NULL==sqlite3_value_type(argv[0]) ){
-    sqlite3_result_error(cx, "fsl_stash_drop() requires a stash id.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_stash_drop() requires a stash id.");
     return;
   }
   rc = fsl_stash_drop(f, (fsl_id_t)sqlite3_value_int64(argv[0]));
@@ -106891,9 +107326,9 @@ static void fslext_bisect(sqlite3_context *cx, int argc,
   else if( 0==strcmp(zAct, "next") ) step = true;
   else if( strcmp(zAct, "undo") && strcmp(zAct, "reset")
            && strcmp(zAct, "state") ){
-    sqlite3_result_error(cx, "fsl_bisect() ACTION must be \"good\", "
-                         "\"bad\", \"skip\", \"next\", \"undo\", "
-                         "\"reset\" or \"state\".", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_bisect() ACTION must be \"good\", "
+               "\"bad\", \"skip\", \"next\", \"undo\", \"reset\" or "
+               "\"state\".");
     return;
   }
   if( (verdict || step) && !fslext_autocommit(cx, "fsl_bisect") ) return;
@@ -106979,7 +107414,11 @@ static void fslext_ticket_save(sqlite3_context *cx, char const * zFunc,
   sqlite3_stmt * q = NULL;
   char * zFull = NULL, * zUser = NULL;
   int rc = 0, nField = 0;
+  char const * zPre, * zSchema;
   if( !f ) return;
+  zPre = fsl__db_repo_prefix(f->dbMain);
+  if( !zPre ) zPre = "";
+  zSchema = fsl__db_schema(f->dbMain, FSL_DBROLE_REPO);
   if( zId ) rc = fslext_ticket_id(f, zId, &zFull);
   if( 0==rc ){
     fsl_deck_init(f, &d, FSL_SATYPE_TICKET);
@@ -106991,18 +107430,34 @@ static void fslext_ticket_save(sqlite3_context *cx, char const * zFunc,
            "SELECT key, CASE WHEN type IN ('object','array') THEN json(value)"
            " ELSE value END FROM json_each(?1) ORDER BY key", -1, &q, NULL);
     if( rc ){
-      sqlite3_result_error(cx, sqlite3_errmsg(ext->db), -1);
+      fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(ext->db));
       goto end;
     }
     sqlite3_bind_value(q, 1, pFields);
     while( 0==rc && SQLITE_ROW==sqlite3_step(q) ){
+      char const * const zName = (char const *)sqlite3_column_text(q, 0);
       ++nField;
-      rc = fsl_deck_J_add(&d, false, (char const *)sqlite3_column_text(q, 0),
+      /* As fossil(1)'s ticket_cmd() (getAllTicketFields() in its
+         tkt.c): a field is a column of the ticket or ticketchng
+         table, other than the tkt_ ones and those with a space. */
+      if( !zName || 0==fsl_strncmp(zName, "tkt_", 4) || strchr(zName, ' ')
+          || !fsl_db_exists(fsl_cx_db_repo(f),
+               /* A repo:NAME's tables are its prefix plus the
+                  table's name, in the host's main schema. */
+               "SELECT 1 FROM pragma_table_info('%qticket', %Q)"
+               " WHERE name=%Q UNION ALL SELECT 1 FROM"
+               " pragma_table_info('%qticketchng', %Q) WHERE name=%Q",
+               zPre, zSchema, zName, zPre, zSchema, zName) ){
+        rc = fsl_cx_err_set(f, FSL_RC_MISUSE, "Unknown ticket field "
+                            "name: %s", zName ? zName : "");
+        break;
+      }
+      rc = fsl_deck_J_add(&d, false, zName,
                           (char const *)sqlite3_column_text(q, 1));
     }
     if( 0==rc && SQLITE_OK!=sqlite3_errcode(ext->db)
         && SQLITE_DONE!=sqlite3_errcode(ext->db) ){
-      sqlite3_result_error(cx, sqlite3_errmsg(ext->db), -1);
+      fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(ext->db));
       goto end;
     }
     sqlite3_finalize(q);
@@ -107010,7 +107465,7 @@ static void fslext_ticket_save(sqlite3_context *cx, char const * zFunc,
     if( 0==rc && !nField ){
       char * const z = sqlite3_mprintf("%s() requires a JSON object of "
                                        "at least one field.", zFunc);
-      sqlite3_result_error(cx, z ? z : "No fields.", -1);
+      fslext_err(cx, FSL_RC_MISUSE, z ? z : "No fields.");
       sqlite3_free(z);
       goto end;
     }
@@ -107041,9 +107496,11 @@ static void fslext_ticket_save(sqlite3_context *cx, char const * zFunc,
   prefix), as fossil(1)'s ticket add and ticket set do. FIELDS is a
   JSON object of ticket field names and their new values, e.g.
   {"title": "Crash on open", "status": "Open", "type": "Code_Defect"}.
-  Fields the ticket table has no column for are recorded but not
-  shown, as with fossil(1). Returns the ticket's id. The user is
-  fsl_open()'s USER.
+  As with fossil(1), each name must be a column of the ticket or
+  ticketchng table, other than the tkt_ ones and those with a space:
+  an unknown name fails
+  with FSL_RC_MISUSE and saves nothing. Returns the ticket's id. The
+  user is fsl_open()'s USER.
 */
 static void fslext_ticket_new(sqlite3_context *cx, int argc,
                               sqlite3_value **argv){
@@ -107056,8 +107513,8 @@ static void fslext_ticket_change(sqlite3_context *cx, int argc,
   char const * const zId = (char const *)sqlite3_value_text(argv[0]);
   (void)argc;
   if( !zId || !*zId ){
-    sqlite3_result_error(cx, "fsl_ticket_change() requires a ticket id.",
-                         -1);
+    fslext_err(cx, FSL_RC_MISUSE,
+               "fsl_ticket_change() requires a ticket id.");
     return;
   }
   fslext_ticket_save(cx, "fsl_ticket_change", zId, argv[1]);
@@ -107081,7 +107538,7 @@ static void fslext_ticket(sqlite3_context *cx, int argc,
   (void)argc;
   if( !f ) return;
   if( !zId || !*zId ){
-    sqlite3_result_error(cx, "fsl_ticket() requires a ticket id.", -1);
+    fslext_err(cx, FSL_RC_MISUSE, "fsl_ticket() requires a ticket id.");
     return;
   }
   rc = fslext_ticket_id(f, zId, &zFull);
@@ -107134,7 +107591,7 @@ static void fslext_ticket(sqlite3_context *cx, int argc,
   }else if( SQLITE_DONE==rc ){
     sqlite3_result_null(cx);
   }else{
-    sqlite3_result_error(cx, sqlite3_errmsg(ext->db), -1);
+    fslext_err(cx, FSL_RC_DB, sqlite3_errmsg(ext->db));
   }
   sqlite3_finalize(q);
   fsl_free(zFull);
@@ -107158,6 +107615,9 @@ static void fslext_ticket(sqlite3_context *cx, int argc,
     main table which holds its files ("fslfiles_NAME"), else NULL.
   - location: the repository file, or "host" for a repo:NAME
     repository, whose tables are in this connection's main db.
+  - view_suffix: what its views' names end in: "" for the first
+    repository, so fsl_timeline, "_2" for the second, so
+    fsl_timeline_2, and so on.
 
   The rows are those of when the query starts, so that e.g.
   SELECT fsl_close(name) FROM fsl_repos closes each of them.
@@ -107171,8 +107631,8 @@ typedef struct {
 
 /** One fsl_repos row, copied when the query starts. */
 typedef struct {
-  char * aCol[6] /* name, path, ckout, ckout_schema, files_table,
-                    location */;
+  char * aCol[7] /* name, path, ckout, ckout_schema, files_table,
+                    location, view_suffix */;
   int current;
 } FslextReposRow;
 
@@ -107185,8 +107645,7 @@ typedef struct {
 
 static void fslext_repos_rows_free(FslextReposCursor * const c){
   for( unsigned i = 0; i < c->nRow; ++i ){
-    for( unsigned k = 0; k < 6; ++k ) sqlite3_free(c->aRow[i].aCol[k]);
-  }
+    for( unsigned k = 0; k < 7; ++k ) sqlite3_free(c->aRow[i].aCol[k]);  }
   sqlite3_free(c->aRow);
   c->aRow = NULL;
   c->nRow = c->i = 0;
@@ -107201,9 +107660,9 @@ static int fslextReposConnect(sqlite3 *db, void *pAux, int argc,
   rc = sqlite3_declare_vtab(db, "CREATE TABLE x(name TEXT, path TEXT,"
                             " ckout TEXT, ckout_schema TEXT,"
                             " current INTEGER, files_table TEXT,"
-                            " location TEXT)");
+                            " location TEXT, view_suffix TEXT)");
   if( rc ) return rc;
-  p = sqlite3_malloc(sizeof(*p));
+  p = sqlite3_malloc64(sizeof(*p));
   if( !p ) return SQLITE_NOMEM;
   memset(p, 0, sizeof(*p));
   p->ext = pAux;
@@ -107224,7 +107683,7 @@ static int fslextReposBestIndex(sqlite3_vtab *tab,
 }
 
 static int fslextReposOpen(sqlite3_vtab *p, sqlite3_vtab_cursor **ppCur){
-  FslextReposCursor * const c = sqlite3_malloc(sizeof(*c));
+  FslextReposCursor * const c = sqlite3_malloc64(sizeof(*c));
   (void)p;
   if( !c ) return SQLITE_NOMEM;
   memset(c, 0, sizeof(*c));
@@ -107257,18 +107716,21 @@ static int fslextReposFilter(sqlite3_vtab_cursor *cur, int idxNum,
     FslextWc const * const w = ck ? fslext_wc_of(ext, f) : NULL;
     fsl_size_t nName = 0;
     char const * const zName = fslext_name(f, &nName);
-    char const * const az[6] = {
+    char zSfx[16];
+    char const * const az[7] = {
       NULL, host ? NULL : fsl_cx_db_file_repo(f, NULL),
       ck ? fsl_cx_ckout_dir_name(f, NULL) : NULL,
       ck ? fsl__db_schema(f->dbMain, FSL_DBROLE_CKOUT) : NULL,
       w ? w->zFiles : NULL,
-      host ? "host" : fsl_cx_db_file_repo(f, NULL)
+      host ? "host" : fsl_cx_db_file_repo(f, NULL),
+      zSfx
     };
+    fslext_suffix(ext, f, zSfx);
     if( !(c->aRow[i].aCol[0] = sqlite3_mprintf("%.*s", (int)nName,
                                                zName)) ){
       return SQLITE_NOMEM;
     }
-    for( unsigned k = 1; k < 6; ++k ){
+    for( unsigned k = 1; k < 7; ++k ){
       if( az[k] && !(c->aRow[i].aCol[k] = sqlite3_mprintf("%s", az[k])) ){
         return SQLITE_NOMEM;
       }
@@ -107394,7 +107856,7 @@ int fsl_sqlext_init(sqlite3 * db, char ** pzErrMsg,
   int rc;
   (void)pApi;
   fsl__lib_hosted();
-  ext = sqlite3_malloc(sizeof(*ext));
+  ext = sqlite3_malloc64(sizeof(*ext));
   if( !ext ) return SQLITE_NOMEM;
   memset(ext, 0, sizeof(*ext));
   ext->db = db;
