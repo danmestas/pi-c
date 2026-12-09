@@ -1139,12 +1139,16 @@ static size_t longest_word(const char *s, size_t cap) {
 }
 
 static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_md_opts *c, const char *base, tui_lines *out) {
-    span hs[MAX_COLS], rs[MAX_COLS];
+    span hs[MAX_COLS], rs[MAX_COLS], seps[MAX_COLS];
     size_t ncols = split_row(L[a], hs, MAX_COLS), nrows = b - a - 2, avail, border, ncells, nat[MAX_COLS], minw[MAX_COLS],
-           colw[MAX_COLS];
+           colw[MAX_COLS], nsep;
+    int align[MAX_COLS];
     cell *cells;
-    int rc = 0;
-    istate st = {0};
+    tui_lines *wrapped = NULL;
+    size_t *row_h = NULL;
+    int rc = 0, any_wrapped = 0;
+    istate st = {0}, hst = {0};
+    hst.bold = 1;
     border = 3 * ncols + 1;
     if (ncols == 0) {
         return 0;
@@ -1167,10 +1171,28 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
         }
         return rc;
     }
+    nsep = split_row(L[a + 1], seps, MAX_COLS);
+    for (size_t k = 0; k < ncols; k++) {
+        align[k] = 0;
+        if (k < nsep && seps[k].n >= 2) {
+            int left = seps[k].p[0] == ':';
+            int right = seps[k].p[seps[k].n - 1] == ':';
+            if (left && right) {
+                align[k] = 1;
+            } else if (right) {
+                align[k] = 2;
+            }
+        }
+    }
     avail = w - border;
     ncells = ncols * (nrows + 1);
     cells = calloc(ncells, sizeof *cells);
-    if (!cells) {
+    wrapped = calloc(ncells, sizeof *wrapped);
+    row_h = calloc(nrows + 1, sizeof *row_h);
+    if (!cells || !wrapped || !row_h) {
+        free(cells);
+        free(wrapped);
+        free(row_h);
         return -1;
     }
     for (size_t r = 0; r <= nrows; r++) {
@@ -1179,8 +1201,13 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
         span *cs = r == 0 ? hs : rs;
         for (size_t k = 0; k < ncols; k++) {
             md_sb o = {0};
+            if (r == 0) {
+                st_emit(&o, base, hst);
+            } else if (base[0]) {
+                sb_puts(&o, base);
+            }
             if (k < got) {
-                inl(&o, cs[k].p, cs[k].n, c, base, st, 0);
+                inl(&o, cs[k].p, cs[k].n, c, base, r == 0 ? hst : st, 0);
             }
             cells[r * ncols + k].s = o.p ? o.p : strdup("");
             cells[r * ncols + k].w = tui_width(cells[r * ncols + k].s, strlen(cells[r * ncols + k].s));
@@ -1197,11 +1224,11 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
         }
     }
     {
-        size_t min_total = 0, total_nat = border;
+        size_t min_total = 0, total_nat = border, eff[MAX_COLS];
         for (size_t k = 0; k < ncols; k++) {
-            size_t eff = nat[k] > minw[k] ? nat[k] : minw[k];
+            eff[k] = nat[k] > minw[k] ? nat[k] : minw[k];
             min_total += minw[k];
-            total_nat += eff;
+            total_nat += eff[k];
         }
         if (min_total > avail) { /* shrink every column's floor to fit */
             size_t floorw[MAX_COLS], weight = 0, remaining = avail - ncols, given = 0;
@@ -1220,107 +1247,156 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
             min_total = 0;
             for (size_t k = 0; k < ncols; k++) {
                 minw[k] = floorw[k];
+                eff[k] = nat[k] > minw[k] ? nat[k] : minw[k];
                 min_total += floorw[k];
             }
         }
         if (total_nat <= w) {
             for (size_t k = 0; k < ncols; k++) {
-                colw[k] = nat[k] > minw[k] ? nat[k] : minw[k];
+                colw[k] = eff[k];
             }
         } else {
-            size_t potential = 0, extra = avail > min_total ? avail - min_total : 0, alloc = 0, remaining;
+            /* Lock columns that fit inside an equal share of the remaining space first, so short
+             * label columns stay unwrapped and wide prose columns share everything left over. */
+            int locked[MAX_COLS];
+            size_t rem_avail = avail, rem_min = min_total, rem_cnt = ncols;
             for (size_t k = 0; k < ncols; k++) {
-                potential += nat[k] > minw[k] ? nat[k] - minw[k] : 0;
+                locked[k] = 0;
             }
-            for (size_t k = 0; k < ncols; k++) {
-                size_t delta = nat[k] > minw[k] ? nat[k] - minw[k] : 0;
-                colw[k] = minw[k] + (potential ? delta * extra / potential : 0);
-                alloc += colw[k];
-            }
-            remaining = avail > alloc ? avail - alloc : 0;
-            while (remaining > 0) {
-                int grew = 0;
-                for (size_t k = 0; k < ncols && remaining > 0; k++) {
-                    if (colw[k] < nat[k]) {
-                        colw[k]++;
-                        remaining--;
-                        grew = 1;
+            for (;;) {
+                int changed = 0;
+                size_t share = rem_cnt ? rem_avail / rem_cnt : 0;
+                for (size_t k = 0; k < ncols; k++) {
+                    if (!locked[k] && eff[k] <= share && rem_avail >= eff[k] &&
+                        rem_avail - eff[k] >= rem_min - minw[k]) {
+                        colw[k] = eff[k];
+                        locked[k] = 1;
+                        rem_avail -= eff[k];
+                        rem_min -= minw[k];
+                        rem_cnt--;
+                        changed = 1;
                     }
                 }
-                if (!grew) {
+                if (!changed || rem_cnt == 0) {
                     break;
                 }
             }
+            if (rem_cnt > 0) {
+                size_t potential = 0, extra = rem_avail > rem_min ? rem_avail - rem_min : 0, alloc = 0, remaining;
+                for (size_t k = 0; k < ncols; k++) {
+                    if (!locked[k]) {
+                        potential += eff[k] > minw[k] ? eff[k] - minw[k] : 0;
+                    }
+                }
+                for (size_t k = 0; k < ncols; k++) {
+                    if (!locked[k]) {
+                        size_t delta = eff[k] > minw[k] ? eff[k] - minw[k] : 0;
+                        colw[k] = minw[k] + (potential ? delta * extra / potential : 0);
+                        alloc += colw[k];
+                    }
+                }
+                remaining = rem_avail > alloc ? rem_avail - alloc : 0;
+                while (remaining > 0) {
+                    int grew = 0;
+                    for (size_t k = 0; k < ncols && remaining > 0; k++) {
+                        if (!locked[k] && colw[k] < eff[k]) {
+                            colw[k]++;
+                            remaining--;
+                            grew = 1;
+                        }
+                    }
+                    if (!grew) {
+                        break;
+                    }
+                }
+            }
         }
     }
-    {
-        const char *l[3][3] = {{"\xe2\x94\x8c", "\xe2\x94\xac", "\xe2\x94\x90"},
-                               {"\xe2\x94\x9c", "\xe2\x94\xbc", "\xe2\x94\xa4"},
-                               {"\xe2\x94\x94", "\xe2\x94\xb4", "\xe2\x94\x98"}};
-        {
-            md_sb top = {0}, mid = {0}, bot = {0};
-            sb_puts(&top, l[0][0]);
-            sb_puts(&mid, l[1][0]);
-            sb_puts(&bot, l[2][0]);
-            for (size_t k = 0; k < ncols; k++) {
-                for (size_t q = 0; q < colw[k] + 2; q++) {
-                    sb_puts(&top, "\xe2\x94\x80");
-                    sb_puts(&mid, "\xe2\x94\x80");
-                    sb_puts(&bot, "\xe2\x94\x80");
-                }
-                sb_puts(&top, l[0][k + 1 < ncols ? 1 : 2]);
-                sb_puts(&mid, l[1][k + 1 < ncols ? 1 : 2]);
-                sb_puts(&bot, l[2][k + 1 < ncols ? 1 : 2]);
+    for (size_t r = 0; r <= nrows && rc == 0; r++) {
+        size_t height = 1;
+        for (size_t k = 0; k < ncols; k++) {
+            tui_lines *wl = &wrapped[r * ncols + k];
+            rc |= tui_wrap(cells[r * ncols + k].s, strlen(cells[r * ncols + k].s), colw[k], wl) != 0;
+            if (wl->n > height) {
+                height = wl->n;
             }
-            rc |= top.err || tui_lines_add(out, top.p, top.n) != 0;
-            for (size_t r = 0; r <= nrows && rc == 0; r++) {
-                tui_lines wrapped[MAX_COLS];
-                size_t height = 1;
-                for (size_t k = 0; k < ncols; k++) {
-                    wrapped[k] = (tui_lines){NULL, 0, 0};
-                    rc |= tui_wrap(cells[r * ncols + k].s, strlen(cells[r * ncols + k].s), colw[k], &wrapped[k]) != 0;
-                    if (wrapped[k].n > height) {
-                        height = wrapped[k].n;
-                    }
-                }
-                for (size_t y = 0; y < height && rc == 0; y++) {
-                    md_sb row = {0};
-                    sb_puts(&row, "\xe2\x94\x82 ");
-                    for (size_t k = 0; k < ncols; k++) {
-                        const char *txt = y < wrapped[k].n ? wrapped[k].lines[y] : "";
-                        size_t tw = tui_width(txt, strlen(txt));
-                        if (r == 0) {
-                            sb_puts(&row, BOLD);
-                        }
-                        sb_puts(&row, txt);
-                        if (r == 0) {
-                            sb_puts(&row, RESET);
-                        }
-                        for (size_t q = tw; q < colw[k]; q++) {
-                            sb_puts(&row, " ");
-                        }
-                        sb_puts(&row, k + 1 < ncols ? " \xe2\x94\x82 " : " \xe2\x94\x82");
-                    }
-                    rc |= row.err || tui_lines_add(out, row.p, row.n) != 0;
-                    free(row.p);
-                }
-                for (size_t k = 0; k < ncols; k++) {
-                    tui_lines_clear(&wrapped[k]);
-                }
-                if (rc == 0 && r < nrows) { /* the header's rule and the one between rows */
-                    rc |= mid.err || tui_lines_add(out, mid.p, mid.n) != 0;
-                }
-            }
-            rc |= bot.err || tui_lines_add(out, bot.p, bot.n) != 0;
-            free(top.p);
-            free(mid.p);
-            free(bot.p);
         }
+        row_h[r] = height;
+        if (r > 0 && height > 1) {
+            any_wrapped = 1;
+        }
+    }
+    if (rc == 0) {
+        const char *l[3][3] = {{"\xe2\x95\xad", "\xe2\x94\xac", "\xe2\x95\xae"},
+                               {"\xe2\x94\x9c", "\xe2\x94\xbc", "\xe2\x94\xa4"},
+                               {"\xe2\x95\xb0", "\xe2\x94\xb4", "\xe2\x95\xaf"}};
+        const char *bc = tui_fg(TUI_T_BORDER_MUTED);
+        md_sb top = {0}, mid = {0}, bot = {0};
+        sb_puts(&top, bc);
+        sb_puts(&mid, bc);
+        sb_puts(&bot, bc);
+        sb_puts(&top, l[0][0]);
+        sb_puts(&mid, l[1][0]);
+        sb_puts(&bot, l[2][0]);
+        for (size_t k = 0; k < ncols; k++) {
+            for (size_t q = 0; q < colw[k] + 2; q++) {
+                sb_puts(&top, "\xe2\x94\x80");
+                sb_puts(&mid, "\xe2\x94\x80");
+                sb_puts(&bot, "\xe2\x94\x80");
+            }
+            sb_puts(&top, l[0][k + 1 < ncols ? 1 : 2]);
+            sb_puts(&mid, l[1][k + 1 < ncols ? 1 : 2]);
+            sb_puts(&bot, l[2][k + 1 < ncols ? 1 : 2]);
+        }
+        sb_puts(&top, RESET);
+        sb_puts(&mid, RESET);
+        sb_puts(&bot, RESET);
+        rc |= top.err || tui_lines_add(out, top.p, top.n) != 0;
+        for (size_t r = 0; r <= nrows && rc == 0; r++) {
+            for (size_t y = 0; y < row_h[r] && rc == 0; y++) {
+                md_sb row = {0};
+                sb_puts(&row, bc);
+                sb_puts(&row, "\xe2\x94\x82" RESET " ");
+                for (size_t k = 0; k < ncols; k++) {
+                    const tui_lines *wl = &wrapped[r * ncols + k];
+                    const char *txt = y < wl->n ? wl->lines[y] : "";
+                    size_t tw = tui_width(txt, strlen(txt));
+                    size_t pad = tw < colw[k] ? colw[k] - tw : 0;
+                    size_t lpad = align[k] == 2 ? pad : align[k] == 1 ? pad / 2 : 0;
+                    size_t rpad = pad - lpad;
+                    for (size_t q = 0; q < lpad; q++) {
+                        sb_puts(&row, " ");
+                    }
+                    sb_puts(&row, txt);
+                    sb_puts(&row, RESET);
+                    for (size_t q = 0; q < rpad; q++) {
+                        sb_puts(&row, " ");
+                    }
+                    sb_puts(&row, " ");
+                    sb_puts(&row, bc);
+                    sb_puts(&row, k + 1 < ncols ? "\xe2\x94\x82" RESET " " : "\xe2\x94\x82" RESET);
+                }
+                rc |= row.err || tui_lines_add(out, row.p, row.n) != 0;
+                free(row.p);
+            }
+            if (rc == 0 && r < nrows && (r == 0 || any_wrapped)) {
+                rc |= mid.err || tui_lines_add(out, mid.p, mid.n) != 0;
+            }
+        }
+        if (rc == 0) {
+            rc |= bot.err || tui_lines_add(out, bot.p, bot.n) != 0;
+        }
+        free(top.p);
+        free(mid.p);
+        free(bot.p);
     }
     for (size_t i = 0; i < ncells; i++) {
         free(cells[i].s);
+        tui_lines_clear(&wrapped[i]);
     }
     free(cells);
+    free(wrapped);
+    free(row_h);
     return rc ? -1 : 0;
 }
 

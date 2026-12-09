@@ -226,7 +226,7 @@ expect 1. first
 expect 2. second
 expect │ quoted words
 expect │ apple
-expect ┌
+expect ╭
 expect ```python
 expect   print('hi')
 wait 200
