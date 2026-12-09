@@ -15270,7 +15270,13 @@ static void portal_command(app *a, const char *arg) {
         }
         return;
     }
-    /* First try opening an existing subagent by exact id, unique suffix, or unique prefix. */
+    /* A known harness name always spawns a fresh interactive portal; otherwise a lone historical
+     * <harness>/<slug> row in pic_subagent would hijack /portal HARNESS by prefix match. */
+    if (ag_harness_known(target)) {
+        (void)portal_spawn_and_open(a, target, mode_tok[0] ? mode_tok : NULL, 0);
+        return;
+    }
+    /* Otherwise try opening an existing subagent by exact id, unique suffix, or unique prefix. */
     {
         char err[PIC_ERR_CAP] = "";
         if (!mode_tok[0]) {
@@ -15282,10 +15288,6 @@ static void portal_command(app *a, const char *arg) {
                 free(data);
                 return;
             }
-        }
-        if (ag_harness_known(target)) {
-            (void)portal_spawn_and_open(a, target, mode_tok[0] ? mode_tok : NULL, 0);
-            return;
         }
         if (a->pt.on) {
             pt_notice(a, RED, "%s", err[0] ? err : "no subagent or harness with that name");

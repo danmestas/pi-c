@@ -1,0 +1,1 @@
+- `/portal HARNESS` now always opens a fresh interactive portal instead of prefix-matching a single previous `<harness>/<slug>` session in the journal.
