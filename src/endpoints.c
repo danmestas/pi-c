@@ -684,16 +684,20 @@ static void ep_pick_wire(sqlite3 *db, const char *def_api, const char *apis_json
     }
 }
 
-int pic_endpoint_model_api(const char *name, const char *model_id, char *out, size_t cap) {
+int pic_endpoint_model_route(const char *name, const char *model_id, char *out, size_t cap, char *owner, size_t owner_cap) {
     sqlite3 *db = ep_db(NULL, 0);
     sqlite3_stmt *q = NULL;
     int found = 0;
+    if (owner && owner_cap) {
+        owner[0] = '\0';
+    }
     if (db && sqlite3_prepare_v2(db,
-                                 "SELECT coalesce(e.api, 'openai-completions'),"
-                                 " (SELECT json_extract(m.value, '$.apis') FROM json_each(e.models) m"
-                                 "  WHERE json_valid(e.models) AND json_extract(m.value, '$.id') = ?2"
-                                 "    AND json_type(m.value, '$.apis') = 'array' LIMIT 1)"
-                                 " FROM picu_endpoint e WHERE e.name = ?1",
+                                 "SELECT def_api, CASE json_type(model, '$.apis') WHEN 'array' THEN json_extract(model, '$.apis') END,"
+                                 " CASE json_type(model, '$.owned_by') WHEN 'text' THEN json_extract(model, '$.owned_by') END"
+                                 " FROM (SELECT coalesce(e.api, 'openai-completions') AS def_api,"
+                                 "  (SELECT m.value FROM json_each(e.models) m"
+                                 "   WHERE json_valid(e.models) AND json_extract(m.value, '$.id') = ?2 LIMIT 1) AS model"
+                                 "  FROM picu_endpoint e WHERE e.name = ?1)",
                                  -1, &q, NULL) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 2, model_id ? model_id : "", -1, SQLITE_STATIC);
@@ -702,6 +706,12 @@ int pic_endpoint_model_api(const char *name, const char *model_id, char *out, si
             const char *apis_json = (const char *)sqlite3_column_text(q, 1);
             if (out && cap) {
                 ep_pick_wire(db, def_api, apis_json, out, cap);
+            }
+            if (owner && owner_cap) {
+                const char *advertised = (const char *)sqlite3_column_text(q, 2);
+                if (advertised && strlen(advertised) == (size_t)sqlite3_column_bytes(q, 2) && strlen(advertised) < owner_cap) {
+                    (void)snprintf(owner, owner_cap, "%s", advertised);
+                }
             }
             found = 1;
         }

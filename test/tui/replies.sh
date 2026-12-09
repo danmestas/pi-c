@@ -147,3 +147,20 @@ grep -aq 'rgb' "$T"/log/*.req && fail "palette: an OSC palette reply leaked into
 has palette_explicit "$dark_bg" || fail "palette: --theme dark lost to the terminal palette"
 has palette_explicit "$gruvbox_bg" && fail "palette: generated system theme overrode --theme dark"
 printf 'PASS: OSC 4+10+11 generates the terminal-palette system theme, never over an explicit theme\n'
+
+# An unfinished request can appear after the terminal opened the conversation.
+# An external submit leaves it admitted without a live process or follower event.
+sid=$("$PIC" --db "$T/j" --workspace "$T/ws" sessions | awk 'NR == 1 {print $1}')
+(
+    i=0
+    while [ ! -e "$T/ready" ]; do i=$((i + 1)); [ "$i" -lt 400 ] || exit 1; sleep 0.05; done
+    "$PIC" --db "$T/j" --workspace "$T/ws" --model fake/m submit interrupted 'finish this request' --session "$sid" > /dev/null
+    touch "$T/submitted"
+) &
+submitter=$!
+printf 'expect continuing\ntouch %s\nwaitfile %s\nsend pic run\\r\nexpect Enter to resume\nsend \\r\nexpect Hello, "world"\nsend /name recovered\\r\nexpect named recovered\nsend \\x04\\x04\nexpect pic: conversation\n' \
+    "$T/ready" "$T/submitted" | drive recover --session "$sid"
+wait "$submitter" || fail "external submit"
+grep -qF 'finish this request' "$T"/log/*.req || fail "Enter did not resume the unfinished request"
+! grep -qF 'pic run' "$T"/log/*.req || fail "the rejected prompt reached the model"
+printf 'PASS: a request rejected by an unfinished one offers Enter to resume in place\n'

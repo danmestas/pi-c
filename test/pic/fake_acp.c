@@ -152,6 +152,16 @@ static void handle_prompt(long long id, const char *line) {
         }
     }
 
+    if (strstr(line, "\"type\":\"image\"") != NULL) {
+        char mime[64] = "";
+        (void)extract_str_field(line, "mimeType", mime, sizeof mime);
+        (void)snprintf(msg, sizeof msg, "IMAGE_SEEN:%s:%s", mime[0] ? mime : "unknown", cmd);
+        emit_text_chunk(msg);
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
     if (strcmp(cmd, "stream") == 0) {
         emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
              "\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"thinking...\"}}}}");
@@ -344,6 +354,14 @@ static void handle_prompt(long long id, const char *line) {
         return;
     }
 
+    if (strcmp(prompt, "silent-wait") == 0) {
+        (void)poll(NULL, 0, 450);
+        emit_text_chunk("SILENT_WAIT_OK");
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
     if (strcmp(prompt, "fs-read-nul") == 0) {
         emit("{\"jsonrpc\":\"2.0\",\"id\":905,\"method\":\"fs/read_text_file\","
              "\"params\":{\"sessionId\":\"sess-acp-1\",\"path\":\"hello.txt\\u0000ignored\"}}");
@@ -451,6 +469,7 @@ int main(int argc, char **argv) {
     int modes_auto_only = 0;
     int modes_auto_no_list = 0;
     int modes_no_allow = 0;
+    int modes_agy = 0;
     int reject_set_mode = 0;
     int reject_bypass = 0;
     int reject_config_model = 0;
@@ -474,6 +493,8 @@ int main(int argc, char **argv) {
             modes_auto_no_list = 1;
         } else if (strcmp(argv[i], "--modes-no-allow") == 0) {
             modes_no_allow = 1;
+        } else if (strcmp(argv[i], "--modes-agy") == 0) {
+            modes_agy = 1;
         } else if (strcmp(argv[i], "--reject-set-mode") == 0) {
             reject_set_mode = 1;
         } else if (strcmp(argv[i], "--reject-bypass") == 0) {
@@ -550,6 +571,13 @@ int main(int argc, char **argv) {
                     out, sizeof out,
                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
                     "\"modes\":{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\"},{\"id\":\"default\"}]}}}",
+                    id);
+            } else if (modes_agy) {
+                (void)snprintf(
+                    out, sizeof out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"sessionId\":\"sess-acp-1\","
+                    "\"modes\":{\"currentModeId\":\"default\",\"availableModes\":["
+                    "{\"id\":\"default\"},{\"id\":\"accept-edits\"},{\"id\":\"auto\"},{\"id\":\"plan\"}]}}}",
                     id);
             } else if (with_modes && with_smodels) {
                 (void)snprintf(

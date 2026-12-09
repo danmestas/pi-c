@@ -162,6 +162,14 @@ static char *sql_text(sqlite3 *db, const char *sql, const char *a, const char *b
 }
 
 /* A string field of a JSON object, or NULL. */
+static int image_input(sqlite3 *db, const char *obj, int fallback) {
+    char *s = obj ? sql_text(db, "SELECT CASE json_type(?1, '$.input') WHEN 'array' THEN EXISTS (SELECT 1 FROM"
+                                 " json_each(?1, '$.input') WHERE value = 'image') END", obj, NULL, NULL) : NULL;
+    int result = s ? strcmp(s, "1") == 0 : fallback;
+    free(s);
+    return result;
+}
+
 static char *field(sqlite3 *db, const char *obj, const char *path) {
     return obj ? sql_text(db, "SELECT CASE json_type(?1, ?2) WHEN 'text' THEN json_extract(?1, ?2) END", obj, path, NULL)
                : NULL;
@@ -638,9 +646,10 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
         (void)snprintf(err, errcap, "model name %s has no model after the provider", name);
         goto done;
     }
+    char endpoint_owner[PIC_CRED_PROVIDER_CAP] = "";
     if (endpoint_url[0]) { /* a saved model endpoint; its key is the store's row under its name */
         char endpoint_api[PIC_ENDPOINT_API_CAP] = API_CHAT, def_api[PIC_ENDPOINT_API_CAP] = API_CHAT;
-        (void)pic_endpoint_model_api(out->provider, out->id, endpoint_api, sizeof endpoint_api);
+        (void)pic_endpoint_model_route(out->provider, out->id, endpoint_api, sizeof endpoint_api, endpoint_owner, sizeof endpoint_owner);
         (void)pic_endpoint_api(out->provider, def_api, sizeof def_api);
         copy(out->api, sizeof out->api, api_known(endpoint_api) ? endpoint_api : API_CHAT);
         copy(out->base_url, sizeof out->base_url, endpoint_url);
@@ -680,6 +689,13 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
     /* Pi's catalog entry for the model (its API, endpoint, limits, compat),
      * then the models file: the provider's fields, then the model's own. */
     cat_obj = endpoint_url[0] ? NULL : pic_catalog_find(out->provider, out->id);
+    if (endpoint_owner[0]) {
+        /* Use the exact advertised owner and id for the modality only. The
+         * catalog entry's URL, wire API and other settings belong to its provider. */
+        char *entry = pic_catalog_find(endpoint_owner, out->id);
+        out->image_input = image_input(db, entry, 0);
+        free(entry);
+    }
     for (int level = 0; level < 3; level++) {
         const char *obj = level == 0 ? cat_obj : level == 1 ? prov_obj : model_obj;
         if (!obj) {
@@ -716,11 +732,7 @@ static int models_resolve(const char *name, pic_model *out, char *err, size_t er
         if (number(db, obj, "$.contextWindow", &v) && v > 0) {
             out->context_window = v;
         }
-        if ((s = sql_text(db, "SELECT CASE json_type(?1, '$.input') WHEN 'array' THEN EXISTS (SELECT 1 FROM"
-                              " json_each(?1, '$.input') WHERE value = 'image') END", obj, NULL, NULL))) {
-            out->image_input = strcmp(s, "1") == 0;
-            free(s);
-        }
+        out->image_input = image_input(db, obj, out->image_input);
         if (number(db, obj, "$.maxTokens", &v) && v > 0) {
             out->max_tokens = v;
         }

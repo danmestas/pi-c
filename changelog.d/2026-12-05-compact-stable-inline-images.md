@@ -1,0 +1,1 @@
+- Keep inline image previews compact (up to 44x12 cells, scaled to the viewport), downscale oversized Kitty PNG payloads, and reuse transmitted placements on fullscreen redraws so images stop flickering in Rex and other Kitty terminals.

@@ -303,6 +303,7 @@ typedef struct pic_nested_call {
 } pic_nested_call;
 typedef struct {
     int exec_seconds; /* bash's default timeout */
+    long long deadline_ms; /* an inline nested tool's absolute CLOCK_MONOTONIC limit; 0: none */
     /* plan: bytes the tool will write, journaled with "started" so a replay
      * after a crash writes the same bytes (edit); NULL when there is none. */
     int (*started)(void *ctx, const char *plan, size_t plan_len);

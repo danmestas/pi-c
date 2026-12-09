@@ -61,8 +61,10 @@ int pic_endpoint_url(const char *name, char *out, size_t cap);
 int pic_endpoint_api(const char *name, char *out, size_t cap);
 /* NAME's resolved wire API for MODEL_ID into out: uses the endpoint's default api when MODEL_ID
  * carries no "apis" array or includes the default, else the first recognized wire in "apis"
- * (anthropic-messages, openai-responses, openai-completions, google-generative-ai). 1 or 0. */
-int pic_endpoint_model_api(const char *name, const char *model_id, char *out, size_t cap);
+ * (anthropic-messages, openai-responses, openai-completions, google-generative-ai).
+ * Also copies its advertised owner into OWNER, or an empty string if absent or too long.
+ * Returns 1 if the endpoint exists, 0 otherwise. */
+int pic_endpoint_model_route(const char *name, const char *model_id, char *out, size_t cap, char *owner, size_t owner_cap);
 /* NAME's pinned CA file into out (when non-NULL): 1, or 0 when none is set. */
 int pic_endpoint_ca(const char *name, char *out, size_t cap);
 /* Records NAME's pinned CA file, or, CA_FILE NULL, clears it. 0 or -1. */

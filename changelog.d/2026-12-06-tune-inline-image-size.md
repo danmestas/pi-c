@@ -1,0 +1,1 @@
+- Size inline image previews to up to 52x16 cells (up to 60% of the viewport height, 640 px Kitty PNG cap) so previews stay readable on short viewports without dominating tall ones.

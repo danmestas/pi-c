@@ -120,6 +120,24 @@ has "$LOG/1.req" '"messages":[{"role":"user","content":[{"type":"text","text":"b
 hasnt "$LOG/1.req" "$PNG_B64" "anthropic: image sent to a model without image input"
 printf 'PASS: anthropic: a model without image input gets Pi'"'"'s placeholder\n'
 
+# Saved endpoints borrow only image support, and only from an exact owner/id match.
+cat > "$T/endpoint-list.json" <<'JSON'
+{"data":[{"id":"gpt-6.2-sol","owned_by":"openai"},{"id":"gpt-4o-mini","owned_by":"unknown"},{"id":"gpt-4o"}]}
+JSON
+serve "status:200:$T/endpoint-list.json" "sse:$C/text.sse" "sse:$C/text.sse" "sse:$C/text.sse"
+pic endpoints add proxy "http://127.0.0.1:$port" > /dev/null 2> "$T/eerr" || fail "save endpoint: $(cat "$T/eerr")"
+pic --model proxy/gpt-6.2-sol ask --image "$T/dot.png" 'look' > /dev/null 2> "$T/eerr" || fail "endpoint vision: $(cat "$T/eerr")"
+has "$LOG/2.req" "$URL_IMG" "endpoint: sends the image over its own Chat Completions wire"
+i=3
+for id in gpt-4o-mini gpt-4o; do
+    pic --model "proxy/$id" ask --image "$T/dot.png" 'look' > /dev/null 2> "$T/eerr" || fail "endpoint $id: $(cat "$T/eerr")"
+    has "$LOG/$i.req" "$USER_PH" "endpoint: unrecognized owner stays text-only"
+    hasnt "$LOG/$i.req" "$PNG_B64" "endpoint: image sent without a catalog match"
+    i=$((i + 1))
+done
+pic endpoints remove proxy > /dev/null
+printf 'PASS: a saved endpoint uses catalog image support only for its exact advertised owner and id\n'
+
 # Refused, nothing journaled: not an image, a broken header, over the
 # inline limit (with autoResize off). An unconvertible truncated BMP becomes Pi's note.
 serve "sse:$S/text.sse"
