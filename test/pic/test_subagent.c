@@ -861,7 +861,7 @@ static void *delayed_ask_answer(void *arg) {
     char b = 0;
     struct pollfd p = {a->ready_fd, POLLIN, 0};
     (void)poll(&p, 1, 2000);
-    (void)read(a->ready_fd, &b, 1);
+    assert(read(a->ready_fd, &b, 1) == 1);
     /* Give waiter 15 ms to enter poll() on asks.bell, then answer. */
     (void)poll(NULL, 0, 15);
     {
@@ -924,7 +924,7 @@ static void test_event_driven_and_queue_interrupt(const char *tmp) {
         {
             struct pollfd ep = {entered[0], POLLIN, 0};
             assert(poll(&ep, 1, 2000) == 1);
-            (void)read(entered[0], &b, 1);
+            assert(read(entered[0], &b, 1) == 1);
         }
 
         /* Drain push event fd via poll (zero sleep!): must see state="running", running:1! */
@@ -1000,7 +1000,7 @@ static void test_event_driven_and_queue_interrupt(const char *tmp) {
         {
             struct pollfd ep = {entered[0], POLLIN, 0};
             assert(poll(&ep, 1, 5000) == 1);
-            (void)read(entered[0], &b, 1);
+            assert(read(entered[0], &b, 1) == 1);
         }
         /* Queue one message, then interrupt -> interrupt preempts both Turn 1 AND pending queue! */
         assert(pic_subagent_steer(db, id, "stale-queued", 0, 0, NULL, 0, err, sizeof err) == 0);
@@ -1155,7 +1155,7 @@ static void test_review_regressions(const char *tmp) {
         {
             struct pollfd ep = {entered[0], POLLIN, 0};
             assert(poll(&ep, 1, 2000) == 1);
-            (void)read(entered[0], &b, 1);
+            assert(read(entered[0], &b, 1) == 1);
         }
 
         /* Insert 18 cross-process queued steers (> SA_QUEUE_MAX = 16) into pic_subagent_ctrl,

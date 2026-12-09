@@ -122,6 +122,7 @@ sed -e 's|"name":"write"|"name":"read"|' \
 grep -q 'skills/shown/SKILL.md' "$T/read.sse" || fail "read stream"
 "$SERVER" "$T/port2" "$T/log2" 120 "sse:$T/read.sse" "sse:$S/text.sse" &
 spid=$!
+LOG="$T/log2"
 i=0
 while [ ! -s "$T/port2" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "second server"; sleep 0.05; done
 printf '{"providers":{"fake":{"baseUrl":"http://127.0.0.1:%s","api":"anthropic-messages","apiKey":"$ANTHROPIC_API_KEY","models":[{"id":"m"}]}}}' \

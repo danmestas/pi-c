@@ -1375,7 +1375,7 @@ static int mo_token_post(const char *token_url, const char *client_id, const cha
     const char *pairs[24];
     size_t np = 0;
     char *form = NULL, *basic_hdr = NULL, *body = NULL;
-    const char *extra[1];
+    const char *extra[1] = {NULL};
     size_t nextra = 0;
     int status = 0, rc = -1;
     *resp_body = NULL;

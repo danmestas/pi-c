@@ -738,7 +738,11 @@ static char store_origin[16] = "headless", store_parent[4200];
 
 void pic_store_origin(const char *origin, const char *parent) {
     (void)snprintf(store_origin, sizeof store_origin, "%s", origin && *origin ? origin : "headless");
-    (void)snprintf(store_parent, sizeof store_parent, "%s", parent ? parent : "");
+    /* pic acp keeps the parent by passing pic_store_parent_get(); copying a buffer onto itself
+     * is undefined. */
+    if (parent != store_parent) {
+        (void)snprintf(store_parent, sizeof store_parent, "%s", parent ? parent : "");
+    }
 }
 
 const char *pic_store_origin_get(void) { return store_origin; }
