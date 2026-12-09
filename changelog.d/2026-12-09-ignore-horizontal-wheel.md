@@ -1,0 +1,1 @@
+- Ignore horizontal trackpad scroll (SGR mouse wheel left/right) and extra mouse buttons in fullscreen TUI so slight lateral drift during slow vertical scrolling no longer stutters up and down.
