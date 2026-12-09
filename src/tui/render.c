@@ -510,6 +510,15 @@ static size_t content_cols(const tui_render *r)
     return r->bar == TUI_BAR_ALWAYS && c > 1 ? c - 1 : c;
 }
 
+size_t tui_render_content_cols(const tui_render *r)
+{
+    if (!r)
+        return 1;
+    if (!r->full)
+        return r->cols > 0 ? (size_t)r->cols : 1;
+    return content_cols(r);
+}
+
 /* Lays out the lines committed since, or all of them again at a new width. */
 static int sync_view(tui_render *r)
 {

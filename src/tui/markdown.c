@@ -1199,8 +1199,9 @@ static int render_table(const span *L, size_t a, size_t b, size_t w, const tui_m
     {
         size_t min_total = 0, total_nat = border;
         for (size_t k = 0; k < ncols; k++) {
+            size_t eff = nat[k] > minw[k] ? nat[k] : minw[k];
             min_total += minw[k];
-            total_nat += nat[k];
+            total_nat += eff;
         }
         if (min_total > avail) { /* shrink every column's floor to fit */
             size_t floorw[MAX_COLS], weight = 0, remaining = avail - ncols, given = 0;

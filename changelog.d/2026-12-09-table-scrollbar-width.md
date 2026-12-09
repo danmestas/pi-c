@@ -1,0 +1,1 @@
+- Terminal interface: size markdown tables and transcript lines to the scrollbar-adjusted viewport width in fullscreen (`fullscreenScrollbar=always`) and count empty columns' minimum width, fixing wrapped table borders and extra blank lines.
