@@ -11726,10 +11726,19 @@ static void au_open(app *a, const char *note) {
     a->au.spend_at = 0;
     a->au.on = 1;
     au_build(a);
-    (void)key_model_provider(a->model, mprov, sizeof mprov, &m);
-    for (size_t i = 0; i < a->au.l.n; i++) { /* the model's key, or the first refused one */
-        if (strcmp(a->au.l.s[i].group, mprov) == 0 && strstr(a->au.l.s[i].name, "this model")) {
-            (void)snprintf(a->au.p.sel, sizeof a->au.p.sel, "%s", a->au.l.s[i].id);
+    if (a->pt.on && a->pt.harness[0]) {
+        char pid[96];
+        (void)snprintf(pid, sizeof pid, "ep:harness:%s", a->pt.harness);
+        if (tui_settings_get(&a->au.l, pid)) {
+            (void)snprintf(a->au.p.sel, sizeof a->au.p.sel, "%s", pid);
+        }
+    }
+    if (!a->au.p.sel[0]) {
+        (void)key_model_provider(a->model, mprov, sizeof mprov, &m);
+        for (size_t i = 0; i < a->au.l.n; i++) { /* the model's key, or the first refused one */
+            if (strcmp(a->au.l.s[i].group, mprov) == 0 && strstr(a->au.l.s[i].name, "this model")) {
+                (void)snprintf(a->au.p.sel, sizeof a->au.p.sel, "%s", a->au.l.s[i].id);
+            }
         }
     }
     if (note) {
@@ -11755,6 +11764,10 @@ static void au_fix(app *a) {
     if (strcmp(id, "+") == 0) {
         au_close(a);
         login_picker(a);
+        return;
+    }
+    if (strncmp(id, "ep:harness:", 11) == 0) {
+        au_note(a, 0, "%s%sPortal harness quota is read-only and updates on each turn.", "", "");
         return;
     }
     if (strncmp(id, "ep:", 3) == 0) {
