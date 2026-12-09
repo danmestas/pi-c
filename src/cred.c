@@ -2835,6 +2835,15 @@ void pic_cred_windows_inline(const pic_quota_window *w, int n, long long now_ms,
     }
 }
 
+void pic_cred_windows_cli(const pic_quota_window *w, int n, long long now_ms, char *out, size_t cap) {
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    if (cred_failure_ops && cred_failure_ops->windows_cli) {
+        cred_failure_ops->windows_cli(w, n, now_ms, out, cap);
+    }
+}
+
 void pic_cred_windows_detail(const pic_quota_window *w, int n, long long now_ms, char *out, size_t cap) {
     if (out && cap) {
         out[0] = '\0';

@@ -13,12 +13,14 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "acp_wire.h"
 #include "help.h"
 #include "http.h"
 #include "input.h"
 #include "net.h"
+#include "platform.h"
 #include "sqlite3.h"
 #include "sse.h"
 #include "stripctl.h"
@@ -746,6 +748,483 @@ static void aw_extract_usage(sqlite3 *db, const char *obj_json, pic_acp_prompt_r
     }
 }
 
+/* ---- ACP rate-limit / quota window extraction and merging ----------------------------------- */
+
+#define AW_QUOTA_MAX_WINDOWS 8
+#define AW_MAX_UNIX_SEC 4102444800LL /* 2100-01-01 UTC */
+
+typedef struct {
+    char label[32];
+    double used_pct;
+    long long remaining;
+    long long limit;
+    char unit[16];
+    long long reset_ms;
+    long long observed_ms;
+    char source[16];
+} aw_quota_win;
+
+static long long aw_now_ms(void) { return (long long)(pic_platform_get()->wall_ns() / 1000000); }
+
+static long long aw_parse_rfc3339_ms(const char *v) {
+    struct tm tm;
+    int y, mo, d, h, mi, consumed = 0, tzh = 0, tzm = 0;
+    double sec = 0.0;
+    time_t t;
+    long long tz_off_ms = 0;
+    if (!v || sscanf(v, "%4d-%2d-%2dT%2d:%2d:%lf%n", &y, &mo, &d, &h, &mi, &sec, &consumed) != 6) {
+        return 0;
+    }
+    if (v[consumed] == 'Z' || v[consumed] == 'z') {
+        tz_off_ms = 0;
+    } else if ((v[consumed] == '+' || v[consumed] == '-') &&
+               sscanf(v + consumed + 1, "%2d:%2d", &tzh, &tzm) == 2) {
+        long long sign = v[consumed] == '+' ? 1 : -1;
+        tz_off_ms = sign * ((long long)tzh * 3600000LL + (long long)tzm * 60000LL);
+    } else {
+        return 0;
+    }
+    memset(&tm, 0, sizeof tm);
+    tm.tm_year = y - 1900;
+    tm.tm_mon = mo - 1;
+    tm.tm_mday = d;
+    tm.tm_hour = h;
+    tm.tm_min = mi;
+    tm.tm_sec = 0;
+    t = timegm(&tm);
+    return t == (time_t)-1 ? 0 : (long long)t * 1000LL + (long long)(sec * 1000.0 + 0.5) - tz_off_ms;
+}
+
+static long long aw_parse_reset_col(sqlite3_stmt *q, int col) {
+    int ty = sqlite3_column_type(q, col);
+    if (ty == SQLITE_INTEGER || ty == SQLITE_FLOAT) {
+        double dv = sqlite3_column_double(q, col);
+        if (!isfinite(dv) || dv <= 0.0) {
+            return 0;
+        }
+        long long n = (long long)(dv + 0.5);
+        if (n > 1000000000000LL && n <= AW_MAX_UNIX_SEC * 1000LL) {
+            return n;
+        }
+        if (n > 1000000000LL && n <= AW_MAX_UNIX_SEC) {
+            return n * 1000LL;
+        }
+        return 0;
+    }
+    if (ty == SQLITE_TEXT) {
+        const char *s = (const char *)sqlite3_column_text(q, col);
+        if (!s || !*s) {
+            return 0;
+        }
+        long long ms = aw_parse_rfc3339_ms(s);
+        if (ms > 0) {
+            return ms;
+        }
+        char *end = NULL;
+        long long n = strtoll(s, &end, 10);
+        if (end && end != s && *end == '\0' && n > 0) {
+            if (n > 1000000000000LL && n <= AW_MAX_UNIX_SEC * 1000LL) {
+                return n;
+            }
+            if (n > 1000000000LL && n <= AW_MAX_UNIX_SEC) {
+                return n * 1000LL;
+            }
+        }
+    }
+    return 0;
+}
+
+static void aw_quota_map_label(const char *raw, char *out, size_t cap) {
+    if (!raw || !*raw || !out || !cap) {
+        if (out && cap) {
+            out[0] = '\0';
+        }
+        return;
+    }
+    if (strcmp(raw, "five_hour") == 0 || strcmp(raw, "5h") == 0) {
+        (void)snprintf(out, cap, "5h");
+    } else if (strcmp(raw, "seven_day") == 0 || strcmp(raw, "7d") == 0) {
+        (void)snprintf(out, cap, "7d");
+    } else if (strcmp(raw, "seven_day_opus") == 0) {
+        (void)snprintf(out, cap, "7d opus");
+    } else if (strcmp(raw, "seven_day_sonnet") == 0) {
+        (void)snprintf(out, cap, "7d sonnet");
+    } else if (strcmp(raw, "seven_day_oauth_apps") == 0) {
+        (void)snprintf(out, cap, "7d oauth");
+    } else if (strcmp(raw, "seven_day_overage_included") == 0) {
+        (void)snprintf(out, cap, "7d overage");
+    } else if (strcmp(raw, "overage") == 0) {
+        (void)snprintf(out, cap, "overage");
+    } else {
+        char clean[32];
+        pic_acp_sanitize(raw, clean, sizeof clean, 20);
+        for (char *p = clean; *p; p++) {
+            if (*p == '_') {
+                *p = ' ';
+            }
+        }
+        (void)snprintf(out, cap, "%s", clean);
+    }
+}
+
+static int aw_quota_rank(const char *label) {
+    if (!label) {
+        return 99;
+    }
+    if (strcmp(label, "5h") == 0) {
+        return 0;
+    }
+    if (strcmp(label, "7d") == 0) {
+        return 1;
+    }
+    if (strncmp(label, "7d ", 3) == 0) {
+        return 2;
+    }
+    if (strcmp(label, "overage") == 0) {
+        return 3;
+    }
+    return 4;
+}
+
+static void aw_quota_upsert(aw_quota_win *arr, int *n, const aw_quota_win *w) {
+    if (!w->label[0]) {
+        return;
+    }
+    for (int i = 0; i < *n; i++) {
+        if (strcmp(arr[i].label, w->label) == 0) {
+            arr[i] = *w;
+            return;
+        }
+    }
+    if (*n < AW_QUOTA_MAX_WINDOWS) {
+        arr[(*n)++] = *w;
+    }
+}
+
+static int aw_quota_encode(sqlite3 *db, const aw_quota_win *arr, int n, char *out, size_t cap) {
+    sqlite3_str *s;
+    char *fin;
+    int ord[AW_QUOTA_MAX_WINDOWS];
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    if (!db || !arr || n <= 0 || !out || cap < 3) {
+        return 0;
+    }
+    for (int i = 0; i < n; i++) {
+        ord[i] = i;
+    }
+    /* Stable insertion sort by canonical window rank (5h, 7d, 7d *, overage, other). */
+    for (int i = 1; i < n; i++) {
+        int key = ord[i], j = i - 1;
+        int kr = aw_quota_rank(arr[key].label);
+        while (j >= 0 && aw_quota_rank(arr[ord[j]].label) > kr) {
+            ord[j + 1] = ord[j];
+            j--;
+        }
+        ord[j + 1] = key;
+    }
+    s = sqlite3_str_new(db);
+    if (!s) {
+        return 0;
+    }
+    sqlite3_str_appendall(s, "[");
+    int emitted = 0;
+    for (int i = 0; i < n; i++) {
+        const aw_quota_win *w = &arr[ord[i]];
+        sqlite3_stmt *q = NULL;
+        char *item = NULL;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT json_object('label', ?1, 'used_pct', ?2, 'remaining', ?3, 'limit', ?4,"
+                " 'unit', ?5, 'reset_ms', ?6, 'observed_ms', ?7, 'source', ?8)",
+                -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, w->label, -1, SQLITE_STATIC);
+            sqlite3_bind_double(q, 2, w->used_pct);
+            sqlite3_bind_int64(q, 3, w->remaining);
+            sqlite3_bind_int64(q, 4, w->limit);
+            sqlite3_bind_text(q, 5, w->unit[0] ? w->unit : "pct", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(q, 6, w->reset_ms);
+            sqlite3_bind_int64(q, 7, w->observed_ms);
+            sqlite3_bind_text(q, 8, w->source[0] ? w->source : "acp", -1, SQLITE_STATIC);
+            if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+                item = strdup((const char *)sqlite3_column_text(q, 0));
+            }
+        }
+        sqlite3_finalize(q);
+        if (!item) {
+            continue;
+        }
+        size_t need = (size_t)sqlite3_str_length(s) + (emitted ? 1u : 0u) + strlen(item) + 2u;
+        if (need >= cap) {
+            free(item);
+            break;
+        }
+        if (emitted) {
+            sqlite3_str_appendall(s, ",");
+        }
+        sqlite3_str_appendall(s, item);
+        free(item);
+        emitted++;
+    }
+    sqlite3_str_appendall(s, "]");
+    fin = sqlite3_str_finish(s);
+    if (!fin || emitted == 0) {
+        sqlite3_free(fin);
+        out[0] = '\0';
+        return 0;
+    }
+    (void)snprintf(out, cap, "%s", fin);
+    sqlite3_free(fin);
+    return emitted;
+}
+
+static void aw_quota_decode_into(sqlite3 *db, const char *json, aw_quota_win *arr, int *n) {
+    sqlite3_stmt *q = NULL;
+    if (!db || !json || !*json) {
+        return;
+    }
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT coalesce(json_extract(value, '$.label'), json_extract(value, '$.name'), ''),"
+            " coalesce(json_extract(value, '$.used_pct'), -1.0),"
+            " coalesce(json_extract(value, '$.remaining'), -1),"
+            " coalesce(json_extract(value, '$.limit'), -1),"
+            " coalesce(json_extract(value, '$.unit'), 'pct'),"
+            " coalesce(json_extract(value, '$.reset_ms'), 0),"
+            " coalesce(json_extract(value, '$.observed_ms'), 0),"
+            " coalesce(json_extract(value, '$.source'), 'acp')"
+            " FROM json_each(?1) WHERE json_valid(?1) AND json_type(?1) = 'array' AND type = 'object'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, json, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            aw_quota_win w;
+            const char *lab = (const char *)sqlite3_column_text(q, 0);
+            if (!lab || !*lab) {
+                continue;
+            }
+            memset(&w, 0, sizeof w);
+            (void)snprintf(w.label, sizeof w.label, "%s", lab);
+            w.used_pct = sqlite3_column_double(q, 1);
+            w.remaining = sqlite3_column_int64(q, 2);
+            w.limit = sqlite3_column_int64(q, 3);
+            (void)snprintf(w.unit, sizeof w.unit, "%s", (const char *)sqlite3_column_text(q, 4));
+            w.reset_ms = sqlite3_column_int64(q, 5);
+            w.observed_ms = sqlite3_column_int64(q, 6);
+            (void)snprintf(w.source, sizeof w.source, "%s", (const char *)sqlite3_column_text(q, 7));
+            aw_quota_upsert(arr, n, &w);
+        }
+    }
+    sqlite3_finalize(q);
+}
+
+static int aw_quota_merge_db(sqlite3 *db, const char *existing_json, const char *incoming_json, char *out, size_t cap) {
+    aw_quota_win arr[AW_QUOTA_MAX_WINDOWS];
+    int n = 0;
+    aw_quota_decode_into(db, existing_json, arr, &n);
+    aw_quota_decode_into(db, incoming_json, arr, &n);
+    return aw_quota_encode(db, arr, n, out, cap);
+}
+
+int pic_acp_quota_merge_json(const char *existing_json, const char *incoming_json, char *out, size_t cap) {
+    sqlite3 *db = NULL;
+    int n = 0;
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    if (!out || cap < 3) {
+        return 0;
+    }
+    if (sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return 0;
+    }
+    n = aw_quota_merge_db(db, existing_json, incoming_json, out, cap);
+    sqlite3_close(db);
+    return n;
+}
+
+static int aw_quota_from_rl_obj(sqlite3 *db, const char *rl_json, long long now_ms, aw_quota_win *arr, int *n) {
+    sqlite3_stmt *q = NULL;
+    int added = 0;
+    if (!db || !rl_json || !*rl_json) {
+        return 0;
+    }
+    /* 1. Claude Code SDK unifiedWindows map: {"five_hour": {...}, "seven_day": {...}, ...} */
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT key, json_extract(value, '$.utilization'), coalesce(json_extract(value, '$.status'), ''),"
+            " coalesce(json_extract(value, '$.resetsAt'), json_extract(value, '$.resets_at'),"
+            "          json_extract(value, '$.resetAt'), json_extract(value, '$.reset_ms'))"
+            " FROM json_each(?1, '$.unifiedWindows')"
+            " WHERE json_valid(?1) AND json_type(?1, '$.unifiedWindows') = 'object' AND type = 'object'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, rl_json, -1, SQLITE_STATIC);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *k = (const char *)sqlite3_column_text(q, 0);
+            int uty = sqlite3_column_type(q, 1);
+            const char *st = (const char *)sqlite3_column_text(q, 2);
+            double pct = -1.0;
+            if (uty == SQLITE_INTEGER || uty == SQLITE_FLOAT) {
+                double d = sqlite3_column_double(q, 1);
+                if (isfinite(d) && d >= 0.0) {
+                    pct = d <= 1.0 ? d * 100.0 : (d > 100.0 ? 100.0 : d);
+                }
+            } else if (st && strcasecmp(st, "rejected") == 0) {
+                pct = 100.0;
+            }
+            if (pct >= 0.0) {
+                aw_quota_win w;
+                memset(&w, 0, sizeof w);
+                aw_quota_map_label(k, w.label, sizeof w.label);
+                w.used_pct = pct;
+                w.remaining = -1;
+                w.limit = -1;
+                (void)snprintf(w.unit, sizeof w.unit, "pct");
+                w.reset_ms = aw_parse_reset_col(q, 3);
+                w.observed_ms = now_ms;
+                (void)snprintf(w.source, sizeof w.source, "acp");
+                if (w.label[0]) {
+                    aw_quota_upsert(arr, n, &w);
+                    added++;
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    q = NULL;
+
+    /* 2. Top-level rateLimitType / utilization / resetsAt / status (when unifiedWindows absent or missing it). */
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT coalesce(json_extract(?1, '$.rateLimitType'), json_extract(?1, '$.rate_limit_type'), ''),"
+            " json_extract(?1, '$.utilization'), coalesce(json_extract(?1, '$.status'), ''),"
+            " coalesce(json_extract(?1, '$.resetsAt'), json_extract(?1, '$.resets_at'),"
+            "          json_extract(?1, '$.resetAt'), json_extract(?1, '$.reset_ms'))"
+            " WHERE json_valid(?1) AND json_type(?1) = 'object'",
+            -1, &q, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, rl_json, -1, SQLITE_STATIC);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            const char *k = (const char *)sqlite3_column_text(q, 0);
+            int uty = sqlite3_column_type(q, 1);
+            const char *st = (const char *)sqlite3_column_text(q, 2);
+            double pct = -1.0;
+            if (uty == SQLITE_INTEGER || uty == SQLITE_FLOAT) {
+                double d = sqlite3_column_double(q, 1);
+                if (isfinite(d) && d >= 0.0) {
+                    pct = d <= 1.0 ? d * 100.0 : (d > 100.0 ? 100.0 : d);
+                }
+            } else if (st && strcasecmp(st, "rejected") == 0) {
+                pct = 100.0;
+            }
+            if (k && *k && pct >= 0.0) {
+                aw_quota_win w;
+                int seen = 0;
+                memset(&w, 0, sizeof w);
+                aw_quota_map_label(k, w.label, sizeof w.label);
+                for (int i = 0; i < *n; i++) {
+                    if (strcmp(arr[i].label, w.label) == 0) {
+                        seen = 1;
+                        break;
+                    }
+                }
+                if (!seen && w.label[0]) {
+                    w.used_pct = pct;
+                    w.remaining = -1;
+                    w.limit = -1;
+                    (void)snprintf(w.unit, sizeof w.unit, "pct");
+                    w.reset_ms = aw_parse_reset_col(q, 3);
+                    w.observed_ms = now_ms;
+                    (void)snprintf(w.source, sizeof w.source, "acp");
+                    aw_quota_upsert(arr, n, &w);
+                    added++;
+                }
+            }
+        }
+    }
+    sqlite3_finalize(q);
+    return added;
+}
+
+static int aw_extract_quota_update(sqlite3 *db, const char *upd_obj, long long now_ms, char *out, size_t cap) {
+    aw_quota_win arr[AW_QUOTA_MAX_WINDOWS];
+    int n = 0;
+    char *rl;
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    if (!db || !upd_obj || !out || cap < 3) {
+        return 0;
+    }
+    /* Claude Code ACP (_meta."_claude/rateLimit") or generic _meta.rateLimit. */
+    rl = aw_text(
+        db,
+        "SELECT coalesce("
+        " CASE WHEN json_type(?1, '$._meta.\"_claude/rateLimit\"') = 'object' THEN json_extract(?1, '$._meta.\"_claude/rateLimit\"') END,"
+        " CASE WHEN json_type(?1, '$._meta.rateLimit') = 'object' THEN json_extract(?1, '$._meta.rateLimit') END)",
+        upd_obj, NULL);
+    if (rl) {
+        (void)aw_quota_from_rl_obj(db, rl, now_ms, arr, &n);
+        free(rl);
+    }
+    /* Generic _meta.quota.windows array (normalized or {label|name, used_pct|utilization, resetsAt|reset_ms}). */
+    {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT coalesce(json_extract(value, '$.label'), json_extract(value, '$.name'), ''),"
+                " coalesce(json_extract(value, '$.used_pct'), json_extract(value, '$.usedPercent'),"
+                "          json_extract(value, '$.utilization')),"
+                " coalesce(json_extract(value, '$.reset_ms'), json_extract(value, '$.resetsAt'),"
+                "          json_extract(value, '$.resets_at'), json_extract(value, '$.resetAt'))"
+                " FROM json_each(?1, '$._meta.quota.windows')"
+                " WHERE json_valid(?1) AND json_type(?1, '$._meta.quota.windows') = 'array' AND type = 'object'",
+                -1, &q, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, upd_obj, -1, SQLITE_STATIC);
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                const char *lab = (const char *)sqlite3_column_text(q, 0);
+                int uty = sqlite3_column_type(q, 1);
+                if (lab && *lab && (uty == SQLITE_INTEGER || uty == SQLITE_FLOAT)) {
+                    double d = sqlite3_column_double(q, 1);
+                    if (isfinite(d) && d >= 0.0) {
+                        aw_quota_win w;
+                        memset(&w, 0, sizeof w);
+                        aw_quota_map_label(lab, w.label, sizeof w.label);
+                        w.used_pct = d <= 1.0 ? d * 100.0 : (d > 100.0 ? 100.0 : d);
+                        w.remaining = -1;
+                        w.limit = -1;
+                        (void)snprintf(w.unit, sizeof w.unit, "pct");
+                        w.reset_ms = aw_parse_reset_col(q, 2);
+                        w.observed_ms = now_ms;
+                        (void)snprintf(w.source, sizeof w.source, "acp");
+                        if (w.label[0]) {
+                            aw_quota_upsert(arr, &n, &w);
+                        }
+                    }
+                }
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    return n > 0 ? aw_quota_encode(db, arr, n, out, cap) : 0;
+}
+
+static void aw_apply_quota_json(sqlite3 *db, const char *qjson, const pic_acp_callbacks *cb,
+                                pic_acp_prompt_result *out) {
+    if (!qjson || !*qjson) {
+        return;
+    }
+    if (out) {
+        char merged[PIC_ACP_QUOTA_CAP];
+        if (aw_quota_merge_db(db, out->quota_json, qjson, merged, sizeof merged) > 0) {
+            (void)snprintf(out->quota_json, sizeof out->quota_json, "%s", merged);
+        }
+    }
+    if (cb && cb->on_quota) {
+        cb->on_quota(cb->ctx, qjson);
+    }
+}
+
 static void aw_handle_notification(pic_acp_conn *c, const char *msg, const pic_acp_callbacks *cb,
                                    pic_acp_prompt_result *out) {
     char *method = aw_text(c->db, "SELECT json_extract(?1, '$.method')", msg, NULL);
@@ -879,6 +1358,12 @@ static void aw_handle_notification(pic_acp_conn *c, const char *msg, const pic_a
         }
         if (cb && cb->on_usage && (used >= 0 || size >= 0 || has_cost)) {
             cb->on_usage(cb->ctx, used, size, has_cost ? cost : 0.0, has_cost);
+        }
+        {
+            char qjson[PIC_ACP_QUOTA_CAP];
+            if (aw_extract_quota_update(c->db, upd_obj, aw_now_ms(), qjson, sizeof qjson) > 0) {
+                aw_apply_quota_json(c->db, qjson, cb, out);
+            }
         }
     }
     free(kind);
@@ -2442,6 +2927,21 @@ int pic_acp_prompt_ex(pic_acp_conn *c, const char *session_id, const char *promp
     if (!rep.msg || aw_has_error(c->db, rep.msg)) {
         if (rep.msg && aw_has_error(c->db, rep.msg)) {
             out->recoverable = 1;
+            /* Claude Code ACP attaches error.data.rateLimit on rate-limit rejections before any usage_update. */
+            char *err_rl = aw_text(
+                c->db,
+                "SELECT json_extract(?1, '$.error.data.rateLimit') WHERE json_type(?1, '$.error.data.rateLimit') = 'object'",
+                rep.msg, NULL);
+            if (err_rl) {
+                aw_quota_win arr[AW_QUOTA_MAX_WINDOWS];
+                int n = 0;
+                char qjson[PIC_ACP_QUOTA_CAP];
+                if (aw_quota_from_rl_obj(c->db, err_rl, aw_now_ms(), arr, &n) > 0 &&
+                    aw_quota_encode(c->db, arr, n, qjson, sizeof qjson) > 0) {
+                    aw_apply_quota_json(c->db, qjson, cb, out);
+                }
+                free(err_rl);
+            }
         }
         aw_say_refusal(c, &rep, err, errcap);
         aw_reply_free(&rep);

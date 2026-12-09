@@ -27,8 +27,8 @@ removes the previous key so credentials are never sent to a different host.
 ## Listing, testing and removing
 
 - `pic harnesses` or `pic harnesses list` lists every saved harness, its transport (`stdio` or
-  `http`), target command or URL, last probed agent name and version, pinned CA, and auth state.
-  Add `--json` for machine-readable output.
+  `http`), target command or URL, last probed agent name and version, last observed quota windows,
+  pinned CA, and auth state. Add `--json` for machine-readable output.
 - `pic harnesses test NAME` connects to `NAME`, runs the ACP `initialize` handshake, records the
   agent's name, version, and capabilities, and prints a summary (exiting 1 if the handshake fails).
 - `pic harnesses remove NAME` forgets the harness and deletes any sealed credential stored for it.

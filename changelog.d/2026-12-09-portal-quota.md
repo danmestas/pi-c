@@ -1,0 +1,1 @@
+- Portal Mode, `/auth`, and `pic harnesses list` now show remaining quota and reset times reported by ACP subharnesses (including Claude subscription rate-limit windows), persisted across portal sessions.

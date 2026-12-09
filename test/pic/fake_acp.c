@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static FILE *logf;
@@ -214,6 +215,42 @@ static void handle_prompt(long long id, const char *line) {
              "\"cost\":{\"amount\":0.0235,\"currency\":\"USD\"}}}}");
         emit_text_chunk("USAGE_ONLY_OK");
         (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(cmd, "quota-update") == 0) {
+        long long now_s = (long long)time(NULL);
+        long long r5h = now_s + 3600;
+        long long r7d = now_s + 3 * 3600 + 1800;
+        (void)snprintf(
+            out, sizeof out,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+            "\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":45333,\"size\":1000000,"
+            "\"_meta\":{\"_claude/rateLimit\":{\"status\":\"allowed_warning\",\"resetsAt\":%lld,"
+            "\"rateLimitType\":\"seven_day\",\"utilization\":0.94,\"unifiedWindows\":{"
+            "\"five_hour\":{\"utilization\":0.28,\"resetsAt\":%lld,\"status\":\"allowed\"},"
+            "\"seven_day\":{\"utilization\":0.94,\"resetsAt\":%lld,\"status\":\"allowed_warning\"}}}}}}}",
+            r7d, r5h, r7d);
+        emit(out);
+        /* Follow-up usage_update without _claude/rateLimit (real Claude ACP sends cost second). */
+        emit("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-acp-1\","
+             "\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":45333,\"size\":1000000,"
+             "\"cost\":{\"amount\":0.012,\"currency\":\"USD\"}}}}");
+        emit_text_chunk("QUOTA_UPDATE_OK");
+        (void)snprintf(out, sizeof out, "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"stopReason\":\"end_turn\"}}", id);
+        emit(out);
+        return;
+    }
+
+    if (strcmp(cmd, "quota-reject") == 0) {
+        long long r5h = (long long)time(NULL) + 1800;
+        (void)snprintf(
+            out, sizeof out,
+            "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32000,\"message\":\"rate limited\","
+            "\"data\":{\"rateLimit\":{\"status\":\"rejected\",\"rateLimitType\":\"five_hour\","
+            "\"utilization\":1.0,\"resetsAt\":%lld}}}}",
+            id, r5h);
         emit(out);
         return;
     }

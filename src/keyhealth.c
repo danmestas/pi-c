@@ -981,5 +981,5 @@ const pic_cred_health_ops pic_keyhealth_ops = {
     pic_keyhealth_classify,       pic_keyhealth_message,        pic_keyhealth_headline,
     pic_keyhealth_offers,         pic_keyhealth_phrase,         pic_keyhealth_alert,
     pic_keyhealth_bad,            pic_keyhealth_until,          pic_keyhealth_parse_windows,
-    pic_keyhealth_windows_inline, pic_keyhealth_windows_detail, pic_keyhealth_meter,
-    pic_keyhealth_age_str};
+    pic_keyhealth_windows_inline, pic_keyhealth_windows_cli,    pic_keyhealth_windows_detail,
+    pic_keyhealth_meter,          pic_keyhealth_age_str};

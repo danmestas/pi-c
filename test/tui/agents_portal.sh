@@ -542,3 +542,34 @@ EOF14B
 n_ids=$("$SQL" "$T/portal_harness_first.j" "SELECT count(DISTINCT id) FROM pic_subagent WHERE harness = 'fake-acp'")
 [ "$n_ids" = 2 ] || fail "portal_harness_first: expected 2 distinct fake-acp portals, got '$n_ids'"
 printf 'PASS: /portal HARNESS spawns a fresh live portal even with one prior <harness>/<slug> row\n'
+
+# 15. Portal Mode quota display: live _claude/rateLimit windows appear in the portal footer (remaining % + reset time)
+#     and in /auth under portals, persist in pic harnesses list, and show immediately in a fresh portal before any turn.
+drive portal_quota_live --harness fake-acp <<'EOF15A'
+expect portal
+expect subharness fake-acp/
+send quota-update\r
+expect QUOTA_UPDATE_OK
+expect 5h: 72% left (resets
+expect 7d: 6% left (resets
+send /auth\r
+expect Auth
+expect portals
+expect fake-acp
+expect 7d: 6% left (resets
+send \x1b
+sleep 100
+send \x04\x04
+EOF15A
+hlist=$("$PIC" harnesses list)
+printf '%s' "$hlist" | grep -q 'quota:.*5h 72%.*7d 6%' || fail "portal_quota: pic harnesses list missing quota: $hlist"
+hjson=$("$PIC" harnesses list --json)
+printf '%s' "$hjson" | grep -q '"quotaWindows"' || fail "portal_quota: pic harnesses list --json missing quotaWindows"
+drive portal_quota_persist --harness fake-acp <<'EOF15B'
+expect portal
+expect subharness fake-acp/
+expect 5h: 72% left (resets
+expect 7d: 6% left (resets
+send \x04\x04
+EOF15B
+printf 'PASS: Portal Mode displays live ACP quota left and reset time, surfaces it in /auth and pic harnesses list, and persists across new portals\n'

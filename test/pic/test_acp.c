@@ -48,6 +48,8 @@ typedef struct {
     long long last_usage_size;
     double last_usage_cost;
     int last_usage_has_cost;
+    int quota_calls;
+    char last_quota[PIC_ACP_QUOTA_CAP];
     int stop_write_fd; /* if >= 0, written when "STARTING" text chunk arrives */
 } test_cb_ctx;
 
@@ -99,6 +101,12 @@ static void cb_usage(void *ctx, long long used, long long size, double cost_usd,
         t->last_usage_cost = cost_usd;
         t->last_usage_has_cost = 1;
     }
+}
+
+static void cb_quota(void *ctx, const char *quota_json) {
+    test_cb_ctx *t = ctx;
+    t->quota_calls++;
+    (void)snprintf(t->last_quota, sizeof t->last_quota, "%s", quota_json ? quota_json : "");
 }
 
 static pic_acp_perm_decision cb_perm(void *ctx, const char *params_json, int stop_fd, char *option_id_out,
@@ -185,6 +193,7 @@ static void run_protocol_suite(const char *label, pic_acp_conn *conn, const char
     cb.on_tool = cb_tool;
     cb.on_subagent = cb_subagent;
     cb.on_usage = cb_usage;
+    cb.on_quota = cb_quota;
     cb.on_permission = cb_perm;
     cb.on_fs_read = cb_fs_read;
     cb.on_fs_write = cb_fs_write;
@@ -235,6 +244,30 @@ static void run_protocol_suite(const char *label, pic_acp_conn *conn, const char
            "usage-bogus ignored non-numeric/boolean/negative updates in callback");
     expect(res.context_used == 50000 && res.context_size == 200000 && res.has_cost && fabs(res.cost_usd - 0.04) < 1e-6,
            "usage-bogus ignored non-numeric/boolean/negative updates in prompt result");
+    pic_acp_prompt_result_free(&res);
+
+    /* 1d. Claude ACP _meta["_claude/rateLimit"] quota windows + preservation across cost-only follow-up frame. */
+    tctx.quota_calls = 0;
+    tctx.last_quota[0] = '\0';
+    expect(pic_acp_prompt(conn, sid, "quota-update", &cb, -1, &res, err, sizeof err) == 0, "quota-update succeeds");
+    expect(res.text && strcmp(res.text, "QUOTA_UPDATE_OK") == 0, "quota-update text");
+    expect(tctx.quota_calls == 1, "quota-update invoked on_quota once");
+    expect(strstr(tctx.last_quota, "\"label\":\"5h\"") != NULL && strstr(tctx.last_quota, "\"used_pct\":28") != NULL,
+           "quota-update parsed 5h unified window");
+    expect(strstr(tctx.last_quota, "\"label\":\"7d\"") != NULL && strstr(tctx.last_quota, "\"used_pct\":94") != NULL,
+           "quota-update parsed 7d unified window");
+    expect(strstr(res.quota_json, "\"label\":\"5h\"") != NULL && strstr(res.quota_json, "\"label\":\"7d\"") != NULL,
+           "quota-update preserved quota_json across follow-up cost usage_update");
+    expect(res.has_cost && fabs(res.cost_usd - 0.012) < 1e-6, "quota-update also captured follow-up cost");
+    pic_acp_prompt_result_free(&res);
+
+    /* 1e. Rate-limit rejection error.data.rateLimit extracts 100%-used window even on error. */
+    tctx.quota_calls = 0;
+    tctx.last_quota[0] = '\0';
+    expect(pic_acp_prompt(conn, sid, "quota-reject", &cb, -1, &res, err, sizeof err) == -1, "quota-reject fails with -1");
+    expect(tctx.quota_calls == 1, "quota-reject invoked on_quota");
+    expect(strstr(res.quota_json, "\"label\":\"5h\"") != NULL && strstr(res.quota_json, "\"used_pct\":100") != NULL,
+           "quota-reject extracted exhausted 5h window from error.data.rateLimit");
     pic_acp_prompt_result_free(&res);
 
     /* 2. fs/read_text_file inside workspace succeeds. */
@@ -1199,6 +1232,29 @@ int main(int argc, char **argv) {
                 expect(pic_acp_harness_test("rem", summary, sizeof summary, err, sizeof err) == 0,
                        "registry test http harness in noos");
                 expect(strstr(summary, "fake-acp 1.2.3") != NULL, "http test summary has fake-acp");
+                /* Quota window merge + per-harness persistence in userdb. */
+                {
+                    char merged[PIC_ACP_QUOTA_CAP] = "", stored[PIC_ACP_QUOTA_CAP] = "";
+                    const char *q1 =
+                        "[{\"label\":\"5h\",\"used_pct\":28,\"remaining\":null,\"limit\":null,\"unit\":\"pct\","
+                        "\"reset_ms\":1900000000000,\"observed_ms\":1800000000000,\"source\":\"acp\"}]";
+                    const char *q2 =
+                        "[{\"label\":\"7d\",\"used_pct\":94,\"remaining\":null,\"limit\":null,\"unit\":\"pct\","
+                        "\"reset_ms\":1900005000000,\"observed_ms\":1800000001000,\"source\":\"acp\"}]";
+                    expect(pic_acp_quota_merge_json(q1, q2, merged, sizeof merged) == 2,
+                           "pic_acp_quota_merge_json merges disjoint labels");
+                    expect(strstr(merged, "\"label\":\"5h\"") != NULL && strstr(merged, "\"label\":\"7d\"") != NULL &&
+                               strstr(merged, "\"label\":\"5h\"") < strstr(merged, "\"label\":\"7d\""),
+                           "merged windows keep canonical 5h-before-7d order");
+                    expect(pic_acp_harness_quota_merge("rem", q1, merged, sizeof merged) == 1,
+                           "harness_quota_merge stores first window");
+                    expect(pic_acp_harness_quota_merge("rem", q2, merged, sizeof merged) == 2,
+                           "harness_quota_merge merges second window into userdb");
+                    expect(pic_acp_harness_quota_get("rem", stored, sizeof stored) == 1,
+                           "harness_quota_get reads merged windows");
+                    expect(strstr(stored, "\"label\":\"5h\"") != NULL && strstr(stored, "\"label\":\"7d\"") != NULL,
+                           "persisted harness quota retains both 5h and 7d windows");
+                }
                 conn = pic_acp_harness_open("rem", ws, 5000, err, sizeof err);
                 expect(conn != NULL, "http pic_acp_harness_open succeeds in noos");
                 if (conn) {
