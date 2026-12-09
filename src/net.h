@@ -67,6 +67,8 @@ int pic_net_cert_matches_ip(const unsigned char *der, size_t len, const unsigned
  * another thread can end a read that would otherwise wait out its idle limit by writing to a pipe.
  * N's owner drains FD before its next connection. */
 void pic_net_stop_fd(pic_net *n, int fd);
+/* Absolute monotonic deadline in milliseconds, across all connections on N; 0: no cap. */
+void pic_net_limit_until(pic_net *n, long long deadline_ms);
 
 /* Connects to host:port within idle_seconds of no progress and
  * deadline_seconds overall (the deadline also covers later reads and

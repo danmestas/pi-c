@@ -58,6 +58,7 @@
 #include "search.h"
 #include "subagent.h"
 #include "webfetch.h"
+#include "alpha.h"
 #include "websearch.h"
 #include "settings.h"
 #include "share.h"
@@ -6759,6 +6760,7 @@ int main(int argc, char **argv) {
     (void)pic_tool_register(&pic_websearch_tool); /* a web search through Brave, on by default (websearch.c) */
     (void)pic_tool_register(&pic_wake_tool); /* loops, monitors and goals the model starts (goal.c) */
     pic_subagent_register_tools(); /* agent, agent_inspect, agent_steer, agent_stop, agent_permission (subagent.c) */
+    (void)pic_tool_register(&pic_alpha_tool); /* zit alpha structural clone search and semantic blame/log, off by default (alpha.c) */
     (void)pic_tool_register(&pic_codemode_tool); /* scripts that call the other tools, off by default (codemode.c) */
 #ifdef PIC_FAULTS
     main_test_tool_register();

@@ -163,6 +163,22 @@ static int mock_prompt(void *conn, const char *session_id, const char *prompt_te
     int gate_entered_fd = (turn_num == 1 && mock_cfg.use_gate) ? mock_cfg.gate_entered_fd : -1;
     pthread_mutex_unlock(&mock_mu);
 
+    if (prompt_text && strcmp(prompt_text, "fail-recoverable") == 0) {
+        if (out) {
+            out->recoverable = 1;
+        }
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "transient upstream 529");
+        }
+        return -1;
+    }
+    if (prompt_text && strcmp(prompt_text, "fail-fatal") == 0) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "harness process exited");
+        }
+        return -1;
+    }
+
     if (gate_fd >= 0) {
         if (gate_entered_fd >= 0) {
             char b = 1;
@@ -845,7 +861,7 @@ static void *delayed_ask_answer(void *arg) {
     char b = 0;
     struct pollfd p = {a->ready_fd, POLLIN, 0};
     (void)poll(&p, 1, 2000);
-    (void)read(a->ready_fd, &b, 1);
+    assert(read(a->ready_fd, &b, 1) == 1);
     /* Give waiter 15 ms to enter poll() on asks.bell, then answer. */
     (void)poll(NULL, 0, 15);
     {
@@ -908,7 +924,7 @@ static void test_event_driven_and_queue_interrupt(const char *tmp) {
         {
             struct pollfd ep = {entered[0], POLLIN, 0};
             assert(poll(&ep, 1, 2000) == 1);
-            (void)read(entered[0], &b, 1);
+            assert(read(entered[0], &b, 1) == 1);
         }
 
         /* Drain push event fd via poll (zero sleep!): must see state="running", running:1! */
@@ -984,7 +1000,7 @@ static void test_event_driven_and_queue_interrupt(const char *tmp) {
         {
             struct pollfd ep = {entered[0], POLLIN, 0};
             assert(poll(&ep, 1, 5000) == 1);
-            (void)read(entered[0], &b, 1);
+            assert(read(entered[0], &b, 1) == 1);
         }
         /* Queue one message, then interrupt -> interrupt preempts both Turn 1 AND pending queue! */
         assert(pic_subagent_steer(db, id, "stale-queued", 0, 0, NULL, 0, err, sizeof err) == 0);
@@ -1139,7 +1155,7 @@ static void test_review_regressions(const char *tmp) {
         {
             struct pollfd ep = {entered[0], POLLIN, 0};
             assert(poll(&ep, 1, 2000) == 1);
-            (void)read(entered[0], &b, 1);
+            assert(read(entered[0], &b, 1) == 1);
         }
 
         /* Insert 18 cross-process queued steers (> SA_QUEUE_MAX = 16) into pic_subagent_ctrl,
@@ -1805,6 +1821,47 @@ static void test_usability_polish(const char *tmp) {
     assert(json != NULL);
     assert(strstr(json, "\"title\":\"Check src/acp_wire.h and summarize\"") != NULL);
     free(json);
+
+    /* 3. Recoverable turn error in Portal Mode keeps the live session idle and steerable;
+     *    a fatal transport error terminates it, and non-portal subagents still fail on errors. */
+    memset(&cap, 0, sizeof cap);
+    pic_subagent_event_drain(NULL);
+    pic_events_set_active(&ev);
+    assert(pic_subagent_steer(db, id1, "fail-recoverable", 0, 1, st, sizeof st, err, sizeof err) == 0);
+    pic_subagent_event_drain(&evs);
+    pic_events_set_active(NULL);
+    assert(strcmp(st, "idle") == 0);
+    assert(capture_has(&cap, "\"deltaKind\":\"error\"", "transient upstream 529"));
+    assert(pic_subagent_steer(db, id1, "continue", 0, 1, st, sizeof st, err, sizeof err) == 0);
+    assert(strcmp(st, "idle") == 0);
+    json = pic_subagent_inspect_json(db, id1, 0, 0, err, sizeof err);
+    assert(json != NULL);
+    assert(strstr(json, "transient upstream 529") != NULL);
+    assert(strstr(json, "continue") != NULL);
+    free(json);
+
+    assert(pic_subagent_steer(db, id1, "fail-fatal", 0, 1, st, sizeof st, err, sizeof err) == 0);
+    assert(strcmp(st, "failed") == 0);
+    assert(pic_subagent_steer(db, id1, "continue", 0, 1, st, sizeof st, err, sizeof err) == -1);
+    assert(strstr(err, "has terminated") != NULL);
+
+    {
+        char id_np[PIC_SUBAGENT_ID_CAP];
+        memset(&o, 0, sizeof o);
+        o.db_path = db;
+        o.workspace = ws;
+        o.parent_session = "sess-polish";
+        o.harness = "a2a-endpoint";
+        o.protocol = "a2a-mock";
+        o.task = "fail-recoverable";
+        o.deliver_mode = "wait";
+        assert(pic_subagent_spawn(&o, id_np, sizeof id_np, err, sizeof err) == 0);
+        json = pic_subagent_inspect_json(db, id_np, 0, 0, err, sizeof err);
+        assert(json != NULL);
+        assert(strstr(json, "\"state\":\"failed\"") != NULL);
+        free(json);
+        assert(pic_subagent_steer(db, id_np, "continue", 0, 1, st, sizeof st, err, sizeof err) == -1);
+    }
 
     pic_subagent_shutdown();
     assert(mock_cfg.opens == mock_cfg.closes);

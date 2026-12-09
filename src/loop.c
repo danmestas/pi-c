@@ -2160,10 +2160,11 @@ static int nested_call(void *ctx, pic_nested_call *calls, size_t n) {
         for (size_t k = 0; k < nrun && !pic_interrupted; k++) {
             int is_error = 0;
             char *result;
-            if (par[k].deadline_ms) { /* run here (a tool that runs alone): a command's timeout is the deadline */
+            if (par[k].deadline_ms) { /* no worker to stop: pass the deadline to the inline tool */
                 long long left = (par[k].deadline_ms - nested_now_ms() + 999) / 1000;
                 nest_item *it = par[k].ctx;
                 it->hooks.exec_seconds = left < 1 ? 1 : left < nc->exec_seconds ? (int)left : nc->exec_seconds;
+                it->hooks.deadline_ms = par[k].deadline_ms;
             }
             result = pic_toolset_run(nc->workspace, par[k].tool, par[k].args, par[k].hooks, &is_error);
             nested_done(par[k].ctx, result, is_error);

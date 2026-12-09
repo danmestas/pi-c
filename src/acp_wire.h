@@ -11,7 +11,9 @@
 #define PIC_ACP_FS_READ_CAP (2u << 20)
 
 /* Pluggable stdio pipe seam (registered by the root on hosted builds; NULL in no-OS builds).
- * recv sets *stopped = 1 (when non-NULL) ONLY when cancelled via stop_fd or pic_interrupted. */
+ * recv sets *stopped = 1 (when non-NULL) ONLY when cancelled via stop_fd or pic_interrupted.
+ * timeout_ms < 0 disables the idle timeout (waits until a line, EOF, stop_fd, or interrupt);
+ * timeout_ms == 0 defaults to 30000 ms. */
 typedef struct pic_acp_pipe pic_acp_pipe;
 typedef struct {
     pic_acp_pipe *(*start)(const char *const *argv, const char *const *env, const char *cwd, char *err, size_t errcap);
@@ -33,7 +35,7 @@ typedef struct {
     const char *const *argv; /* NULL-ended program and args */
     const char *const *env;  /* optional NULL-ended "NAME=VALUE" additions */
     const char *cwd;         /* optional working directory */
-    int timeout_ms;          /* idle/request timeout in ms (<= 0 defaults to 30000) */
+    int timeout_ms;          /* control RPC timeout in ms (<= 0 defaults to 30000); session/prompt waits without stdio idle timeout */
 } pic_acp_target;
 
 typedef struct pic_acp_conn pic_acp_conn;
@@ -97,10 +99,16 @@ typedef struct {
 } pic_acp_callbacks;
 
 typedef struct {
+    const char *mime;     /* e.g. "image/png" */
+    const char *data_b64; /* standard base64 payload */
+} pic_acp_image;
+
+typedef struct {
     char *text; /* accumulated agent_message_chunk text (malloc'd, NUL-terminated) */
     size_t text_len;
     char stop_reason[64];
     int cancelled;
+    int recoverable;         /* nonzero when prompt failed on a synchronized JSON-RPC error and session stays alive */
     double cost_usd;
     int has_cost;
     long long input_tokens;
@@ -161,6 +169,10 @@ int pic_acp_configure(pic_acp_conn *c, const char *session_id, const char *model
  * server-to-client requests until the matching response arrives or stop_fd fires. 0, or -1 with err. */
 int pic_acp_prompt(pic_acp_conn *c, const char *session_id, const char *prompt_text, const pic_acp_callbacks *cb,
                    int stop_fd, pic_acp_prompt_result *out_result, char *err, size_t errcap);
+/* Like pic_acp_prompt, with optional base64 image content blocks appended after the text block. */
+int pic_acp_prompt_ex(pic_acp_conn *c, const char *session_id, const char *prompt_text, const pic_acp_image *images,
+                      size_t nimages, const pic_acp_callbacks *cb, int stop_fd, pic_acp_prompt_result *out_result,
+                      char *err, size_t errcap);
 
 /* Sends a session/cancel notification for session_id. 0, or -1 with err. */
 int pic_acp_cancel(pic_acp_conn *c, const char *session_id, char *err, size_t errcap);

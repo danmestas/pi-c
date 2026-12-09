@@ -1,0 +1,1 @@
+- Added the `slice` action to the opt-in `alpha` tool to return matched clone declaration ranges with compact read-only C/H and Zig file-header closures (`include_headers`, default `true`).

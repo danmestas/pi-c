@@ -47,6 +47,7 @@ Pi. See [the lookup order](../manual/credentials.md#the-lookup-order).
 | `MAX_MCP_OUTPUT_TOKENS` | tokens | as Claude Code's: an MCP tool's result past this many tokens (four bytes each) reaches the model with its middle cut out; unset, 20 KB |
 | `MCP_TOOL_TIMEOUT` | milliseconds | as Claude Code's: how long an MCP tool's call may go without an answer, for every server, instead of each server's `--timeout` |
 | `PIC_CODEMODE` | on, off | whether the codemode tool is offered, before the setting `codemode`; the terminal sets it for its requests after `/codemode` |
+| `PIC_ZIT_BIN` | path | the `zit` binary the opt-in `alpha` tool runs instead of `zit` on `PATH` ([tools](../manual/tools.md#alpha)) |
 | `PIC_HOOK_OWNER` | id | set by the terminal interface for its request children, so `pic hooks end` ends what it began |
 | `PIC_ORIGIN` | person, phone, agent, wake, headless | what starts this pic's conversations; unset, a person when one is at a terminal, else headless. pic sets it for what it starts, and only a person's and a phone's are listed on a phone |
 | `PIC_PARENT` | JOURNAL/ID | with `PIC_ORIGIN=agent`, the conversation that started this pic; set by pic for its tool calls and hooks |

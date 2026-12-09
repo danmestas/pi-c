@@ -1,0 +1,1 @@
+- Images can now be pasted into pic and portaled ACP harnesses via Ctrl+V (including Finder image files and macOS NSImage formats), Kitty Cmd+V, drag-and-drop/bracketed image paths, and empty bracketed paste, and `/permissions allow` now switches cleanly from `read-only` across parent pic and all ACP harnesses (including `agy`).

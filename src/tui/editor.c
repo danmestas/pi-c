@@ -32,7 +32,7 @@ typedef struct {
 typedef struct {
     char *text;
     size_t cur;
-} snap;
+} edit_snap;
 
 /* What the last key did, for kill accumulation, yank-pop and typing undo units. */
 enum { ACT_NONE, ACT_KILL, ACT_YANK, ACT_TYPE };
@@ -55,7 +55,7 @@ struct tui_editor {
     size_t nring;
     int last;      /* what the previous key did: ACT_* */
     int jump;      /* waiting for the character to jump to: 1 forward, -1 backward, 0 none */
-    snap *undo;    /* undo snapshots, newest last */
+    edit_snap *undo;    /* undo snapshots, newest last */
     size_t nundo;
 };
 
@@ -615,7 +615,7 @@ size_t tui_editor_cursor(const tui_editor *e)
 static void snapshot(tui_editor *e)
 {
     char *t = strdup(e->buf ? e->buf : "");
-    snap *u;
+    edit_snap *u;
     if (!t)
         return;
     if (e->nundo == UNDO_MAX) {
@@ -652,7 +652,7 @@ static void undo(tui_editor *e)
 {
     if (e->nundo == 0)
         return;
-    snap *u = &e->undo[--e->nundo];
+    edit_snap *u = &e->undo[--e->nundo];
     set_text(e, u->text);
     e->cur = u->cur <= e->len ? u->cur : e->len;
     free(u->text);

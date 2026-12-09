@@ -158,6 +158,9 @@ analyze() {
                 ;;
         esac
         case "$p" in
+            src/alpha*|test/pic/alpha.sh)
+                add_targets run-alpha-dev
+                ;;
             src/webfetch*|src/websearch*|src/htmltext*|src/stripctl.h|test/pic/web*)
                 matched=1
                 need_fuzz=1

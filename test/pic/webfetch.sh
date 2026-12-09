@@ -59,6 +59,36 @@ if [ "$FAULTS" = no ]; then
     exit 0
 fi
 
+# On macOS a fetch must not enter a forked worker, even in a multi-tool reply.
+# The command must finish before the later fetch starts. No public network is used.
+if [ "$(uname -s)" = Darwin ]; then
+    fresh
+    serve "head:200:$T/hello.txt:Content-Type: text/plain"
+    printf 'tool exec sleep 1; echo first\traw web_fetch {"url":"http://127.0.0.1:%s/batch"}\ntext done\n' "$PORT" > "$T/script"
+    pic submit job fetch > /dev/null
+    PIC_TEST_WEB_LOOPBACK="$PORT" pic --json run --script "$T/script" > "$T/events"
+    order=$(grep -E '"type":"tool_execution_(start|end)"' "$T/events" |
+        cut -d'"' -f4 | paste -sd ' ' -)
+    [ "$order" = 'tool_execution_start tool_execution_end tool_execution_start tool_execution_end' ] ||
+        fail "macOS fetch was not run in sequence: $order"
+    [ -s "$T/log/1.req" ] || fail 'macOS fetch did not reach the server'
+    printf 'PASS: a macOS fetch in a multi-tool reply runs outside the forked workers\n'
+
+    # An inline fetch still has to obey codemode's shorter, absolute deadline.
+    fresh
+    serve "hang:$T/hello.txt:1"
+    printf 'tool raw codemode {"script":"// @options: {\\"timeout_ms\\": 1000}\\nawait tools.web_fetch({url: \\"http://127.0.0.1:%s/hang\\"});"}\ntext done\n' "$PORT" > "$T/script"
+    PIC_CODEMODE=on pic submit job fetch > /dev/null
+    PIC_CODEMODE=on PIC_TEST_WEB_LOOPBACK="$PORT" PIC_TEST_WEB_DEADLINE=20 \
+        perl -e 'alarm 10; exec @ARGV or die $!' "$PIC" --db "$DB" --workspace "$WS" run --script "$T/script" > /dev/null ||
+        fail 'nested fetch ran past the codemode deadline'
+    [ -s "$T/log/1.req" ] || fail 'nested fetch did not reach the server'
+    pic dump > "$T/out"
+    has 'the request ran past its deadline' 'nested web fetch'
+    has 'Script timed out: Execution timed out after 1000 ms' 'nested codemode deadline'
+    printf 'PASS: an inline web fetch honors the shorter codemode deadline\n'
+fi
+
 # HTML becomes readable text: scripts, styles, navigation and comments go; headings, links,
 # lists, code, quotes and tables stay; entities are decoded; relative links are made absolute.
 serve "head:200:$D/page.html:Content-Type: text/html; charset=utf-8"

@@ -1,0 +1,1 @@
+- Extended the opt-in `alpha` tool with `diff` (`zit diff --semantic`) and per-line `blame` (`zit blame --semantic`) actions, with clean error reporting on older `zit` binaries without `--semantic`.

@@ -31,7 +31,8 @@ printf '%s\n%s\n' "$T/ws/a.txt" "$T/ws/b.txt" > "$T/clip.files"
 : > "$T/none"
 
 "$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
-    "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$V/done.sse" &
+    "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/bash_hold.sse" "sse:$V/done.sse" \
+    "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
 spid=$!
 i=0
 while [ ! -s "$T/port" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || fail "server"; sleep 0.05; done
@@ -163,5 +164,63 @@ has "$T/log/8.req" "$IMG_BLOCK" "steer: the image reached the model"
 has "$T/log/8.req" 'look [image #1]' "steer: the text with its marker"
 hasnt "$T/log/7.req" 'look' "steer: not with the first request"
 printf 'PASS: an image goes with a steer to a running reply\n'
+
+# Bracketed paste of a local image path (drag-and-drop / terminal Cmd+V temp path), including spaces & quotes.
+cp "$T/dot.png" "$T/my shot.png"
+unset PIC_CLIPBOARD_IMAGE_FILE PIC_CLIPBOARD_FILES_FILE PIC_CLIPBOARD_TEXT_FILE
+drive bp_path regular <<EOS
+expect pic fake/m
+send look \e[200~'$T/my shot.png'\e[201~
+expect [image #1]
+send \r
+expect Hello, "world"
+send \x04\x04
+expect pic: conversation
+EOS
+has "$T/log/9.req" "$IMG_BLOCK" "bracketed image path: image reached the model"
+has "$T/log/9.req" '"text":"look [image #1]"' "bracketed image path: marker replaced path"
+
+# Empty bracketed paste (Cmd+V in terminals with no text on clipboard) falls back to clipboard image.
+export PIC_CLIPBOARD_IMAGE_FILE="$T/dot.png"
+drive bp_empty regular <<'EOS'
+expect pic fake/m
+send \e[200~\e[201~
+expect [image #1]
+send \r
+expect Hello, "world"
+send \x04\x04
+expect pic: conversation
+EOS
+has "$T/log/10.req" "$IMG_BLOCK" "empty bracketed paste: clipboard image attached"
+
+# Kitty Cmd+V (super+v: CSI 118;9 u) triggers clipboard image paste.
+drive cmd_v regular <<'EOS'
+expect pic fake/m
+send \e[118;9u
+expect [image #1]
+send \r
+expect Hello, "world"
+send \x04\x04
+expect pic: conversation
+EOS
+has "$T/log/11.req" "$IMG_BLOCK" "Kitty Cmd+V: clipboard image attached"
+
+# Copied image file in Finder (TUI_CLIP_FILES) attaches the image instead of pasting a raw path.
+printf '%s\n' "$T/my shot.png" > "$T/clip_img.files"
+unset PIC_CLIPBOARD_IMAGE_FILE
+export PIC_CLIPBOARD_FILES_FILE="$T/clip_img.files"
+drive clip_img_file regular <<'EOS'
+expect pic fake/m
+send \x16
+expect [image #1]
+send \r
+expect Hello, "world"
+send \x04\x04
+expect pic: conversation
+EOS
+has "$T/log/12.req" "$IMG_BLOCK" "copied image file: attached as image"
+unset PIC_CLIPBOARD_FILES_FILE
+printf 'PASS: bracketed image paths, empty bracketed paste, Kitty Cmd+V, and copied image files all attach images\n'
+
 [ -z "$(ls -A "$T/tmp")" ] || fail "temporary files left behind: $(ls -A "$T/tmp")"
 "$PIC" --db "$T/j" --workspace "$T/ws" check > /dev/null || fail "integrity"

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 348.48 348.48" role="img" aria-label="pic">
+<style>.ink{fill:#232323}.dot{fill:#c96d38}@media (prefers-color-scheme: dark){.ink{fill:#f2e3c4}.dot{fill:#e08a52}}</style>
+<path d="M1.44,1.44L260.64,1.44L260.64,174.24L174.24,174.24L174.24,87.84L87.84,87.84L87.84,174.24L174.24,174.24L174.24,260.64L87.84,260.64L87.84,347.04L1.44,347.04Z"  class="ink" />
+<path d="M260.64,347.04L347.04,347.04L347.04,174.24L260.64,174.24Z"  class="ink" />
+<path d="M260.64,102.24L289.44,102.24L289.44,73.44L260.64,73.44Z"  class="dot" />
+<path d="M289.44,73.44L347.04,73.44L347.04,44.64L289.44,44.64Z"  class="dot" />
+<path d="M289.44,131.04L347.04,131.04L347.04,102.24L289.44,102.24Z"  class="dot" />
+</svg>
