@@ -358,7 +358,7 @@ static int imgc_png_expand_pass(const unsigned char *raw, int pw, int ph, int fu
                     int ppb = 8 / f->depth;
                     int shift = (ppb - 1 - (x % ppb)) * f->depth;
                     unsigned mask = (1U << f->depth) - 1U;
-                    v = (s[x / ppb] >> shift) & mask;
+                    v = ((unsigned)s[x / ppb] >> shift) & mask;
                     g = imgc_scale_bits(v, f->depth);
                 } else if (f->depth == 8) {
                     v = s[x];
@@ -400,7 +400,7 @@ static int imgc_png_expand_pass(const unsigned char *raw, int pw, int ph, int fu
                     int ppb = 8 / f->depth;
                     int shift = (ppb - 1 - (x % ppb)) * f->depth;
                     unsigned mask = (1U << f->depth) - 1U;
-                    idx = (s[x / ppb] >> shift) & mask;
+                    idx = ((unsigned)s[x / ppb] >> shift) & mask;
                 } else {
                     idx = s[x];
                 }
@@ -494,7 +494,7 @@ static int imgc_decode_png(const unsigned char *data, size_t len, pic_rgba *out)
 
     if (interlace == 0) {
         uint64_t rb = ((uint64_t)w * (uint64_t)bits_pp + 7ULL) / 8ULL;
-        uint64_t tot = (uint64_t)h * (1ULL + rb);
+        uint64_t tot = (uint64_t)h * (rb + 1U);
         if (tot > (uint64_t)UINT_MAX || tot > (uint64_t)SIZE_MAX) {
             return -1;
         }
@@ -507,7 +507,7 @@ static int imgc_decode_png(const unsigned char *data, size_t len, pic_rgba *out)
             int ph = (h - a7_yoff[p] + a7_ystep[p] - 1) / a7_ystep[p];
             if (pw > 0 && ph > 0) {
                 uint64_t rb = ((uint64_t)pw * (uint64_t)bits_pp + 7ULL) / 8ULL;
-                tot += (uint64_t)ph * (1ULL + rb);
+                tot += (uint64_t)ph * (rb + 1U);
             }
         }
         if (tot > (uint64_t)UINT_MAX || tot > (uint64_t)SIZE_MAX) {
@@ -1221,7 +1221,7 @@ static int imgc_decode_jpeg(const unsigned char *data, size_t len, pic_rgba *out
                         goto fail;
                     }
                 } else {
-                    uint64_t pbytes = (uint64_t)comps[i].bx * 8ULL * (uint64_t)comps[i].by * 8ULL;
+                    uint64_t pbytes = (uint64_t)comps[i].bx * 8U * (uint64_t)comps[i].by * 8U;
                     if (pbytes > (uint64_t)SIZE_MAX) {
                         goto fail;
                     }
@@ -1426,7 +1426,7 @@ static int imgc_decode_jpeg(const unsigned char *data, size_t len, pic_rgba *out
     }
     if (progressive) {
         for (i = 0; i < ncomp; i++) {
-            uint64_t pbytes = (uint64_t)comps[i].bx * 8ULL * (uint64_t)comps[i].by * 8ULL;
+            uint64_t pbytes = (uint64_t)comps[i].bx * 8U * (uint64_t)comps[i].by * 8U;
             int by, bx;
             if (!qvalid[comps[i].tq] || pbytes > (uint64_t)SIZE_MAX) {
                 goto fail;
@@ -1613,10 +1613,10 @@ static int imgc_decode_gif(const unsigned char *data, size_t len, pic_rgba *out)
                 }
                 memcpy(lct, data + pos, (size_t)ct_size * 3);
                 pos += (size_t)ct_size * 3;
-                ct = lct;
+                ct = (const unsigned char (*)[3])lct;
             } else if (gct_flag) {
                 ct_size = gct_size;
-                ct = gct;
+                ct = (const unsigned char (*)[3])gct;
             } else {
                 return -1;
             }
@@ -1895,7 +1895,7 @@ static int imgc_decode_bmp(const unsigned char *data, size_t len, pic_rgba *out)
             if (bpp <= 8) {
                 int ppb = 8 / bpp;
                 int shift = (ppb - 1 - (x % ppb)) * bpp;
-                unsigned idx = (s[x / ppb] >> shift) & ((1U << bpp) - 1U);
+                unsigned idx = ((unsigned)s[x / ppb] >> shift) & ((1U << bpp) - 1U);
                 if ((int)idx >= pal_n) {
                     free(rgba);
                     return -1;
@@ -3121,7 +3121,7 @@ static void imgc_jenc_build_huff(imgc_jenc_huff *h, const unsigned char bits[16]
             h->code[sym] = code++;
             h->len[sym] = (unsigned char)b;
         }
-        code <<= 1;
+        code = (uint16_t)(code << 1);
     }
 }
 
