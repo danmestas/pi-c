@@ -4735,12 +4735,65 @@ static void test_replies(void)
         tui_keys *k = tui_keys_new();
         const tui_term_replies *r = tui_keys_replies(k);
         tui_keys_expect(k, 1);
-        check_int("probe queries OSC 10, OSC 4;0..15, OSC 11 and ends on DA1",
-                  strstr(TUI_TERM_PROBE, "\x1b]10;?\x1b\\") != NULL &&
+        check_int("probe queries OSC 7501, OSC 10, OSC 4;0..15, OSC 11 and ends on DA1",
+                  strstr(TUI_TERM_PROBE, "\x1b]7501;?\x1b\\") != NULL &&
+                      strstr(TUI_TERM_PROBE, "\x1b]10;?\x1b\\") != NULL &&
                       strstr(TUI_TERM_PROBE, "\x1b]4;0;?\x1b\\") != NULL &&
                       strstr(TUI_TERM_PROBE, "\x1b]4;15;?\x1b\\") != NULL &&
                       strstr(TUI_TERM_PROBE, "\x1b]11;?\x1b\\\x1b[c") != NULL,
                   1);
+        check_int("program_status starts unknown", r->program_status, -1);
+        REPLY("OSC 7501 query reply", k, "\x1b]7501;?\x1b\\", "");
+        check_int("OSC 7501 supported", r->program_status, 1);
+        {
+            tui_keys *k2 = tui_keys_new();
+            const tui_term_replies *r2 = tui_keys_replies(k2);
+            tui_keys_expect(k2, 1);
+            REPLY("OSC 7501 versioned reply", k2, "\x1b]7501;?:v=2\x1b\\", "");
+            check_int("OSC 7501 versioned supported", r2->program_status, 1);
+            tui_keys_free(k2);
+        }
+        {
+            tui_keys *k3 = tui_keys_new();
+            const tui_term_replies *r3 = tui_keys_replies(k3);
+            tui_keys_expect(k3, 1);
+            REPLY("DA1 without OSC 7501", k3, "\x1b[?62;c", "");
+            check_int("OSC 7501 unsupported after DA1", r3->program_status, 0);
+            tui_keys_free(k3);
+        }
+        {
+            char ps[384];
+            size_t n;
+            n = tui_term_program_status(ps, sizeof ps, "idle", NULL, NULL);
+            check_str("OSC 7501 idle", ps, "\x1b]7501;state=idle:app=pic\x1b\\");
+            check_int("OSC 7501 idle len", (long)n, (long)strlen(ps));
+            n = tui_term_program_status(ps, sizeof ps, "working", "permission", NULL);
+            check_str("OSC 7501 working ignores kind", ps, "\x1b]7501;state=working:app=pic\x1b\\");
+            n = tui_term_program_status(ps, sizeof ps, "done", NULL, "reply ready");
+            check_str("OSC 7501 done msg b64", ps, "\x1b]7501;state=done:app=pic:msg=cmVwbHkgcmVhZHk=\x1b\\");
+            n = tui_term_program_status(ps, sizeof ps, "blocked", "permission", "Allow\n\x07\xC2\x9B bash\ttool");
+            check_str("OSC 7501 blocked permission sanitized", ps,
+                      "\x1b]7501;state=blocked:kind=permission:app=pic:msg=QWxsb3cgYmFzaCB0b29s\x1b\\");
+            n = tui_term_program_status(ps, sizeof ps, "blocked", "bogus", NULL);
+            check_str("OSC 7501 blocked drops unknown kind", ps, "\x1b]7501;state=blocked:app=pic\x1b\\");
+            n = tui_term_program_status(ps, sizeof ps, "clear", "permission", "ignored");
+            check_str("OSC 7501 clear", ps, "\x1b]7501;state=clear\x1b\\");
+            check_int("OSC 7501 invalid state", (long)tui_term_program_status(ps, sizeof ps, "bogus", NULL, NULL), 0);
+            check_int("OSC 7501 small buf", (long)tui_term_program_status(ps, 10, "idle", NULL, NULL), 0);
+            /* 119 'a's + 2-byte UTF-8 'é' (0xC3 0xA9) truncated at 120 bytes must drop the split char, not emit 0xC3. */
+            {
+                char utf[128];
+                memset(utf, 'a', 119);
+                utf[119] = (char)0xC3;
+                utf[120] = (char)0xA9;
+                utf[121] = 'z';
+                utf[122] = '\0';
+                n = tui_term_program_status(ps, sizeof ps, "error", NULL, utf);
+                check_int("OSC 7501 utf8 truncation succeeds", n > 0, 1);
+                /* 119 'a's -> 119/3=39*4 + 4 = 160 b64 chars, ending in "YWE=" */
+                check_int("OSC 7501 utf8 split dropped cleanly", strstr(ps, "YWE=\x1b\\") != NULL, 1);
+            }
+        }
         REPLY("OSC 10 ST", k, "\x1b]10;rgb:ebeb/dbdb/b2b2\x1b\\", "");
         check_int("OSC 10 parsed", r->palette.has_fg && r->palette.fg.r == 0xeb && r->palette.fg.g == 0xdb && r->palette.fg.b == 0xb2, 1);
         REPLY("OSC 11 BEL", k, "\x1b]11;rgb:28/28/28\x07", "");

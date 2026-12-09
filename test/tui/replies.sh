@@ -20,7 +20,7 @@ mkdir "$T/ws" "$T/log" "$T/home"
 export HOME="$T/home" ANTHROPIC_API_KEY=pic-tui-test-key PIC_MODELS_FILE="$T/models.json" PIC_MODEL_CATALOG=offline
 export T
 export PIC_NO_NATIVE_CLIPBOARD=1
-unset COLORFGBG COLORTERM VTE_VERSION
+unset COLORFGBG COLORTERM VTE_VERSION TERM_PROGRAM
 export TERM=xterm-256color
 "$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
     "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
@@ -97,7 +97,16 @@ has modes "$(printf '\033[<u')" || fail "the kitty keyboard flags were not poppe
 say | drive nomodes
 has nomodes "$(printf '\033[?2027h')" && fail "mode 2027 was set though the terminal did not answer"
 has nomodes "$(printf '\033[>1u')" && fail "the kitty keyboard flags were pushed though the terminal did not answer"
+has nomodes "$(printf '\033]7501;state=')" && fail "OSC 7501 status was sent though the terminal did not answer"
 printf 'PASS: mode 2027 and kitty flag 1 are asked for, set only when answered, put back on exit; Ctrl+D as CSI u quits\n'
+
+say 'progstatus' | drive progstatus
+has progstatus "$(printf '\033]7501;?\033\\')" || fail "the probe did not ask for OSC 7501 program status"
+has progstatus "$(printf '\033]7501;state=idle:app=pic\033\\')" || fail "OSC 7501 idle was not sent"
+has progstatus "$(printf '\033]7501;state=working:app=pic\033\\')" || fail "OSC 7501 working was not sent"
+has progstatus "$(printf '\033]7501;state=done:app=pic:msg=cmVwbHkgcmVhZHk=\033\\')" || fail "OSC 7501 done was not sent"
+has progstatus "$(printf '\033]7501;state=clear\033\\')" || fail "OSC 7501 clear was not sent on exit"
+printf 'PASS: OSC 7501 program status reports idle, working, done and clears on exit when answered\n'
 
 # The kitty flags are pushed again when Ctrl+Z hands the terminal back, and popped on a crash.
 count() { perl -0777 -ne 'BEGIN { $s = shift; $s =~ s/\\e/\e/g } $n = () = /\Q$s\E/g; print $n, "\n"' "$2" "$1"; }

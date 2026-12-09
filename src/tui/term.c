@@ -36,7 +36,7 @@ tui_keys *tui_keys_new(void)
 {
     tui_keys *k = calloc(1, sizeof(tui_keys));
     if (k)
-        k->rep.light = k->rep.focus = k->rep.alt_scroll = k->rep.cluster = k->rep.kitty = -1;
+        k->rep.light = k->rep.focus = k->rep.alt_scroll = k->rep.cluster = k->rep.kitty = k->rep.program_status = -1;
     return k;
 }
 
@@ -193,6 +193,9 @@ static void on_osc(tui_keys *k, const char *p, size_t n)
         }
         if (updated)
             k->rep.seq++;
+    } else if (n >= 6 && memcmp(p, "7501;?", 6) == 0 && (n == 6 || p[6] == ':' || p[6] == ';')) {
+        k->rep.program_status = 1;
+        k->rep.seq++;
     }
 }
 
@@ -222,6 +225,113 @@ size_t tui_term_progress(char *out, size_t cap, int active)
         return 0;
     n = snprintf(out, cap, active ? "\x1b]9;4;3\x07" : "\x1b]9;4;0\x07");
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+
+static size_t term_b64(const unsigned char *in, size_t n, char *out)
+{
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = (unsigned)in[i] << 16 | (i + 1 < n ? (unsigned)in[i + 1] << 8 : 0) | (i + 2 < n ? in[i + 2] : 0);
+        out[o++] = b64[(v >> 18) & 63];
+        out[o++] = b64[(v >> 12) & 63];
+        out[o++] = i + 1 < n ? b64[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < n ? b64[v & 63] : '=';
+    }
+    out[o] = '\0';
+    return o;
+}
+
+size_t tui_term_program_status(char *out, size_t cap, const char *state, const char *kind, const char *msg)
+{
+    int is_clear = 0, is_blocked = 0, n;
+    const char *use_kind = NULL;
+    char clean[121], b64[168];
+    size_t clen = 0;
+    if (cap)
+        out[0] = '\0';
+    if (!state || !*state)
+        return 0;
+    if (strcmp(state, "clear") == 0) {
+        is_clear = 1;
+    } else if (strcmp(state, "blocked") == 0) {
+        is_blocked = 1;
+    } else if (strcmp(state, "idle") != 0 && strcmp(state, "working") != 0 && strcmp(state, "done") != 0 &&
+               strcmp(state, "error") != 0) {
+        return 0;
+    }
+    if (is_clear) {
+        n = snprintf(out, cap, "\x1b]7501;state=clear\x1b\\");
+        if (n <= 0 || (size_t)n >= cap) {
+            if (cap)
+                out[0] = '\0';
+            return 0;
+        }
+        return (size_t)n;
+    }
+    if (is_blocked && kind &&
+        (strcmp(kind, "permission") == 0 || strcmp(kind, "question") == 0 || strcmp(kind, "auth") == 0)) {
+        use_kind = kind;
+    }
+    if (msg && *msg) {
+        /* OSC 7501 terminals reject reports whose decoded msg contains any control character. */
+        int last_space = 1, truncated = 0;
+        for (const unsigned char *p = (const unsigned char *)msg; *p; p++) {
+            unsigned char c = *p;
+            if (c == 0xC2 && p[1] >= 0x80 && p[1] <= 0x9F) {
+                p++;
+                continue;
+            }
+            if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+                if (!last_space) {
+                    if (clen + 1 >= sizeof clean) {
+                        truncated = 1;
+                        break;
+                    }
+                    clean[clen++] = ' ';
+                    last_space = 1;
+                }
+            } else if (c >= 0x20 && c != 0x7f) {
+                if (clen + 1 >= sizeof clean) {
+                    truncated = 1;
+                    break;
+                }
+                clean[clen++] = (char)c;
+                last_space = 0;
+            }
+        }
+        if (truncated && clen > 0 && ((unsigned char)clean[clen - 1] & 0x80) != 0) {
+            size_t start = clen - 1;
+            while (start > 0 && ((unsigned char)clean[start] & 0xC0) == 0x80)
+                start--;
+            unsigned char lead = (unsigned char)clean[start];
+            size_t need = (lead & 0xE0) == 0xC0   ? 2
+                          : (lead & 0xF0) == 0xE0 ? 3
+                          : (lead & 0xF8) == 0xF0 ? 4
+                                                  : 0;
+            if (need == 0 || clen - start < need)
+                clen = start;
+        }
+        while (clen > 0 && clean[clen - 1] == ' ')
+            clen--;
+        clean[clen] = '\0';
+        if (clen > 0)
+            (void)term_b64((const unsigned char *)clean, clen, b64);
+    }
+    if (use_kind && clen > 0)
+        n = snprintf(out, cap, "\x1b]7501;state=%s:kind=%s:app=pic:msg=%s\x1b\\", state, use_kind, b64);
+    else if (use_kind)
+        n = snprintf(out, cap, "\x1b]7501;state=%s:kind=%s:app=pic\x1b\\", state, use_kind);
+    else if (clen > 0)
+        n = snprintf(out, cap, "\x1b]7501;state=%s:app=pic:msg=%s\x1b\\", state, b64);
+    else
+        n = snprintf(out, cap, "\x1b]7501;state=%s:app=pic\x1b\\", state);
+    if (n <= 0 || (size_t)n >= cap) {
+        if (cap)
+            out[0] = '\0';
+        return 0;
+    }
+    return (size_t)n;
 }
 
 void tui_keys_free(tui_keys *k)
@@ -463,6 +573,8 @@ static void on_csi(tui_keys *k, const char *p, size_t n, char fin)
          * a colour scheme report (?997;...n). DA1 is the probe's last answer. */
         if (p[0] == '?' && fin == 'c') {
             k->rep.da1 = 1;
+            if (k->rep.program_status < 0)
+                k->rep.program_status = 0;
             k->rep.seq++;
             k->expect = 0;
         } else if (p[0] == '?' && fin == 'y' && v[0] == 1007) { /* DECRPM: 1 set, 2 reset, 3 and 4 permanently */
@@ -787,6 +899,8 @@ static volatile sig_atomic_t mouse_want = 1;   /* tracking while fullscreen */
 static volatile sig_atomic_t alt_scroll_on;    /* the terminal reported alternate scroll on */
 static volatile sig_atomic_t alt_scroll_off;   /* pic turned it off since entering */
 static volatile sig_atomic_t progress_active;  /* OSC 9;4 progress was started on stdout */
+static volatile sig_atomic_t prog_status_active; /* OSC 7501 status was reported on stdout */
+static char last_prog_status[384];
 
 static void term_write(int fd, const char *s, size_t n)
 {
@@ -807,6 +921,25 @@ void tui_term_progress_write(int fd, int active)
         term_write(fd, buf, n);
         progress_active = want;
     }
+}
+
+void tui_term_program_status_write(int fd, const char *state, const char *kind, const char *msg)
+{
+    const char *term = getenv("TERM");
+    char buf[384];
+    size_t n;
+    if (fd < 0 || !isatty(fd) || (term && strcmp(term, "dumb") == 0))
+        return;
+    n = tui_term_program_status(buf, sizeof buf, state, kind, msg);
+    if (!n)
+        return;
+    if (!prog_status_active)
+        last_prog_status[0] = '\0';
+    if (strcmp(buf, last_prog_status) == 0)
+        return;
+    term_write(fd, buf, n);
+    (void)snprintf(last_prog_status, sizeof last_prog_status, "%s", buf);
+    prog_status_active = strcmp(state, "clear") != 0;
 }
 
 static void mouse_write(int fd, int on)
@@ -949,6 +1082,10 @@ int tui_term_raw(int fd)
 
 void tui_term_restore(void)
 {
+    if (prog_status_active) {
+        prog_status_active = 0;
+        term_write(STDOUT_FILENO, "\x1b]7501;state=clear\x1b\\", 20);
+    }
     if (progress_active) {
         progress_active = 0;
         term_write(STDOUT_FILENO, "\x1b]9;4;0\x07", 8);

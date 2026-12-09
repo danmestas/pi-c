@@ -114,8 +114,9 @@ typedef struct {
     int focus; /* 1 focused, 0 not, -1 never reported */
     unsigned focus_in; /* focus-in reports so far */
     int alt_scroll; /* the alternate scroll mode (DECRQM 1007): 1 on, 0 off, -1 not reported */
-    int cluster;    /* grapheme clustering (DECRQM 2027): 1 set, 2 reset, 3 always on, 0 not supported, -1 no answer */
-    int kitty;      /* the kitty keyboard flags in force (CSI ? u): >= 0 when the terminal speaks the protocol, -1 no answer */
+    int cluster;        /* grapheme clustering (DECRQM 2027): 1 set, 2 reset, 3 always on, 0 not supported, -1 no answer */
+    int kitty;          /* the kitty keyboard flags in force (CSI ? u): >= 0 when the terminal speaks the protocol, -1 no answer */
+    int program_status; /* OSC 7501 Program Status Protocol: 1 supported, 0 unsupported, -1 no answer */
 } tui_term_replies;
 const tui_term_replies *tui_keys_replies(const tui_keys *k);
 /* While on, ESC ] (OSC) and ESC P, _, ^, X (DCS, APC, PM, SOS) open a terminal reply that is consumed up
@@ -131,10 +132,11 @@ int tui_color_spec_rgb(const char *spec, size_t n, tui_rgb *out);
 int tui_color_spec_light(const char *spec, size_t n);
 
 /* Asked once raw mode is on: alternate scroll mode (put back on exit), grapheme clustering, kitty keyboard
- * flags, foreground (OSC 10), ANSI 0-15 palette (OSC 4), background (OSC 11), then DA1, which every terminal
- * answers in order, so its reply means nothing more is coming. */
+ * flags, OSC 7501 Program Status Protocol, foreground (OSC 10), ANSI 0-15 palette (OSC 4), background
+ * (OSC 11), then DA1, which every terminal answers in order, so its reply means nothing more is coming. */
 #define TUI_TERM_PROBE                                                                                     \
     "\x1b[?1007$p\x1b[?2027$p\x1b[?u"                                                                      \
+    "\x1b]7501;?\x1b\\"                                                                                    \
     "\x1b]10;?\x1b\\"                                                                                      \
     "\x1b]4;0;?\x1b\\\x1b]4;1;?\x1b\\\x1b]4;2;?\x1b\\\x1b]4;3;?\x1b\\"                                     \
     "\x1b]4;4;?\x1b\\\x1b]4;5;?\x1b\\\x1b]4;6;?\x1b\\\x1b]4;7;?\x1b\\"                                     \
@@ -154,6 +156,16 @@ size_t tui_term_progress(char *out, size_t cap, int active);
 /* Writes tui_term_progress to fd when fd is a terminal and the state changes, and ensures
  * tui_term_restore clears any active progress bar on exit or signal. */
 void tui_term_progress_write(int fd, int active);
+/* Formats an OSC 7501 Program Status Protocol report:
+ *   ESC ] 7501 ; state=STATE[:kind=KIND]:app=pic[:msg=BASE64] ESC \
+ * state: "idle", "working", "done", "blocked", "error", or "clear" (clear omits app/kind/msg).
+ * kind: "permission", "question", or "auth" (included only when state is "blocked").
+ * msg: optional single-line text, base64-encoded after stripping control bytes.
+ * Returns length written (NUL not counted), or 0 on invalid state / insufficient cap. */
+size_t tui_term_program_status(char *out, size_t cap, const char *state, const char *kind, const char *msg);
+/* Writes tui_term_program_status to fd when fd is a terminal and the sequence changed, and ensures
+ * tui_term_restore clears any active status on exit or signal. */
+void tui_term_program_status_write(int fd, const char *state, const char *kind, const char *msg);
 
 /* Raw mode on fd (no echo, no canonical input, no signals from keys, no
  * CR translation) plus bracketed paste and focus reports (DECSET 1004); the
