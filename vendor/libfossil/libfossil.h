@@ -6,9 +6,9 @@
 #define FSL_AMALGAMATION_BUILD 1
 #define FSL_PACKAGE_NAME "libfossil"
 #define FSL_LIBRARY_VERSION "0.6.1"
-#define FSL_LIB_VERSION_HASH "8aa1823ae1d0ad08c0408cada7c77035220b187e23aa713a69f24278f1da528b"
-#define FSL_LIB_VERSION_TIMESTAMP "2026-11-22 11:49:10.526 UTC"
-#define FSL_LIB_CONFIG_TIMESTAMP "2026-11-22 12:02 GMT"
+#define FSL_LIB_VERSION_HASH "388104b6f3f59adb6fe5ab12226d389bdf20dc5e83bb2572ea5ee1a4ef728ebd"
+#define FSL_LIB_VERSION_TIMESTAMP "2026-12-05 16:40:47.883 UTC"
+#define FSL_LIB_CONFIG_TIMESTAMP "2026-12-05 16:40 GMT"
 #define FSL_AUX_SCHEMA "2015-01-24"
 #define FSL_CONTENT_SCHEMA "2"
 #define FOSSIL_RELEASE_VERSION_NUMBER 22700
@@ -16059,6 +16059,11 @@ FSL_EXPORT fsl_id_t fsl_repo_filename_fnid( fsl_cx * f, char const * filename );
    - "merge-in:" TODO - document this once its implications are
    understood.
 
+   A symbol longer than 4 bytes which matches nothing and ends with
+   one of the characters ._)>!?, is looked up again without that
+   character. One longer than 5 bytes which ends with two of them is
+   looked up again without both. fossil(1) does the same.
+
    If type is not FSL_SATYPE_ANY then it will only match artifacts of
    the specified type. In order to resolve arbitrary UUIDs, e.g.
    those of arbitrary blob content, type needs to be FSL_SATYPE_ANY.
@@ -22911,6 +22916,68 @@ FSL_EXPORT const fsl_patch_apply_opt fsl_patch_apply_opt_empty;
 */
 FSL_EXPORT int fsl_patch_apply(fsl_cx * const f, fsl_patch * const p,
                                fsl_patch_apply_opt const * opt);
+
+/**
+   Adds or replaces patch alias zName, a short name for the remote
+   checkout zRemote, as (fossil patch alias add) does. A remote
+   checkout is what (fossil patch pull) and (fossil patch push) take:
+   DIRECTORY, HOST:DIRECTORY or USER@HOST:DIRECTORY. zRemote is not
+   checked here.
+
+   Aliases are stored in the repository's config table under the name
+   "patch-alias:zName", with an mtime in Unix epoch seconds, as
+   fossil(1) stores them, so fossil(1) and libfossil share them. They
+   do not sync.
+
+   Returns 0 on success, FSL_RC_MISUSE if zName is NULL or empty or
+   zRemote is NULL, FSL_RC_NOT_A_REPO if no repository is opened, or
+   a db error.
+*/
+FSL_EXPORT int fsl_patch_alias_set(fsl_cx * const f, char const * zName,
+                                   char const * zRemote);
+
+/**
+   Looks up patch alias zName (see fsl_patch_alias_set()). If it is
+   found, *zRemote is set to its value, which the caller must
+   eventually pass to fsl_free(), else *zRemote is set to NULL. A
+   remote checkout which is not an alias is used as-is by fossil(1),
+   so callers resolving one would use zName if *zRemote is NULL.
+
+   Returns 0 on success, including if there is no such alias,
+   FSL_RC_NOT_A_REPO if no repository is opened, FSL_RC_OOM, or a db
+   error.
+*/
+FSL_EXPORT int fsl_patch_alias_get(fsl_cx * const f, char const * zName,
+                                   char ** zRemote);
+
+/**
+   Removes every patch alias (see fsl_patch_alias_set()) whose name
+   matches the SQL GLOB pattern zGlob, as (fossil patch alias rm)
+   does, or every alias if zGlob is NULL, as (fossil patch alias rm
+   --all) does. It is not an error if nothing matches.
+
+   Returns 0 on success, FSL_RC_NOT_A_REPO if no repository is
+   opened, or a db error.
+*/
+FSL_EXPORT int fsl_patch_alias_rm(fsl_cx * const f, char const * zGlob);
+
+/**
+   Callback type for fsl_patch_alias_each(), passed one alias's name
+   and value, which are valid only for the duration of the call. It
+   works as fsl_patch_each_f does.
+*/
+typedef int (*fsl_patch_alias_f)(char const * zName, char const * zRemote,
+                                 void * state);
+
+/**
+   Calls cb once for each patch alias (see fsl_patch_alias_set()),
+   ordered by name, passing it state. Returns 0 on success, including
+   if there are no aliases, FSL_RC_NOT_A_REPO if no repository is
+   opened, the result of cb as described for fsl_patch_each_f, or a
+   db error.
+*/
+FSL_EXPORT int fsl_patch_alias_each(fsl_cx * const f, fsl_patch_alias_f cb,
+                                    void * state);
 
 #if defined(__cplusplus)
 } /*extern "C"*/

@@ -1,0 +1,1 @@
+- Update vendored libfossil to 388104b6f3 (sql-ext-int): adds the SQLite extension's listing views, FSL_RC_* error prefixes, status conflict reporting, ticket field checks, and remembered sync remotes.
