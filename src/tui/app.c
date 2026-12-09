@@ -1103,6 +1103,13 @@ static void commit_drawn(app *a, tui_lines *l) {
     tui_lines_clear(l);
 }
 
+static size_t transcript_cols(const app *a) {
+    if (a->r) {
+        return tui_render_content_cols(a->r);
+    }
+    return a->cols > 0 ? (size_t)a->cols : 1;
+}
+
 static void commit_tool(app *a, const tui_tool *t) {
     tui_lines l = {NULL, 0, 0};
     if (!a->last_blank) { /* Pi's spacer above a tool block */
@@ -1110,14 +1117,14 @@ static void commit_tool(app *a, const tui_tool *t) {
         commit_lines(a, &l);
     }
     (void)tui_transcript_tool(a->tr, t);
-    (void)tui_tool_lines(t, a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &l);
+    (void)tui_tool_lines(t, a->expand_tools, transcript_cols(a), &l);
     commit_drawn(a, &l);
 }
 
 static void commit_bash(app *a, const tui_bash *b) {
     tui_lines l = {NULL, 0, 0};
     (void)tui_transcript_bash(a->tr, b);
-    (void)tui_bash_lines(b, a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &l);
+    (void)tui_bash_lines(b, a->expand_tools, transcript_cols(a), &l);
     commit_drawn(a, &l);
 }
 
@@ -1126,7 +1133,7 @@ static void commit_bash(app *a, const tui_bash *b) {
 static void redraw_transcript(app *a) {
     tui_lines l = {NULL, 0, 0};
     tui_transcript *tr = a->pt.on && a->pt.tr ? a->pt.tr : a->tr;
-    if (tui_transcript_render(tr, a->expand_tools, a->hide_thinking, a->cols > 2 ? (size_t)a->cols : 2, &l) == 0) {
+    if (tui_transcript_render(tr, a->expand_tools, a->hide_thinking, transcript_cols(a), &l) == 0) {
         (void)tui_render_replace(a->r, (const char *const *)l.lines, l.n);
     }
     tui_lines_clear(&l);
@@ -1136,7 +1143,7 @@ static void redraw_transcript(app *a) {
  * style, or ""). */
 static void commit_text(app *a, const char *prefix, const char *s) {
     tui_lines l = {NULL, 0, 0}, out = {NULL, 0, 0};
-    size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
+    size_t cols = transcript_cols(a);
     if (tui_wrap(s, strlen(s), cols, &l) != 0) {
         return;
     }
@@ -1176,7 +1183,7 @@ static void notice(app *a, const char *style, const char *fmt, ...) {
 static void commit_user(app *a, const char *msg) {
     tui_lines l = {NULL, 0, 0};
     (void)tui_lines_add(&l, "", 0);
-    (void)tui_user_message_lines(msg, a->cols > 2 ? (size_t)a->cols : 2, a->links, &l);
+    (void)tui_user_message_lines(msg, transcript_cols(a), a->links, &l);
     (void)tui_lines_add(&l, "", 0);
     commit_lines(a, &l);
 }
@@ -1213,7 +1220,7 @@ static void commit_image(app *a, const unsigned char *data, size_t len, const ch
         return;
     }
     (void)tui_transcript_image(a->tr, data, len, mime, filename);
-    if (tui_image_render(data, len, mime, filename, a->cols > 2 ? a->cols : 2, app_image_max_rows(a), a->cell_w,
+    if (tui_image_render(data, len, mime, filename, (int)transcript_cols(a), app_image_max_rows(a), a->cell_w,
                          a->cell_h, a->img_proto, a->show_images, &l) == 0 &&
         l.n > 0) {
         commit_drawn(a, &l);
@@ -1330,7 +1337,7 @@ static void stream_lines(app *a, tui_lines *out) {
     tui_md_opts o;
     const char *s = a->stream.buf ? a->stream.buf + a->stream_off : "";
     md_opts(a, &o);
-    (void)tui_markdown(s, strlen(s), a->cols > 1 ? (size_t)a->cols : 1, &o, out);
+    (void)tui_markdown(s, strlen(s), transcript_cols(a), &o, out);
 }
 
 /* Commits the first finished block of the reply: up to its blank line. A block
@@ -1338,7 +1345,7 @@ static void stream_lines(app *a, tui_lines *out) {
  * is nothing finished. */
 static int commit_head_line(app *a) {
     const char *s = a->stream.buf ? a->stream.buf + a->stream_off : "", *nl;
-    size_t cols = a->cols > 1 ? (size_t)a->cols : 1, n = tui_markdown_block_len(s);
+    size_t cols = transcript_cols(a), n = tui_markdown_block_len(s);
     tui_md_opts o;
     tui_lines l = {NULL, 0, 0};
     md_opts(a, &o);
@@ -1375,7 +1382,7 @@ static void commit_thinking(app *a) {
         (void)tui_lines_add(&l, "", 0);
         commit_lines(a, &l);
         (void)tui_transcript_thinking(a->tr, a->thinking.buf);
-        (void)tui_thinking_lines(a->thinking.buf, thinking_hidden(a), a->cols > 2 ? (size_t)a->cols : 2, &l);
+        (void)tui_thinking_lines(a->thinking.buf, thinking_hidden(a), transcript_cols(a), &l);
         commit_drawn(a, &l);
         (void)tui_lines_add(&l, "", 0); /* Pi's spacer after a thinking run */
         commit_lines(a, &l);
@@ -1883,7 +1890,7 @@ after_footer:
         } else if (a->thinking.len) { /* Pi's thinking block as it grows: as much of its end as fits */
             tui_lines t = {NULL, 0, 0};
             (void)tui_lines_add(&s, "", 0);
-            (void)tui_thinking_lines(a->thinking.buf, a->hide_thinking, a->cols > 2 ? (size_t)a->cols : 2, &t);
+            (void)tui_thinking_lines(a->thinking.buf, a->hide_thinking, transcript_cols(a), &t);
             for (size_t i = t.n > (size_t)budget ? t.n - (size_t)budget : 0; i < t.n; i++) {
                 (void)tui_lines_add(&s, t.lines[i], strlen(t.lines[i]));
             }
@@ -1897,13 +1904,13 @@ after_footer:
             if (i > 0 || live.n > 0 || !a->last_blank) { /* Pi's spacer above a tool block */
                 (void)tui_lines_add(&live, "", 0);
             }
-            block_lines(&a->blocks[i], a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &live);
+            block_lines(&a->blocks[i], a->expand_tools, transcript_cols(a), &live);
         }
         (void)tui_lines_add(&live, "", 0);
     }
     if (a->bash.running) {
         tui_bash b = {a->bash.cmd, a->bash.live ? a->bash.live : "", TUI_BASH_RUNNING, 0, a->bash.no_context};
-        (void)tui_bash_lines(&b, a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &live);
+        (void)tui_bash_lines(&b, a->expand_tools, transcript_cols(a), &live);
     }
     size_t split = live.n; /* fullscreen: the transcript's live end, then the dock */
     if (crow >= 0) {
@@ -4284,7 +4291,7 @@ static void app_show_history(app *a) {
             } else if (kind && strcmp(kind, "branch_summary") == 0) { /* Pi's BranchSummaryMessageComponent */
                 tui_lines shut = {NULL, 0, 0}, open_ = {NULL, 0, 0}, l = {NULL, 0, 0};
                 tui_md_opts o;
-                size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
+                size_t cols = transcript_cols(a);
                 char hint[96];
                 notice(a, BOLD, "[branch]");
                 (void)snprintf(hint, sizeof hint, "Branch summary (%sctrl+o%s to expand)", DIM, RESET);
@@ -13988,7 +13995,7 @@ static void pt_commit_drawn(app *a, tui_lines *l) {
 
 static void pt_commit_text(app *a, const char *prefix, const char *s) {
     tui_lines l = {NULL, 0, 0}, out = {NULL, 0, 0};
-    size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
+    size_t cols = transcript_cols(a);
     if (tui_wrap(s, strlen(s), cols, &l) != 0) {
         return;
     }
@@ -14020,7 +14027,7 @@ static void pt_commit_user(app *a, const char *msg) {
     if (!a->pt.last_blank) {
         (void)tui_lines_add(&l, "", 0);
     }
-    (void)tui_user_message_lines(msg ? msg : "", a->cols > 2 ? (size_t)a->cols : 2, a->links, &l);
+    (void)tui_user_message_lines(msg ? msg : "", transcript_cols(a), a->links, &l);
     (void)tui_lines_add(&l, "", 0);
     pt_commit_lines(a, &l);
 }
@@ -14032,7 +14039,7 @@ static void pt_commit_md(app *a, const char *md) {
         return;
     }
     md_opts(a, &o);
-    (void)tui_markdown(md, strlen(md), a->cols > 2 ? (size_t)a->cols : 2, &o, &l);
+    (void)tui_markdown(md, strlen(md), transcript_cols(a), &o, &l);
     if (l.n) {
         (void)tui_lines_add(&l, "", 0);
         pt_commit_lines(a, &l);
@@ -14052,7 +14059,7 @@ static void pt_commit_thinking(app *a, const char *txt) {
     if (a->pt.tr) {
         (void)tui_transcript_thinking(a->pt.tr, txt);
     }
-    (void)tui_thinking_lines(txt, a->hide_thinking, a->cols > 2 ? (size_t)a->cols : 2, &l);
+    (void)tui_thinking_lines(txt, a->hide_thinking, transcript_cols(a), &l);
     pt_commit_drawn(a, &l);
     (void)tui_lines_add(&l, "", 0);
     pt_commit_lines(a, &l);
@@ -14064,7 +14071,7 @@ static void pt_commit_tool(app *a, const char *label, int state) {
     if (a->pt.tr) {
         (void)tui_transcript_tool(a->pt.tr, &t);
     }
-    (void)tui_tool_lines(&t, a->expand_tools, a->cols > 2 ? (size_t)a->cols : 2, &l);
+    (void)tui_tool_lines(&t, a->expand_tools, transcript_cols(a), &l);
     pt_commit_drawn(a, &l);
 }
 
@@ -14973,7 +14980,7 @@ static void portal_draw_dock(app *a, tui_lines *tail, int *crow, int *ccol, cons
 }
 
 static void portal_draw_live(app *a, tui_lines *live, int budget, const char *spinner) {
-    size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
+    size_t cols = transcript_cols(a);
     if (a->pt.thinking.len) {
         tui_lines t = {NULL, 0, 0};
         (void)tui_thinking_lines(a->pt.thinking.buf, a->hide_thinking, cols, &t);
@@ -14995,7 +15002,7 @@ static void portal_draw_live(app *a, tui_lines *live, int budget, const char *sp
     if (a->pt.live_tool_on && a->pt.live_tool_title[0]) {
         char tline[256];
         (void)snprintf(tline, sizeof tline, "%s %s", spinner, a->pt.live_tool_title);
-        add_fit(live, YELLOW, tline, a->cols);
+        add_fit(live, YELLOW, tline, (int)cols);
     }
     if (live->n > 0) {
         (void)tui_lines_add(live, "", 0);
@@ -15008,7 +15015,7 @@ static void pt_commit_image(app *a, const unsigned char *data, size_t len, const
         return;
     }
     (void)tui_transcript_image(a->pt.tr, data, len, mime, filename);
-    if (tui_image_render(data, len, mime, filename, a->cols > 2 ? a->cols : 2, app_image_max_rows(a), a->cell_w,
+    if (tui_image_render(data, len, mime, filename, (int)transcript_cols(a), app_image_max_rows(a), a->cell_w,
                          a->cell_h, a->img_proto, a->show_images, &l) == 0 &&
         l.n > 0) {
         pt_commit_lines(a, &l);
@@ -16446,7 +16453,7 @@ static void show_from_top(app *a, size_t n) {
 static size_t wrapped_rows(const app *a, const char *text) {
     tui_lines w = {NULL, 0, 0};
     size_t n = 0;
-    if (tui_wrap(text, strlen(text), a->cols > 2 ? (size_t)a->cols : 2, &w) == 0) {
+    if (tui_wrap(text, strlen(text), transcript_cols(a), &w) == 0) {
         n = w.n;
     }
     tui_lines_clear(&w);
@@ -16457,7 +16464,7 @@ static void help_topic(app *a, const char *name) {
     char *md = cl_help_text(name);
     tui_lines l = {NULL, 0, 0};
     tui_md_opts o;
-    size_t cols = a->cols > 2 ? (size_t)a->cols : 2, shown;
+    size_t cols = transcript_cols(a), shown;
     if (!md) {
         char *topics = cl_help_topics(", ");
         notice(a, RED, "no help topic %s; the topics: %s", name, topics ? topics : "");
@@ -16669,7 +16676,7 @@ static void app_command(app *a, char *line) {
         app_text md = {NULL, 0, 0};
         tui_lines l = {NULL, 0, 0};
         tui_md_opts o;
-        size_t cols = a->cols > 2 ? (size_t)a->cols : 2;
+        size_t cols = transcript_cols(a);
         const char *top;
         {
             char *text = cl_field("get_changelog", NULL, NULL, "$.text");
@@ -17701,9 +17708,10 @@ static void stg_apply(app *a, const tui_setting *was, const tui_setting *now) {
     } else if (strcmp(id, "tuiMode") == 0) {
         int full = strcmp(v, "fullscreen") == 0;
         if (full != tui_render_is_fullscreen(a->r)) {
+            size_t was_cols = tui_render_content_cols(a->r);
             (void)tui_render_fullscreen(a->r, full, a->cols, a->rows);
             sync_image_opts(a);
-            if (tui_transcript_has_images(a->tr)) {
+            if (tui_transcript_has_images(a->tr) || tui_render_content_cols(a->r) != was_cols) {
                 redraw_transcript(a);
             }
             (void)snprintf(a->status, sizeof a->status, "TUI mode: %s", full ? "fullscreen" : "regular");
@@ -17716,7 +17724,11 @@ static void stg_apply(app *a, const tui_setting *was, const tui_setting *now) {
     } else if (strcmp(id, "mouse") == 0) {
         (void)mouse_apply(a);
     } else if (strcmp(id, "hyperlinks") == 0 || strncmp(id, "fullscreen", 10) == 0) {
+        size_t was_cols = tui_render_content_cols(a->r);
         fs_apply(a);
+        if (tui_render_content_cols(a->r) != was_cols) {
+            redraw_transcript(a);
+        }
     } else if (strcmp(id, "defaultThinkingLevel") == 0) {
         a->lvl_for[0] = '\0'; /* worked out again for the model */
     } else if (strcmp(id, "enableSkillCommands") == 0) {
@@ -18452,7 +18464,7 @@ static void add_section(app *a, const char *name, char **items, size_t n, int so
     if (n == 0) {
         return;
     }
-    (void)tui_loaded_section(name, (const char *const *)items, n, sort, a->cols > 2 ? (size_t)a->cols : 2, &l);
+    (void)tui_loaded_section(name, (const char *const *)items, n, sort, transcript_cols(a), &l);
     (void)tui_lines_add(&l, "", 0);
     commit_lines(a, &l);
 }
@@ -18477,14 +18489,14 @@ static void startup_header(app *a) {
         notice(a, strncmp(a->o->model_note, "No key", 6) == 0 ? YELLOW : DIM, "%s", a->o->model_note);
     }
     tui_startup_hints(hints, sizeof hints);
-    (void)tui_wrap(hints, strlen(hints), a->cols > 2 ? (size_t)a->cols : 2, &l);
+    (void)tui_wrap(hints, strlen(hints), transcript_cols(a), &l);
     commit_lines(a, &l);
     {
         static const char help[] = "  \xe2\x80\x94  /help for all keys and commands";
-        size_t hw = tui_width(help, strlen(help));
+        size_t hw = tui_width(help, strlen(help)), tc = transcript_cols(a);
         char fit[PATH_MAX + 8];
         /* a long workspace gives way from the left, so the line does not wrap */
-        tui_fit_path(a->o->workspace, a->cols > (int)hw + 8 ? (size_t)a->cols - hw : (size_t)-1, fit, sizeof fit);
+        tui_fit_path(a->o->workspace, tc > hw + 8 ? tc - hw : (size_t)-1, fit, sizeof fit);
         notice(a, DIM, "%s%s", fit, help);
     }
     (void)tui_lines_add(&l, "", 0);

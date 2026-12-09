@@ -68,6 +68,9 @@ int tui_render_fullscreen(tui_render *r, int on, int cols, int rows);
 int tui_render_is_fullscreen(const tui_render *r);
 /* The terminal's size (call on resize, with tui_render_invalidate). */
 void tui_render_size(tui_render *r, int cols, int rows);
+/* Columns available to transcript content: one column less than the terminal width while fullscreen
+ * reserves a column for an always-visible scrollbar, so tables and wrapped lines do not overflow. */
+size_t tui_render_content_cols(const tui_render *r);
 /* bar: TUI_BAR_* (Pi's fullscreenScrollbar); exit_transcript: finish prints
  * the transcript (else only leaves the screen: Pi's "resume-hint"). */
 void tui_render_options(tui_render *r, int bar, int exit_transcript);

@@ -1737,6 +1737,52 @@ static void md_table_cases(void)
     md_no_raw("no outer pipes", "Item | b\n--- | ---\nx | y\n", 40);
     md_is("narrow window: one Header: cell line per cell", "| Item | b |\n|---|---|\n| xxxx | yyyy |\n| p | q |\n", 6,
           "Item:\nxxxx\nb:\nyyyy\n\nItem:\np\nb: q");
+    /* Empty column must still count its 1-col minimum in total_nat so rendered lines never exceed w. */
+    {
+        const char *t = "| abcdef |  |\n|---|---|\n| 123456 |  |\n";
+        tui_lines l = {0};
+        tui_md_opts o = {NULL, 0, 0};
+        /* border = 3*2+1 = 7, nat = {6, 0}, minw = {6, 1}: total_nat must be 7+6+1=14, so w=13 must shrink col 0. */
+        check_int("empty-col table renders", tui_markdown(t, strlen(t), 13, &o, &l), 0);
+        for (size_t i = 0; i < l.n; i++) {
+            size_t lw = tui_width(l.lines[i], strlen(l.lines[i]));
+            if (lw > 13)
+                fail("empty-col table width", "line %zu is %zu cols > 13", i, lw);
+        }
+        tui_lines_clear(&l);
+    }
+    /* tui_render_content_cols reserves 1 column when fullscreen + scrollbar always, so full-width tables do not wrap. */
+    {
+        int p[2];
+        check_int("pipe", pipe(p), 0);
+        tui_render *r = tui_render_new(p[1]);
+        tui_render_options(r, TUI_BAR_ALWAYS, 0);
+        tui_render_size(r, 80, 24);
+        check_int("regular mode keeps full width", (long)tui_render_content_cols(r), 80);
+        check_int("enter fullscreen", tui_render_fullscreen(r, 1, 80, 24), 0);
+        check_int("fullscreen + scrollbar always reserves 1 col", (long)tui_render_content_cols(r), 79);
+        tui_render_options(r, TUI_BAR_AUTO, 0);
+        check_int("fullscreen + scrollbar auto keeps full width", (long)tui_render_content_cols(r), 80);
+        tui_render_options(r, TUI_BAR_ALWAYS, 0);
+        tui_render_size(r, 1, 24);
+        check_int("1-col fullscreen stays 1", (long)tui_render_content_cols(r), 1);
+        tui_render_size(r, 80, 24);
+        {
+            tui_lines l = {0}, laid = {0};
+            tui_md_opts o = {NULL, 0, 0};
+            size_t cc = tui_render_content_cols(r);
+            check_int("long table at content_cols", tui_markdown(md_long_table, strlen(md_long_table), cc, &o, &l), 0);
+            for (size_t i = 0; i < l.n; i++)
+                check_int("layout row", tui_line_layout(l.lines[i], cc, &laid), 0);
+            check_int("table lines do not wrap under scrollbar", (long)laid.n, (long)l.n);
+            tui_lines_clear(&l);
+            tui_lines_clear(&laid);
+        }
+        check_int("leave fullscreen", tui_render_fullscreen(r, 0, 80, 24), 0);
+        tui_render_free(r);
+        close(p[0]);
+        close(p[1]);
+    }
     {
         const char *t = "| A | B |\n|---|---|\n| 1 | 2 |\n";
         char two[128];
