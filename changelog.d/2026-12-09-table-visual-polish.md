@@ -1,0 +1,1 @@
+- Terminal interface: polish markdown tables with muted rounded borders, GFM column alignment, tighter single-line rows without redundant dividers, and water-filling column widths so short label columns stay unwrapped.
