@@ -502,3 +502,43 @@ send \x04\x04
 EOS13
 )
 printf 'PASS: Portal Mode pastes images (Ctrl+V and path paste) to ACP harness and switches agy-style read-only -> allow\n'
+
+# 14. /portal HARNESS spawns a fresh live portal even when exactly one prior <harness>/<slug> row
+#     exists in the journal (a prefix match must never hijack a known harness name), while /portal <slug>
+#     still opens that existing row.
+SQL=${SQLITE3:-sqlite3}
+drive portal_harness_first --model fake/m <<'EOF14A'
+expect pic fake/m
+send /portal fake-acp\r
+expect subharness fake-acp/
+send first portal turn\r
+expect Echo: first portal turn
+send /back\r
+expect pic fake/m
+send \x04\x04
+EOF14A
+old_id=$("$SQL" "$T/portal_harness_first.j" "SELECT id FROM pic_subagent")
+[ -n "$old_id" ] || fail "portal_harness_first: no initial subagent row"
+old_slug=${old_id#*/}
+# Mark the prior row failed (matching a dead historical session) and reopen the same journal:
+# /portal fake-acp must spawn a second live portal rather than opening old_id by prefix, and
+# /portal <old_slug> must still open old_id.
+"$SQL" "$T/portal_harness_first.j" "UPDATE pic_subagent SET state = 'failed', error = 'timed out' WHERE id = '$old_id'"
+drive portal_harness_first --model fake/m <<EOF14B
+expect pic fake/m
+send /portal fake-acp\r
+expect subharness fake-acp/
+send fresh portal works\r
+expect Echo: fresh portal works
+send /back\r
+expect pic fake/m
+send /portal $old_slug\r
+expect Echo: first portal turn
+expect subharness $old_id
+send /back\r
+expect pic fake/m
+send \x04\x04
+EOF14B
+n_ids=$("$SQL" "$T/portal_harness_first.j" "SELECT count(DISTINCT id) FROM pic_subagent WHERE harness = 'fake-acp'")
+[ "$n_ids" = 2 ] || fail "portal_harness_first: expected 2 distinct fake-acp portals, got '$n_ids'"
+printf 'PASS: /portal HARNESS spawns a fresh live portal even with one prior <harness>/<slug> row\n'
