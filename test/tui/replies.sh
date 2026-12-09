@@ -22,7 +22,7 @@ export T
 export PIC_NO_NATIVE_CLIPBOARD=1
 unset COLORFGBG COLORTERM VTE_VERSION TERM_PROGRAM
 export TERM=xterm-256color
-"$SERVER" "$T/port" "$T/log" 120 "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
+"$SERVER" "$T/port" "$T/log" 300 "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" \
     "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" "sse:$S/text.sse" &
 spid=$!
 i=0
