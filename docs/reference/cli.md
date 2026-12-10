@@ -33,6 +33,7 @@ How each mode behaves is in the manual topics (`pic help` lists them).
 | `--strict-mcp-config` | | any command | only `--mcp-config`'s MCP servers this run, not yours nor a project's |
 | `--tui-mode` | MODE | `tui` | fullscreen (the default) or regular; setting `tuiMode` |
 | `--harness` | NAME | `tui` | launch the terminal interface directly in Portal Mode on the saved ACP harness NAME (or `pic`) |
+| `--portal` | ID | `tui` | launch the terminal interface directly in Portal Mode and resume the existing portal ID |
 | `--theme`, `--use-theme` | NAME | `tui` | the colour theme for this run; setting `theme` |
 | `--json` | | `ask`, `run`, `bash`, `rewind`, listings | Pi's JSON events on stdout, or JSON output for a listing |
 | `--stream` | | `ask`, `run` | stream the reply even when stdout is piped |

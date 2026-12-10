@@ -42,8 +42,13 @@ conversation's transcript:
 
 - Enter via `Enter` on any row in `/agents`, `/portal SLUG` (exact id, unique suffix, or unique
   prefix), `/portal HARNESS [allow|ask-user|read-only]` (spawns a fresh interactive ACP session
-  immediately), `Ctrl+G` from an empty prompt when a subagent is active or needs permission, or
-  `pic --harness NAME` on startup.
+  immediately), `Ctrl+G` from an empty prompt when a subagent is active or needs permission,
+  `/resume` (which lists resumable portals alongside native conversations), `pic --harness NAME`,
+  `pic --portal ID`, or `pic -c` (which reopens the most recently updated portal when it is newer
+  than any native conversation).
+- Opening a stopped portal over a harness that supports ACP `session/resume` or `session/load`
+  (including `claude`, `agy`, and `pic`) automatically reconnects the saved session with its prior
+  transcript intact; `/restart` inside Portal Mode also reopens the same portal after restarting.
 - Inside Portal Mode:
   - A one-line header and two-line telemetry footer show the kind (`subagent`, `subagent (fork)`,
     `subharness`, `subharness (remote)`), slug, permission mode, tool count, context usage, cost,

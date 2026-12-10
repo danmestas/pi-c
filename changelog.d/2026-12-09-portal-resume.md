@@ -1,0 +1,1 @@
+- Resume and continue Portal Mode sessions across restarts via ACP `session/resume` and `session/load` (`pic --portal ID`, `pic -c`, `/resume`, `/portal SLUG`, `/agents`, and `/restart`).
