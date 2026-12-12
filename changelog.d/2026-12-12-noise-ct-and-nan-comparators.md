@@ -1,0 +1,1 @@
+- Harden remote-control cryptography with constant-time base32/base64url/keypair helpers, Apple Silicon DIT gating and secret-buffer wiping, and make ranking and compaction comparators NaN- and overflow-safe.

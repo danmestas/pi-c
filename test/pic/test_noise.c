@@ -9,6 +9,7 @@
 
 #include "bearssl.h"
 #include "noise.h"
+#include "platform.h"
 #include "sqlite3.h"
 
 #define VECTORS_SHA256 "d1c28f315ddc8e9148d877eee9c88cf759ddfaa7fbc2c9da7b9309ac2f1c19fd"
@@ -964,8 +965,165 @@ static void test_pair_code(void) {
     puts("ok pairing code encode, PBKDF2-HMAC-SHA256 + AES-256-GCM vector, open and tamper");
 }
 
+static int ct_entropy_step;
+
+static int ct_mock_entropy(void *buf, size_t n) {
+    unsigned char *b = buf;
+    if (n != PIC_NOISE_PRIV) {
+        return -1;
+    }
+    if (ct_entropy_step == 0) {
+        memset(b, 0, n); /* all-zero scalar: must be retried */
+        ct_entropy_step++;
+        return 0;
+    }
+    if (ct_entropy_step == 1) {
+        memset(b, 0x11, n);
+        b[0] = b[1] = b[2] = b[3] = 0xff; /* top 4 bytes 0xff: must be retried */
+        ct_entropy_step++;
+        return 0;
+    }
+    if (ct_entropy_step == 2) {
+        memset(b, 0x22, n);
+        b[0] = 0x7f; /* valid scalar in [1, n - 1] */
+        ct_entropy_step++;
+        return 0;
+    }
+    memset(b, 0xaa, n);
+    return -1; /* entropy failure */
+}
+
+#if defined(__aarch64__) && defined(__APPLE__) && !defined(__FILC__)
+static uint64_t ct_read_dit(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, S3_3_C4_C2_5" : "=r"(v));
+    return v;
+}
+#endif
+
+static void test_ct_helpers(void) {
+    static const char b64_ref[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    static const char b32_ref[33] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+#if defined(__aarch64__) && defined(__APPLE__) && !defined(__FILC__)
+    uint64_t dit0 = ct_read_dit();
+#endif
+    /* 1. Constant-time base64url encode parity across all 64 6-bit symbols and byte values. */
+    for (unsigned s = 0; s < 64; s++) {
+        unsigned char in[3];
+        char enc[5];
+        unsigned char dec[3];
+        in[0] = (unsigned char)((s << 2) | (s >> 4));
+        in[1] = (unsigned char)(((s & 0x0fu) << 4) | (s >> 2));
+        in[2] = (unsigned char)(((s & 0x03u) << 6) | s);
+        assert(pic_b64u_enc(in, 3, enc) == 4);
+        assert(enc[0] == b64_ref[s] && enc[1] == b64_ref[s] && enc[2] == b64_ref[s] && enc[3] == b64_ref[s]);
+        assert(pic_b64u_dec(enc, 4, dec, sizeof dec) == 3 && memcmp(dec, in, 3) == 0);
+    }
+    /* Round-trip lengths 0..19 plus a full 256-byte ramp covering every byte value 0x00..0xff. */
+    for (size_t n = 0; n <= 19; n++) {
+        unsigned char raw[19], back[19];
+        char enc[32];
+        for (size_t i = 0; i < n; i++) {
+            raw[i] = (unsigned char)((n * 17u + i * 31u) & 0xffu);
+        }
+        size_t en = pic_b64u_enc(raw, n, enc);
+        assert(pic_b64u_dec(enc, en, back, sizeof back) == (long)n);
+        if (n) {
+            assert(memcmp(back, raw, n) == 0);
+        }
+    }
+    {
+        unsigned char raw[256], back[256];
+        char enc[344];
+        for (size_t i = 0; i < 256; i++) {
+            raw[i] = (unsigned char)i;
+        }
+        size_t en = pic_b64u_enc(raw, 256, enc);
+        assert(pic_b64u_dec(enc, en, back, sizeof back) == 256 && memcmp(back, raw, 256) == 0);
+    }
+    /* 2. Constant-time base64url decode parity across all 256 byte values + error wipe. */
+    for (unsigned ch = 0; ch < 256; ch++) {
+        char pair[2];
+        unsigned char out[2] = {0x55, 0x55};
+        const char *hit = ch ? strchr(b64_ref, (int)ch) : NULL;
+        pair[0] = (char)ch;
+        pair[1] = 'A';
+        long r = pic_b64u_dec(pair, 2, out, sizeof out);
+        if (hit) {
+            unsigned idx = (unsigned)(hit - b64_ref);
+            assert(r == 1 && out[0] == (unsigned char)(idx << 2));
+        } else {
+            assert(r == -1);
+        }
+    }
+    {
+        unsigned char out[8];
+        memset(out, 0xee, sizeof out);
+        assert(pic_b64u_dec("AAAA+", 5, out, sizeof out) == -1); /* length % 4 == 1 */
+        memset(out, 0xee, sizeof out);
+        assert(pic_b64u_dec("AAAA!AAA", 8, out, sizeof out) == -1); /* invalid char after 3 decoded bytes */
+        assert(out[0] == 0 && out[1] == 0 && out[2] == 0);
+        memset(out, 0xee, sizeof out);
+        assert(pic_b64u_dec("AQAR", 4, out, sizeof out) == 3);
+        memset(out, 0xee, sizeof out);
+        assert(pic_b64u_dec("AAAAAR", 6, out, sizeof out) == -1); /* nonzero leftover bits */
+        assert(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+        memset(out, 0xee, sizeof out);
+        assert(pic_b64u_dec("AAAAAAAA", 8, out, 4) == -1); /* capacity overflow wipes partial out */
+        assert(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+    }
+    /* 3. Constant-time Crockford base32 parity across all 32 5-bit symbols at every position. */
+    for (unsigned s = 0; s < 32; s++) {
+        uint64_t val = 0;
+        unsigned char bits[7];
+        char code[11], fmt[12];
+        for (int pos = 0; pos < 10; pos++) {
+            val = (val << 5) | ((s + (unsigned)pos) & 31u);
+        }
+        val <<= 6;
+        for (int i = 6; i >= 0; i--) {
+            bits[i] = (unsigned char)(val & 0xffu);
+            val >>= 8;
+        }
+        pic_noise_code_encode(bits, code, fmt);
+        for (int pos = 0; pos < 10; pos++) {
+            char want = b32_ref[(s + (unsigned)pos) & 31u];
+            assert(code[pos] == want);
+            assert(fmt[pos < 5 ? pos : pos + 1] == want);
+        }
+        assert(fmt[5] == '-' && fmt[11] == '\0');
+        pic_noise_code_encode(bits, code, NULL);
+        assert(code[0] == b32_ref[s] && code[10] == '\0');
+    }
+    /* 4. Constant-time keypair scalar rejection, failure wipe, and recovery. */
+    {
+        pic_platform mock = *pic_platform_host();
+        pic_noise_keypair kp;
+        unsigned char zero[PIC_NOISE_PRIV] = {0};
+        mock.entropy = ct_mock_entropy;
+        ct_entropy_step = 0;
+        pic_platform_set(&mock);
+        assert(pic_noise_keypair_make(&kp, NULL) == 0);
+        assert(ct_entropy_step == 3);
+        assert(kp.priv[0] == 0x7f && kp.priv[1] == 0x22 && pic_noise_pub_valid(kp.pub));
+        /* Entropy error must return -1 and wipe kp.priv. */
+        assert(pic_noise_keypair_make(&kp, NULL) == -1);
+        assert(all_zero(kp.priv, sizeof kp.priv));
+        /* Invalid fixed all-zero scalar must return -1 and leave kp.priv wiped. */
+        memset(kp.priv, 0x55, sizeof kp.priv);
+        assert(pic_noise_keypair_make(&kp, zero) == -1);
+        assert(all_zero(kp.priv, sizeof kp.priv));
+        pic_platform_set(NULL);
+    }
+#if defined(__aarch64__) && defined(__APPLE__) && !defined(__FILC__)
+    assert(ct_read_dit() == dit0);
+#endif
+    puts("ok constant-time base32, base64url, keypair scalar rejection and DIT restore");
+}
+
 int main(int argc, char **argv) {
     test_exact_capacity();
+    test_ct_helpers();
     test_pair_code();
     FILE *f;
     long n;

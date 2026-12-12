@@ -539,10 +539,14 @@ typedef struct {
 
 static int sk_by_rank(const void *a, const void *b) {
     const sk_ranked *x = a, *y = b;
-    if (x->score != y->score) {
+    int xnan = isnan(x->score), ynan = isnan(y->score);
+    if (xnan != ynan) {
+        return xnan ? 1 : -1; /* NaN sorts deterministically last */
+    }
+    if (!xnan && x->score != y->score) {
         return x->score > y->score ? -1 : 1;
     }
-    return x->skill < y->skill ? -1 : x->skill > y->skill;
+    return (x->skill > y->skill) - (x->skill < y->skill);
 }
 
 #define SK_LIST_HEAD "The following skills provide specialized instructions for specific tasks.\n" \

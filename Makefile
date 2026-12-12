@@ -8,7 +8,7 @@ unexport HTML_PUBLISHER_TOKEN HTML_PUBLISHER_URL
 
 .PHONY: all check metadata test test-reporting replay dst sanitize coverage-mcdc \
         fuzz-smoke bench filc-remote qualify help assertion-guard local-evidence test-context test-context-sanitize test-remote \
-        pic pic-dev test-pic test-pic-run test-pic-ci test-pic-ci-run test-pic-ci-changed test-docs test-changelog test-sqlite3 test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-image test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-xfer test-prompts test-skills test-provider test-mcp-oauth test-acp test-subagent fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
+        pic pic-dev test-pic test-pic-run test-pic-ci test-pic-ci-run test-pic-ci-changed test-docs test-changelog test-sqlite3 test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-image test-models test-userdb test-settings test-cred test-keyhealth test-noise test-comparators test-capacity test-xfer test-prompts test-skills test-provider test-mcp-oauth test-acp test-subagent fuzz-decode fuzz-http fuzz-chat fuzz-responses bench-pic bench-pic-record install-pic
 
 all: check
 
@@ -519,6 +519,14 @@ build/pic/dev/test_noise: test/pic/test_noise.c src/noise.c src/noise.h src/plat
 test-noise: build/pic/dev/test_noise
 	build/pic/dev/test_noise test/pic/remote-vectors.json
 
+build/pic/dev/test_comparators: test/pic/test_comparators.c build/pic/dev/pic-lib.c $(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a
+	@mkdir -p $(@D)
+	$(CC) $(PIC_WARN) $(PIC_SAN) -DPIC_FAULTS -Ibuild/pic/dev $(PIC_INC) $(PIC_NET_INC) -o $@ test/pic/test_comparators.c \
+		$(PIC_DEV_V) build/pic/dev/vendor/libbearssl.a $(PIC_LIBS)
+
+test-comparators: build/pic/dev/test_comparators
+	ASAN_OPTIONS=detect_leaks=0 build/pic/dev/test_comparators
+
 # Exact-capacity tests: every parser and decoder that fills a caller's buffer, into a heap buffer of exactly
 # the size it needs, under the sanitizers (docs/dev/testing.md).
 # The terminal's units are set here, before their first use, so make sees them as prerequisites.
@@ -713,12 +721,12 @@ test-docs: $(PIC_REL_V) build/pic/release/vendor/libbearssl.a build/pic/release/
 run-engines: build/pic/release/pic build/pic/inproc/pic build/pic/sqlite3
 	@$(PIC_RUN) engines $(PIC_REL_ENV) PIC_INPROC="$(CURDIR)/build/pic/inproc/pic" sh test/pic/codemode_engines.sh
 
-test-pic-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-image test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp test-mcp-oauth test-acp test-subagent test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
+test-pic-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-image test-models test-userdb test-settings test-cred test-keyhealth test-noise test-comparators test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp test-mcp-oauth test-acp test-subagent test-sqlite3 $(PIC_RUN_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 # Landing CI skips duplicate -rel copies of scripts that already ran under ASan/UBSan (-dev),
 # while keeping full -dev coverage plus release/amalgamation verification.
 PIC_CI_REL_TARGETS := run-grapevine-rel run-remote_pair-rel run-tui_session-rel
-test-pic-ci-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-image test-models test-userdb test-settings test-cred test-keyhealth test-noise test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp test-mcp-oauth test-acp test-subagent test-sqlite3 test-smoke-run $(PIC_DEV_TARGETS) $(PIC_CI_REL_TARGETS) run-remote-interop-dev run-remote-soak-dev
+test-pic-ci-run: run-engines test-docs test-amal test-standalone test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush test-files test-image test-models test-userdb test-settings test-cred test-keyhealth test-noise test-comparators test-capacity test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp test-mcp-oauth test-acp test-subagent test-sqlite3 test-smoke-run $(PIC_DEV_TARGETS) $(PIC_CI_REL_TARGETS) run-remote-interop-dev run-remote-soak-dev
 
 build/pic/dev/test_sse: test/pic/test_sse.c src/sse.c src/sse.h
 	@mkdir -p $(@D)

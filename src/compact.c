@@ -4,6 +4,7 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1052,7 +1053,14 @@ static unsigned long long lapse_rng(unsigned long long *x) {
 
 static int cmp_double(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
-    return x < y ? -1 : x > y;
+    int xnan = isnan(x), ynan = isnan(y);
+    if (xnan != ynan) {
+        return xnan ? 1 : -1; /* NaN sorts deterministically last */
+    }
+    if (xnan) {
+        return 0;
+    }
+    return (x > y) - (x < y);
 }
 
 static double mean_of(const double *v, int n) {

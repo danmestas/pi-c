@@ -4,6 +4,7 @@
 #endif
 #include "tui/atfile.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,12 +80,17 @@ static size_t walk(const char *base, atfile_lister list, void *ctx, atfile_entry
 static int cmp(const void *pa, const void *pb)
 {
     const atfile_entry *a = pa, *b = pb;
+    int anan, bnan;
     if (a->rank != b->rank)
-        return b->rank - a->rank;
-    if (a->fuzzy != b->fuzzy)
+        return (a->rank < b->rank) - (a->rank > b->rank);
+    anan = isnan(a->fuzzy);
+    bnan = isnan(b->fuzzy);
+    if (anan != bnan)
+        return anan ? 1 : -1; /* NaN sorts deterministically last */
+    if (!anan && a->fuzzy != b->fuzzy)
         return a->fuzzy < b->fuzzy ? -1 : 1;
     if (a->depth != b->depth)
-        return a->depth - b->depth;
+        return (a->depth > b->depth) - (a->depth < b->depth);
     if (strlen(a->path) != strlen(b->path))
         return strlen(a->path) < strlen(b->path) ? -1 : 1;
     return strcmp(a->path, b->path);
