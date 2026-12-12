@@ -522,6 +522,8 @@ if [ -n "$INPROC" ] && [ -x "$INPROC" ] && command -v openssl > /dev/null 2>&1 &
     printf 'basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\n' > "$T/ext.cnf"
     openssl x509 -req -sha256 -in "$T/srv.csr" -CA "$T/ca.pem" -CAkey "$T/ca.key" -CAcreateserial \
         -days 2 -extfile "$T/ext.cnf" -out "$T/srv.pem" 2>/dev/null || fail "sign srv"
+    chmod 600 "$T/ca.key" "$T/srv.key"
+    chmod 644 "$T/ca.pem" "$T/srv.pem"
 
     # Shell-quote paths so spaces in paths NEVER break shlex.split inside pic-acp-sidecar.py!
     CMD_EXT=$("$PY" -c 'import shlex, sys; print(shlex.quote(sys.argv[1]))' "$ACP")

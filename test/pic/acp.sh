@@ -84,6 +84,8 @@ if command -v openssl > /dev/null 2>&1 && [ -n "$PY" ] && [ -f "$SIDECAR" ]; the
         printf 'basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\nauthorityKeyIdentifier=keyid\n' > "$T/ext$n.cnf"
         openssl x509 -req -sha256 -in "$T/srv$n.csr" -CA "$T/ca$n.pem" -CAkey "$T/ca$n.key" -CAcreateserial \
             -days 2 -extfile "$T/ext$n.cnf" -out "$T/srv$n.pem" 2>/dev/null || fail "sign srv$n"
+        chmod 600 "$T/ca$n.key" "$T/srv$n.key"
+        chmod 644 "$T/ca$n.pem" "$T/srv$n.pem"
     done
 
     # Sidecar 1: TLS (ca1) without auth (works in both dev and release --no-faults builds).

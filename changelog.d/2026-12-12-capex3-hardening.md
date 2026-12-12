@@ -1,0 +1,1 @@
+- Fix Linux gcc builds, test certificate checks under permissive umasks, and speed up ACP quota merging and alpha slicing.
