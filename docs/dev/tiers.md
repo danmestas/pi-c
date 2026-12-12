@@ -68,7 +68,7 @@ Generated; do not edit between the markers.
 | Tier | Files |
 |---|---|
 | core | 61 |
-| bundled | 111 |
+| bundled | 113 |
 | client | 42 |
 | root | 1 |
 | data | 6 |
@@ -208,6 +208,8 @@ Generated; do not edit between the markers.
 | `src/remote.h` | bundled | inbox | pi | pic remote interface |
 | `src/rewind.c` | bundled | rpc-command | taste | rewind: which files go back to what, refusals, the conversation fork; over the file history |
 | `src/rewind.h` | bundled | rpc-command | taste | rewind interface |
+| `src/rosetta.c` | bundled | tool | vendor | the rosetta tool: invokes the unified pure-CPU rosetta CLI with --json output, off by default |
+| `src/rosetta.h` | bundled | tool | vendor | rosetta tool interface; registered by the root |
 | `src/rpc.c` | core | - | pi | the RPC server; dispatches components' commands through its registry |
 | `src/rpc.h` | core | - | pi | RPC server interface and the RPC command registry |
 | `src/search.c` | bundled | tool | pi | the grep, find and ls tools |
