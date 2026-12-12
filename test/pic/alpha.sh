@@ -479,3 +479,29 @@ SLICE_BIN="$T/no-such-zit" \
     run_slice_in "$SWS" '{"action":"slice","target":"src/a.c"}' --tools +alpha
 has "failed to run" "missing zit binary"
 printf 'PASS: alpha slice handles invalid args, zero matches, index errors, and missing zit cleanly\n'
+
+# 21. Deduplication, first-appearance ordering, no-trailing-newline, empty file, and out-of-range lines
+printf 'line_one\nline_two_no_nl' > "$SWS/src/nonl.c"
+: > "$SWS/src/empty.c"
+cat > "$T/slice_edges.json" <<'EOF'
+{"cmd":"locate","target":"edgecase","matches":6,"sites":[
+  {"path":"src/nonl.c","start_line":2,"end_line":2,"kind":"EXACT"},
+  {"path":"src/empty.c","start_line":1,"end_line":1,"kind":"EXACT"},
+  {"path":"src/nonl.c","start_line":2,"end_line":2,"kind":"EXACT"},
+  {"path":"src/nonl.c","start_line":3,"end_line":3,"kind":"EXACT"},
+  {"path":"src/empty.c","start_line":2,"end_line":2,"kind":"EXACT"},
+  {"path":"src/nonl.c","start_line":1,"end_line":5,"kind":"EXACT"}
+]}
+EOF
+SLICE_BIN= SLICE_RC=0 SLICE_JSON_FILE="$T/slice_edges.json" \
+    run_slice_in "$SWS" '{"action":"slice","target":"edgecase","include_headers":false}' --tools +alpha
+has "=== src/nonl.c:2-2 (EXACT) ===" "no-nl line 2 header"
+has "line_two_no_nl" "no-nl line 2 body"
+has "[lines 3-3 out of range for src/nonl.c]" "no-nl line 3 out of range"
+has "=== src/nonl.c:1-5 (EXACT) ===" "no-nl clamped end_line header"
+has "=== src/empty.c:1-1 (EXACT) ===" "empty file line 1 ok"
+has "[lines 2-2 out of range for src/empty.c]" "empty file line 2 out of range"
+# Duplicate src/nonl.c:2-2 appears only once in the formatted output.
+cnt=$(grep -cF -- '=== src/nonl.c:2-2 (EXACT) ===' "$T/out")
+[ "$cnt" = "1" ] || fail "duplicate site emitted $cnt times"
+printf 'PASS: alpha slice deduplicates interleaved ranges and handles EOF edge cases\n'

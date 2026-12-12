@@ -1287,6 +1287,36 @@ int main(int argc, char **argv) {
                            "harness_quota_get reads merged windows");
                     expect(strstr(stored, "\"label\":\"5h\"") != NULL && strstr(stored, "\"label\":\"7d\"") != NULL,
                            "persisted harness quota retains both 5h and 7d windows");
+                    /* Multi-window canonical ordering, upsert update, and tight capacity truncation. */
+                    {
+                        char small[220] = "";
+                        const char *q_multi_a =
+                            "[{\"label\":\"overage\",\"used_pct\":12,\"remaining\":-1,\"limit\":-1,\"unit\":\"pct\","
+                            "\"reset_ms\":10,\"observed_ms\":1,\"source\":\"acp\"},"
+                            "{\"label\":\"7d sonnet\",\"used_pct\":40,\"remaining\":-1,\"limit\":-1,\"unit\":\"pct\","
+                            "\"reset_ms\":20,\"observed_ms\":1,\"source\":\"acp\"}]";
+                        const char *q_multi_b =
+                            "[{\"label\":\"7d\",\"used_pct\":50,\"remaining\":-1,\"limit\":-1,\"unit\":\"pct\","
+                            "\"reset_ms\":30,\"observed_ms\":2,\"source\":\"acp\"},"
+                            "{\"label\":\"5h\",\"used_pct\":15,\"remaining\":-1,\"limit\":-1,\"unit\":\"pct\","
+                            "\"reset_ms\":40,\"observed_ms\":2,\"source\":\"acp\"},"
+                            "{\"label\":\"overage\",\"used_pct\":88,\"remaining\":-1,\"limit\":-1,\"unit\":\"pct\","
+                            "\"reset_ms\":50,\"observed_ms\":3,\"source\":\"acp\"}]";
+                        expect(pic_acp_quota_merge_json(q_multi_a, q_multi_b, merged, sizeof merged) == 4,
+                               "quota merge upserts 4 distinct windows");
+                        const char *p5h = strstr(merged, "\"label\":\"5h\"");
+                        const char *p7d = strstr(merged, "\"label\":\"7d\"");
+                        const char *p7s = strstr(merged, "\"label\":\"7d sonnet\"");
+                        const char *pov = strstr(merged, "\"label\":\"overage\"");
+                        expect(p5h && p7d && p7s && pov && p5h < p7d && p7d < p7s && p7s < pov,
+                               "quota merge orders 5h < 7d < 7d sonnet < overage");
+                        expect(strstr(pov, "\"used_pct\":88") != NULL,
+                               "quota merge incoming window updates existing overage label");
+                        int fit = pic_acp_quota_merge_json(q_multi_a, q_multi_b, small, sizeof small);
+                        expect(fit == 1 && strstr(small, "\"label\":\"5h\"") != NULL &&
+                                   strstr(small, "\"label\":\"7d\"") == NULL,
+                               "quota merge truncates cleanly at buffer cap without overflowing");
+                    }
                 }
                 conn = pic_acp_harness_open("rem", ws, 5000, err, sizeof err);
                 expect(conn != NULL, "http pic_acp_harness_open succeeds in noos");

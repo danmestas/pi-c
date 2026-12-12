@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -196,10 +197,12 @@ static pid_t start_tls_server(int family, const char *cert_pem, const char *key_
 }
 
 static void make_cert(const char *dir, const char *name, const char *subj, const char *san) {
-    char cnf[320], cmd[1024];
+    char cnf[320], key[320], crt[320], cmd[1024];
     FILE *fp;
     int rc;
     (void)snprintf(cnf, sizeof cnf, "%s/%s.cnf", dir, name);
+    (void)snprintf(key, sizeof key, "%s/%s.key", dir, name);
+    (void)snprintf(crt, sizeof crt, "%s/%s.crt", dir, name);
     fp = fopen(cnf, "w");
     assert(fp != NULL);
     fprintf(fp, "[req]\ndistinguished_name = dn\nx509_extensions = v3\nprompt = no\n[dn]\nCN = test\n[v3]\n"
@@ -210,12 +213,15 @@ static void make_cert(const char *dir, const char *name, const char *subj, const
     assert(fclose(fp) == 0);
     /* ecparam + -config works on both macOS LibreSSL (/usr/bin/openssl) and OpenSSL 3. */
     (void)snprintf(cmd, sizeof cmd,
-                   "openssl ecparam -name prime256v1 -genkey -noout -out '%s/%s.key' >/dev/null 2>&1 && "
-                   "openssl req -new -x509 -sha256 -key '%s/%s.key' -days 2 -subj '%s' -config '%s' -extensions v3 "
-                   "-out '%s/%s.crt' >/dev/null 2>&1",
-                   dir, name, dir, name, subj, cnf, dir, name);
+                   "openssl ecparam -name prime256v1 -genkey -noout -out '%s' >/dev/null 2>&1 && "
+                   "openssl req -new -x509 -sha256 -key '%s' -days 2 -subj '%s' -config '%s' -extensions v3 "
+                   "-out '%s' >/dev/null 2>&1",
+                   key, key, subj, cnf, crt);
     rc = system(cmd);
     assert(rc == 0);
+    /* Explicit non-group-writable modes so PIC_INPUT_TRUSTED accepts the cert under umask 0002. */
+    assert(chmod(key, 0600) == 0);
+    assert(chmod(crt, 0644) == 0);
 }
 
 static void test_ip_san_and_ca_pin(void) {
@@ -351,6 +357,7 @@ static void test_ip_san_and_ca_pin(void) {
         assert(f);
         fputs("not a certificate\n", f);
         fclose(f);
+        assert(chmod(bad, 0644) == 0);
         assert(!pic_net_new_ca(bad, err, sizeof err) && strstr(err, "holds no certificate"));
     }
 

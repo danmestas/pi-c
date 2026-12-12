@@ -463,6 +463,8 @@ if command -v openssl > /dev/null 2>&1 && [ -n "$PY" ]; then
         printf 'basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\n' > "$T/ext$n.cnf"
         openssl x509 -req -sha256 -in "$T/srv$n.csr" -CA "$T/ca$n.pem" -CAkey "$T/ca$n.key" -CAcreateserial \
             -days 2 -extfile "$T/ext$n.cnf" -out "$T/srv$n.pem" 2>/dev/null || fail "sign srv$n"
+        chmod 600 "$T/ca$n.key" "$T/srv$n.key"
+        chmod 644 "$T/ca$n.pem" "$T/srv$n.pem"
     done
     cat > "$T/tls_srv.py" <<'PY'
 import http.server, ssl, sys
@@ -516,6 +518,7 @@ PY
 
     # --ca validation: missing, non-PEM, empty, duplicate all refused before saving.
     printf 'not a cert\n' > "$T/notpem.txt"
+    chmod 644 "$T/notpem.txt"
     pic endpoints add badca "https://127.0.0.1:$tport1/v1" --ca '' 2> /dev/null && fail "empty --ca accepted"
     pic endpoints add badca "https://127.0.0.1:$tport1/v1" --ca "$T/no-such.pem" 2> /dev/null && fail "missing --ca accepted"
     pic endpoints add badca "https://127.0.0.1:$tport1/v1" --ca "$T/notpem.txt" 2> /dev/null && fail "non-PEM --ca accepted"

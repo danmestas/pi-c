@@ -937,6 +937,7 @@ static void aw_quota_upsert(aw_quota_win *arr, int *n, const aw_quota_win *w) {
 
 static int aw_quota_encode(sqlite3 *db, const aw_quota_win *arr, int n, char *out, size_t cap) {
     sqlite3_str *s;
+    sqlite3_stmt *q = NULL;
     char *fin;
     int ord[AW_QUOTA_MAX_WINDOWS];
     if (out && cap) {
@@ -958,49 +959,53 @@ static int aw_quota_encode(sqlite3 *db, const aw_quota_win *arr, int n, char *ou
         }
         ord[j + 1] = key;
     }
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT json_object('label', ?1, 'used_pct', ?2, 'remaining', ?3, 'limit', ?4,"
+            " 'unit', ?5, 'reset_ms', ?6, 'observed_ms', ?7, 'source', ?8)",
+            -1, &q, NULL) != SQLITE_OK) {
+        sqlite3_finalize(q);
+        return 0;
+    }
     s = sqlite3_str_new(db);
     if (!s) {
+        sqlite3_finalize(q);
         return 0;
     }
     sqlite3_str_appendall(s, "[");
     int emitted = 0;
     for (int i = 0; i < n; i++) {
         const aw_quota_win *w = &arr[ord[i]];
-        sqlite3_stmt *q = NULL;
-        char *item = NULL;
-        if (sqlite3_prepare_v2(
-                db,
-                "SELECT json_object('label', ?1, 'used_pct', ?2, 'remaining', ?3, 'limit', ?4,"
-                " 'unit', ?5, 'reset_ms', ?6, 'observed_ms', ?7, 'source', ?8)",
-                -1, &q, NULL) == SQLITE_OK) {
-            sqlite3_bind_text(q, 1, w->label, -1, SQLITE_STATIC);
-            sqlite3_bind_double(q, 2, w->used_pct);
-            sqlite3_bind_int64(q, 3, w->remaining);
-            sqlite3_bind_int64(q, 4, w->limit);
-            sqlite3_bind_text(q, 5, w->unit[0] ? w->unit : "pct", -1, SQLITE_STATIC);
-            sqlite3_bind_int64(q, 6, w->reset_ms);
-            sqlite3_bind_int64(q, 7, w->observed_ms);
-            sqlite3_bind_text(q, 8, w->source[0] ? w->source : "acp", -1, SQLITE_STATIC);
-            if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
-                item = strdup((const char *)sqlite3_column_text(q, 0));
-            }
-        }
-        sqlite3_finalize(q);
-        if (!item) {
+        sqlite3_reset(q);
+        sqlite3_clear_bindings(q);
+        sqlite3_bind_text(q, 1, w->label, -1, SQLITE_STATIC);
+        sqlite3_bind_double(q, 2, w->used_pct);
+        sqlite3_bind_int64(q, 3, w->remaining);
+        sqlite3_bind_int64(q, 4, w->limit);
+        sqlite3_bind_text(q, 5, w->unit[0] ? w->unit : "pct", -1, SQLITE_STATIC);
+        sqlite3_bind_int64(q, 6, w->reset_ms);
+        sqlite3_bind_int64(q, 7, w->observed_ms);
+        sqlite3_bind_text(q, 8, w->source[0] ? w->source : "acp", -1, SQLITE_STATIC);
+        if (sqlite3_step(q) != SQLITE_ROW) {
             continue;
         }
-        size_t need = (size_t)sqlite3_str_length(s) + (emitted ? 1u : 0u) + strlen(item) + 2u;
+        const char *item = (const char *)sqlite3_column_text(q, 0);
+        int item_len = sqlite3_column_bytes(q, 0);
+        int cur_len = sqlite3_str_length(s);
+        if (!item || item_len < 0 || cur_len < 0) {
+            continue;
+        }
+        size_t need = (size_t)cur_len + (emitted ? 1u : 0u) + (size_t)item_len + 2u;
         if (need >= cap) {
-            free(item);
             break;
         }
         if (emitted) {
             sqlite3_str_appendall(s, ",");
         }
-        sqlite3_str_appendall(s, item);
-        free(item);
+        sqlite3_str_append(s, item, item_len);
         emitted++;
     }
+    sqlite3_finalize(q);
     sqlite3_str_appendall(s, "]");
     fin = sqlite3_str_finish(s);
     if (!fin || emitted == 0) {
@@ -2039,7 +2044,7 @@ static void aw_csv_append(char *buf, size_t cap, const char *raw) {
 }
 
 static void aw_parse_option_values(sqlite3 *db, const char *opts_json, char *out, size_t cap) {
-    sqlite3_stmt *q = NULL;
+    sqlite3_stmt *q = NULL, *sq = NULL;
     if (!db || !opts_json || !*opts_json || !out || cap < 2) {
         return;
     }
@@ -2057,25 +2062,27 @@ static void aw_parse_option_values(sqlite3 *db, const char *opts_json, char *out
             if (val && *val) {
                 aw_csv_append(out, cap, val);
             } else if (sub && *sub) {
-                sqlite3_stmt *sq = NULL;
-                if (sqlite3_prepare_v2(
-                        db,
-                        "SELECT json_extract(value, '$.value') FROM json_each(?1)"
-                        " WHERE json_valid(?1) AND json_type(?1) = 'array' AND type = 'object'"
-                        " AND json_type(value, '$.value') = 'text'",
-                        -1, &sq, NULL) == SQLITE_OK) {
-                    sqlite3_bind_text(sq, 1, sub, -1, SQLITE_STATIC);
-                    while (sqlite3_step(sq) == SQLITE_ROW) {
-                        const char *sval = (const char *)sqlite3_column_text(sq, 0);
-                        if (sval && *sval) {
-                            aw_csv_append(out, cap, sval);
-                        }
+                if (!sq && sqlite3_prepare_v2(
+                               db,
+                               "SELECT json_extract(value, '$.value') FROM json_each(?1)"
+                               " WHERE json_valid(?1) AND json_type(?1) = 'array' AND type = 'object'"
+                               " AND json_type(value, '$.value') = 'text'",
+                               -1, &sq, NULL) != SQLITE_OK) {
+                    continue;
+                }
+                sqlite3_bind_text(sq, 1, sub, -1, SQLITE_STATIC);
+                while (sqlite3_step(sq) == SQLITE_ROW) {
+                    const char *sval = (const char *)sqlite3_column_text(sq, 0);
+                    if (sval && *sval) {
+                        aw_csv_append(out, cap, sval);
                     }
                 }
-                sqlite3_finalize(sq);
+                sqlite3_reset(sq);
+                sqlite3_clear_bindings(sq);
             }
         }
     }
+    sqlite3_finalize(sq);
     sqlite3_finalize(q);
 }
 

@@ -928,7 +928,7 @@ static void asv_on_event(void *ctx, const char *json) {
  * no prompt runs: the server keeps pic_ask_on_open hooked for its whole lifetime. With no free
  * slot the ask stays open for pic's other surfaces rather than being denied. */
 static void asv_forward_subperm(asv_server *srv, const char *ask_id, const pic_ask_new *a) {
-    char rpc_id[64] = "", sid[64] = "";
+    char rpc_id[64] = "", sid[64] = "", sdb[PATH_MAX];
     char *msg = NULL;
     sqlite3 *db = NULL;
     sqlite3_stmt *q = NULL;
@@ -944,6 +944,9 @@ static void asv_forward_subperm(asv_server *srv, const char *ask_id, const pic_a
                 if (srv->sessions[i].used && strcmp(srv->sessions[i].id, a->session) == 0) {
                     found_sess = 1;
                     (void)snprintf(sid, sizeof sid, "%s", srv->sessions[i].id);
+                    /* Stage through a local so gcc's -Wrestrict does not see srv->sessions and
+                     * srv->perms as potentially overlapping inside the same struct pointer. */
+                    (void)snprintf(sdb, sizeof sdb, "%s", srv->sessions[i].db_path);
                     for (size_t j = 0; j < ASV_PERMS_MAX; j++) {
                         if (!srv->perms[j].used) {
                             (void)snprintf(rpc_id, sizeof rpc_id, "perm-%lld", ++srv->next_perm_id);
@@ -952,8 +955,7 @@ static void asv_forward_subperm(asv_server *srv, const char *ask_id, const pic_a
                             (void)snprintf(srv->perms[j].rpc_id, sizeof srv->perms[j].rpc_id, "%s", rpc_id);
                             (void)snprintf(srv->perms[j].ask_id, sizeof srv->perms[j].ask_id, "%s", ask_id);
                             (void)snprintf(srv->perms[j].session_id, sizeof srv->perms[j].session_id, "%s", sid);
-                            (void)snprintf(srv->perms[j].db_path, sizeof srv->perms[j].db_path, "%s",
-                                           srv->sessions[i].db_path);
+                            (void)snprintf(srv->perms[j].db_path, sizeof srv->perms[j].db_path, "%s", sdb);
                             stored = 1;
                             break;
                         }

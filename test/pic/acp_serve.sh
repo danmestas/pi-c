@@ -641,6 +641,8 @@ if command -v openssl > /dev/null 2>&1 && [ -f "$SIDECAR" ]; then
     printf 'basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\nauthorityKeyIdentifier=keyid\n' > "$T/ext.cnf"
     openssl x509 -req -sha256 -in "$T/srv.csr" -CA "$T/ca.pem" -CAkey "$T/ca.key" -CAcreateserial \
         -days 2 -extfile "$T/ext.cnf" -out "$T/srv.pem" 2>/dev/null || fail "sign srv cert"
+    chmod 600 "$T/ca.key" "$T/srv.key"
+    chmod 644 "$T/ca.pem" "$T/srv.pem"
 
     "$PY" "$SIDECAR" --host 127.0.0.1 --port-file "$T/sc.port" \
         --harness "pic=$(sq "$PIC") acp -C $(sq "$T/ws_http") --db $(sq "$T/http.sqlite") --provider-script $(sq "$T/perm.script")" \

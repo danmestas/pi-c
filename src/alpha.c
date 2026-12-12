@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1114,35 +1115,95 @@ static void alpha_sites_free(alpha_site *sites, size_t n) {
     free(sites);
 }
 
-/* Extracts 1-based inclusive line range [start_line, end_line] from `data`. Returns 0 on success,
- * -1 if start_line is past EOF. */
-static int alpha_extract_lines(const char *data, size_t len, long start_line, long end_line, alpha_buf *out) {
-    size_t pos = 0, sel_start = 0, sel_end = len;
-    long line = 1;
-    if (start_line < 1 || end_line < start_line) {
-        return -1;
+static uint64_t alpha_hash_str(const char *s) {
+    uint64_t h = 14695981039346656037ull;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p;
+        h *= 1099511628211ull;
     }
-    while (line < start_line && pos < len) {
-        if (data[pos] == '\n') {
-            line++;
+    return h;
+}
+
+static uint64_t alpha_hash_range(long start_line, long end_line) {
+    uint64_t h = (uint64_t)start_line * 0x9e3779b97f4a7c15ull ^ (uint64_t)end_line;
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebull;
+    return h ^ (h >> 31);
+}
+
+static size_t alpha_pow2_cap(size_t n) {
+    size_t cap = 16u;
+    if (n > SIZE_MAX / 4u) {
+        return 0;
+    }
+    size_t need = n * 2u;
+    while (cap < need) {
+        cap *= 2u;
+    }
+    return cap;
+}
+
+/* Builds a 1-based line-offset table `offs[0..nlines]` for `data` in a single memchr pass so
+ * multiple slices from the same file extract in O(1) instead of rescanning from byte 0. */
+static int alpha_build_lines(const char *data, size_t len, size_t **offs_io, size_t *cap_io, size_t *nlines_out) {
+    size_t *offs = *offs_io;
+    size_t cap = *cap_io;
+    size_t n = 0, pos = 0;
+    if (cap < 2u) {
+        size_t ncap = 64u;
+        size_t *p = realloc(offs, ncap * sizeof *p);
+        if (!p) {
+            return -1;
         }
-        pos++;
+        offs = p;
+        cap = ncap;
     }
-    if (line < start_line || (pos == len && len > 0 && start_line > 1 && data[len - 1] == '\n')) {
-        return -1;
-    }
-    sel_start = pos;
-    while (line <= end_line && pos < len) {
-        if (data[pos] == '\n') {
-            line++;
-            if (line > end_line) {
-                pos++;
-                break;
+    offs[0] = 0;
+    while (pos < len) {
+        const char *nl = memchr(data + pos, '\n', len - pos);
+        size_t end = nl ? (size_t)(nl - data) + 1u : len;
+        if (n + 2u > cap) {
+            if (cap > SIZE_MAX / (2u * sizeof *offs)) {
+                *offs_io = offs;
+                *cap_io = cap;
+                return -1;
             }
+            size_t ncap = cap * 2u;
+            size_t *p = realloc(offs, ncap * sizeof *p);
+            if (!p) {
+                *offs_io = offs;
+                *cap_io = cap;
+                return -1;
+            }
+            offs = p;
+            cap = ncap;
         }
-        pos++;
+        offs[++n] = end;
+        pos = end;
     }
-    sel_end = pos;
+    if (len == 0) {
+        offs[1] = 0;
+        n = 1;
+    }
+    *offs_io = offs;
+    *cap_io = cap;
+    *nlines_out = n;
+    return 0;
+}
+
+/* Extracts 1-based inclusive line range [start_line, end_line] using `offs[0..nlines]`. Returns 0
+ * on success, -1 if start_line is past EOF or invalid. */
+static int alpha_extract_lines(const char *data, const size_t *offs, size_t nlines, long start_line, long end_line,
+                               alpha_buf *out) {
+    if (start_line < 1 || end_line < start_line || (size_t)start_line > nlines) {
+        return -1;
+    }
+    size_t sidx = (size_t)(start_line - 1);
+    size_t eidx = (size_t)end_line > nlines ? nlines : (size_t)end_line;
+    size_t sel_start = offs[sidx];
+    size_t sel_end = offs[eidx];
     ab_append(out, data + sel_start, sel_end - sel_start);
     if (sel_end == sel_start || data[sel_end - 1] != '\n') {
         ab_addc(out, '\n');
@@ -1288,24 +1349,58 @@ static char *alpha_format_slice(const char *locate_json, const char *slice_targe
         }
     }
 
-    /* Collect unique touched files in first-appearance order. */
-    files = malloc(nsites * sizeof *files);
-    if (!files) {
+    /* Group sites by unique touched file in first-appearance order in O(nsites). */
+    size_t fht_cap = alpha_pow2_cap(nsites);
+    size_t *idx_buf = NULL, *fht = NULL, *rht = NULL, *line_offs = NULL;
+    size_t rht_cap = 0, line_cap = 0;
+    if (fht_cap == 0 || nsites > SIZE_MAX / (4u * sizeof *idx_buf) || fht_cap > SIZE_MAX / sizeof *fht) {
         alpha_sites_free(sites, nsites);
         return alpha_fmt(is_error, "alpha: out of memory");
     }
+    files = malloc(nsites * sizeof *files);
+    idx_buf = malloc(4u * nsites * sizeof *idx_buf);
+    fht = malloc(fht_cap * sizeof *fht);
+    if (!files || !idx_buf || !fht) {
+        free(files);
+        free(idx_buf);
+        free(fht);
+        alpha_sites_free(sites, nsites);
+        return alpha_fmt(is_error, "alpha: out of memory");
+    }
+    size_t *file_head = idx_buf;
+    size_t *file_tail = idx_buf + nsites;
+    size_t *file_count = idx_buf + 2u * nsites;
+    size_t *site_next = idx_buf + 3u * nsites;
+    for (i = 0; i < fht_cap; i++) {
+        fht[i] = SIZE_MAX;
+    }
     for (i = 0; i < nsites; i++) {
-        int seen = 0;
-        for (j = 0; j < nfiles; j++) {
-            if (strcmp(files[j], sites[i].path) == 0) {
-                seen = 1;
+        size_t mask = fht_cap - 1u;
+        size_t slot = (size_t)alpha_hash_str(sites[i].path) & mask;
+        size_t fidx = SIZE_MAX;
+        while (fht[slot] != SIZE_MAX) {
+            if (strcmp(files[fht[slot]], sites[i].path) == 0) {
+                fidx = fht[slot];
                 break;
             }
+            slot = (slot + 1u) & mask;
         }
-        if (!seen) {
-            files[nfiles++] = sites[i].path;
+        if (fidx == SIZE_MAX) {
+            fidx = nfiles++;
+            files[fidx] = sites[i].path;
+            file_head[fidx] = i;
+            file_tail[fidx] = i;
+            file_count[fidx] = 1u;
+            fht[slot] = fidx;
+        } else {
+            site_next[file_tail[fidx]] = i;
+            file_tail[fidx] = i;
+            file_count[fidx]++;
         }
+        site_next[i] = SIZE_MAX;
     }
+    free(fht);
+    fht = NULL;
     first_hash = sites[0].alpha_hash;
 
     if (first_hash && *first_hash) {
@@ -1320,30 +1415,21 @@ static char *alpha_format_slice(const char *locate_json, const char *slice_targe
         const char *fpath = files[i];
         char *real_path = NULL;
         char *fdata = NULL;
-        size_t flen = 0;
+        size_t flen = 0, nlines = 0;
         int prc = alpha_safe_repo_path(base_root, fpath, &real_path);
         if (prc == -1) {
-            ab_free(&out);
-            free(files);
             res = alpha_fmt(is_error, "alpha: slice refused unsafe path '%s'", fpath);
-            alpha_sites_free(sites, nsites);
-            return res;
+            goto slice_fail;
         }
         if (prc != 0) {
-            ab_free(&out);
-            free(files);
             res = alpha_fmt(is_error, "alpha: slice cannot read '%s'", fpath);
-            alpha_sites_free(sites, nsites);
-            return res;
+            goto slice_fail;
         }
         fdata = alpha_read_file(real_path, &flen);
         free(real_path);
         if (!fdata) {
-            ab_free(&out);
-            free(files);
             res = alpha_fmt(is_error, "alpha: slice cannot read '%s': %s", fpath, strerror(errno));
-            alpha_sites_free(sites, nsites);
-            return res;
+            goto slice_fail;
         }
 
         if (include_headers) {
@@ -1365,21 +1451,52 @@ static char *alpha_format_slice(const char *locate_json, const char *slice_targe
             }
         }
 
-        for (j = 0; j < nsites && !out.oom; j++) {
-            size_t k;
-            int dup = 0;
-            if (strcmp(sites[j].path, fpath) != 0) {
-                continue;
+        if (alpha_build_lines(fdata, flen, &line_offs, &line_cap, &nlines) != 0) {
+            free(fdata);
+            out.oom = 1;
+            break;
+        }
+
+        size_t use_rht = 0;
+        if (file_count[i] > 1u) {
+            use_rht = alpha_pow2_cap(file_count[i]);
+            if (use_rht == 0 || use_rht > SIZE_MAX / sizeof *rht) {
+                free(fdata);
+                out.oom = 1;
+                break;
             }
-            for (k = 0; k < j; k++) {
-                if (strcmp(sites[k].path, fpath) == 0 && sites[k].start_line == sites[j].start_line &&
-                    sites[k].end_line == sites[j].end_line) {
-                    dup = 1;
+            if (use_rht > rht_cap) {
+                size_t *p = realloc(rht, use_rht * sizeof *p);
+                if (!p) {
+                    free(fdata);
+                    out.oom = 1;
                     break;
                 }
+                rht = p;
+                rht_cap = use_rht;
             }
-            if (dup) {
-                continue;
+            for (size_t k = 0; k < use_rht; k++) {
+                rht[k] = SIZE_MAX;
+            }
+        }
+
+        for (j = file_head[i]; j != SIZE_MAX && !out.oom; j = site_next[j]) {
+            if (use_rht) {
+                size_t mask = use_rht - 1u;
+                size_t slot = (size_t)alpha_hash_range(sites[j].start_line, sites[j].end_line) & mask;
+                int dup = 0;
+                while (rht[slot] != SIZE_MAX) {
+                    size_t prev = rht[slot];
+                    if (sites[prev].start_line == sites[j].start_line && sites[prev].end_line == sites[j].end_line) {
+                        dup = 1;
+                        break;
+                    }
+                    slot = (slot + 1u) & mask;
+                }
+                if (dup) {
+                    continue;
+                }
+                rht[slot] = j;
             }
             if (sites[j].kind && *sites[j].kind) {
                 ab_addf(&out, "\n=== %s:%ld-%ld (%s) ===\n", fpath, sites[j].start_line, sites[j].end_line,
@@ -1387,13 +1504,16 @@ static char *alpha_format_slice(const char *locate_json, const char *slice_targe
             } else {
                 ab_addf(&out, "\n=== %s:%ld-%ld ===\n", fpath, sites[j].start_line, sites[j].end_line);
             }
-            if (alpha_extract_lines(fdata, flen, sites[j].start_line, sites[j].end_line, &out) != 0) {
+            if (alpha_extract_lines(fdata, line_offs, nlines, sites[j].start_line, sites[j].end_line, &out) != 0) {
                 ab_addf(&out, "[lines %ld-%ld out of range for %s]\n", sites[j].start_line, sites[j].end_line, fpath);
             }
         }
         free(fdata);
     }
 
+    free(line_offs);
+    free(rht);
+    free(idx_buf);
     free(files);
     alpha_sites_free(sites, nsites);
     if (out.oom || !out.data) {
@@ -1401,6 +1521,15 @@ static char *alpha_format_slice(const char *locate_json, const char *slice_targe
         return alpha_fmt(is_error, "alpha: out of memory");
     }
     return out.data;
+
+slice_fail:
+    ab_free(&out);
+    free(line_offs);
+    free(rht);
+    free(idx_buf);
+    free(files);
+    alpha_sites_free(sites, nsites);
+    return res;
 }
 
 static char *alpha_run(void *state, const char *workspace, const char *tool, const pic_tool_args *args,
