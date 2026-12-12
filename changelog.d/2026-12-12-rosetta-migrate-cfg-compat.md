@@ -1,0 +1,1 @@
+- Extended the opt-in `rosetta` tool (`--tools +rosetta`) with `migrate` (Safe Go and Safe Rust library migration), `cfg` (`0x0A OVERLAY_CFG` portability and Z3 dead-branch analysis), `compat` (25-language target compilability oracle), and `intent calibrate`.

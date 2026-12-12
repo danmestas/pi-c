@@ -1,6 +1,6 @@
 /* The rosetta tool: invokes the unified `rosetta` CLI (query, drift-spec, intent, edit,
- * pnvi-check, ci-gate, precompile) directly through pic_platform.run_program (fork/execvp, no
- * shell interpolation) with --json output and pure-CPU defaults.
+ * pnvi-check, ci-gate, precompile, migrate, cfg, compat) directly through pic_platform.run_program
+ * (fork/execvp, no shell interpolation) with --json output and pure-CPU defaults.
  *
  * Tier: bundled (tool seam). Clock: vendor. Record: one tool-result effect per call.
  * Default: off (enable with `--tools +rosetta` or `defaultTools`). */
@@ -23,19 +23,21 @@
 
 #define ROSETTA_MAX_BYTES 51200u
 #define ROSETTA_TIMEOUT_S 60
-#define ROSETTA_ARGV_MAX 48
+#define ROSETTA_ARGV_MAX 64
 
 static const char rosetta_schema[] =
     "{\"name\":\"rosetta\",\"description\":\"Run the unified pure-CPU rosetta CLI with --json output. "
     "Actions: query (StructuralIndex symbol/callers/callees/clones/caps/motif), drift-spec "
-    "(doc-vs-code drift), intent (subaction: list|inspect|infer|explain; exit 3 ESCAPE_UNSOUND), "
+    "(doc-vs-code drift), intent (subaction: list|inspect|infer|explain|calibrate; exit 3 ESCAPE_UNSOUND), "
     "edit (subaction: verify-getput|apply-insert|apply-wrap on .fhir+.fskn), pnvi-check "
     "(self-test|escape-audit; exit 3 ESCAPE_DETECTED), ci-gate (pnvi,cve,contracts,crypto,drift,cliff), "
-    "precompile (0xFE:0x06 to c99/python/rust/go; exit 3 B1-B5 pin refusal).\","
+    "precompile (0xFE:0x06 to c99/python/rust/go; exit 3 B1-B5 pin refusal), migrate (standalone "
+    "C-to-Safe-Go/Safe-Rust migration), cfg (0x0A OVERLAY_CFG #ifdef/portability and Z3 dead-branch "
+    "analysis), compat (deterministic 25-language target compilability oracle).\","
     "\"input_schema\":{\"type\":\"object\",\"properties\":{"
     "\"action\":{\"type\":\"string\",\"enum\":[\"query\",\"drift-spec\",\"intent\",\"edit\","
-    "\"pnvi-check\",\"ci-gate\",\"precompile\"]},"
-    "\"subaction\":{\"type\":\"string\",\"description\":\"intent/edit/pnvi-check sub-action\"},"
+    "\"pnvi-check\",\"ci-gate\",\"precompile\",\"migrate\",\"cfg\",\"compat\"]},"
+    "\"subaction\":{\"type\":\"string\",\"description\":\"intent/edit/pnvi-check/cfg sub-action\"},"
     "\"repo\":{\"type\":\"string\"},"
     "\"fn\":{\"type\":\"string\"},"
     "\"callers\":{\"type\":\"boolean\"},"
@@ -56,7 +58,7 @@ static const char rosetta_schema[] =
     "\"fail_on_alarm\":{\"type\":\"boolean\"},"
     "\"kernel\":{\"type\":\"string\"},"
     "\"select\":{\"type\":\"integer\",\"description\":\"Pareto choice 1..4 (intent inspect)\"},"
-    "\"emit_overlay\":{\"type\":\"string\",\"description\":\"0x09 overlay path or empty for temp\"},"
+    "\"emit_overlay\":{\"type\":\"string\",\"description\":\"0x09/0x0A overlay path or empty for temp\"},"
     "\"path\":{\"type\":\"string\"},"
     "\"before\":{\"type\":\"string\"},"
     "\"after\":{\"type\":\"string\"},"
@@ -80,12 +82,19 @@ static const char rosetta_schema[] =
     "\"escape_audit\":{\"type\":\"boolean\"},"
     "\"checks\":{\"type\":\"string\"},"
     "\"strict\":{\"type\":\"boolean\"},"
-    "\"target\":{\"type\":\"string\",\"enum\":[\"c99\",\"python\",\"rust\",\"go\"]},"
+    "\"target\":{\"type\":\"string\",\"description\":\"Target language (precompile: c99|python|rust|go; migrate: go|rust; cfg/compat: language id)\"},"
     "\"lockfile\":{\"type\":\"string\"},"
-    "\"out\":{\"type\":\"string\"},"
+    "\"out\":{\"type\":\"string\",\"description\":\"Output file or directory (precompile, migrate, cfg, intent calibrate)\"},"
     "\"emit_fhir\":{\"type\":\"string\"},"
     "\"verify\":{\"type\":\"boolean\"},"
-    "\"force_abstract\":{\"type\":\"boolean\"}"
+    "\"force_abstract\":{\"type\":\"boolean\"},"
+    "\"pkg\":{\"type\":\"string\",\"description\":\"Output Go package or Rust crate name (migrate)\"},"
+    "\"c_file\":{\"type\":\"string\",\"description\":\"Explicit library .c file to lift (migrate)\"},"
+    "\"include\":{\"type\":\"string\",\"description\":\"Additional C header include directory (migrate)\"},"
+    "\"test_c\":{\"type\":\"string\",\"description\":\"Upstream C unit test driver for --run-tests (migrate)\"},"
+    "\"intent_opt\":{\"type\":\"boolean\",\"description\":\"Run Z3-certified 0x09 OVERLAY_REPR pass (migrate)\"},"
+    "\"verify_fhir\":{\"type\":\"boolean\",\"description\":\"Verify lifted FHIR0001 leaves via libfhir (migrate)\"},"
+    "\"run_tests\":{\"type\":\"boolean\",\"description\":\"Build and execute migrated package tests (migrate)\"}"
     "},\"required\":[\"action\"]}}";
 
 static char *rosetta_json_err(sqlite3 *db, int *is_error, const char *code, int exit_code, const char *action,
@@ -340,9 +349,11 @@ static char *rosetta_run(void *state, const char *workspace, const char *tool, c
     char *manifest = NULL, *guard_var = NULL, *guard_op = NULL, *stmt_json = NULL;
     char *cond_var = NULL, *cond_op = NULL, *cond_json = NULL, *out_c = NULL, *out_fskn = NULL;
     char *checks = NULL, *target = NULL, *lockfile = NULL, *out_path = NULL, *emit_fhir = NULL;
+    char *pkg = NULL, *c_file = NULL, *include_dir = NULL, *test_c = NULL;
     int callers = 0, callees = 0, clones = 0, stats = 0, rebuild_cache = 0;
     int fail_on_alarm = 0, fail_on_cliff = 0, emit_inline = 0, emit_source = 0;
     int escape_audit = 0, strict = 0, verify = 0, force_abstract = 0, want_emit_overlay = 0;
+    int intent_opt = 0, verify_fhir = 0, run_tests = 0;
     int has_limit = 0, has_top = 0, has_threshold = 0, has_select = 0;
     int has_index = 0, has_guard_val = 0, has_start = 0, has_end = 0, has_cond_val = 0;
     long limit_val = 0, top_val = 0, select_val = 0;
@@ -406,6 +417,10 @@ static char *rosetta_run(void *state, const char *workspace, const char *tool, c
     lockfile = rosetta_json_str(db, input, "$.lockfile");
     out_path = rosetta_json_str(db, input, "$.out");
     emit_fhir = rosetta_json_str(db, input, "$.emit_fhir");
+    pkg = rosetta_json_str(db, input, "$.pkg");
+    c_file = rosetta_json_str(db, input, "$.c_file");
+    include_dir = rosetta_json_str(db, input, "$.include");
+    test_c = rosetta_json_str(db, input, "$.test_c");
 
     callers = rosetta_json_bool(db, input, "$.callers");
     callees = rosetta_json_bool(db, input, "$.callees");
@@ -420,14 +435,18 @@ static char *rosetta_run(void *state, const char *workspace, const char *tool, c
     strict = rosetta_json_bool(db, input, "$.strict");
     verify = rosetta_json_bool(db, input, "$.verify");
     force_abstract = rosetta_json_bool(db, input, "$.force_abstract");
+    intent_opt = rosetta_json_bool(db, input, "$.intent_opt");
+    verify_fhir = rosetta_json_bool(db, input, "$.verify_fhir");
+    run_tests = rosetta_json_bool(db, input, "$.run_tests");
 
     if (!action || (strcmp(action, "query") != 0 && strcmp(action, "drift-spec") != 0 &&
                     strcmp(action, "intent") != 0 && strcmp(action, "edit") != 0 &&
                     strcmp(action, "pnvi-check") != 0 && strcmp(action, "ci-gate") != 0 &&
-                    strcmp(action, "precompile") != 0)) {
+                    strcmp(action, "precompile") != 0 && strcmp(action, "migrate") != 0 &&
+                    strcmp(action, "cfg") != 0 && strcmp(action, "compat") != 0)) {
         res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
                                "rosetta: action must be one of query, drift-spec, intent, edit, "
-                               "pnvi-check, ci-gate, or precompile");
+                               "pnvi-check, ci-gate, precompile, migrate, cfg, or compat");
         goto done;
     }
 
@@ -546,9 +565,11 @@ static char *rosetta_run(void *state, const char *workspace, const char *tool, c
         }
     } else if (strcmp(action, "intent") == 0) {
         if (!subaction || (strcmp(subaction, "list") != 0 && strcmp(subaction, "inspect") != 0 &&
-                           strcmp(subaction, "infer") != 0 && strcmp(subaction, "explain") != 0)) {
+                           strcmp(subaction, "infer") != 0 && strcmp(subaction, "explain") != 0 &&
+                           strcmp(subaction, "calibrate") != 0)) {
             res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
-                                   "rosetta: intent subaction must be one of list, inspect, infer, or explain");
+                                   "rosetta: intent subaction must be one of list, inspect, infer, "
+                                   "explain, or calibrate");
             goto done;
         }
         (void)rosetta_push_arg(argv, &argc, subaction);
@@ -608,6 +629,8 @@ static char *rosetta_run(void *state, const char *workspace, const char *tool, c
             if (fail_on_cliff) {
                 (void)rosetta_push_arg(argv, &argc, "--fail-on-cliff");
             }
+        } else if (strcmp(subaction, "calibrate") == 0) {
+            (void)rosetta_push_kv(argv, &argc, "--out", out_path);
         }
     } else if (strcmp(action, "edit") == 0) {
         if (!subaction || (strcmp(subaction, "verify-getput") != 0 && strcmp(subaction, "apply-insert") != 0 &&
@@ -716,6 +739,99 @@ static char *rosetta_run(void *state, const char *workspace, const char *tool, c
         }
         if (force_abstract) {
             (void)rosetta_push_arg(argv, &argc, "--force-abstract");
+        }
+    } else if (strcmp(action, "migrate") == 0) {
+        if ((!path || !*path) && (!src || !*src) && (!repo || !*repo)) {
+            res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
+                                   "rosetta: migrate needs path, src, or repo");
+            goto done;
+        }
+        if (path && path[0] == '-') {
+            res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
+                                   "rosetta: migrate path cannot start with '-'");
+            goto done;
+        }
+        if (target && *target && strcmp(target, "go") != 0 && strcmp(target, "rust") != 0) {
+            res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
+                                   "rosetta: migrate target must be go or rust");
+            goto done;
+        }
+        if (path && *path) {
+            (void)rosetta_push_arg(argv, &argc, path);
+        }
+        (void)rosetta_push_kv(argv, &argc, "--src", src);
+        (void)rosetta_push_kv(argv, &argc, "--repo", repo);
+        (void)rosetta_push_kv(argv, &argc, "--target", target);
+        (void)rosetta_push_kv(argv, &argc, "--out", out_path);
+        (void)rosetta_push_kv(argv, &argc, "--pkg", pkg);
+        (void)rosetta_push_kv(argv, &argc, "--c-file", c_file);
+        (void)rosetta_push_kv(argv, &argc, "--include", include_dir);
+        (void)rosetta_push_kv(argv, &argc, "--test-c", test_c);
+        if (intent_opt) {
+            (void)rosetta_push_arg(argv, &argc, "--intent-opt");
+        }
+        if (verify_fhir) {
+            (void)rosetta_push_arg(argv, &argc, "--verify-fhir");
+        }
+        if (run_tests) {
+            (void)rosetta_push_arg(argv, &argc, "--run-tests");
+        }
+    } else if (strcmp(action, "cfg") == 0) {
+        if (subaction && *subaction) {
+            if (strcmp(subaction, "audit") != 0 && strcmp(subaction, "emit") != 0 &&
+                strcmp(subaction, "verify") != 0 && strcmp(subaction, "v2-proofs") != 0) {
+                res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
+                                       "rosetta: cfg subaction must be one of audit, emit, verify, or v2-proofs");
+                goto done;
+            }
+            (void)rosetta_push_arg(argv, &argc, subaction);
+        }
+        if (path && *path) {
+            if (path[0] == '-') {
+                res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
+                                       "rosetta: cfg path cannot start with '-'");
+                goto done;
+            }
+            (void)rosetta_push_arg(argv, &argc, path);
+        }
+        (void)rosetta_push_kv(argv, &argc, "--src", src);
+        (void)rosetta_push_kv(argv, &argc, "--repo", repo);
+        (void)rosetta_push_kv(argv, &argc, "--fhir", fhir);
+        (void)rosetta_push_kv(argv, &argc, "--target", target);
+        (void)rosetta_push_kv(argv, &argc, "--out", out_path);
+        if (want_emit_overlay) {
+            if (emit_overlay_path && emit_overlay_path[0] == '-') {
+                res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
+                                       "rosetta: cfg emit_overlay path cannot start with '-'");
+                goto done;
+            }
+            (void)rosetta_push_arg(argv, &argc, "--emit-overlay");
+            if (emit_overlay_path && *emit_overlay_path) {
+                (void)rosetta_push_arg(argv, &argc, emit_overlay_path);
+            }
+        }
+        if (verify) {
+            (void)rosetta_push_arg(argv, &argc, "--verify");
+        }
+        if (strict) {
+            (void)rosetta_push_arg(argv, &argc, "--strict");
+        }
+    } else if (strcmp(action, "compat") == 0) {
+        if (path && *path) {
+            if (path[0] == '-') {
+                res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
+                                       "rosetta: compat path cannot start with '-'");
+                goto done;
+            }
+            (void)rosetta_push_arg(argv, &argc, path);
+        }
+        (void)rosetta_push_kv(argv, &argc, "--src", src);
+        (void)rosetta_push_kv(argv, &argc, "--fhir", fhir);
+        (void)rosetta_push_kv(argv, &argc, "--repo", repo);
+        (void)rosetta_push_kv(argv, &argc, "--fn", fn);
+        (void)rosetta_push_kv(argv, &argc, "--target", target);
+        if (strict) {
+            (void)rosetta_push_arg(argv, &argc, "--strict");
         }
     }
 
@@ -848,9 +964,14 @@ done:
     free(lockfile);
     free(out_path);
     free(emit_fhir);
+    free(pkg);
+    free(c_file);
+    free(include_dir);
+    free(test_c);
     return res;
 }
 
 /* Off by default so workspaces without rosetta pay zero prompt tokens; not read-only because
- * edit, intent --emit-overlay, and precompile --out/--emit-fhir can write files. */
+ * edit, intent --emit-overlay/calibrate, precompile --out/--emit-fhir, migrate, and cfg can write
+ * files. */
 const pic_tool_def pic_rosetta_tool = {"rosetta", rosetta_schema, 0, 0, PIC_TIER_BUNDLED, 0, NULL, rosetta_run, NULL, 0};

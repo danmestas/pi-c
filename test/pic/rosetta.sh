@@ -1,7 +1,7 @@
 #!/bin/sh
 # The bundled rosetta tool: invokes the unified pure-CPU `rosetta` CLI (query, drift-spec,
-# intent, edit, pnvi-check, ci-gate, precompile) via pic_platform.run_program (fork/execvp,
-# no shell interpolation), off by default (enable with --tools +rosetta), returns JSON
+# intent, edit, pnvi-check, ci-gate, precompile, migrate, cfg, compat) via pic_platform.run_program
+# (fork/execvp, no shell interpolation), off by default (enable with --tools +rosetta), returns JSON
 # results, treats exit code 3 soundness blocks as errors, and returns a structured JSON error
 # when `rosetta` is absent from PATH.
 set -eu
@@ -134,11 +134,20 @@ run_rosetta '{"action":"intent","subaction":"explain","before":"v1.c","after":"v
 assert_ok "intent explain ok"
 has '"argv":["intent","explain","v1.c","v2.c","--fail-on-cliff","--json"]' "intent explain argv"
 
+run_rosetta '{"action":"intent","subaction":"calibrate"}' --tools +rosetta
+assert_ok "intent calibrate ok"
+has '"argv":["intent","calibrate","--json"]' "intent calibrate argv"
+not_has '"--gpu"' "intent calibrate never passes --gpu"
+
+run_rosetta '{"action":"intent","subaction":"calibrate","out":"host_cal.json"}' --tools +rosetta
+assert_ok "intent calibrate out ok"
+has '"argv":["intent","calibrate","--out","host_cal.json","--json"]' "intent calibrate out argv"
+
 MOCK_ROSETTA_RC=3 MOCK_ROSETTA_OUT='{"rejected":true,"reject_reason":"ESCAPE_UNSOUND","exit_code":3}' \
     run_rosetta '{"action":"intent","subaction":"inspect","kernel":"neg_escaping_interior_ptr","select":2,"emit_overlay":""}' --tools +rosetta
 assert_err "intent exit 3 is_error"
 has '"reject_reason":"ESCAPE_UNSOUND"' "intent exit 3 json preserved"
-printf 'PASS: rosetta intent forwards list/inspect/infer/explain and flags exit 3 soundness block\n'
+printf 'PASS: rosetta intent forwards list/inspect/infer/explain/calibrate and flags exit 3 soundness block\n'
 
 # 6. edit (verify-getput, apply-insert, apply-wrap)
 run_rosetta '{"action":"edit","subaction":"verify-getput","fhir":"leaf.fhir","fskn":"leaf.fskn","manifest":"m.json","emit_inline":true}' --tools +rosetta
@@ -186,6 +195,51 @@ assert_err "precompile exit 3 is_error"
 has '"reason":"B3 boundary pinned"' "precompile exit 3 json preserved"
 printf 'PASS: rosetta precompile forwards argv and flags exit 3 refusal\n'
 
+# 9b. migrate (Safe Go & Safe Rust standalone migration + metacharacter safety)
+run_rosetta '{"action":"migrate","path":"libfoo","target":"go","out":"out_go","pkg":"foo","c_file":"foo.c","include":"inc","test_c":"test_foo.c","intent_opt":true,"verify_fhir":true,"run_tests":true}' --tools +rosetta
+assert_ok "migrate go ok"
+has '"argv":["migrate","libfoo","--target","go","--out","out_go","--pkg","foo","--c-file","foo.c","--include","inc","--test-c","test_foo.c","--intent-opt","--verify-fhir","--run-tests","--json"]' "migrate go argv"
+
+run_rosetta '{"action":"migrate","src":"leaf.c","target":"rust","out":"out_rs","verify_fhir":true}' --tools +rosetta
+assert_ok "migrate rust src ok"
+has '"argv":["migrate","--src","leaf.c","--target","rust","--out","out_rs","--verify-fhir","--json"]' "migrate rust argv"
+
+run_rosetta '{"action":"migrate","repo":"c_lib","out":"$(touch '"$T"'/pwn_mig);dir"}' --tools +rosetta
+assert_ok "migrate metachar ok"
+[ ! -e "$T/pwn_mig" ] || fail "shell injection executed in migrate"
+has '"--out","$(touch '"$T"'/pwn_mig);dir"' "migrate literal metachar argv"
+printf 'PASS: rosetta migrate forwards Safe Go/Rust options safely without shell execution\n'
+
+# 9c. cfg (0x0A OVERLAY_CFG #ifdef/portability & Z3 dead-branch analysis)
+run_rosetta '{"action":"cfg","path":"src/port.c","target":"rust","out":"port.rs","emit_overlay":"port.fhir","verify":true,"strict":true}' --tools +rosetta
+assert_ok "cfg path ok"
+has '"argv":["cfg","src/port.c","--target","rust","--out","port.rs","--emit-overlay","port.fhir","--verify","--strict","--json"]' "cfg path argv"
+
+run_rosetta '{"action":"cfg","subaction":"audit","repo":"libfossil","emit_overlay":""}' --tools +rosetta
+assert_ok "cfg audit ok"
+has '"argv":["cfg","audit","--repo","libfossil","--emit-overlay","--json"]' "cfg audit argv"
+
+run_rosetta '{"action":"cfg","src":"$(touch '"$T"'/pwn_cfg);x.c"}' --tools +rosetta
+assert_ok "cfg metachar ok"
+[ ! -e "$T/pwn_cfg" ] || fail "shell injection executed in cfg"
+has '"--src","$(touch '"$T"'/pwn_cfg);x.c"' "cfg literal metachar argv"
+printf 'PASS: rosetta cfg forwards 0x0A OVERLAY_CFG options safely\n'
+
+# 9d. compat (deterministic 25-language target compilability oracle)
+run_rosetta '{"action":"compat"}' --tools +rosetta
+assert_ok "compat default ok"
+has '"argv":["compat","--json"]' "compat default argv"
+
+run_rosetta '{"action":"compat","path":"src/noise.c","fn":"nz_dit_enter","target":"zig","strict":true}' --tools +rosetta
+assert_ok "compat path ok"
+has '"argv":["compat","src/noise.c","--fn","nz_dit_enter","--target","zig","--strict","--json"]' "compat path argv"
+
+run_rosetta '{"action":"compat","fhir":"leaf.fhir","fn":"$(touch '"$T"'/pwn_cmp);f"}' --tools +rosetta
+assert_ok "compat metachar ok"
+[ ! -e "$T/pwn_cmp" ] || fail "shell injection executed in compat"
+has '"--fn","$(touch '"$T"'/pwn_cmp);f"' "compat literal metachar argv"
+printf 'PASS: rosetta compat forwards 25-language oracle options safely\n'
+
 # 10. Clean structured JSON fallback when rosetta is absent from PATH or PIC_ROSETTA_BIN is missing
 run_rosetta_env "$T/emptybin" "" '{"action":"query","stats":true}' --tools +rosetta
 assert_json_err "absent PATH is_error"
@@ -231,4 +285,32 @@ has "edit needs both fhir and fskn" "missing fskn msg"
 run_rosetta '{"action":"precompile","spec":"spec.r06","target":"fortran"}' --tools +rosetta
 assert_json_err "bad target"
 has "target must be one of" "bad target msg"
+
+run_rosetta '{"action":"migrate","out":"out_go"}' --tools +rosetta
+assert_json_err "migrate missing source"
+has "migrate needs path, src, or repo" "migrate missing source msg"
+
+run_rosetta '{"action":"migrate","path":"--evil","out":"out_go"}' --tools +rosetta
+assert_json_err "migrate dash path"
+has "migrate path cannot start with" "migrate dash path msg"
+
+run_rosetta '{"action":"migrate","path":"libfoo","target":"python","out":"out_py"}' --tools +rosetta
+assert_json_err "migrate bad target"
+has "migrate target must be go or rust" "migrate bad target msg"
+
+run_rosetta '{"action":"cfg","subaction":"bogus"}' --tools +rosetta
+assert_json_err "cfg bad subaction"
+has "cfg subaction must be one of" "cfg bad subaction msg"
+
+run_rosetta '{"action":"cfg","path":"--evil"}' --tools +rosetta
+assert_json_err "cfg dash path"
+has "cfg path cannot start with" "cfg dash path msg"
+
+run_rosetta '{"action":"cfg","emit_overlay":"--evil"}' --tools +rosetta
+assert_json_err "cfg dash emit_overlay"
+has "cfg emit_overlay path cannot start with" "cfg dash emit_overlay msg"
+
+run_rosetta '{"action":"compat","path":"--evil"}' --tools +rosetta
+assert_json_err "compat dash path"
+has "compat path cannot start with" "compat dash path msg"
 printf 'PASS: rosetta validates arguments cleanly before spawning\n'
