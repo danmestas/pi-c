@@ -214,3 +214,29 @@ Layout A MAST repositories alike). It is off by default; enable it with `--tools
 - The tool runs `zit` directly with no shell, times out after 30 seconds, caps returned text at
   50 KB (keeping full output for `read`), is read-only under [permission modes](permissions.md),
   and is replay-safe after a crash.
+
+## Rosetta
+
+`rosetta {action, subaction, ...}` invokes the unified pure-CPU `rosetta` CLI with `--json` output
+directly through the external-program seam (no shell interpolation). It is off by default; enable
+it with `--tools +rosetta` or `defaultTools`. Set `PIC_ROSETTA_BIN` to point at a specific
+`rosetta` binary instead of looking up `rosetta` on `PATH`.
+
+- `query`: sub-2ms deterministic CPU StructuralIndex and Infini-gram FHIR motif queries (`repo`,
+  `fn`, `callers`, `callees`, `clones`, `motif`, `caps`, `stats`, `limit`, `cache`,
+  `rebuild_cache`).
+- `drift-spec`: pure-CPU spec-to-`FHIR0001` semantic drift checks across a repository or a single
+  source/FHIR leaf (`repo`, `src`, `fhir`, `spec`, `top`, `threshold`, `fail_on_alarm`).
+- `intent`: Pareto representation layout advisor and `0x09 OVERLAY_REPR` emitter (`subaction`:
+  `list`, `inspect` with `kernel`/`select`/`emit_overlay`, `infer` with `path`, or `explain` with
+  `before`/`after`/`fail_on_cliff`). Exit code `3` (`ESCAPE_UNSOUND`) is surfaced as a hard error.
+- `edit`: comment-safe Matching-Lens structural edits over `.fhir` and `.fskn` leaves (`subaction`:
+  `verify-getput`, `apply-insert`, or `apply-wrap`, with `fhir`, `fskn`, and operation options).
+- `pnvi-check`: zero-malloc C99 ISO/IEC TS 6010:2025 PNVI-ae-udi UB `self-test` or dynamic
+  `escape-audit` (`escape_audit`, optional `kernel`; exit code `3` on `ESCAPE_DETECTED`).
+- `ci-gate`: unified pure-CPU verification gate (`checks`, `repo`, `before`, `after`, `strict`).
+- `precompile`: deterministic `0xFE:0x06` Tier-1 materializer (`spec`, `target`, `lockfile`, `out`,
+  `emit_fhir`, `verify`, `force_abstract`; exit code `3` on B1-B5 boundary pin refusal).
+- When `rosetta` is absent from `PATH` or exits non-zero without JSON output, the tool returns a
+  structured JSON error object naming the failure without crashing. Output is capped at 50 KB
+  (keeping full output for `read`) and commands time out after 60 seconds.

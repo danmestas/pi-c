@@ -1,0 +1,1 @@
+- Added the opt-in `rosetta` tool (`--tools +rosetta`) to invoke the unified pure-CPU `rosetta` CLI (`query`, `drift-spec`, `intent`, `edit`, `pnvi-check`, `ci-gate`, `precompile`) with `--json` output (`PIC_ROSETTA_BIN` overrides `rosetta` on `PATH`).
