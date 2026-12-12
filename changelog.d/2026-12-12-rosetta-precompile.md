@@ -1,0 +1,1 @@
+- Extended `rosetta precompile` with `--prompt`, `--candidates`, `--pick`, `--test`, and `lang` support, and added the `pic help rosetta-precompile` workflow and skill guide.

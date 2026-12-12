@@ -236,8 +236,10 @@ it with `--tools +rosetta` or `defaultTools`. Set `PIC_ROSETTA_BIN` to point at 
 - `pnvi-check`: zero-malloc C99 ISO/IEC TS 6010:2025 PNVI-ae-udi UB `self-test` or dynamic
   `escape-audit` (`escape_audit`, optional `kernel`; exit code `3` on `ESCAPE_DETECTED`).
 - `ci-gate`: unified pure-CPU verification gate (`checks`, `repo`, `before`, `after`, `strict`).
-- `precompile`: deterministic `0xFE:0x06` Tier-1 materializer (`spec`, `target`, `lockfile`, `out`,
-  `emit_fhir`, `verify`, `force_abstract`; exit code `3` on B1-B5 boundary pin refusal).
+- `precompile`: zero-training `0xFE:0x06` Tier-1 materializer across `A1`, `A2`, `A3`, `A5`, `A8`,
+  and `A9` (`spec`, `target`/`lang`, `prompt`, `candidates`, `pick`, `test`, `lockfile`, `out`,
+  `emit_fhir`, `verify`, `force_abstract`; exit code `3` on B1-B5 boundary pin refusal). See
+  [Rosetta precompile](rosetta-precompile.md) for the Pass@K workflow and skill template.
 - `migrate`: standalone C-to-Safe-Go (`CGO_ENABLED=0`, zero `unsafe`) or Safe-Rust library migration
   (`path`/`src`/`repo`, `target` `go` or `rust`, `out`, `pkg`, `c_file`, `include`, `test_c`,
   `intent_opt`, `verify_fhir`, `run_tests`).

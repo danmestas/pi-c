@@ -16,6 +16,7 @@ Where a change is documented is in [AGENTS.md](../AGENTS.md).
 [the terminal interface](manual/tui.md), [the settings panel](manual/settings-panel.md),
 [themes](manual/themes.md), [sessions](manual/sessions.md),
 [rewind](manual/rewind.md), [models](manual/models.md), [tools](manual/tools.md),
+[Rosetta precompile](manual/rosetta-precompile.md),
 [MCP servers](manual/mcp.md), [ACP harnesses](manual/harnesses.md), [subagents](manual/subagents.md), [codemode](manual/codemode.md),
 [credentials](manual/credentials.md), [several keys and their health](manual/named-keys.md), [/auth](manual/auth.md),
 [subscription sign-in](manual/sign-in.md),

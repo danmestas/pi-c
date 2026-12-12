@@ -184,16 +184,41 @@ assert_ok "ci-gate ok"
 has '"argv":["ci-gate","--checks","pnvi,contracts,cliff","--repo","libfossil","--before","a.c","--after","b.c","--strict","--json"]' "ci-gate argv"
 printf 'PASS: rosetta ci-gate forwards checks, repo, before/after, and strict\n'
 
-# 9. precompile (normal + exit 3 B1-B5 boundary pin refusal)
+# 9. precompile (normal + --prompt + --candidates/--pick/--test + lang alias + exit 3 B1-B5 boundary pin refusal)
 run_rosetta '{"action":"precompile","spec":"spec.r06","target":"c99","lockfile":"lock.json","out":"gen.c","emit_fhir":"gen.fhir","verify":true,"force_abstract":true}' --tools +rosetta
 assert_ok "precompile ok"
 has '"argv":["precompile","spec.r06","--target","c99","--lockfile","lock.json","--out","gen.c","--emit-fhir","gen.fhir","--verify","--force-abstract","--json"]' "precompile argv"
+
+run_rosetta '{"action":"precompile","prompt":true}' --tools +rosetta
+assert_ok "precompile prompt ok"
+has '"argv":["precompile","--prompt","--json"]' "precompile prompt argv"
+
+run_rosetta '{"action":"precompile","candidates":"drafts.jsonl","pick":true,"verify":true,"lang":"c99","test":"harness.c","out":"picked.c"}' --tools +rosetta
+assert_ok "precompile candidates pick ok"
+has '"argv":["precompile","--candidates","drafts.jsonl","--pick","--target","c99","--test","harness.c","--out","picked.c","--verify","--json"]' "precompile candidates pick argv"
+
+run_rosetta '{"action":"precompile","spec":"a1.r06","lang":"rust","test":"test_a1.rs","verify":true}' --tools +rosetta
+assert_ok "precompile lang test ok"
+has '"argv":["precompile","a1.r06","--target","rust","--test","test_a1.rs","--verify","--json"]' "precompile lang test argv"
+
+run_rosetta '{"action":"precompile","candidates":"$(touch '"$T"'/pwn_pc);c.jsonl","test":"$(touch '"$T"'/pwn_pct);t.c","pick":true}' --tools +rosetta
+assert_ok "precompile metachar ok"
+[ ! -e "$T/pwn_pc" ] || fail "shell injection executed in precompile candidates"
+[ ! -e "$T/pwn_pct" ] || fail "shell injection executed in precompile test"
+has '"--candidates","$(touch '"$T"'/pwn_pc);c.jsonl"' "precompile literal candidates metachar"
+has '"--test","$(touch '"$T"'/pwn_pct);t.c"' "precompile literal test metachar"
 
 MOCK_ROSETTA_RC=3 MOCK_ROSETTA_OUT='{"rejected":true,"reason":"B3 boundary pinned"}' \
     run_rosetta '{"action":"precompile","spec":"spec.r06","force_abstract":true}' --tools +rosetta
 assert_err "precompile exit 3 is_error"
 has '"reason":"B3 boundary pinned"' "precompile exit 3 json preserved"
-printf 'PASS: rosetta precompile forwards argv and flags exit 3 refusal\n'
+printf 'PASS: rosetta precompile forwards prompt/candidates/pick/test/lang argv and flags exit 3 refusal\n'
+
+# 9a. Compiled-in manual workflow topic `pic help rosetta-precompile`
+"$PIC" help rosetta-precompile > "$T/help_pc"
+grep -qF '0xFE:0x06' "$T/help_pc" || { cat "$T/help_pc" >&2; fail "help rosetta-precompile missing 0xFE:0x06"; }
+grep -qF 'rosetta-precompile' "$T/help_pc" || { cat "$T/help_pc" >&2; fail "help rosetta-precompile missing skill name"; }
+printf 'PASS: pic help rosetta-precompile exposes zero-training workflow and skill template\n'
 
 # 9b. migrate (Safe Go & Safe Rust standalone migration + metacharacter safety)
 run_rosetta '{"action":"migrate","path":"libfoo","target":"go","out":"out_go","pkg":"foo","c_file":"foo.c","include":"inc","test_c":"test_foo.c","intent_opt":true,"verify_fhir":true,"run_tests":true}' --tools +rosetta
@@ -285,6 +310,26 @@ has "edit needs both fhir and fskn" "missing fskn msg"
 run_rosetta '{"action":"precompile","spec":"spec.r06","target":"fortran"}' --tools +rosetta
 assert_json_err "bad target"
 has "target must be one of" "bad target msg"
+
+run_rosetta '{"action":"precompile","spec":"spec.r06","lang":"fortran"}' --tools +rosetta
+assert_json_err "bad lang"
+has "target must be one of" "bad lang msg"
+
+run_rosetta '{"action":"precompile","pick":true}' --tools +rosetta
+assert_json_err "pick without candidates"
+has "precompile pick requires candidates" "pick without candidates msg"
+
+run_rosetta '{"action":"precompile","candidates":"--evil","pick":true}' --tools +rosetta
+assert_json_err "dash candidates"
+has "precompile candidates cannot start with" "dash candidates msg"
+
+run_rosetta '{"action":"precompile","spec":"spec.r06","test":"--evil"}' --tools +rosetta
+assert_json_err "dash test"
+has "precompile test cannot start with" "dash test msg"
+
+run_rosetta '{"action":"precompile"}' --tools +rosetta
+assert_json_err "empty precompile"
+has "precompile needs spec, candidates, or prompt" "empty precompile msg"
 
 run_rosetta '{"action":"migrate","out":"out_go"}' --tools +rosetta
 assert_json_err "migrate missing source"
