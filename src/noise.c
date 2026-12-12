@@ -24,6 +24,7 @@ void pic_noise_sha256(unsigned char out[32], const void *a, size_t an, const voi
         br_sha256_update(&c, b, bn);
     }
     br_sha256_out(&c, out);
+    nz_wipe(&c, sizeof c);
 }
 
 void pic_noise_hmac(unsigned char out[32], const void *key, size_t kn, const void *a, size_t an, const void *b,
@@ -45,6 +46,7 @@ void pic_noise_id(unsigned char out[16], const char *label, const unsigned char 
     unsigned char d[32];
     pic_noise_sha256(d, label, strlen(label), token, 32);
     memcpy(out, d, 16);
+    nz_wipe(d, sizeof d);
 }
 
 void pic_noise_pair_derive(const unsigned char ps[32], unsigned char psk[32], unsigned char token[32],
@@ -93,14 +95,71 @@ int pic_noise_pub_valid(const unsigned char pub[PIC_NOISE_PUB]) {
     return br_ec_p256_m31.mul(p, sizeof p, &one, 1, BR_EC_secp256r1) == 1;
 }
 
+/* Constant-time helpers: value barrier prevents -O2 from re-introducing secret branches. */
+static inline uint32_t nz_ct_barrier_u32(uint32_t x) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__FILC__)
+    __asm__ volatile("" : "+r"(x));
+    return x;
+#else
+    volatile uint32_t v = x;
+    return v;
+#endif
+}
+
+/* ARM64 Data-Independent Timing (FEAT_DIT, mandatory on all Apple Silicon): disable data-dependent
+ * memory prefetching across secret-bearing crypto and encoding operations, restoring prior state. */
+#if defined(__aarch64__) && defined(__APPLE__) && !defined(__FILC__)
+static inline uint64_t nz_dit_enter(void) {
+    uint64_t prev;
+    __asm__ volatile("mrs %0, S3_3_C4_C2_5\n\t"
+                     "msr S3_3_C4_C2_5, %1"
+                     : "=&r"(prev)
+                     : "r"((uint64_t)(1u << 24))
+                     : "memory");
+    return prev;
+}
+
+static inline void nz_dit_leave(uint64_t prev) {
+    __asm__ volatile("msr S3_3_C4_C2_5, %0" :: "r"(prev) : "memory");
+}
+#else
+static inline uint64_t nz_dit_enter(void) { return 0; }
+static inline void nz_dit_leave(uint64_t prev) { (void)prev; }
+#endif
+
+/* Valid for a, b < 2^31 (all callers pass bytes or 5/6-bit values). */
+static inline uint32_t nz_ct_ge_mask(uint32_t a, uint32_t b) {
+    uint32_t borrow = nz_ct_barrier_u32(a - b) >> 31;
+    return borrow - 1u;
+}
+
+static inline uint32_t nz_ct_eq_mask(uint32_t a, uint32_t b) {
+    uint32_t d = nz_ct_barrier_u32(a ^ b);
+    uint32_t nz = (d | (0u - d)) >> 31;
+    return nz - 1u;
+}
+
+static uint32_t nz_is_zero_ct(const unsigned char *buf, size_t n) {
+    uint32_t acc = 0;
+    for (size_t i = 0; i < n; i++) {
+        acc |= nz_ct_barrier_u32((uint32_t)buf[i]);
+    }
+    return 1u - ((acc | (0u - acc)) >> 31);
+}
+
 /* The X coordinate of PRIV times PUB; -1 when PUB is not a valid point. */
 static int nz_dh(unsigned char out[32], const unsigned char priv[32], const unsigned char pub[PIC_NOISE_PUB]) {
     unsigned char p[PIC_NOISE_PUB];
+    uint64_t dit;
+    int ok;
     if (pub[0] != 0x04) {
         return -1;
     }
     memcpy(p, pub, sizeof p);
-    if (br_ec_p256_m31.mul(p, sizeof p, priv, 32, BR_EC_secp256r1) != 1) {
+    dit = nz_dit_enter();
+    ok = br_ec_p256_m31.mul(p, sizeof p, priv, 32, BR_EC_secp256r1) == 1;
+    nz_dit_leave(dit);
+    if (!ok) {
         nz_wipe(p, sizeof p);
         return -1;
     }
@@ -110,20 +169,37 @@ static int nz_dh(unsigned char out[32], const unsigned char priv[32], const unsi
 }
 
 int pic_noise_keypair_make(pic_noise_keypair *k, const unsigned char *priv) {
+    uint64_t dit = nz_dit_enter();
+    int rc = -1;
     if (priv) {
         memcpy(k->priv, priv, PIC_NOISE_PRIV);
+        if (nz_is_zero_ct(k->priv, sizeof k->priv)) {
+            nz_wipe(k->priv, sizeof k->priv);
+            goto out;
+        }
     } else {
         /* A scalar whose first four bytes are not all 0xff is below the group order, and one that
          * is zero is refused: retrying those leaves a uniform key in [1, n - 1]. */
-        static const unsigned char zero[PIC_NOISE_PRIV];
+        uint32_t bad;
         do {
+            uint32_t top4;
             if (pic_platform_get()->entropy(k->priv, PIC_NOISE_PRIV) != 0) {
-                return -1;
+                nz_wipe(k->priv, sizeof k->priv);
+                goto out;
             }
-        } while ((k->priv[0] & k->priv[1] & k->priv[2] & k->priv[3]) == 0xff ||
-                 memcmp(k->priv, zero, sizeof zero) == 0);
+            top4 = (uint32_t)(k->priv[0] & k->priv[1] & k->priv[2] & k->priv[3]);
+            bad = nz_ct_barrier_u32((nz_ct_eq_mask(top4, 0xffu) & 1u) | nz_is_zero_ct(k->priv, sizeof k->priv));
+        } while (bad);
     }
-    return br_ec_p256_m31.mulgen(k->pub, k->priv, PIC_NOISE_PRIV, BR_EC_secp256r1) == PIC_NOISE_PUB ? 0 : -1;
+    if (br_ec_p256_m31.mulgen(k->pub, k->priv, PIC_NOISE_PRIV, BR_EC_secp256r1) == PIC_NOISE_PUB &&
+        pic_noise_pub_valid(k->pub)) {
+        rc = 0;
+    } else {
+        nz_wipe(k->priv, sizeof k->priv);
+    }
+out:
+    nz_dit_leave(dit);
+    return rc;
 }
 
 /* ---- the symmetric state (Noise 5.1, 5.2) ------------------------------------ */
@@ -178,6 +254,7 @@ static int nz_gcm_tag(const unsigned char k[32], size_t klen, const unsigned cha
                       size_t aadn, unsigned char *buf, size_t len, int encrypt, const unsigned char *tag_in) {
     br_aes_ct_ctr_keys bc;
     br_gcm_context g;
+    uint64_t dit = nz_dit_enter();
     int ok = 1;
     br_aes_ct_ctr_init(&bc, k, klen);
     br_gcm_init(&g, &bc.vtable, br_ghash_ctmul32);
@@ -198,6 +275,7 @@ static int nz_gcm_tag(const unsigned char k[32], size_t klen, const unsigned cha
     }
     nz_wipe(&bc, sizeof bc);
     nz_wipe(&g, sizeof g);
+    nz_dit_leave(dit);
     return ok;
 }
 
@@ -251,8 +329,12 @@ static long nz_decrypt_and_hash(pic_noise_hs *hs, const unsigned char *ct, size_
     nz_nonce(nonce, hs->n);
     if (!nz_gcm_tag(hs->k, 32, nonce, h, 32, out, pn, 0, tag)) {
         nz_wipe(out, pn);
+        nz_wipe(h, sizeof h);
+        nz_wipe(tag, sizeof tag);
         return -1;
     }
+    nz_wipe(h, sizeof h);
+    nz_wipe(tag, sizeof tag);
     hs->n++;
     return (long)pn;
 }
@@ -356,9 +438,11 @@ static int nz_read1_head(pic_noise_hs *hs, const unsigned char *msg) {
         return -1;
     }
     if (nz_decrypt_and_hash(hs, msg + PIC_NOISE_PUB, PIC_NOISE_PUB + 16, s) != PIC_NOISE_PUB) { /* s */
+        nz_wipe(s, sizeof s);
         return -1;
     }
     memcpy(hs->rs, s, PIC_NOISE_PUB);
+    nz_wipe(s, sizeof s);
     if (!pic_noise_pub_valid(hs->rs) || nz_mix_dh(hs, hs->s.priv, hs->rs) != 0) { /* ss */
         return -1;
     }
@@ -413,18 +497,17 @@ static int nz_refuse(pic_noise_hs *hs) {
 
 /* MixKey(DH(PRIV, PUB)), refusing an invalid point and an all-zero output. */
 static int nz_mix_dh_nonzero(pic_noise_hs *hs, const unsigned char priv[32], const unsigned char pub[PIC_NOISE_PUB]) {
-    unsigned char d[32], any = 0;
+    unsigned char d[32];
+    uint32_t zero;
     if (nz_dh(d, priv, pub) != 0) {
         return -1;
     }
-    for (size_t i = 0; i < sizeof d; i++) {
-        any |= d[i];
-    }
-    if (any) {
+    zero = nz_is_zero_ct(d, sizeof d);
+    if (!zero) {
         nz_mix_key(hs, d, 32);
     }
     nz_wipe(d, sizeof d);
-    return any ? 0 : -1;
+    return zero ? -1 : 0;
 }
 
 /* BIND only with a prekey, and a length only with a bind. */
@@ -539,6 +622,7 @@ void pic_noise_sas(const unsigned char h[32], char out[7]) {
     static const char label[] = "pic-rc/1 sas";
     pic_noise_hmac(d, h, 32, label, sizeof label - 1, NULL, 0);
     v = ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) | ((uint32_t)d[2] << 8) | (uint32_t)d[3];
+    nz_wipe(d, sizeof d);
     v %= 1000000u;
     for (int i = 5; i >= 0; i--) {
         out[i] = (char)('0' + v % 10);
@@ -630,70 +714,93 @@ int pic_noise_open_record(pic_noise_transport *t, const unsigned char *rec, size
 
 /* ---- base64url ------------------------------------------------------------------ */
 
-static const char nz_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+static char nz_b64_enc_ct(uint32_t v) {
+    uint32_t x = nz_ct_barrier_u32(v & 63u);
+    uint32_t c = (uint32_t)'A' + x;
+    c += nz_ct_ge_mask(x, 26u) & 6u;
+    c -= nz_ct_ge_mask(x, 52u) & 75u;
+    uint32_t m_dash = nz_ct_eq_mask(x, 62u);
+    uint32_t m_under = nz_ct_eq_mask(x, 63u);
+    uint32_t m_spec = m_dash | m_under;
+    c = (c & ~m_spec) | ((uint32_t)'-' & m_dash) | ((uint32_t)'_' & m_under);
+    return (char)c;
+}
 
 size_t pic_b64u_enc(const unsigned char *in, size_t n, char *out) {
+    uint64_t dit = nz_dit_enter();
     size_t o = 0, i = 0;
     for (; i + 3 <= n; i += 3) {
         uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | in[i + 2];
-        out[o++] = nz_b64[(v >> 18) & 63];
-        out[o++] = nz_b64[(v >> 12) & 63];
-        out[o++] = nz_b64[(v >> 6) & 63];
-        out[o++] = nz_b64[v & 63];
+        out[o++] = nz_b64_enc_ct(v >> 18);
+        out[o++] = nz_b64_enc_ct(v >> 12);
+        out[o++] = nz_b64_enc_ct(v >> 6);
+        out[o++] = nz_b64_enc_ct(v);
     }
     if (n - i == 1) {
         uint32_t v = (uint32_t)in[i] << 16;
-        out[o++] = nz_b64[(v >> 18) & 63];
-        out[o++] = nz_b64[(v >> 12) & 63];
+        out[o++] = nz_b64_enc_ct(v >> 18);
+        out[o++] = nz_b64_enc_ct(v >> 12);
     } else if (n - i == 2) {
         uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8);
-        out[o++] = nz_b64[(v >> 18) & 63];
-        out[o++] = nz_b64[(v >> 12) & 63];
-        out[o++] = nz_b64[(v >> 6) & 63];
+        out[o++] = nz_b64_enc_ct(v >> 18);
+        out[o++] = nz_b64_enc_ct(v >> 12);
+        out[o++] = nz_b64_enc_ct(v >> 6);
     }
     out[o] = '\0';
+    nz_dit_leave(dit);
     return o;
 }
 
 static int nz_b64v(char c) {
-    if (c >= 'A' && c <= 'Z') {
-        return c - 'A';
-    }
-    if (c >= 'a' && c <= 'z') {
-        return c - 'a' + 26;
-    }
-    if (c >= '0' && c <= '9') {
-        return c - '0' + 52;
-    }
-    return c == '-' ? 62 : c == '_' ? 63 : -1;
+    uint32_t x = nz_ct_barrier_u32((uint32_t)(unsigned char)c);
+    uint32_t m_up = nz_ct_ge_mask(x, (uint32_t)'A') & nz_ct_ge_mask((uint32_t)'Z', x);
+    uint32_t m_lo = nz_ct_ge_mask(x, (uint32_t)'a') & nz_ct_ge_mask((uint32_t)'z', x);
+    uint32_t m_dig = nz_ct_ge_mask(x, (uint32_t)'0') & nz_ct_ge_mask((uint32_t)'9', x);
+    uint32_t m_dash = nz_ct_eq_mask(x, (uint32_t)'-');
+    uint32_t m_under = nz_ct_eq_mask(x, (uint32_t)'_');
+    uint32_t valid = m_up | m_lo | m_dig | m_dash | m_under;
+    uint32_t val = ((x - (uint32_t)'A') & m_up) | ((x - (uint32_t)'a' + 26u) & m_lo) |
+                   ((x - (uint32_t)'0' + 52u) & m_dig) | (62u & m_dash) | (63u & m_under);
+    return (int)(val & valid) - (int)(~valid & 1u);
 }
 
 long pic_b64u_dec(const char *in, size_t n, unsigned char *out, size_t cap) {
+    uint64_t dit;
     size_t o = 0;
     uint32_t acc = 0;
     int bits = 0;
+    long rc = -1;
     if (n % 4 == 1) {
         return -1;
     }
+    dit = nz_dit_enter();
     for (size_t i = 0; i < n; i++) {
         int v = nz_b64v(in[i]);
         if (v < 0) {
-            return -1;
+            goto fail;
         }
         acc = (acc << 6) | (uint32_t)v;
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
             if (o >= cap) {
-                return -1;
+                goto fail;
             }
             out[o++] = (unsigned char)(acc >> bits);
         }
     }
     if (bits && (acc & ((1u << bits) - 1)) != 0) { /* leftover bits must be zero */
-        return -1;
+        goto fail;
     }
-    return (long)o;
+    rc = (long)o;
+    goto out;
+fail:
+    if (o) {
+        nz_wipe(out, o);
+    }
+out:
+    nz_dit_leave(dit);
+    return rc;
 }
 
 /* ---- Web Push (section 5): VAPID and RFC 8291 --------------------------------------- */
@@ -701,14 +808,18 @@ long pic_b64u_dec(const char *in, size_t n, unsigned char *out, size_t cap) {
 int pic_noise_es256(const unsigned char priv[PIC_NOISE_PRIV], const char *input, unsigned char sig[64]) {
     unsigned char h[32], x[PIC_NOISE_PRIV];
     br_ec_private_key sk;
+    uint64_t dit;
     size_t n;
     memcpy(x, priv, sizeof x);
     sk.curve = BR_EC_secp256r1;
     sk.x = x;
     sk.xlen = sizeof x;
     pic_noise_sha256(h, input, strlen(input), NULL, 0);
+    dit = nz_dit_enter();
     n = br_ecdsa_i31_sign_raw(&br_ec_p256_m31, &br_sha256_vtable, h, &sk, sig);
+    nz_dit_leave(dit);
     nz_wipe(x, sizeof x);
+    nz_wipe(h, sizeof h);
     return n == 64 ? 0 : -1;
 }
 
@@ -759,15 +870,26 @@ size_t pic_noise_webpush(const pic_noise_keypair *as, const unsigned char salt[1
 #define NZ_CODE_SALT "pic-rc/1 code"
 #define NZ_CODE_ITER 200000u
 
+static char nz_b32_ct(uint32_t v) {
+    uint32_t x = nz_ct_barrier_u32(v & 31u);
+    uint32_t c = (uint32_t)'0' + x;
+    c += nz_ct_ge_mask(x, 10u) & 7u; /* skip ':'..'@' -> 'A' */
+    c += nz_ct_ge_mask(x, 18u) & 1u; /* skip 'I' */
+    c += nz_ct_ge_mask(x, 20u) & 1u; /* skip 'L' */
+    c += nz_ct_ge_mask(x, 22u) & 1u; /* skip 'O' */
+    c += nz_ct_ge_mask(x, 27u) & 1u; /* skip 'U' */
+    return (char)c;
+}
+
 void pic_noise_code_encode(const unsigned char bits[7], char code[11], char fmt[12]) {
-    static const char alpha[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    uint64_t dit = nz_dit_enter();
     uint64_t n = 0;
     for (int i = 0; i < 7; i++) {
         n = (n << 8) | bits[i];
     }
     n >>= 6; /* top 50 of 56 bits */
     for (int i = PIC_NOISE_CODE_LEN - 1; i >= 0; i--) {
-        code[i] = alpha[n & 31u];
+        code[i] = nz_b32_ct((uint32_t)(n & 31u));
         n >>= 5;
     }
     code[PIC_NOISE_CODE_LEN] = '\0';
@@ -777,6 +899,7 @@ void pic_noise_code_encode(const unsigned char bits[7], char code[11], char fmt[
         memcpy(fmt + 6, code + 5, 5);
         fmt[11] = '\0';
     }
+    nz_dit_leave(dit);
 }
 
 static void nz_pbkdf2_sha256_block(const br_hmac_key_context *kc, const void *salt, size_t saltn, uint32_t idx,
@@ -807,6 +930,7 @@ static void nz_pbkdf2_sha256_block(const br_hmac_key_context *kc, const void *sa
 static void nz_code_derive(const char code[10], unsigned char id[16], unsigned char key[32]) {
     br_hmac_key_context kc;
     unsigned char b1[32];
+    uint64_t dit = nz_dit_enter();
     br_hmac_key_init(&kc, &br_sha256_vtable, code, PIC_NOISE_CODE_LEN);
     if (id) {
         nz_pbkdf2_sha256_block(&kc, NZ_CODE_SALT, sizeof NZ_CODE_SALT - 1, 1, NZ_CODE_ITER, b1);
@@ -815,6 +939,7 @@ static void nz_code_derive(const char code[10], unsigned char id[16], unsigned c
     }
     nz_pbkdf2_sha256_block(&kc, NZ_CODE_SALT, sizeof NZ_CODE_SALT - 1, 2, NZ_CODE_ITER, key);
     nz_wipe(&kc, sizeof kc);
+    nz_dit_leave(dit);
 }
 
 void pic_noise_code_seal(const char code[10], const unsigned char offer[PIC_NOISE_OFFER], unsigned char id[16],

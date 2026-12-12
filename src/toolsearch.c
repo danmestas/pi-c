@@ -408,16 +408,22 @@ static int ts_exact(const char *query, const char *name) {
 
 static int ts_by_rank(const void *a, const void *b) {
     const ts_match *x = a, *y = b;
+    int xnan, ynan;
     if (x->exact != y->exact) {
-        return y->exact - x->exact;
+        return (x->exact < y->exact) - (x->exact > y->exact);
     }
     if (x->covered != y->covered) {
-        return y->covered - x->covered;
+        return (x->covered < y->covered) - (x->covered > y->covered);
     }
-    if (x->score != y->score) {
+    xnan = isnan(x->score);
+    ynan = isnan(y->score);
+    if (xnan != ynan) {
+        return xnan ? 1 : -1; /* NaN sorts deterministically last */
+    }
+    if (!xnan && x->score != y->score) {
         return x->score < y->score ? 1 : -1;
     }
-    return x->at < y->at ? -1 : x->at > y->at; /* ties keep document order */
+    return (x->at > y->at) - (x->at < y->at); /* ties keep document order */
 }
 
 /* Pi's Bm25Ranker over DOCS: up to LIMIT matches in rank order into OUT (room for LIMIT); the count. */
