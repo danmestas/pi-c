@@ -14,7 +14,7 @@ cd "$ROOT"
 
 CORE_TARGETS="test-docs test-standalone test-capacity \
 test-sse test-tui test-clipboard test-highlight test-decode test-http test-webpush \
-test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-comparators \
+test-files test-models test-userdb test-settings test-cred test-keyhealth test-noise test-comparators test-remote-isolation \
 test-oauth test-xfer test-prompts test-skills test-hooks test-adapter test-mcp \
 test-mcp-oauth test-acp test-subagent test-sqlite3 test-smoke-run run-amal-print"
 

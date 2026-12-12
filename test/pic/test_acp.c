@@ -455,6 +455,39 @@ int main(int argc, char **argv) {
     expect(pic_acp_path_in_workspace(ws, "newfile.txt", 0, resolved, sizeof resolved, err, sizeof err) == -1,
            "missing file rejected for read");
 
+    /* Bounded workspace file reader unit checks (regular file, slice, non-regular, symlink escape). */
+    {
+        char *content = NULL;
+        size_t clen = 0;
+        char subp[512], fifop[512];
+        (void)snprintf(subp, sizeof subp, "%s/subdir", ws);
+        (void)snprintf(fifop, sizeof fifop, "%s/testfifo", ws);
+        expect(mkdir(subp, 0700) == 0, "create subdir for fs_read_file check");
+        expect(mkfifo(fifop, 0600) == 0, "create fifo for fs_read_file check");
+
+        expect(pic_acp_fs_read_file(ws, "hello.txt", 0, 0, &content, &clen, err, sizeof err) == 0,
+               "fs_read_file reads regular file");
+        expect(content && strcmp(content, "hello acp world\n") == 0 && clen == 16,
+               "fs_read_file returns exact regular file content");
+        free(content);
+        content = NULL;
+
+        expect(pic_acp_fs_read_file(ws, "escape_link", 0, 0, &content, &clen, err, sizeof err) == -1,
+               "fs_read_file rejects escape symlink");
+        expect(content == NULL, "fs_read_file leaves content NULL on symlink error");
+
+        expect(pic_acp_fs_read_file(ws, "subdir", 0, 0, &content, &clen, err, sizeof err) == -1,
+               "fs_read_file rejects directory");
+        expect(strstr(err, "not a regular file") != NULL, "fs_read_file directory error mentions regular file");
+
+        expect(pic_acp_fs_read_file(ws, "testfifo", 0, 0, &content, &clen, err, sizeof err) == -1,
+               "fs_read_file rejects fifo without blocking");
+        expect(strstr(err, "not a regular file") != NULL, "fs_read_file fifo error mentions regular file");
+
+        (void)unlink(fifop);
+        (void)rmdir(subp);
+    }
+
     /* noos check: unregistered stdio pipes must fail cleanly. */
     pic_acp_pipe_register(NULL);
     expect(pic_acp_stdio_available() == 0, "stdio unavailable when pipe ops NULL");

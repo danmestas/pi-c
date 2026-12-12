@@ -1,0 +1,1 @@
+- Isolate remote-control session, offer, and key buffers onto 128-byte cache lines separate from pointers, and eliminate the file-read TOCTOU window in ACP workspace reads.
