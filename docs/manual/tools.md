@@ -228,8 +228,9 @@ it with `--tools +rosetta` or `defaultTools`. Set `PIC_ROSETTA_BIN` to point at 
 - `drift-spec`: pure-CPU spec-to-`FHIR0001` semantic drift checks across a repository or a single
   source/FHIR leaf (`repo`, `src`, `fhir`, `spec`, `top`, `threshold`, `fail_on_alarm`).
 - `intent`: Pareto representation layout advisor and `0x09 OVERLAY_REPR` emitter (`subaction`:
-  `list`, `inspect` with `kernel`/`select`/`emit_overlay`, `infer` with `path`, or `explain` with
-  `before`/`after`/`fail_on_cliff`). Exit code `3` (`ESCAPE_UNSOUND`) is surfaced as a hard error.
+  `list`, `inspect` with `kernel`/`select`/`emit_overlay`, `infer` with `path`, `explain` with
+  `before`/`after`/`fail_on_cliff`, or `calibrate` with optional `out`). Exit code `3`
+  (`ESCAPE_UNSOUND`) is surfaced as a hard error.
 - `edit`: comment-safe Matching-Lens structural edits over `.fhir` and `.fskn` leaves (`subaction`:
   `verify-getput`, `apply-insert`, or `apply-wrap`, with `fhir`, `fskn`, and operation options).
 - `pnvi-check`: zero-malloc C99 ISO/IEC TS 6010:2025 PNVI-ae-udi UB `self-test` or dynamic
@@ -237,6 +238,14 @@ it with `--tools +rosetta` or `defaultTools`. Set `PIC_ROSETTA_BIN` to point at 
 - `ci-gate`: unified pure-CPU verification gate (`checks`, `repo`, `before`, `after`, `strict`).
 - `precompile`: deterministic `0xFE:0x06` Tier-1 materializer (`spec`, `target`, `lockfile`, `out`,
   `emit_fhir`, `verify`, `force_abstract`; exit code `3` on B1-B5 boundary pin refusal).
+- `migrate`: standalone C-to-Safe-Go (`CGO_ENABLED=0`, zero `unsafe`) or Safe-Rust library migration
+  (`path`/`src`/`repo`, `target` `go` or `rust`, `out`, `pkg`, `c_file`, `include`, `test_c`,
+  `intent_opt`, `verify_fhir`, `run_tests`).
+- `cfg`: `0x0A OVERLAY_CFG` `#ifdef`/portability and Z3 dead-branch analysis (optional `subaction`
+  `audit`, `emit`, `verify`, or `v2-proofs`; `path`/`src`/`repo`/`fhir`, `target`, `out`,
+  `emit_overlay`, `verify`, `strict`).
+- `compat`: deterministic 25-language target compilability oracle (`path`/`src`/`fhir`/`repo`,
+  optional `fn`, `target`, `strict`).
 - When `rosetta` is absent from `PATH` or exits non-zero without JSON output, the tool returns a
   structured JSON error object naming the failure without crashing. Output is capped at 50 KB
   (keeping full output for `read`) and commands time out after 60 seconds.
