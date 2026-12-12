@@ -5,6 +5,7 @@
 #endif
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
@@ -14,6 +15,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "acp_wire.h"
 #include "help.h"
@@ -305,10 +307,37 @@ int pic_acp_path_in_workspace(const char *workspace, const char *req_path, int f
     }
 }
 
+static int aw_open_regular_nofollow(const char *path, struct stat *st_out, char *err, size_t errcap) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "cannot open file: %s", strerror(errno));
+        }
+        return -1;
+    }
+    if (fstat(fd, st_out) != 0) {
+        int saved = errno;
+        (void)close(fd);
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "cannot stat file: %s", strerror(saved));
+        }
+        return -1;
+    }
+    if (!S_ISREG(st_out->st_mode)) {
+        (void)close(fd);
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "not a regular file");
+        }
+        return -1;
+    }
+    return fd;
+}
+
 int pic_acp_fs_read_file(const char *workspace, const char *req_path, int line, int limit, char **content_out,
                          size_t *len_out, char *err, size_t errcap) {
     char resolved[PATH_MAX];
     struct stat st;
+    int fd;
     FILE *f;
     char *raw = NULL;
     size_t got = 0, cap;
@@ -321,25 +350,19 @@ int pic_acp_fs_read_file(const char *workspace, const char *req_path, int line, 
     if (pic_acp_path_in_workspace(workspace, req_path, 0, resolved, sizeof resolved, err, errcap) != 0) {
         return -1;
     }
-    if (stat(resolved, &st) != 0) {
-        if (err && errcap) {
-            (void)snprintf(err, errcap, "cannot stat %s: %s", req_path, strerror(errno));
-        }
+    fd = aw_open_regular_nofollow(resolved, &st, err, errcap);
+    if (fd < 0) {
         return -1;
     }
-    if (!S_ISREG(st.st_mode)) {
-        if (err && errcap) {
-            (void)snprintf(err, errcap, "not a regular file");
-        }
-        return -1;
-    }
-    cap = (size_t)st.st_size;
+    cap = st.st_size > 0 ? (size_t)st.st_size : 0;
     if (cap > PIC_ACP_FS_READ_CAP) {
         cap = PIC_ACP_FS_READ_CAP;
     }
-    if (!(f = fopen(resolved, "rb"))) {
+    if (!(f = fdopen(fd, "rb"))) {
+        int saved = errno;
+        (void)close(fd);
         if (err && errcap) {
-            (void)snprintf(err, errcap, "cannot open file: %s", strerror(errno));
+            (void)snprintf(err, errcap, "cannot open file: %s", strerror(saved));
         }
         return -1;
     }
@@ -352,6 +375,15 @@ int pic_acp_fs_read_file(const char *workspace, const char *req_path, int line, 
     }
     if (cap > 0) {
         got = fread(raw, 1, cap, f);
+    }
+    if (ferror(f)) {
+        int saved = errno;
+        (void)fclose(f);
+        free(raw);
+        if (err && errcap) {
+            (void)snprintf(err, errcap, "cannot read file: %s", strerror(saved));
+        }
+        return -1;
     }
     (void)fclose(f);
     raw[got] = '\0';

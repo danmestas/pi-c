@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -245,10 +246,15 @@ static char *rmt_q(const char *sql, int n, ...) {
 
 /* ---- keys and devices (section 1) ------------------------------------------------- */
 
+/* Apple Silicon L1/L2 cache line size (128 B) for B3 GoFetch/DMP secret-pointer isolation. */
+#define RMT_SECRET_LINE 128u
+
 typedef struct {
-    pic_noise_keypair stat, vapid;
+    _Alignas(RMT_SECRET_LINE) pic_noise_keypair stat, vapid;
     unsigned char owner[32], mailbox[16];
+    unsigned char _b3_pad[RMT_SECRET_LINE - ((2u * sizeof(pic_noise_keypair) + 48u) % RMT_SECRET_LINE)];
 } rmt_keys;
+_Static_assert(sizeof(rmt_keys) % RMT_SECRET_LINE == 0, "rmt_keys must span whole 128-byte cache lines");
 
 typedef struct {
     unsigned char id[16];
@@ -1574,14 +1580,28 @@ static rmt_post *rmt_poster_done(rmt_poster *po) {
 /* ---- sessions (section 3) --------------------------------------------------------------- */
 
 typedef struct {
+    _Alignas(RMT_SECRET_LINE) pic_noise_transport t;
+    unsigned char _b3_pad[RMT_SECRET_LINE - (sizeof(pic_noise_transport) % RMT_SECRET_LINE)];
+} rmt_sess_secret;
+_Static_assert(sizeof(rmt_sess_secret) == RMT_SECRET_LINE, "rmt_sess_secret must occupy one isolated 128-byte line");
+
+typedef struct {
+    rmt_sess_secret sec; /* isolated 128-byte line: zero pointers colocated with transport keys */
     int used, confirmed;
     int fails;          /* records in a row that did not open */
     int dev;            /* index of its device */
     unsigned char ch[16];
-    pic_noise_transport t;
     long long started_ms, heard_ms, reset_ms, bye_ms;
     rmt_buf msg; /* a message being assembled from its records */
 } rmt_sess;
+_Static_assert(offsetof(rmt_sess, msg) >= RMT_SECRET_LINE, "rmt_sess pointer must not share secret cache line");
+_Static_assert(sizeof(rmt_sess) % RMT_SECRET_LINE == 0, "rmt_sess array elements must stay 128-byte isolated");
+
+static void rmt_sess_clear(rmt_sess *s) {
+    pic_cred_wipe(&s->sec, sizeof s->sec);
+    free(s->msg.buf);
+    memset(s, 0, sizeof *s);
+}
 
 /* Equal in time that does not depend on where they differ. */
 static int rmt_same(const unsigned char *a, const unsigned char *b, size_t n) {
@@ -1619,7 +1639,7 @@ static int rmt_sess_send_at(rmt_sess *s, rmt_lane *l, const char *json, long lon
     unsigned char rec[PIC_NOISE_RECORD_CAP];
     do {
         size_t part = n - at > PIC_NOISE_CHUNK ? PIC_NOISE_CHUNK : n - at;
-        size_t rn = pic_noise_record(&s->t, at + part == n, json + at, part, rec);
+        size_t rn = pic_noise_record(&s->sec.t, at + part == n, json + at, part, rec);
         if (rmt_lane_add_at(l, rec, rn, ms) != 0) {
             return -1;
         }
@@ -1698,19 +1718,38 @@ enum { OFFER_OPEN, OFFER_SHAKEN, OFFER_ASKING, OFFER_OVER };
 enum { OFFER_EV_NONE, OFFER_EV_ASK, OFFER_EV_FAILED };
 
 typedef struct {
+    _Alignas(RMT_SECRET_LINE) pic_noise_transport t;
+    unsigned char psk[32];
+    unsigned char _b3_pad[RMT_SECRET_LINE - ((sizeof(pic_noise_transport) + 32u) % RMT_SECRET_LINE)];
+} rmt_offer_secret;
+_Static_assert(sizeof(rmt_offer_secret) == RMT_SECRET_LINE, "rmt_offer_secret must occupy one isolated 128-byte line");
+
+typedef struct {
+    rmt_offer_secret sec; /* isolated 128-byte line: zero pointers colocated with psk/transport keys */
     int stage;
-    unsigned char P[16], psk[32], prologue[41], sid[8];
+    unsigned char P[16], prologue[41], sid[8];
     unsigned char m1[PIC_NOISE_RECORD_CAP], m2rec[600];
     size_t m1n, m2n;
     int fails, again, said;
     char url[1024], qr_url[1024], code[16], vapid[100], host[256];
     long long expires, mono_end; /* Unix seconds; the monotonic ms it ends at */
-    pic_noise_transport t;
     rmt_device d; /* the device asking: its id (chosen here), name, static key and channel */
     char sas[7];
     rmt_lane lane;
     rmt_buf msg;
 } rmt_offer;
+_Static_assert(offsetof(rmt_offer, lane) >= RMT_SECRET_LINE, "rmt_offer lane.q must not share secret cache line");
+_Static_assert(offsetof(rmt_offer, msg) >= RMT_SECRET_LINE, "rmt_offer msg.buf must not share secret cache line");
+_Static_assert(sizeof(rmt_offer) % RMT_SECRET_LINE == 0, "rmt_offer size must stay 128-byte aligned");
+
+static rmt_offer *rmt_offer_alloc(void) {
+    void *p = NULL;
+    if (posix_memalign(&p, RMT_SECRET_LINE, sizeof(rmt_offer)) != 0 || !p) {
+        return NULL;
+    }
+    memset(p, 0, sizeof(rmt_offer));
+    return p;
+}
 
 /* Makes the secret, registers the pairing channel and builds the QR code's address. When
  * WITH_CODE is set, also generates a 10-character pairing code and stores its encrypted box
@@ -1723,12 +1762,12 @@ static int rmt_offer_open(rmt_offer *o, rmt_relay *r, const rmt_keys *k, int ttl
         (void)snprintf(err, cap, "no entropy");
         return -1;
     }
-    pic_noise_pair_derive(ps, o->psk, ptok, o->P);
+    pic_noise_pair_derive(ps, o->sec.psk, ptok, o->P);
     pic_cred_wipe(ptok, sizeof ptok);
     memcpy(o->lane.ch, o->P, 16);
     if (rmt_put_channel(r, o->P, 1, err, cap) != 0) {
         pic_cred_wipe(ps, sizeof ps);
-        pic_cred_wipe(o->psk, sizeof o->psk);
+        pic_cred_wipe(o->sec.psk, sizeof o->sec.psk);
         return -1;
     }
     o->expires = rmt_wall_ms() / 1000 + ttl;
@@ -1785,7 +1824,7 @@ static int rmt_offer_frame(rmt_offer *o, rmt_relay *r, const rmt_keys *k, const 
         char *payload, *pname, *pchan, *pv, idb[32], *reply;
         unsigned char chan[32], up[32], down[32];
         pic_noise_hs hs;
-        pic_noise_hs_init(&hs, 0, &k->stat, NULL, o->psk, o->prologue, sizeof o->prologue);
+        pic_noise_hs_init(&hs, 0, &k->stat, NULL, o->sec.psk, o->prologue, sizeof o->prologue);
         if (pic_noise_read1(&hs, rec + 9, n - 9, pl, sizeof pl - 1, &pn) != 0) {
             pic_noise_hs_wipe(&hs);
             return ++o->fails >= RMT_PAIR_FAILS ? OFFER_EV_FAILED : OFFER_EV_NONE;
@@ -1825,7 +1864,7 @@ static int rmt_offer_frame(rmt_offer *o, rmt_relay *r, const rmt_keys *k, const 
         memcpy(o->m1, rec, n);
         o->m1n = n;
         memcpy(o->sid, rec + 1, 8);
-        pic_noise_transport_init(&o->t, 0, o->sid, up, down);
+        pic_noise_transport_init(&o->sec.t, 0, o->sid, up, down);
         pic_noise_sas(hs.h, o->sas);
         pic_cred_wipe(up, sizeof up);
         pic_cred_wipe(down, sizeof down);
@@ -1842,7 +1881,7 @@ static int rmt_offer_frame(rmt_offer *o, rmt_relay *r, const rmt_keys *k, const 
         size_t dn;
         int flag, gap, ask = 0;
         char *type;
-        if (pic_noise_open_record(&o->t, rec, n, &flag, data, &dn, &gap) != 0) {
+        if (pic_noise_open_record(&o->sec.t, rec, n, &flag, data, &dn, &gap) != 0) {
             return OFFER_EV_NONE;
         }
         if (gap || o->msg.len + dn > RMT_MSG_CAP) { /* a gap, or longer than any message */
@@ -1866,7 +1905,7 @@ static int rmt_offer_frame(rmt_offer *o, rmt_relay *r, const rmt_keys *k, const 
 
 static void rmt_offer_say(rmt_offer *o, rmt_relay *r, const char *json) {
     unsigned char rec[PIC_NOISE_RECORD_CAP];
-    size_t rn = pic_noise_record(&o->t, 1, json, strlen(json), rec);
+    size_t rn = pic_noise_record(&o->sec.t, 1, json, strlen(json), rec);
     (void)rmt_lane_add(&o->lane, rec, rn);
     o->said = 1;
     (void)rmt_lane_flush(r, &o->lane);
@@ -1901,11 +1940,10 @@ static void rmt_offer_refuse(rmt_offer *o, rmt_relay *r) {
 }
 
 static void rmt_offer_free(rmt_offer *o) {
-    pic_cred_wipe(o->psk, sizeof o->psk);
+    pic_cred_wipe(&o->sec, sizeof o->sec);
     pic_cred_wipe(o->url, sizeof o->url);
     pic_cred_wipe(o->qr_url, sizeof o->qr_url);
     pic_cred_wipe(o->code, sizeof o->code);
-    pic_cred_wipe(&o->t, sizeof o->t);
     free(o->msg.buf);
     free(o->lane.q);
     o->msg.buf = NULL;
@@ -2362,6 +2400,10 @@ struct rmt_state {
     rmt_stashed stash[RMT_STASH];
     int nstash;
 };
+_Static_assert(offsetof(rmt_state, k) >= RMT_SECRET_LINE && offsetof(rmt_state, k) % RMT_SECRET_LINE == 0,
+               "rmt_state.k must start on its own 128-byte cache line");
+_Static_assert(offsetof(rmt_state, sess) % RMT_SECRET_LINE == 0,
+               "rmt_state.sess must start on a 128-byte cache line");
 
 /* What the poster finished: each lane's answer applied, unless the lane's front was taken another
  * way meanwhile (its epoch moved on); the acknowledgements the relay took. */
@@ -8326,8 +8368,7 @@ static void rmt_message(rmt_state *st, int si, const char *json) {
         s->confirmed = 1;
         for (int i = 0; i < RMT_SESSIONS; i++) { /* and replaces the device's earlier ones */
             if (i != si && st->sess[i].used && st->sess[i].dev == s->dev) {
-                free(st->sess[i].msg.buf);
-                memset(&st->sess[i], 0, sizeof st->sess[i]);
+                rmt_sess_clear(&st->sess[i]);
             }
         }
         d->sess = si;
@@ -8566,7 +8607,7 @@ static void rmt_handshake(rmt_state *st, const unsigned char ch[16], const unsig
     }
     for (int i = 0; i < RMT_SESSIONS; i++) {
         rmt_sess *s = &st->sess[i];
-        if (s->used && memcmp(s->ch, ch, 16) == 0 && memcmp(s->t.sid, rec + 1, 8) == 0) {
+        if (s->used && memcmp(s->ch, ch, 16) == 0 && memcmp(s->sec.t.sid, rec + 1, 8) == 0) {
             if (s->confirmed) {
                 return; /* a replayed message 1 of a live session: nothing to gain */
             }
@@ -8587,8 +8628,7 @@ static void rmt_handshake(rmt_state *st, const unsigned char ch[16], const unsig
     }
     for (int i = 0; i < RMT_SESSIONS; i++) { /* at most two unconfirmed sessions a channel */
         if (i != slot && st->sess[i].used && !st->sess[i].confirmed && memcmp(st->sess[i].ch, ch, 16) == 0 && ++unconfirmed >= 2) {
-            free(st->sess[i].msg.buf);
-            memset(&st->sess[i], 0, sizeof st->sess[i]);
+            rmt_sess_clear(&st->sess[i]);
         }
     }
     for (int i = 0; slot < 0 && i < RMT_SESSIONS; i++) {
@@ -8604,12 +8644,11 @@ static void rmt_handshake(rmt_state *st, const unsigned char ch[16], const unsig
     }
     {
         rmt_sess *s = &st->sess[slot];
-        free(s->msg.buf);
-        memset(s, 0, sizeof *s);
+        rmt_sess_clear(s);
         s->used = 1;
         s->dev = di;
         memcpy(s->ch, ch, 16);
-        pic_noise_transport_init(&s->t, 0, rec + 1, up, down);
+        pic_noise_transport_init(&s->sec.t, 0, rec + 1, up, down);
         pic_cred_wipe(up, sizeof up);
         pic_cred_wipe(down, sizeof down);
         s->started_ms = s->heard_ms = rmt_mono_ms();
@@ -8693,10 +8732,10 @@ static void rmt_record_on(rmt_state *st, const unsigned char ch[16], const unsig
         unsigned char data[PIC_NOISE_CHUNK];
         size_t dn;
         int flag, gap, whole;
-        if (!s->used || memcmp(s->ch, ch, 16) != 0 || memcmp(s->t.sid, rec + 1, 8) != 0) {
+        if (!s->used || memcmp(s->ch, ch, 16) != 0 || memcmp(s->sec.t.sid, rec + 1, 8) != 0) {
             continue;
         }
-        if (pic_noise_open_record(&s->t, rec, n, &flag, data, &dn, &gap) != 0) {
+        if (pic_noise_open_record(&s->sec.t, rec, n, &flag, data, &dn, &gap) != 0) {
             /* Dropped, nothing changed. A counter already used is a replay or a duplicate, which
              * says nothing against the session. On an unconfirmed session it may be the phone's
              * live session after a replayed message 1 (the relay holds records a minute, so a pic
@@ -8709,7 +8748,7 @@ static void rmt_record_on(rmt_state *st, const unsigned char ch[16], const unsig
             for (size_t k = 1 + PIC_NOISE_SID; k < 1 + PIC_NOISE_SID + 8 && k < n; k++) {
                 c = (c << 8) | rec[k];
             }
-            if (n >= 1 + PIC_NOISE_SID + 8 && s->t.last >= 0 && c <= (unsigned long long)s->t.last) {
+            if (n >= 1 + PIC_NOISE_SID + 8 && s->sec.t.last >= 0 && c <= (unsigned long long)s->sec.t.last) {
                 if (rmt_tally_due(&st->dropped_again)) {
                     rmt_log(stdout, "pic remote: dropped a record %s sent before (%lld so far)\n", st->devs[di].d.name,
                             st->dropped_again.n);
@@ -8718,12 +8757,12 @@ static void rmt_record_on(rmt_state *st, const unsigned char ch[16], const unsig
             }
             if (s->confirmed || now - s->reset_ms >= 1000) {
                 char sid[17];
-                rmt_hex(s->t.sid, PIC_NOISE_SID, sid);
+                rmt_hex(s->sec.t.sid, PIC_NOISE_SID, sid);
                 rmt_log(stdout,
                         "pic remote: dropped a record from %s that did not open (%d in a row): session %.8s, %s, counter %llu"
                         " after %lld, last heard %lld s ago\n",
                         st->devs[di].d.name, s->confirmed ? s->fails + 1 : 1, sid, s->confirmed ? "confirmed" : "unconfirmed", c,
-                        (long long)s->t.last, (now - s->heard_ms) / 1000);
+                        (long long)s->sec.t.last, (now - s->heard_ms) / 1000);
             }
             if (s->confirmed && ++s->fails >= RMT_OPEN_FAILS) {
                 rmt_log(stdout, "pic remote: reset %s's session: %d records in a row did not open\n", st->devs[di].d.name,
@@ -8732,8 +8771,7 @@ static void rmt_record_on(rmt_state *st, const unsigned char ch[16], const unsig
                 if (st->devs[di].sess == i) {
                     st->devs[di].sess = -1;
                 }
-                free(s->msg.buf);
-                memset(s, 0, sizeof *s);
+                rmt_sess_clear(s);
             } else if (!s->confirmed && now - s->reset_ms >= 1000) {
                 rmt_log(stdout, "pic remote: reset a new session of %s: a record did not open\n", st->devs[di].d.name);
                 s->reset_ms = now;
@@ -8788,8 +8826,7 @@ static void rmt_unpair_device(rmt_state *st, int di, int tell) {
     }
     for (int i = 0; i < RMT_SESSIONS; i++) {
         if (st->sess[i].used && st->sess[i].dev == di) {
-            free(st->sess[i].msg.buf);
-            memset(&st->sess[i], 0, sizeof st->sess[i]);
+            rmt_sess_clear(&st->sess[i]);
         }
     }
     d->sess = -1;
@@ -9021,9 +9058,12 @@ static void rmt_offer_ask(rmt_state *st, int di) {
         rmt_pair_end(st, di, "full", NULL, NULL);
         return;
     }
-    o = calloc(1, sizeof *o);
+    o = rmt_offer_alloc();
     str = calloc(1, sizeof *str);
     if (!o || !str || rmt_offer_open(o, &st->r, &st->k, RMT_PHONE_PAIR_TTL, 0, err, sizeof err) != 0) {
+        if (o) {
+            rmt_offer_free(o);
+        }
         free(o);
         free(str);
         rmt_pair_end(st, di, "failed", NULL, NULL);
@@ -10264,15 +10304,14 @@ static void rmt_serve_tick(rmt_state *st) {
         }
         /* A phone that did not start again after bye, or a session at the counters' end, is dropped. */
         int ignored_bye = s->bye_ms && now - s->bye_ms > (rmt_rekey_ms() < RMT_BYE_GRACE_MS ? rmt_rekey_ms() : RMT_BYE_GRACE_MS);
-        int spent = s->t.send_n >= (1ull << 32) - 1024 || s->t.last >= (int64_t)((1ll << 32) - 1024);
+        int spent = s->sec.t.send_n >= (1ull << 32) - 1024 || s->sec.t.last >= (int64_t)((1ll << 32) - 1024);
         if ((!s->confirmed && now - s->started_ms > RMT_UNCONFIRMED_MS) || now - s->heard_ms > RMT_SILENT_MS || ignored_bye || spent) {
             if (st->devs[s->dev].sess == i) {
                 st->devs[s->dev].sess = -1;
             }
-            free(s->msg.buf);
-            memset(s, 0, sizeof *s);
+            rmt_sess_clear(s);
         } else if (s->confirmed && !s->bye_ms &&
-                   (now - s->started_ms > rmt_rekey_ms() || s->t.send_n >= 0xfff00000u || s->t.last >= (int64_t)0xfff00000u)) {
+                   (now - s->started_ms > rmt_rekey_ms() || s->sec.t.send_n >= 0xfff00000u || s->sec.t.last >= (int64_t)0xfff00000u)) {
             rmt_dev *d = &st->devs[s->dev];
             if (d->sess == i) {
                 rmt_send_free(st, d, strdup("{\"type\":\"bye\",\"payload\":{\"reason\":\"rekey\"}}"));
