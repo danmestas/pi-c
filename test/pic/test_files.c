@@ -348,6 +348,19 @@ static int stop(void *cb_state, const char *entry) {
     return 42;
 }
 
+static char last_synced_dir[600];
+static int synced_dir_count;
+
+static void note_dir_sync(const char *dir) {
+    (void)snprintf(last_synced_dir, sizeof last_synced_dir, "%s", dir);
+    synced_dir_count++;
+}
+
+static void reset_dir_sync(void) {
+    last_synced_dir[0] = '\0';
+    synced_dir_count = 0;
+}
+
 int main(void) {
     const pic_executor *ex = pic_executor_get();
     const char *tmp = getenv("TMPDIR");
@@ -365,10 +378,17 @@ int main(void) {
     /* Files are created as POSIX does: the process umask applies. */
     mode_t um = umask(0);
     (void)umask(um);
+    pic_tool_dir_sync_observer(note_dir_sync);
+    reset_dir_sync();
     assert(ex->mkdir(ex->state, sub) == 0);
+    assert(synced_dir_count == 1 && strcmp(last_synced_dir, dir) == 0);
+    reset_dir_sync();
     assert(ex->mkdir(ex->state, sub) == EEXIST);
+    assert(synced_dir_count == 0);
     assert(ex->stat(ex->state, file, &st) == ENOENT);
+    reset_dir_sync();
     assert(ex->write(ex->state, file, "hello", 5, 0600) == 0);
+    assert(synced_dir_count == 1 && strcmp(last_synced_dir, sub) == 0);
     assert(ex->stat(ex->state, file, &st) == 0 && !st.is_dir && st.size == 5 && st.mode == (0600 & ~(unsigned)um));
     assert(ex->stat(ex->state, sub, &st) == 0 && st.is_dir);
     assert(ex->write(ex->state, file, "bye", 3, 0644) == 0); /* replaced, with the new mode */
@@ -404,12 +424,22 @@ int main(void) {
     assert(ex->list(ex->state, sub, stop, NULL) == 42);
     assert(ex->list(ex->state, file, count, &n) == ENOTDIR);
 
+    reset_dir_sync();
     assert(ex->remove(ex->state, file) == 0);
+    assert(synced_dir_count == 1 && strcmp(last_synced_dir, sub) == 0);
+    reset_dir_sync();
     assert(ex->remove(ex->state, file) == ENOENT);
+    assert(synced_dir_count == 0);
     assert(ex->read(ex->state, file, 1024, 0, &buf, &len) == ENOENT);
     n = 0;
     assert(ex->list(ex->state, sub, count, &n) == 0 && n == 0);
-    assert(rmdir(sub) == 0);
+    reset_dir_sync();
+    assert(ex->rmdir(ex->state, sub) == 0);
+    assert(synced_dir_count == 1 && strcmp(last_synced_dir, dir) == 0);
+    reset_dir_sync();
+    assert(ex->rmdir(ex->state, sub) == ENOENT);
+    assert(synced_dir_count == 0);
+    pic_tool_dir_sync_observer(NULL);
     puts("PASS: host executor files");
     images();
     read_image(dir);

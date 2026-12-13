@@ -215,8 +215,13 @@ char *pic_tool_path_key(const char *workspace, const char *path) {
     return resolved;
 }
 
+static void (*tl_dir_sync_seen)(const char *dir);
+
+void pic_tool_dir_sync_observer(void (*fn)(const char *dir)) { tl_dir_sync_seen = fn; }
+
 static void sync_dir_of(const char *path) {
     char *dir = format("%s", path), *slash;
+    const char *target;
     int fd;
     if (!dir) {
         return;
@@ -227,9 +232,12 @@ static void sync_dir_of(const char *path) {
     } else if (slash) {
         *slash = '\0';
     }
-    fd = open(slash ? dir : ".", O_RDONLY | O_CLOEXEC);
+    target = slash ? dir : ".";
+    fd = open(target, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-        (void)durable_sync(fd);
+        if (durable_sync(fd) == 0 && tl_dir_sync_seen) {
+            tl_dir_sync_seen(target);
+        }
         close(fd);
     }
     free(dir);
@@ -356,7 +364,11 @@ static int host_write(void *state, const char *name, const char *src, size_t n, 
 
 static int host_remove(void *state, const char *name) {
     (void)state;
-    return unlink(name) == 0 ? 0 : errno;
+    if (unlink(name) != 0) {
+        return errno;
+    }
+    sync_dir_of(name);
+    return 0;
 }
 
 /* The new directory's entry is made durable. */
