@@ -1,0 +1,1 @@
+- Sync the parent directory after unlinking files in rewind restores so deleted files cannot reappear after power loss.

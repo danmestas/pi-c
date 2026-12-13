@@ -478,6 +478,9 @@ char *pic_tool_path_key(const char *workspace, const char *path);
 /* FN (NULL: none) is told the resolved path of each file the read tool read:
  * a client of the tools watching what they open (main.c wires skill use to it). */
 void pic_tool_read_observer(void (*fn)(const char *path));
+/* FN (NULL: none) is told each parent directory synced by the host executor
+ * after a mutating file or directory operation (write, remove, mkdir, rmdir). */
+void pic_tool_dir_sync_observer(void (*fn)(const char *dir));
 char *pic_tool_run(const char *workspace, const char *tool, const pic_tool_args *args, const pic_tool_hooks *hooks,
                    int *is_error);
 /* The tool definitions sent to providers, as a JSON array (Pi's default four),
