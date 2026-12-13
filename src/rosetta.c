@@ -31,7 +31,7 @@ static const char rosetta_schema[] =
     "(doc-vs-code drift), intent (subaction: list|inspect|infer|explain|calibrate; exit 3 ESCAPE_UNSOUND), "
     "edit (subaction: verify-getput|apply-insert|apply-wrap on .fhir+.fskn), pnvi-check "
     "(self-test|escape-audit; exit 3 ESCAPE_DETECTED), ci-gate (pnvi,cve,contracts,crypto,drift,cliff), "
-    "precompile (0xFE:0x06 to c99/python/rust/go; exit 3 B1-B5 pin refusal), migrate (standalone "
+    "precompile (0xFE:0x06 to c99/python/rust/go, --prompt card, --candidates/--pick Pass@K, --test; exit 3 B1-B5 pin refusal), migrate (standalone "
     "C-to-Safe-Go/Safe-Rust migration), cfg (0x0A OVERLAY_CFG #ifdef/portability and Z3 dead-branch "
     "analysis), compat (deterministic 25-language target compilability oracle).\","
     "\"input_schema\":{\"type\":\"object\",\"properties\":{"
@@ -83,6 +83,11 @@ static const char rosetta_schema[] =
     "\"checks\":{\"type\":\"string\"},"
     "\"strict\":{\"type\":\"boolean\"},"
     "\"target\":{\"type\":\"string\",\"description\":\"Target language (precompile: c99|python|rust|go; migrate: go|rust; cfg/compat: language id)\"},"
+    "\"lang\":{\"type\":\"string\",\"description\":\"Alias for target on precompile (c99|python|rust|go)\"},"
+    "\"prompt\":{\"type\":\"boolean\",\"description\":\"Print concise zero-training 0xFE:0x06 grammar prompt card (precompile)\"},"
+    "\"candidates\":{\"type\":\"string\",\"description\":\"Path to JSONL/JSON/multi-block 0xFE:0x06 candidate drafts (precompile)\"},"
+    "\"pick\":{\"type\":\"boolean\",\"description\":\"Deterministically pick first verified passing candidate (precompile)\"},"
+    "\"test\":{\"type\":\"string\",\"description\":\"Test driver file compiled and executed during precompile verify/pick\"},"
     "\"lockfile\":{\"type\":\"string\"},"
     "\"out\":{\"type\":\"string\",\"description\":\"Output file or directory (precompile, migrate, cfg, intent calibrate)\"},"
     "\"emit_fhir\":{\"type\":\"string\"},"
@@ -348,11 +353,13 @@ static char *rosetta_run(void *state, const char *workspace, const char *tool, c
     char *kernel = NULL, *emit_overlay_path = NULL, *path = NULL, *before = NULL, *after = NULL;
     char *manifest = NULL, *guard_var = NULL, *guard_op = NULL, *stmt_json = NULL;
     char *cond_var = NULL, *cond_op = NULL, *cond_json = NULL, *out_c = NULL, *out_fskn = NULL;
-    char *checks = NULL, *target = NULL, *lockfile = NULL, *out_path = NULL, *emit_fhir = NULL;
+    char *checks = NULL, *target = NULL, *lang = NULL, *candidates = NULL, *test_file = NULL;
+    char *lockfile = NULL, *out_path = NULL, *emit_fhir = NULL;
     char *pkg = NULL, *c_file = NULL, *include_dir = NULL, *test_c = NULL;
     int callers = 0, callees = 0, clones = 0, stats = 0, rebuild_cache = 0;
     int fail_on_alarm = 0, fail_on_cliff = 0, emit_inline = 0, emit_source = 0;
     int escape_audit = 0, strict = 0, verify = 0, force_abstract = 0, want_emit_overlay = 0;
+    int prompt_flag = 0, pick_flag = 0;
     int intent_opt = 0, verify_fhir = 0, run_tests = 0;
     int has_limit = 0, has_top = 0, has_threshold = 0, has_select = 0;
     int has_index = 0, has_guard_val = 0, has_start = 0, has_end = 0, has_cond_val = 0;
@@ -414,6 +421,9 @@ static char *rosetta_run(void *state, const char *workspace, const char *tool, c
     out_fskn = rosetta_json_str(db, input, "$.out_fskn");
     checks = rosetta_json_str(db, input, "$.checks");
     target = rosetta_json_str(db, input, "$.target");
+    lang = rosetta_json_str(db, input, "$.lang");
+    candidates = rosetta_json_str(db, input, "$.candidates");
+    test_file = rosetta_json_str(db, input, "$.test");
     lockfile = rosetta_json_str(db, input, "$.lockfile");
     out_path = rosetta_json_str(db, input, "$.out");
     emit_fhir = rosetta_json_str(db, input, "$.emit_fhir");
@@ -435,6 +445,8 @@ static char *rosetta_run(void *state, const char *workspace, const char *tool, c
     strict = rosetta_json_bool(db, input, "$.strict");
     verify = rosetta_json_bool(db, input, "$.verify");
     force_abstract = rosetta_json_bool(db, input, "$.force_abstract");
+    prompt_flag = rosetta_json_bool(db, input, "$.prompt");
+    pick_flag = rosetta_json_bool(db, input, "$.pick");
     intent_opt = rosetta_json_bool(db, input, "$.intent_opt");
     verify_fhir = rosetta_json_bool(db, input, "$.verify_fhir");
     run_tests = rosetta_json_bool(db, input, "$.run_tests");
@@ -713,32 +725,70 @@ static char *rosetta_run(void *state, const char *workspace, const char *tool, c
         }
     } else if (strcmp(action, "precompile") == 0) {
         const char *spec_arg = (spec && *spec) ? spec : (fhir && *fhir) ? fhir : path;
-        if (!spec_arg || !*spec_arg) {
-            res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
-                                   "rosetta: precompile needs spec (path or built-in spec_id)");
-            goto done;
-        }
-        if (spec_arg[0] == '-') {
-            res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
-                                   "rosetta: precompile spec cannot start with '-'");
-            goto done;
-        }
-        if (target && *target && strcmp(target, "c99") != 0 && strcmp(target, "python") != 0 &&
-            strcmp(target, "rust") != 0 && strcmp(target, "go") != 0) {
+        const char *eff_target = (target && *target) ? target : lang;
+        if (eff_target && *eff_target && strcmp(eff_target, "c99") != 0 && strcmp(eff_target, "python") != 0 &&
+            strcmp(eff_target, "rust") != 0 && strcmp(eff_target, "go") != 0) {
             res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
                                    "rosetta: precompile target must be one of c99, python, rust, or go");
             goto done;
         }
-        (void)rosetta_push_arg(argv, &argc, spec_arg);
-        (void)rosetta_push_kv(argv, &argc, "--target", target);
-        (void)rosetta_push_kv(argv, &argc, "--lockfile", lockfile);
-        (void)rosetta_push_kv(argv, &argc, "--out", out_path);
-        (void)rosetta_push_kv(argv, &argc, "--emit-fhir", emit_fhir);
-        if (verify) {
-            (void)rosetta_push_arg(argv, &argc, "--verify");
+        if (test_file && test_file[0] == '-') {
+            res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
+                                   "rosetta: precompile test cannot start with '-'");
+            goto done;
         }
-        if (force_abstract) {
-            (void)rosetta_push_arg(argv, &argc, "--force-abstract");
+        if (prompt_flag) {
+            (void)rosetta_push_arg(argv, &argc, "--prompt");
+            (void)rosetta_push_kv(argv, &argc, "--target", eff_target);
+        } else if (candidates && *candidates) {
+            if (candidates[0] == '-') {
+                res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
+                                       "rosetta: precompile candidates cannot start with '-'");
+                goto done;
+            }
+            (void)rosetta_push_kv(argv, &argc, "--candidates", candidates);
+            if (pick_flag) {
+                (void)rosetta_push_arg(argv, &argc, "--pick");
+            }
+            (void)rosetta_push_kv(argv, &argc, "--target", eff_target);
+            (void)rosetta_push_kv(argv, &argc, "--test", test_file);
+            (void)rosetta_push_kv(argv, &argc, "--lockfile", lockfile);
+            (void)rosetta_push_kv(argv, &argc, "--out", out_path);
+            (void)rosetta_push_kv(argv, &argc, "--emit-fhir", emit_fhir);
+            if (verify) {
+                (void)rosetta_push_arg(argv, &argc, "--verify");
+            }
+            if (force_abstract) {
+                (void)rosetta_push_arg(argv, &argc, "--force-abstract");
+            }
+        } else {
+            if (pick_flag) {
+                res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
+                                       "rosetta: precompile pick requires candidates");
+                goto done;
+            }
+            if (!spec_arg || !*spec_arg) {
+                res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
+                                       "rosetta: precompile needs spec, candidates, or prompt");
+                goto done;
+            }
+            if (spec_arg[0] == '-') {
+                res = rosetta_json_err(db, is_error, "invalid_arguments", -1, action, NULL,
+                                       "rosetta: precompile spec cannot start with '-'");
+                goto done;
+            }
+            (void)rosetta_push_arg(argv, &argc, spec_arg);
+            (void)rosetta_push_kv(argv, &argc, "--target", eff_target);
+            (void)rosetta_push_kv(argv, &argc, "--test", test_file);
+            (void)rosetta_push_kv(argv, &argc, "--lockfile", lockfile);
+            (void)rosetta_push_kv(argv, &argc, "--out", out_path);
+            (void)rosetta_push_kv(argv, &argc, "--emit-fhir", emit_fhir);
+            if (verify) {
+                (void)rosetta_push_arg(argv, &argc, "--verify");
+            }
+            if (force_abstract) {
+                (void)rosetta_push_arg(argv, &argc, "--force-abstract");
+            }
         }
     } else if (strcmp(action, "migrate") == 0) {
         if ((!path || !*path) && (!src || !*src) && (!repo || !*repo)) {
@@ -961,6 +1011,9 @@ done:
     free(out_fskn);
     free(checks);
     free(target);
+    free(lang);
+    free(candidates);
+    free(test_file);
     free(lockfile);
     free(out_path);
     free(emit_fhir);
