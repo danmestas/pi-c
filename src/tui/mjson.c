@@ -274,9 +274,49 @@ static mj *value(rd *r, int depth)
     }
     if (*r->p == '-' || (*r->p >= '0' && *r->p <= '9')) {
         char buf[64], *e;
-        size_t n = 0;
-        while (r->p + n < r->end && n < sizeof buf - 1 && strchr("+-.eE0123456789", r->p[n]))
-            n++;
+        const char *p = r->p;
+        size_t n;
+        if (*p == '-')
+            p++;
+        if (p < r->end && *p == '0') {
+            p++;
+            if (p < r->end && *p >= '0' && *p <= '9') {
+                mj_fail(r, "bad number");
+                return NULL;
+            }
+        } else if (p < r->end && *p >= '1' && *p <= '9') {
+            p++;
+            while (p < r->end && *p >= '0' && *p <= '9')
+                p++;
+        } else {
+            mj_fail(r, "bad number");
+            return NULL;
+        }
+        if (p < r->end && *p == '.') {
+            p++;
+            if (p >= r->end || *p < '0' || *p > '9') {
+                mj_fail(r, "bad number");
+                return NULL;
+            }
+            while (p < r->end && *p >= '0' && *p <= '9')
+                p++;
+        }
+        if (p < r->end && (*p == 'e' || *p == 'E')) {
+            p++;
+            if (p < r->end && (*p == '+' || *p == '-'))
+                p++;
+            if (p >= r->end || *p < '0' || *p > '9') {
+                mj_fail(r, "bad number");
+                return NULL;
+            }
+            while (p < r->end && *p >= '0' && *p <= '9')
+                p++;
+        }
+        n = (size_t)(p - r->p);
+        if (n >= sizeof buf) {
+            mj_fail(r, "bad number");
+            return NULL;
+        }
         memcpy(buf, r->p, n);
         buf[n] = '\0';
         if (!(v = node(r, MJ_NUM)))

@@ -1,0 +1,1 @@
+- Enforce strict RFC 8259 number grammar in `mj_parse` (rejecting embedded NULs and non-standard number forms) and strict RFC 4648 padding checks in `pic_base64_decode`.

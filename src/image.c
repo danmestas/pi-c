@@ -850,7 +850,7 @@ size_t pic_base64_decode(const char *in, size_t n, unsigned char *out) {
             k = 0;
         }
     }
-    if (k == 1 || pad > 2) {
+    if (k == 1 || pad > 2 || (pad > 0 && k + pad != 4)) {
         return (size_t)-1;
     }
     if (k == 2) {

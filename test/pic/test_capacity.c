@@ -1169,6 +1169,23 @@ static void json_inputs(void) {
         mj_free(v);
         free(in);
     }
+    /* strict RFC 8259 numbers: reject NUL smuggling and non-standard forms */
+    {
+        static const char nul_num[] = "1\0" "999";
+        static const char *bad_nums[] = {"01", "-01", "00", "1.", "0.", "-1.", "1.e5", "-.5", ".5", "+1", "1e", "1e+", "1e-", "-"};
+        static const char *good_nums[] = {"0", "-0", "0.5", "-0.5", "42", "-17", "1e0", "1e+0", "1.25e-10", "1E10"};
+        mj *v = mj_parse(nul_num, sizeof nul_num - 1, err, sizeof err);
+        assert(!v && err[0] != '\0');
+        for (size_t i = 0; i < sizeof bad_nums / sizeof bad_nums[0]; i++) {
+            v = mj_parse(bad_nums[i], strlen(bad_nums[i]), err, sizeof err);
+            assert(!v && err[0] != '\0');
+        }
+        for (size_t i = 0; i < sizeof good_nums / sizeof good_nums[0]; i++) {
+            v = mj_parse(good_nums[i], strlen(good_nums[i]), err, sizeof err);
+            assert(v && v->kind == MJ_NUM && err[0] == '\0');
+            mj_free(v);
+        }
+    }
     puts("ok mj_parse on every prefix of its documents, in buffers of exactly that length");
 }
 
