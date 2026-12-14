@@ -58,6 +58,16 @@ static void images(void) {
     assert(pic_base64_decode("aGk", 3, raw) == 2 && memcmp(raw, "hi", 2) == 0); /* padding optional */
     assert(pic_base64_decode("a-_\nw", 5, raw) == 3);                           /* URL-safe, whitespace */
     assert(pic_base64_decode("a*bc", 4, raw) == (size_t)-1 && pic_base64_decode("ab=c", 4, raw) == (size_t)-1);
+    /* malformed padding must be rejected; valid padded/unpadded still accepted */
+    assert(pic_base64_decode("=", 1, raw) == (size_t)-1);
+    assert(pic_base64_decode("==", 2, raw) == (size_t)-1);
+    assert(pic_base64_decode("SGVs==", 6, raw) == (size_t)-1);
+    assert(pic_base64_decode("SGVs=", 5, raw) == (size_t)-1);
+    assert(pic_base64_decode("SGV==", 5, raw) == (size_t)-1);
+    assert(pic_base64_decode("SG=", 3, raw) == (size_t)-1);
+    assert(pic_base64_decode("SGVsbG8=", 8, raw) == 5 && memcmp(raw, "Hello", 5) == 0);
+    assert(pic_base64_decode("SA==", 4, raw) == 1 && raw[0] == 'H');
+    assert(pic_base64_decode("SGk=", 4, raw) == 2 && memcmp(raw, "Hi", 2) == 0);
     /* Headers: the type from the bytes, and the size. */
     {
         static const unsigned char wide[] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49,
